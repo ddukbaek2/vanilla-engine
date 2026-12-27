@@ -3333,6 +3333,7 @@ dependencies = [
  "unicode-script",
  "unicode-segmentation",
  "vanilla-engine-macros",
+ "vanilla-engine-nativegraphics",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wayland-client",
@@ -3427,6 +3428,14 @@ dependencies = [
  "vanilla-engine-backendshared",
  "vanilla-engine-testscenes",
  "web-time",
+]
+
+[[package]]
+name = "vanilla-engine-nativegraphics"
+version = "0.4.4"
+dependencies = [
+ "vanilla-engine",
+ "vanilla-engine-metal",
 ]
 
 [[package]]

@@ -324,6 +324,7 @@ impl Scene for Physics2DScene {
 // 시작.
 //==============================================================================
 fn main() {
+	vanilla_nativegraphics::install();
 	let prestep_count = std::env::var("PHYSICS2D_PRESTEP").ok().and_then(|text| text.parse::<u32>().ok()).unwrap_or(0);
 	let mut engine_configuration = EngineConfiguration::new();
 	engine_configuration.title = String::from("Physics 2D");

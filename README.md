@@ -7,7 +7,7 @@
 [![version](https://img.shields.io/badge/version-0.4.4-d4b06a?style=flat-square)](UPDATE.md)
 [![license](https://img.shields.io/badge/license-MIT-3f3f46?style=flat-square)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-2021-3f3f46?style=flat-square)](Cargo.toml)
-[![renderer](https://img.shields.io/badge/renderer-OpenGL%203.3%20%2F%20WebGL2-3f3f46?style=flat-square)](src/core/graphic.rs)
+[![renderer](https://img.shields.io/badge/renderer-Metal%20%2F%20OpenGL%203.3%20%2F%20WebGL2-3f3f46?style=flat-square)](src/core/graphic.rs)
 [![platform](https://img.shields.io/badge/platform-desktop%20%2F%20web%20%28wasm%29-3f3f46?style=flat-square)](src/platform)
 
 [소개](#소개) / [장점](#장점) / [설치와 빠른 시작](#설치와-빠른-시작) / [샘플](#샘플) / [문서](#문서) / [업데이트 기록](UPDATE.md)
@@ -38,6 +38,7 @@ vanilla-engine 은 실제 게임을 만들며 다듬어 온 웹게임 엔진 [va
 ```toml
 [dependencies]
 vanilla-engine = { git = "https://github.com/ddukbaek2/vanilla-engine" }
+vanilla-engine-nativegraphics = { git = "https://github.com/ddukbaek2/vanilla-engine" }
 ```
 
 크레이트 이름은 `vanilla-engine` 이고, 코드에서는 짧게 `vanilla` 로 씁니다. (고도가 `godot`, 베비가 `bevy` 로 쓰는 것과 같은 꼴입니다)
@@ -71,6 +72,7 @@ impl Scene for MainScene {
 }
 
 fn main() {
+	vanilla_nativegraphics::install();
 	let mut engine_configuration = EngineConfiguration::new();
 	engine_configuration.title = String::from("바닐라엔진");
 	engine_configuration.auto_resize_on_window_resize = true;
@@ -88,6 +90,13 @@ fn main() {
 
 ```bash
 cargo run --example quickstart
+```
+
+`vanilla_nativegraphics::install()` 한 줄이 그 운영체제의 그래픽 API 를 고릅니다. 맥은 Metal, 다른 곳은 OpenGL 과 WebGL2 입니다. Metal 은 미리 구운 셰이더로 그리므로 맥의 개발 기계에는 굽는 도구를 한 번 깝니다. 깔지 않아도 게임은 OpenGL 로 돕니다. (출시할 때 셰이더를 굽는 법은 [TOOLS.md](tools/TOOLS.md) 의 shaderbaker 절)
+
+```bash
+brew install glslang spirv-cross
+cargo install --path tools/shaderbaker
 ```
 
 ## 샘플

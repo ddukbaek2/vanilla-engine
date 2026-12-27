@@ -1,10 +1,10 @@
 #!/bin/bash
 #==============================================================================
-# 엔진의 예제를 그래픽 백엔드로 짓고 돌린다. (예제 파일은 고치지 않는다)
+# 엔진의 예제를 고른 그래픽 백엔드로 짓고 돌린다. (예제 파일은 고치지 않는다. 그 운영체제가 처음부터 고르는 백엔드면 cargo run --example 로 된다)
 # - 사용: backends/runexamples.sh <백엔드> [--release] [--target <표적>] [--capture <저장 폴더> <이름표>] [예제 이름...]
 #   백엔드는 이 폴더 아래의 크레이트다. (맥의 metal, 윈도우의 directx12) 예제 이름이 없으면 모두다. 윈도우에서는 Git Bash 로 돌린다.
 #   --release 는 출시 빌드로 짓는다. --target 은 다른 기계의 것으로 짓는다. (맥에서 directx12 를 x86_64-pc-windows-gnu 로 지어 보는 것) --capture 는 지은 뒤 .github/scripts/captureexamples.cjs 로 숨긴 창에서 돌려 찍는다. (디버그 빌드만)
-# - 예제를 백엔드 크레이트의 examples 폴더로 베끼면서 fn main() 의 첫 줄에 그 백엔드의 install() 을 넣는다. 지은 뒤에는 베낀 것을 지운다. (git 은 그 폴더를 보지 않는다)
+# - 예제를 백엔드 크레이트의 examples 폴더로 베끼면서 vanilla_nativegraphics::install() 을 그 백엔드의 install() 로 바꾼다. 지은 뒤에는 베낀 것을 지운다. (git 은 그 폴더를 보지 않는다)
 # - 실행 파일은 target/backends/<백엔드>/debug/examples 에 있다. (표적을 주었으면 <백엔드> 아래에 표적의 이름이 하나 더 있다) 애셋은 지금 폴더에서 읽으므로 엔진의 뿌리에서 돌린다.
 #   셰이더는 구운 꾸러미(VANILLA_SHADER_PACK=<파일>)나 그 자리에서 굽는 도구(VANILLA_SHADER_BAKER=<shaderbaker 의 경로>)로 준다.
 #   같은 실행 파일을 VANILLA_GRAPHICS_DEVICE=opengl 로 돌리면 OpenGL 이 그린다.
@@ -85,11 +85,8 @@ mkdir -p "$EXAMPLE_FOLDER"
 EXAMPLE_OPTIONS=()
 for NAME in "${NAME_LIST[@]}"; do
 	SOURCE_PATH="$ENGINE_FOLDER/examples/$NAME.rs"
-	if ! grep -q '^fn main() {$' "$SOURCE_PATH"; then
-		echo "examples/$NAME.rs 에 'fn main() {' 줄이 없다" >&2
-		exit 1
-	fi
-	awk -v line="	$LIBRARY_NAME::install();" '{ print } /^fn main\(\) \{$/ { print line }' "$SOURCE_PATH" > "$EXAMPLE_FOLDER/$NAME.rs"
+	# 창이 없는 예제(소리, 게임패드 목록)에는 바꿀 줄이 없다.
+	sed "s/vanilla_nativegraphics::install();/$LIBRARY_NAME::install();/" "$SOURCE_PATH" > "$EXAMPLE_FOLDER/$NAME.rs"
 	EXAMPLE_OPTIONS+=(--example "$NAME")
 done
 

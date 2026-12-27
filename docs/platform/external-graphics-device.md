@@ -2,11 +2,11 @@
 
 엔진 저장소를 고치지 않고 OpenGL 이 아닌 그래픽 API(Metal, DirectX 12, Vulkan, 기기 전용 API)로 vanilla-engine 을 그리게 하려는 사람이 읽는 글이다. 엔진 밖의 크레이트 하나가 `GraphicsDevice` 트레이트를 구현하고, 게임의 시작 파일이나 바깥 플랫폼이 그것을 엔진에 끼운다. 게임의 코드는 그대로다.
 
-보기가 셋 있다. 저장소의 `backends/metal` 과 `backends/directx12` 는 이 트레이트를 맥의 Metal 과 윈도우의 DirectX 12 로 모두 구현한 크레이트이고(둘 다 창에 낸다. 게임은 시작 파일에서 `vanilla_metal::install();` 이나 `vanilla_directx12::install();` 한 줄을 부른다), `tools/externalgraphicsdevice` 는 부른 수만 세는 가장 작은 장치를 두 길로 끼워 돌리는 크레이트다.
+보기가 셋 있다. 저장소의 `backends/metal` 과 `backends/directx12` 는 이 트레이트를 맥의 Metal 과 윈도우의 DirectX 12 로 모두 구현한 크레이트이고(둘 다 창에 낸다. 게임은 시작 파일에서 `vanilla_metal::install();` 이나 `vanilla_directx12::install();` 한 줄을 부른다. 운영체제에 맞는 것을 고르기만 하려면 `backends/native` 의 `vanilla_nativegraphics::install();` 이다), `tools/externalgraphicsdevice` 는 부른 수만 세는 가장 작은 장치를 두 길로 끼워 돌리는 크레이트다.
 
 ## 1. 언제 쓰는가
 
-- 데스크탑(윈도우, 맥, 리눅스)과 웹은 엔진이 OpenGL 과 WebGL2 로 이미 그린다. 이 글은 필요 없다.
+- 데스크탑(윈도우, 맥, 리눅스)과 웹은 엔진이 OpenGL 과 WebGL2 로 이미 그리고, 맥의 Metal 과 윈도우의 DirectX 12 도 저장소에 있다. 이 글은 필요 없다.
 - OpenGL 이 없는 기기나, 데스크탑에서 다른 그래픽 API 를 쓰고 싶을 때 쓴다. 기기의 SDK 가 비공개 약관 아래 있어 엔진 저장소에 코드를 둘 수 없는 백엔드도 이 자리에 붙는다.
 - 웹에는 끼울 수 없다.
 
@@ -385,7 +385,7 @@ device.begin_frame([640, 360]).unwrap();
 - 정해지지 않은 정밀도. 텍스처 거르기의 소수 자리, 압축 텍스처를 푸는 반올림, 큐브의 이음새를 거르는 법은 GPU 마다 다르다. `backends/testscenes` 의 견주기는 `VANILLA_REFERENCE_LOOSE=1` 이면 채널마다 4 까지 봐주고, 작은 차이가 커지는 그림만 이름을 적어 비율을 준다. 섞기 하나가 틀리거나 위아래가 뒤집히거나 샘플러가 바뀐 것은 이 자로도 떨어진다.
 - 시간. 애셋을 다 받은 때부터 시간이 가는 장면은 읽는 데 걸린 시간에 따라 한 프레임쯤 어긋날 수 있다.
 
-엔진의 예제로 견주려면 `backends/runexamples.sh <백엔드>` 를 쓴다. 저장소의 `backends` 아래에 둔 크레이트면 예제를 고치지 않고 `install()` 한 줄을 넣은 사본으로 모두 짓고, `--capture <폴더> <이름표>` 를 주면 숨긴 창에서 돌려 찍는다. 같은 실행 파일을 `VANILLA_GRAPHICS_DEVICE=opengl` 로 돌리면 기준 그림이 나온다.
+엔진의 예제로 견주려면 `backends/runexamples.sh <백엔드>` 를 쓴다. 저장소의 `backends` 아래에 둔 크레이트면 예제를 고치지 않고 `vanilla_nativegraphics::install()` 을 그 백엔드의 `install()` 로 바꾼 사본으로 모두 짓고, `--capture <폴더> <이름표>` 를 주면 숨긴 창에서 돌려 찍는다. 같은 실행 파일을 `VANILLA_GRAPHICS_DEVICE=opengl` 로 돌리면 기준 그림이 나온다.
 
 ### 일부러 잃어 보기
 

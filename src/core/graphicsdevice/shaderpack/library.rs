@@ -3,9 +3,10 @@
 //! - GraphicsDevice::create_program 을 구현하는 백엔드가 하나를 들고, 받은 두 글로 옮긴 셰이더와 되비추기 자료를 찾는다. 뒤에 실은 꾸러미가 먼저다. (패치로 덮을 때)
 //! - 꾸러미에 없으면 환경 변수 `VANILLA_SHADER_BAKER=<도구의 경로>` 가 가리키는 shaderbaker 를 불러 그 짝만 굽는다. 구운 것은 `VANILLA_SHADER_CACHE=<폴더>`(없으면 임시 폴더의 vanilla-shader-cache)에 남아 다음부터는 바로 읽는다.
 //!   도구가 구운 것보다 새것이면 다시 굽는다. 출시하는 게임에는 두 환경 변수가 없으므로 꾸러미만 본다.
+//!   환경 변수가 없어도 디버그 빌드는 PATH 에서 shaderbaker 를 찾아 쓴다. (`cargo install --path tools/shaderbaker` 로 깔아 둔 개발 기계, 부르는 프로그램까지 다 있을 때만) 출시 빌드는 PATH 를 보지 않는다.
 //!   도구가 부르는 프로그램(glslang, spirv-cross, DXIL 이면 dxc)은 PATH 에 있어야 하고, DXIL 의 정수 속성 변형은 vertexJoints 의 것만 생긴다. (--integer-attribute 는 꾸러미를 구울 때 준다)
 //! - 백엔드는 장치를 지을 때 is_build_ahead 를 보고, 켜져 있으면 list_packed 의 짝을 뒤 스레드에서 모두 짓기 시작한다. 게임은 set_build_ahead 로 끄고, 견줄 때는 환경 변수 `VANILLA_SHADER_BUILD_AHEAD=0` 으로 끈다.
-//! - 출시하는 게임의 꾸러미가 있는 자리는 find_installed 가 정한다. (환경 변수 `VANILLA_SHADER_PACK=<파일>`, 실행 파일의 폴더, 맥 앱 묶음의 Resources, 지금 폴더)
+//! - 출시하는 게임의 꾸러미가 있는 자리는 find_installed 가 정한다. (환경 변수 `VANILLA_SHADER_PACK=<파일>`, 실행 파일의 폴더, 맥 앱 묶음의 Resources, 지금 폴더) 폴더마다 실행 파일과 이름이 같은 꾸러미를 먼저 본다. 프로그램 여럿이 한 폴더에 있어도 저마다 제 것만 싣는다.
 //==============================================================================
 use super::record::write_program_sources;
 use super::{read_sha256, write_hash_text, write_pair_file_name, ShaderPack, ShaderPackPair, ShaderTarget, SourceHash};
@@ -48,15 +49,15 @@ impl ShaderPackLibrary {
 	//==============================================================================
 	pub fn new(target: ShaderTarget) -> ShaderPackLibrary {
 		let read_path = |name: &str| std::env::var_os(name).filter(|path| !path.is_empty()).map(PathBuf::from);
-		let mut library = ShaderPackLibrary::new_with_baker(target, read_path("VANILLA_SHADER_BAKER"), read_path("VANILLA_SHADER_CACHE").unwrap_or_else(|| std::env::temp_dir().join("vanilla-shader-cache")));
+		let mut library = ShaderPackLibrary::new_with_baker(target, read_path("VANILLA_SHADER_BAKER").or_else(|| find_development_baker(target)), read_path("VANILLA_SHADER_CACHE").unwrap_or_else(|| std::env::temp_dir().join("vanilla-shader-cache")));
 		library.is_build_ahead = std::env::var("VANILLA_SHADER_BUILD_AHEAD").map_or(true, |value| value != "0");
 		library
 	}
 
 	//==============================================================================
 	/// 게임과 함께 실린 꾸러미를 찾아 생성. (백엔드가 창에 내는 장치를 지을 때 쓴다)
-	/// - 환경 변수 `VANILLA_SHADER_PACK=<파일>` 이 있으면 그것만 본다. 없으면 `shaders.shaderpack` 을 실행 파일의 폴더, 맥 앱 묶음의 Resources, 지금 폴더의 차례로 찾아 처음 있는 것을 싣는다.
-	/// - 하나도 없어도 그 자리에서 굽는 도구(`VANILLA_SHADER_BAKER`)가 있으면 빈 모음을 준다.
+	/// - 환경 변수 `VANILLA_SHADER_PACK=<파일>` 이 있으면 그것만 본다. 없으면 `<실행 파일의 이름>.shaderpack` 과 `shaders.shaderpack` 을 실행 파일의 폴더, 맥 앱 묶음의 Resources, 지금 폴더의 차례로 찾아 처음 있는 것을 싣는다.
+	/// - 하나도 없어도 그 자리에서 굽는 도구(`VANILLA_SHADER_BAKER`, 디버그 빌드면 PATH 의 shaderbaker 도)가 있으면 빈 모음을 준다.
 	///
 	/// # 인자
 	/// - `target`: 찾을 표적.
@@ -97,7 +98,7 @@ impl ShaderPackLibrary {
 			None => {
 				let place_text = candidate_list.iter().map(|path| path.display().to_string()).collect::<Vec<String>>().join(", ");
 				Err(format!(
-					"셰이더의 꾸러미가 없다. 찾은 자리: {}. OpenGL 로 VANILLA_SHADER_RECORD_PATH=<폴더> 를 주고 게임을 돌려 셰이더를 적은 뒤 tools/shaderbaker 로 {} 을 구워 실행 파일 옆에 둔다. (다른 자리면 VANILLA_SHADER_PACK=<파일>) 개발 중에는 VANILLA_SHADER_BAKER=<shaderbaker 의 경로> 를 주면 그 자리에서 굽는다.",
+					"셰이더의 꾸러미가 없다. 찾은 자리: {}. OpenGL 로 VANILLA_SHADER_RECORD_PATH=<폴더> 를 주고 게임을 돌려 셰이더를 적은 뒤 tools/shaderbaker 로 {} 을 구워 실행 파일 옆에 둔다. (다른 자리면 VANILLA_SHADER_PACK=<파일>) 개발 중에는 `cargo install --path tools/shaderbaker` 로 도구를 깔거나 VANILLA_SHADER_BAKER=<shaderbaker 의 경로> 를 주면 그 자리에서 굽는다.",
 					place_text, INSTALLED_PACK_NAME
 				))
 			}
@@ -275,7 +276,7 @@ impl ShaderPackLibrary {
 }
 
 //==============================================================================
-/// 게임의 꾸러미가 있을 자리. (먼저 볼 것부터)
+/// 게임의 꾸러미가 있을 자리. (먼저 볼 것부터, 폴더마다 실행 파일과 이름이 같은 것이 먼저다)
 ///
 /// # 인자
 /// - `executable_path`: 실행 파일. (모르면 None)
@@ -285,14 +286,52 @@ pub(super) fn list_installed_paths(executable_path: Option<&Path>, current_folde
 	let executable_folder = executable_path.and_then(Path::parent);
 	// 맥의 앱 묶음은 실행 파일이 Contents/MacOS 에, 자원이 Contents/Resources 에 있다.
 	let resource_folder = executable_folder.filter(|folder| folder.ends_with("Contents/MacOS")).and_then(Path::parent).map(|folder| folder.join("Resources"));
+	// 윈도우의 .exe 만 뗀다. (다른 기계에서는 점이 든 이름도 이름이다)
+	let own_name = executable_path.and_then(|path| if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("exe")) { path.file_stem() } else { path.file_name() }).map(|name| {
+		let mut name = name.to_os_string();
+		name.push(".shaderpack");
+		PathBuf::from(name)
+	});
 	let mut path_list: Vec<PathBuf> = Vec::new();
 	for folder in executable_folder.map(Path::to_path_buf).into_iter().chain(resource_folder).chain(current_folder.map(Path::to_path_buf)) {
-		let path = folder.join(INSTALLED_PACK_NAME);
-		if !path_list.contains(&path) {
-			path_list.push(path);
+		for name in own_name.as_deref().into_iter().chain([Path::new(INSTALLED_PACK_NAME)]) {
+			let path = folder.join(name);
+			if !path_list.contains(&path) {
+				path_list.push(path);
+			}
 		}
 	}
 	path_list
+}
+
+//==============================================================================
+/// 개발 기계에 깔아 둔 굽는 도구. (디버그 빌드에서만, 도구가 부르는 프로그램까지 모두 PATH 에 있을 때)
+/// - 하나라도 없으면 꾸러미도 도구도 없는 것으로 친다. 그러면 게임은 OpenGL 로 돌고, 셰이더마다 굽기에 실패하지 않는다.
+//==============================================================================
+fn find_development_baker(target: ShaderTarget) -> Option<PathBuf> {
+	if !cfg!(debug_assertions) {
+		return None;
+	}
+	let search_path = std::env::var_os("PATH")?;
+	find_baker_in(&std::env::split_paths(&search_path).collect::<Vec<PathBuf>>(), target)
+}
+
+//==============================================================================
+/// 폴더들에서 굽는 도구 찾기.
+///
+/// # 인자
+/// - `folder_list`: 볼 폴더. (먼저 볼 것부터)
+/// - `target`: 구울 표적.
+//==============================================================================
+pub(super) fn find_baker_in(folder_list: &[PathBuf], target: ShaderTarget) -> Option<PathBuf> {
+	let find_program = |name: &str| folder_list.iter().map(|folder| folder.join(format!("{}{}", name, std::env::consts::EXE_SUFFIX))).find(|path| path.is_file());
+	let baker_path = find_program("shaderbaker")?;
+	find_program("glslang").or_else(|| find_program("glslangValidator"))?;
+	find_program("spirv-cross")?;
+	if target == ShaderTarget::Dxil {
+		find_program("dxc")?;
+	}
+	Some(baker_path)
 }
 
 //==============================================================================

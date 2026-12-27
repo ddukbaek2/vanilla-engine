@@ -289,6 +289,7 @@ impl Scene for BatchClipScene {
 // 시작.
 //==============================================================================
 fn main() {
+	vanilla_nativegraphics::install();
 	let scene_kind = if std::env::var("BATCHCLIP_SCENE").map(|value| value == "settings").unwrap_or(false) {
 		SceneKind::Settings
 	}

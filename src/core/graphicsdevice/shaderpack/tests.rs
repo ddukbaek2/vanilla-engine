@@ -490,14 +490,35 @@ fn library_finds_pairs_by_source() {
 }
 
 //==============================================================================
-/// 게임과 함께 실린 꾸러미는 실행 파일의 폴더, 앱 묶음의 Resources, 지금 폴더의 차례로 찾고, 처음 있는 것만 싣는다. 하나도 없고 구울 수도 없으면 찾은 자리와 할 일을 말한다.
+/// 깔아 둔 굽는 도구는 그것이 부르는 프로그램까지 다 있을 때만 쓴다.
+//==============================================================================
+#[test]
+fn installed_baker_needs_its_programs() {
+	let folders = [TestFolder::create("baker_first"), TestFolder::create("baker_second")];
+	let folder_list = folders.each_ref().map(|folder| folder.path.clone());
+	let write_program = |folder_index: usize, name: &str| std::fs::write(folder_list[folder_index].join(format!("{}{}", name, std::env::consts::EXE_SUFFIX)), b"").expect("쓰기");
+	assert_eq!(library::find_baker_in(&folder_list, ShaderTarget::Msl), None);
+	write_program(1, "shaderbaker");
+	assert_eq!(library::find_baker_in(&folder_list, ShaderTarget::Msl), None, "glslang 이 없다");
+	write_program(0, "glslangValidator");
+	write_program(0, "spirv-cross");
+	let baker_path = folder_list[1].join(format!("shaderbaker{}", std::env::consts::EXE_SUFFIX));
+	assert_eq!(library::find_baker_in(&folder_list, ShaderTarget::Msl), Some(baker_path.clone()));
+	assert_eq!(library::find_baker_in(&folder_list, ShaderTarget::Dxil), None, "dxc 가 없다");
+	write_program(1, "dxc");
+	assert_eq!(library::find_baker_in(&folder_list, ShaderTarget::Dxil), Some(baker_path));
+}
+
+//==============================================================================
+/// 게임과 함께 실린 꾸러미는 실행 파일의 폴더, 앱 묶음의 Resources, 지금 폴더의 차례로, 폴더마다 실행 파일과 이름이 같은 것부터 찾고, 처음 있는 것만 싣는다. 하나도 없고 구울 수도 없으면 찾은 자리와 할 일을 말한다.
 //==============================================================================
 #[test]
 fn installed_packs_are_searched_in_order() {
 	use std::path::{Path, PathBuf};
 	let write_name = |path_list: Vec<PathBuf>| path_list.iter().map(|path| path.to_string_lossy().replace('\\', "/")).collect::<Vec<String>>();
-	assert_eq!(write_name(library::list_installed_paths(Some(Path::new("game/Game.app/Contents/MacOS/game")), Some(Path::new("work")))), ["game/Game.app/Contents/MacOS/shaders.shaderpack", "game/Game.app/Contents/Resources/shaders.shaderpack", "work/shaders.shaderpack"]);
-	assert_eq!(write_name(library::list_installed_paths(Some(Path::new("game/game.exe")), Some(Path::new("game")))), ["game/shaders.shaderpack"], "같은 자리는 한 번만 본다");
+	assert_eq!(write_name(library::list_installed_paths(Some(Path::new("game/Game.app/Contents/MacOS/game")), Some(Path::new("work")))), ["game/Game.app/Contents/MacOS/game.shaderpack", "game/Game.app/Contents/MacOS/shaders.shaderpack", "game/Game.app/Contents/Resources/game.shaderpack", "game/Game.app/Contents/Resources/shaders.shaderpack", "work/game.shaderpack", "work/shaders.shaderpack"]);
+	assert_eq!(write_name(library::list_installed_paths(Some(Path::new("game/game.exe")), Some(Path::new("game")))), ["game/game.shaderpack", "game/shaders.shaderpack"], "같은 자리는 한 번만 본다");
+	assert_eq!(write_name(library::list_installed_paths(Some(Path::new("game/my.game")), None)), ["game/my.game.shaderpack", "game/shaders.shaderpack"], "점이 든 이름을 자르지 않는다");
 	assert!(library::list_installed_paths(None, None).is_empty());
 
 	let folder = TestFolder::create("installed");

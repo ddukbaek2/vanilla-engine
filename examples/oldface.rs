@@ -3409,6 +3409,7 @@ fn update_wrinkle_weights(resources: &mut FaceResources, is_enabled: bool) {
 // 시작.
 //==============================================================================
 fn main() {
+	vanilla_nativegraphics::install();
 	let mut engine_configuration = EngineConfiguration::new();
 	engine_configuration.title = String::from("바닐라엔진 graphics3d oldface");
 	engine_configuration.auto_resize_on_window_resize = true;

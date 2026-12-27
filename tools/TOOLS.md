@@ -7,6 +7,7 @@ cp -R tools/projecttemplate ../mygame   # 복사한 뒤 Cargo.toml 의 name 을 
 cargo run --manifest-path ../mygame/Cargo.toml
 ```
 - 빈 씬 하나에 엔진 이름과 사이트 링크만 그린다. 게임 콘텐츠는 없다.
+- main.rs 는 `vanilla_nativegraphics::install()` 로 시작한다. 맥은 Metal, 다른 곳은 OpenGL 로 그린다. 맥에서 Metal 로 개발하려면 굽는 도구를 한 번 깐다. (shaderbaker 절, 없으면 OpenGL 로 돈다)
 - Cargo.toml 은 엔진을 git 으로 받는다. (판을 묶으려면 tag, 엔진 저장소를 옆에 두고 고치려면 path 로 바꾼다)
 - main.rs 에 `quality_level: Some(QualityLevel::High)` 한 줄이 드러나 있다. vanilla-engine 트랙 기본 셋업은 보통에서 높음이고, 낮음, 보통, 최고도 고를 수 있다. 처음 값이 이 게임의 처음 화면이다.
 - 원본 vanilla.js 의 `node tools/project.cjs create` 에 해당한다.
@@ -99,11 +100,11 @@ tools/checkexternalplatform.sh
 - 바깥 크레이트가 플랫폼을 붙이는 법은 docs/platform/external-platform.md, 그래픽 장치를 끼우는 법은 docs/platform/external-graphics-device.md.
 
 ## backends/runexamples.sh
-엔진의 예제를 그래픽 백엔드로 짓고 돌린다. 예제 파일은 고치지 않는다.
+엔진의 예제를 고른 그래픽 백엔드로 짓고 돌린다. 예제 파일은 고치지 않는다. 그 운영체제가 처음부터 고르는 백엔드(맥의 metal)면 `cargo run --example` 로 된다.
 ```bash
 backends/runexamples.sh <백엔드> [--release] [--capture <저장 폴더> <이름표>] [예제 이름...]
 ```
-- 백엔드는 backends 아래의 크레이트다. (metal) 예제를 그 크레이트의 examples 폴더로 베끼면서 `fn main()` 의 첫 줄에 `<라이브러리>::install();` 을 넣어 짓고, 지은 뒤 베낀 것을 지운다. 예제 이름이 없으면 모두다.
+- 백엔드는 backends 아래의 크레이트다. (metal, directx12) 예제를 그 크레이트의 examples 폴더로 베끼면서 `vanilla_nativegraphics::install()` 을 그 백엔드의 `install()` 로 바꿔 짓고, 지은 뒤 베낀 것을 지운다. 예제 이름이 없으면 모두다.
 - 실행 파일은 target/backends/<백엔드>/debug(--release 면 release)/examples 에 있다. 애셋을 지금 폴더에서 읽으므로 엔진의 뿌리에서 돌린다. 셰이더는 VANILLA_SHADER_BAKER 나 VANILLA_SHADER_PACK 으로 준다. (shaderbaker 절)
 - `--capture` 를 주면 .github/scripts/captureexamples.cjs 가 숨긴 창에서 돌려 찍는다. 같은 실행 파일을 `VANILLA_GRAPHICS_DEVICE=opengl` 로 돌린 것이 기준이고, `VANILLA_GRAPHICS_DEVICE_CHECK=1` 이면 검사 장치가 약속을 본다.
 
@@ -174,7 +175,7 @@ cargo run --release -p vanilla-engine-shaderbaker -- inspect <꾸러미> [이름
   - 점: gl_PointSize 를 쓰는 셰이더마다 점을 사각형으로 펼치는 것을 하나 더 짓는다. 크기와 자르기와 gl_PointCoord 는 OpenGL ES 3.0 과 같다.
 - `--hlsl-folder <폴더>` 를 주면 DXIL 로 짓기 앞의 HLSL 글(셰이더 모델 5.1 의 글)을 `<정점 해시 16 글자>-<조각 해시 16 글자>.vert.hlsl` 과 `.frag.hlsl` 로 쓴다. 변형은 해시 뒤에 `.integer` 나 `.point` 가 붙는다. 저마다의 컴파일러로 짓는 그래픽 장치와 디버그에 쓰고, 표적과 상관없이 나오며 dxc 가 없어도 된다.
 - 하나가 틀려도 나머지를 끝까지 굽고, 틀린 짝마다 원래 글의 줄 번호와 그 줄을 적고 끝 코드 1 이다.
-- 개발 중에는 `VANILLA_SHADER_BAKER=<shaderbaker 의 경로>` 를 주면 꾸러미에 없는 짝을 그 자리에서 굽는다. 구운 것은 `VANILLA_SHADER_CACHE=<폴더>`(없으면 임시 폴더의 vanilla-shader-cache)에 남는다. 짝 하나에 DXIL 이 약 0.1 초다. (맥 M2 Pro, 릴리스 빌드) ShaderPackLibrary 를 쓰는 장치가 그렇게 찾는다. (backends/metal) 출시하는 게임은 꾸러미를 `shaders.shaderpack` 이라는 이름으로 실행 파일 옆이나 맥 앱 묶음의 Resources 에 둔다. (ShaderPackLibrary::find_installed, 다른 자리면 VANILLA_SHADER_PACK=<파일>)
+- 개발 중에는 꾸러미에 없는 짝을 그 자리에서 굽는다. `cargo install --path tools/shaderbaker` 로 한 번 깔아 두면 디버그 빌드의 게임이 PATH 에서 찾아 쓴다. (glslang 과 spirv-cross, DXIL 이면 dxc 까지 PATH 에 있을 때만) 출시 빌드나 다른 자리의 도구는 `VANILLA_SHADER_BAKER=<shaderbaker 의 경로>` 로 준다. 구운 것은 `VANILLA_SHADER_CACHE=<폴더>`(없으면 임시 폴더의 vanilla-shader-cache)에 남는다. 짝 하나에 DXIL 이 약 0.1 초다. (맥 M2 Pro, 릴리스 빌드) ShaderPackLibrary 를 쓰는 장치가 그렇게 찾는다. (backends/metal) 출시하는 게임은 꾸러미를 `shaders.shaderpack` 이라는 이름으로 실행 파일 옆이나 맥 앱 묶음의 Resources 에 둔다. 프로그램 여럿이 한 폴더에 있으면 `<실행 파일의 이름>.shaderpack` 으로 저마다 둔다. (ShaderPackLibrary::find_installed, 다른 자리면 VANILLA_SHADER_PACK=<파일>)
 - 게임의 셰이더도 반복문 안에서는 밉이 없는 텍스처(그림자 지도, 깊이 판, 화면 판)를 `textureLod(..., 0.0)` 으로 읽는다. `texture()` 로 읽으면 윈도우의 셰이더 컴파일러가 반복문을 펼치느라 오래 걸리거나 짓지 못할 수 있다. 줄일 때와 늘릴 때의 거르기가 같은 텍스처면 그림도 같다.
 - 받지 못하는 것: 단계 하나에 샘플러 16 개 넘게, 유니폼 블록의 배열. HLSL 은 유니폼 구조체의 칸을 빈틈없이 채우므로, 구조체 안에서 vec2 가 8 바이트에 저절로 맞지 않으면 까닭을 말하고 굽지 않는다. (구조체 밖의 유니폼은 상관없다)
 - 꾸러미의 꼴, 묶는 자리의 번호, 축과 깊이에서 그래픽 장치가 맞출 것은 src/core/graphicsdevice/shaderpack.rs 의 머리말에 있다.

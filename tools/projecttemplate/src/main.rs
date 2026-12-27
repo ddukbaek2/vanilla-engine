@@ -47,6 +47,8 @@ impl Scene for MainScene {
 // 시작.
 //==============================================================================
 fn main() {
+	// 맥은 Metal, 다른 곳은 OpenGL 과 WebGL2 로 그린다. (맥에서 셰이더를 굽는 도구가 없으면 OpenGL)
+	vanilla_nativegraphics::install();
 	let engine_configuration = EngineConfiguration {
 		title: String::from("vanilla-engine"),
 		auto_resize_on_window_resize: true,

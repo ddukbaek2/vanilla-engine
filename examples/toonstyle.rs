@@ -327,6 +327,7 @@ impl Scene for ToonStyleScene {
 }
 
 fn main() {
+	vanilla_nativegraphics::install();
 	let mut engine_configuration = EngineConfiguration::new();
 	engine_configuration.title = String::from("툰 셰이딩과 바깥선 견주기 (바닐라엔진)");
 	engine_configuration.auto_resize_on_window_resize = true;

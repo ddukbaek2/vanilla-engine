@@ -410,6 +410,7 @@ impl vanilla::Scene for DesktopPaneScene {
 //==============================================================================
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
+	vanilla_nativegraphics::install();
 	let mut engine_configuration = vanilla::EngineConfiguration::new();
 	engine_configuration.title = String::from("바닐라엔진 패널 배치");
 	engine_configuration.window_size = vanilla::Vector2::create(1280.0, 720.0);

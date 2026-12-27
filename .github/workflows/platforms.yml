@@ -30,6 +30,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
   RUST_BACKTRACE: 1
+  # 이 확인은 OpenGL 로 그린 그림을 본다. (운영체제의 그래픽 API 는 directx.yml 이 본다)
+  VANILLA_GRAPHICS_DEVICE: opengl
 
 jobs:
   desktop:

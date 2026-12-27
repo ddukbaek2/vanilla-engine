@@ -688,6 +688,7 @@ fn run_check() -> bool {
 }
 
 fn main() {
+	vanilla_nativegraphics::install();
 	if std::env::var("SUBTREECULL_CHECK").map(|value| value == "1").unwrap_or(false) {
 		let is_passed = run_check();
 		std::process::exit(if is_passed { 0 } else { 1 });
