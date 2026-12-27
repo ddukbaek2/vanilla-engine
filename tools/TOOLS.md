@@ -162,7 +162,7 @@ cargo run --release -p vanilla-engine-shaderbaker -- <글 폴더>... --output <�
 cargo run --release -p vanilla-engine-shaderbaker -- inspect <꾸러미> [이름이나 해시의 앞자리]
 ```
 - 글 폴더에는 짝마다 <이름>.vert 와 <이름>.frag 가 있다. 엔진이 적은 것에는 지을 때의 이름을 담은 <이름>.label 도 있다. 엔진이 스스로 짓는 프로그램과 미리 짓기(ShaderWarmer, prewarm), 게임의 ShaderProgram, ShaderSprite, FullscreenPass 와 재질 조각까지 적힌다. 게임이 GL 함수(create_shader)로 직접 지은 프로그램은 적히지 않는다.
-  - 품질 설정의 단계와 항목, 창의 크기와 비, 렌더 배율, 화면의 멀티샘플, 기계의 한도가 바뀌면 엔진이 지을 셰이더는 그 실행에 나오지 않아도 함께 적힌다. 어느 품질로 적어도 된다. 렌더러의 것은 그 렌더러를 쓴 게임에서만, 그 실행이 그린 재질과 빛에서 나올 수 있는 것이 적힌다.
+  - 품질 설정의 단계와 항목, 창의 크기와 비, 렌더 배율, 화면의 멀티샘플, 기계의 한도가 바뀌면 엔진이 지을 셰이더는 그 실행에 나오지 않아도 함께 적힌다. 어느 품질로 적어도 된다. 렌더러의 것은 그 렌더러를 쓴 게임에서만, 그 실행이 그린 재질과 빛에서 나올 수 있는 것이 적힌다. 그런 짝에는 빈 파일 <이름>.unbuilt 가 붙고, 꾸러미에 실리지만 게임이 켜질 때 미리 짓지 않는다. 품질과 창을 바꾸지 않는 게임은 `VANILLA_SHADER_RECORD_UNBUILT=0` 으로 끄고 적어 꾸러미를 줄인다.
   - 게임의 내용(재질, 켠 효과, 빛의 꼴)은 그 실행에서 쓴 것만 적힌다. 적지 않은 셰이더는 꾸러미에 없어 그 기능이 그려지지 않으므로, 게임의 화면과 효과를 골고루 지나가며 적는다. 툰의 기능을 더는 품질 항목 ToonFeatureMask 는 네 단계의 값과 지금 값만 적히니, 게임이 다른 값을 고르게 하면 그 값으로도 적는다.
 - 글을 옮기는 glslang 과 spirv-cross 는 프로그램으로 부른다. 맥은 `brew install glslang spirv-cross`, 윈도우는 `winget install KhronosGroup.VulkanSDK`, 리눅스는 `sudo apt install glslang-tools spirv-cross`. spirv-val(맥은 `brew install spirv-tools`)이 있으면 SPIR-V 를 검사한다. 확인한 판은 glslang 16.7.0 과 2026-12-02 의 spirv-cross 다.
 - 적은 폴더에는 짝마다의 글 말고도 그 셰이더로 그린 파이프라인의 꼴이 파일 하나씩(*.pipeline) 있다. 꾸러미에 함께 실려, OpenGL 이 아닌 그래픽 장치가 게임이 켜질 때 뒤에서 미리 짓는다. 처음 그리는 순간에 서지 않게 하는 것이다. 파이프라인은 그 실행에서 그린 것만 적히므로, 게임의 화면과 효과와 품질 단계를 골고루 지나가며 적을수록 빠지는 것이 준다. 빠진 것은 그리는 순간에 짓는다. (자세한 것은 docs/platform/external-graphics-device.md 의 9.1 절)

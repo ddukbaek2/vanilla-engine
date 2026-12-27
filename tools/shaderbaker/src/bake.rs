@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use vanilla::graphicsdevice::shaderpack::record::RecordedPipeline;
-use vanilla::graphicsdevice::shaderpack::{read_sha256, write_pair_file_name, ShaderCode, ShaderPack, ShaderPackPair, ShaderTarget, ShaderVariant, ShaderVariantKind, SourceHash, FRAGMENT_STAGE, VERTEX_STAGE};
+use vanilla::graphicsdevice::shaderpack::record::{RecordedPipeline, UNBUILT_EXTENSION};
+use vanilla::graphicsdevice::shaderpack::{read_sha256, write_pair_file_name, ShaderCode, ShaderPack, ShaderPackPair, ShaderTarget, ShaderVariant, ShaderVariantKind, SourceHash, FRAGMENT_STAGE, UNBUILT_USE, VERTEX_STAGE};
 
 //==============================================================================
 /// 구울 짝 하나.
@@ -29,6 +29,8 @@ pub struct SourcePair {
 	pub sources: [String; 2],
 	/// 두 글의 해시.
 	pub hashes: [SourceHash; 2],
+	/// 적은 실행이 짓지 않고 함께 적기만 한 것인지. (<이름>.unbuilt 가 있는 것, 꾸러미에 UNBUILT_USE 로 실린다)
+	pub is_unbuilt: bool,
 }
 
 //==============================================================================
@@ -135,7 +137,8 @@ pub fn read_source_folder(folder: &Path) -> Result<Vec<SourcePair>, String> {
 		let sources = [read_text("vert")?, read_text("frag")?];
 		let hashes = [read_sha256(sources[0].as_bytes()), read_sha256(sources[1].as_bytes())];
 		let name = read_text("label").map_or_else(|_| stem.clone(), |label| format!("{} ({})", stem, label.trim()));
-		pair_list.push(SourcePair { name, sources, hashes });
+		let is_unbuilt = folder.join(format!("{}.{}", stem, UNBUILT_EXTENSION)).exists();
+		pair_list.push(SourcePair { name, sources, hashes, is_unbuilt });
 	}
 	Ok(pair_list)
 }
@@ -178,7 +181,7 @@ pub fn add_pipelines(recorded_list: &[RecordedPipeline], pair_list: &mut [Shader
 }
 
 //==============================================================================
-/// 두 글이 같은 짝을 하나로 모으기. (처음 이름이 남는다)
+/// 두 글이 같은 짝을 하나로 모으기. (처음 이름이 남는다, 하나라도 지은 것이면 지은 것이다)
 ///
 /// # 인자
 /// - `pair_list`: 짝들.
@@ -188,7 +191,11 @@ pub fn add_pipelines(recorded_list: &[RecordedPipeline], pair_list: &mut [Shader
 //==============================================================================
 pub fn remove_same_pairs(mut pair_list: Vec<SourcePair>) -> Vec<SourcePair> {
 	let mut known_hashes: HashSet<[SourceHash; 2]> = HashSet::new();
+	let built_hashes: HashSet<[SourceHash; 2]> = pair_list.iter().filter(|pair| !pair.is_unbuilt).map(|pair| pair.hashes).collect();
 	pair_list.retain(|pair| known_hashes.insert(pair.hashes));
+	for pair in &mut pair_list {
+		pair.is_unbuilt = !built_hashes.contains(&pair.hashes);
+	}
 	pair_list
 }
 
@@ -365,7 +372,7 @@ pub fn bake_pairs(toolchain: &Toolchain, pair_list: &[SourcePair], option: &Bake
 				code_list.push(collect_dxil(&plan.hlsl_list, read_dxil)?);
 			}
 			code_list.sort_by_key(|code| code.target);
-			Ok((ShaderPackPair { vertex_hash: pair.hashes[VERTEX_STAGE], fragment_hash: pair.hashes[FRAGMENT_STAGE], name: pair.name.clone(), reflection: linked.reflection, pipelines: Vec::new(), first_use: u32::MAX, code_list }, hlsl_list))
+			Ok((ShaderPackPair { vertex_hash: pair.hashes[VERTEX_STAGE], fragment_hash: pair.hashes[FRAGMENT_STAGE], name: pair.name.clone(), reflection: linked.reflection, pipelines: Vec::new(), first_use: if pair.is_unbuilt { UNBUILT_USE } else { u32::MAX }, code_list }, hlsl_list))
 		});
 		match collected {
 			Ok((pack_pair, hlsl_list)) => {
@@ -559,6 +566,30 @@ fn has_integer_variant(pair: &ShaderPackPair, name_list: &[String]) -> bool {
 }
 
 //==============================================================================
+/// 두 실행의 처음 그린 차례를 하나로. (한쪽이라도 지었으면 지은 것이다)
+//==============================================================================
+fn join_first_use(first: u32, second: u32) -> u32 {
+	match (first, second) {
+		(UNBUILT_USE, other) | (other, UNBUILT_USE) => other,
+		_ => first.min(second),
+	}
+}
+
+//==============================================================================
+/// 앞 꾸러미에 짓지 않은 것으로 실린 짝 가운데 이번에 지어 적은 것을 지은 것으로 고치기. (다시 굽지 않는 짝도)
+///
+/// # 인자
+/// - `source_list`: 이번에 적은 짝. (이미 구운 것을 빼기 앞의 것)
+/// - `pair_list`: 구운 짝. (앞서 구운 것을 합친 뒤의 것)
+//==============================================================================
+pub fn mark_built_pairs(source_list: &[SourcePair], pair_list: &mut [ShaderPackPair]) {
+	let built_hashes: HashSet<[SourceHash; 2]> = source_list.iter().filter(|pair| !pair.is_unbuilt).map(|pair| pair.hashes).collect();
+	for pair in pair_list.iter_mut().filter(|pair| pair.first_use == UNBUILT_USE && built_hashes.contains(&[pair.vertex_hash, pair.fragment_hash])) {
+		pair.first_use = u32::MAX;
+	}
+}
+
+//==============================================================================
 /// 앞서 구운 꾸러미의 짝을 합치기.
 /// - 새로 굽지 않은 짝은 그대로 남는다. 새로 구운 짝은 새것이 이기고, 이번에 굽지 않은 표적과 앞서 실은 파이프라인은 되비추기 자료(자리 번호)가 같을 때만 앞의 것을 남긴다.
 ///
@@ -581,7 +612,8 @@ pub fn merge_pack(pack: &ShaderPack, pair_list: &mut Vec<ShaderPackPair>) -> Res
 		if baked_pair.reflection == merged_pair.reflection {
 			let baked_targets: Vec<ShaderTarget> = baked_pair.code_list.iter().map(|code| code.target).collect();
 			baked_pair.code_list.extend(merged_pair.code_list.into_iter().filter(|code| !baked_targets.contains(&code.target)));
-			(baked_pair.pipelines, baked_pair.first_use) = (merged_pair.pipelines, merged_pair.first_use);
+			baked_pair.pipelines = merged_pair.pipelines;
+			baked_pair.first_use = join_first_use(baked_pair.first_use, merged_pair.first_use);
 		}
 	}
 	Ok(())

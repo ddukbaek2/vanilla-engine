@@ -24,7 +24,7 @@ const FRAGMENT_SOURCE: &str = "#version 300 es\nprecision highp float;\nflat in 
 //==============================================================================
 fn bake_one(vertex_source: &str, fragment_source: &str, integer_attribute_names: &[&str]) -> Option<ShaderPackPair> {
 	let toolchain = common::find_dxil_toolchain()?;
-	let pair = SourcePair { name: String::from("one"), sources: [String::from(vertex_source), String::from(fragment_source)], hashes: [read_sha256(vertex_source.as_bytes()), read_sha256(fragment_source.as_bytes())] };
+	let pair = SourcePair { name: String::from("one"), sources: [String::from(vertex_source), String::from(fragment_source)], hashes: [read_sha256(vertex_source.as_bytes()), read_sha256(fragment_source.as_bytes())], is_unbuilt: false };
 	let option = BakeOption { integer_attribute_names: integer_attribute_names.iter().map(|name| String::from(*name)).collect(), ..BakeOption::new(&[ShaderTarget::Dxil], 2) };
 	let mut result = bake_pairs(&toolchain, &[pair], &option);
 	assert!(result.failure_list.is_empty(), "{:?}", result.failure_list);

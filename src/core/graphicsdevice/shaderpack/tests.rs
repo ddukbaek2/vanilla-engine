@@ -353,6 +353,29 @@ fn library_lists_packed_pairs() {
 	assert_eq!(read_targets(9, 1), Some((0, vec![ShaderTarget::Msl, ShaderTarget::Metallib])));
 	assert_eq!(read_targets(7, 1), Some((1, vec![ShaderTarget::Msl])));
 	assert_eq!((read_targets(5, 5), read_targets(3, 3)), (None, None));
+	// 적은 실행이 짓지 않은 짝은 찾아지지만 미리 지을 목록에는 없다.
+	let unbuilt_pair = ShaderPackPair { first_use: UNBUILT_USE, ..create_pair(2, 2, &[ShaderTarget::Msl]) };
+	let pack = ShaderPack::from_bytes(write_shader_pack("shaderbaker 시험", &[unbuilt_pair])).expect("꾸러미");
+	assert_eq!((pack.list_entries()[0].first_use, pack.list_entries()[0].pipeline_count), (UNBUILT_USE, 0));
+	library.add_pack(pack);
+	assert_eq!(library.list_packed().len(), 4);
+	assert!(library.find_packed(&[2; 32], &[2; 32]).expect("찾기").is_some());
+}
+
+//==============================================================================
+/// 짓지 않고 함께 적기만 한 짝에는 표시가 붙고, 뒤에 지으면 지워진다. 이미 지은 짝에는 붙지 않는다.
+//==============================================================================
+#[test]
+fn unbuilt_sources_are_marked() {
+	let folder = TestFolder::create("unbuilt");
+	let record_folder = folder.path.join("record");
+	let is_marked = |file_name: &str| record_folder.join(format!("{}.{}", file_name, record::UNBUILT_EXTENSION)).exists();
+	let first_name = record::write_reachable_sources(&record_folder, "품질", "정점", "조각").expect("쓰기");
+	assert!(is_marked(&first_name) && record_folder.join(format!("{}.label", first_name)).exists());
+	assert_eq!(record::write_program_sources(&record_folder, "품질", "정점", "조각").expect("쓰기"), first_name);
+	assert!(!is_marked(&first_name));
+	record::write_reachable_sources(&record_folder, "품질", "정점", "조각").expect("쓰기");
+	assert!(!is_marked(&first_name), "지은 것은 지은 것으로 남는다");
 }
 
 //==============================================================================

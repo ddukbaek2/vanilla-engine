@@ -1015,11 +1015,14 @@ pub struct ShaderPackPair {
 	pub reflection: ShaderReflection,
 	/// 이 짝으로 그린 파이프라인의 꼴들. (표적과 상관없다, 적은 것이 없으면 비었다)
 	pub pipelines: Vec<ShaderPipeline>,
-	/// 적은 실행에서 이 짝으로 처음 그린 차례. (작을수록 게임이 켜질 때 먼저 쓴다, 적은 것이 없으면 u32::MAX)
+	/// 적은 실행에서 이 짝으로 처음 그린 차례. (작을수록 게임이 켜질 때 먼저 쓴다, 짓기만 하고 그리지 않았으면 u32::MAX, 짓지도 않았으면 UNBUILT_USE)
 	pub first_use: u32,
 	/// 옮긴 것들. (표적마다 하나)
 	pub code_list: Vec<ShaderCode>,
 }
+
+/// 적은 실행이 짓지 않은 짝의 `first_use`. (창의 크기나 품질이 바뀌면 쓸 수 있어 함께 적은 것, 켤 때 미리 짓지 않는다)
+pub const UNBUILT_USE: u32 = u32::MAX - 1;
 
 //==============================================================================
 /// 꾸러미에 적힌 짝 하나. (목록의 줄, 내용은 아직 읽지 않았다)
@@ -1423,7 +1426,13 @@ pub fn write_shader_pack(tool: &str, pair_list: &[ShaderPackPair]) -> Vec<u8> {
 		entry_writer.write_text(&pair.name);
 		entry_writer.write_u32(add_block(write_reflection_bytes(&pair.reflection)));
 		let (pipeline_count, pipeline_bytes) = write_pipeline_list(&pair.pipelines).expect("판에 붙일 수 있는 형식의 파이프라인만 싣는다");
-		entry_writer.write_option((pipeline_count > 0).then(|| [pipeline_count, add_block(pipeline_bytes), pair.first_use]));
+		let pipeline_option = if pipeline_count > 0 {
+			Some([pipeline_count, add_block(pipeline_bytes), pair.first_use])
+		}
+		else {
+			(pair.first_use == UNBUILT_USE).then_some([0, 0, UNBUILT_USE])
+		};
+		entry_writer.write_option(pipeline_option);
 		let code_table: BTreeMap<ShaderTarget, &ShaderCode> = pair.code_list.iter().map(|code| (code.target, code)).collect();
 		entry_writer.write_u8(code_table.len() as u8);
 		for (target, code) in code_table {

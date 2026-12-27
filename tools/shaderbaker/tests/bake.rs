@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Instant;
 use vanilla::graphicsdevice::shaderpack::record::{write_recorded_pipeline, RecordedPipeline};
-use vanilla::graphicsdevice::shaderpack::{read_msl_screen_axis, read_sha256, write_pair_file_name, write_shader_pack, ShaderPack, ShaderPipeline, ShaderTarget};
+use vanilla::graphicsdevice::shaderpack::{read_msl_screen_axis, read_sha256, write_pair_file_name, write_shader_pack, ShaderPack, ShaderPipeline, ShaderTarget, UNBUILT_USE};
 use vanilla::graphicsdevice::{RenderState, TargetSignature, TextureFormat, Topology, VertexAttribute, VertexBufferLayout, VertexFormat};
 
 const VERTEX_SOURCE: &str = "#version 300 es\nin vec2 vertexPosition;\nuniform vec2 offset;\nout vec2 uv;\nvoid main() {\n\tuv = vertexPosition;\n\tgl_Position = vec4(vertexPosition + offset, 0.0, 1.0);\n}\n";
@@ -29,7 +29,7 @@ fn create_option(thread_count: usize) -> BakeOption {
 /// 이름과 두 글로 짝 짓기.
 //==============================================================================
 fn create_pair(name: &str, vertex_source: &str, fragment_source: &str) -> SourcePair {
-	SourcePair { name: String::from(name), sources: [String::from(vertex_source), String::from(fragment_source)], hashes: [read_sha256(vertex_source.as_bytes()), read_sha256(fragment_source.as_bytes())] }
+	SourcePair { name: String::from(name), sources: [String::from(vertex_source), String::from(fragment_source)], hashes: [read_sha256(vertex_source.as_bytes()), read_sha256(fragment_source.as_bytes())], is_unbuilt: false }
 }
 
 //==============================================================================
@@ -176,6 +176,33 @@ fn packs_are_merged() {
 	// 구울 목록에 없는 앞 꾸러미의 짝은 남는다.
 	run(&["second", "--output", "kept.shaderpack", "--target", "msl", "--merge", "metal.shaderpack"]);
 	assert_eq!(ShaderPack::open(&folder.path.join("kept.shaderpack")).unwrap().list_entries().len(), 2);
+}
+
+//==============================================================================
+/// 적은 실행이 짓지 않은 짝은 표시와 함께 실리고, 다른 실행이 지었으면(폴더를 함께 주거나 뒤에 합치거나) 지은 것이 된다.
+//==============================================================================
+#[test]
+fn unbuilt_pairs_keep_their_mark() {
+	if common::find_toolchain().is_none() {
+		return;
+	}
+	let folder = TestFolder::create("unbuilt");
+	folder.write_pair("noted", "a", VERTEX_SOURCE, FRAGMENT_SOURCE);
+	std::fs::write(folder.path.join("noted/a.unbuilt"), b"").unwrap();
+	folder.write_pair("built", "a", VERTEX_SOURCE, FRAGMENT_SOURCE);
+	let read_first_use = |argument_list: &[&str]| {
+		let output = folder.run(&[argument_list, &["--output", "out.shaderpack", "--target", "msl"]].concat());
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+		ShaderPack::open(&folder.path.join("out.shaderpack")).unwrap().list_entries()[0].first_use
+	};
+	assert_eq!(read_first_use(&["built"]), u32::MAX);
+	std::fs::copy(folder.path.join("out.shaderpack"), folder.path.join("built.shaderpack")).unwrap();
+	assert_eq!(read_first_use(&["noted"]), UNBUILT_USE);
+	std::fs::copy(folder.path.join("out.shaderpack"), folder.path.join("noted.shaderpack")).unwrap();
+	assert_eq!(read_first_use(&["noted", "built"]), u32::MAX);
+	assert_eq!(read_first_use(&["noted", "--merge", "noted.shaderpack"]), UNBUILT_USE);
+	assert_eq!(read_first_use(&["noted", "--merge", "built.shaderpack"]), u32::MAX);
+	assert_eq!(read_first_use(&["built", "--merge", "noted.shaderpack"]), u32::MAX);
 }
 
 //==============================================================================

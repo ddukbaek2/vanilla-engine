@@ -5,7 +5,7 @@
 //!   cargo run --release -p vanilla-engine-shaderbaker -- <글 폴더>... --output <파일.shaderpack> [--target msl,metallib,dxil,spirv] [--merge <앞서 구운 꾸러미>] [--integer-attribute <이름>]... [--hlsl-folder <폴더>] [--glslang <경로>] [--spirv-cross <경로>] [--dxc <경로>] [--metal <경로>] [--threads <수>] [--quiet]
 //!   cargo run --release -p vanilla-engine-shaderbaker -- inspect <꾸러미> [이름이나 해시의 앞자리]
 //!   ```
-//!   - 글 폴더: 짝마다 <이름>.vert 와 <이름>.frag, 있으면 그 셰이더로 그린 파이프라인(*.pipeline). (게임을 VANILLA_SHADER_RECORD_PATH=<폴더> 로 돌리면 엔진이 적는다)
+//!   - 글 폴더: 짝마다 <이름>.vert 와 <이름>.frag, 있으면 그 셰이더로 그린 파이프라인(*.pipeline)과 적은 실행이 짓지 않았다는 표시(<이름>.unbuilt, 게임이 켜질 때 미리 짓지 않는다). (게임을 VANILLA_SHADER_RECORD_PATH=<폴더> 로 돌리면 엔진이 적는다)
 //!   - --target: 낼 표적. (주지 않으면 msl, dxil, spirv 와, 이 기계에 애플의 Metal 컴파일러가 있으면 metallib. dxil 을 낼 때만 dxc 가 있어야 한다. metallib 를 고르면 msl 도 낸다)
 //!   - --merge: 앞서 구운 꾸러미의 짝과 파이프라인을 합친다. 같은 판의 도구로 구운 짝은 다시 굽지 않는다.
 //!   - --integer-attribute: vertexJoints 처럼 16 비트 정수로 넣는 실수 정점 속성의 이름. 그 속성을 정수로 받는 DXIL 도 굽는다. (여러 번 줄 수 있다)
@@ -14,13 +14,13 @@
 //!   - --threads: 스레드 수. (처음은 기계의 코어 수, 몇으로 해도 결과는 바이트까지 같다)
 //! - 하나라도 굽지 못하면 까닭을 모두 적고 끝 코드 1 이다. 구운 것은 꾸러미에 담는다.
 //==============================================================================
-use shaderbaker::bake::{add_pipelines, bake_pairs, merge_pack, merge_tool_text, read_pipeline_folder, read_source_folder, remove_baked_pairs, remove_same_pairs, BakeOption};
+use shaderbaker::bake::{add_pipelines, bake_pairs, mark_built_pairs, merge_pack, merge_tool_text, read_pipeline_folder, read_source_folder, remove_baked_pairs, remove_same_pairs, BakeOption};
 use shaderbaker::inspect::{find_entries, write_pack_list, write_pair_text};
 use shaderbaker::toolchain::Toolchain;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
-use vanilla::graphicsdevice::shaderpack::{write_shader_pack, write_whole_file, ShaderPack, ShaderTarget};
+use vanilla::graphicsdevice::shaderpack::{write_shader_pack, write_whole_file, ShaderPack, ShaderTarget, UNBUILT_USE};
 
 /// 사용법.
 const USAGE: &str = "사용: shaderbaker <글 폴더>... --output <파일.shaderpack> [--target msl,metallib,dxil,spirv] [--merge <앞서 구운 꾸러미>] [--integer-attribute <이름>]... [--hlsl-folder <폴더>] [--glslang <경로>] [--spirv-cross <경로>] [--dxc <경로>] [--metal <경로>] [--threads <수>] [--quiet]\n      shaderbaker inspect <꾸러미> [이름이나 해시의 앞자리]";
@@ -162,7 +162,8 @@ fn run() -> Result<(), String> {
 		recorded_list.extend(read_pipeline_folder(folder)?);
 	}
 	let name_count = source_list.len();
-	let mut source_list = remove_same_pairs(source_list);
+	let known_list = remove_same_pairs(source_list);
+	let mut source_list = known_list.clone();
 	let pair_count = source_list.len();
 	let merged_pack = merged_path.as_deref().map(ShaderPack::open).transpose()?;
 	if let Some(pack) = &merged_pack {
@@ -175,6 +176,7 @@ fn run() -> Result<(), String> {
 		merge_pack(pack, &mut result.pair_list)?;
 		tool = merge_tool_text(pack.get_tool(), &tool);
 	}
+	mark_built_pairs(&known_list, &mut result.pair_list);
 	add_pipelines(&recorded_list, &mut result.pair_list);
 	let pipeline_count: usize = result.pair_list.iter().map(|pair| pair.pipelines.len()).sum();
 	let bytes = write_shader_pack(&tool, &result.pair_list);
@@ -182,7 +184,8 @@ fn run() -> Result<(), String> {
 		std::fs::create_dir_all(folder).map_err(|error| format!("{} 을 짓지 못했다. ({})", folder.display(), error))?;
 	}
 	write_whole_file(&output_path, &bytes)?;
-	report(&format!("{} 에 짝 {} 개와 파이프라인 {} 개를 썼다. (이번에 구운 짝 {} 개, {} 바이트)", output_path.display(), result.pair_list.len(), pipeline_count, baked_count, bytes.len()));
+	let unbuilt_count = result.pair_list.iter().filter(|pair| pair.first_use == UNBUILT_USE).count();
+	report(&format!("{} 에 짝 {} 개와 파이프라인 {} 개를 썼다. (이번에 구운 짝 {} 개, 적은 실행이 짓지 않은 짝 {} 개, {} 바이트)", output_path.display(), result.pair_list.len(), pipeline_count, baked_count, unbuilt_count, bytes.len()));
 	if pipeline_count == 0 {
 		report("적은 파이프라인이 없다. 게임은 처음 그리는 순간에 파이프라인을 짓느라 설 수 있다. (게임을 데스크탑에서 VANILLA_SHADER_RECORD_PATH 로 돌리면 셰이더와 함께 적힌다)");
 	}

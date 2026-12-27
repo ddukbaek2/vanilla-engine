@@ -5,11 +5,11 @@
 //!   도구가 구운 것보다 새것이면 다시 굽는다. 출시하는 게임에는 두 환경 변수가 없으므로 꾸러미만 본다.
 //!   환경 변수가 없어도 디버그 빌드는 PATH 에서 shaderbaker 를 찾아 쓴다. (`cargo install --path tools/shaderbaker` 로 깔아 둔 개발 기계, 부르는 프로그램까지 다 있을 때만) 출시 빌드는 PATH 를 보지 않는다.
 //!   도구가 부르는 프로그램(glslang, spirv-cross, DXIL 이면 dxc)은 PATH 에 있어야 하고, DXIL 의 정수 속성 변형은 vertexJoints 의 것만 생긴다. (--integer-attribute 는 꾸러미를 구울 때 준다)
-//! - 백엔드는 장치를 지을 때 is_build_ahead 를 보고, 켜져 있으면 list_packed 의 짝을 뒤 스레드에서 모두 짓기 시작한다. 게임은 set_build_ahead 로 끄고, 견줄 때는 환경 변수 `VANILLA_SHADER_BUILD_AHEAD=0` 으로 끈다.
+//! - 백엔드는 장치를 지을 때 is_build_ahead 를 보고, 켜져 있으면 list_packed 의 짝을 뒤 스레드에서 모두 짓기 시작한다. 적은 실행이 짓지 않고 함께 적기만 한 것(품질이나 창의 크기가 바뀌면 쓰는 것)은 거기에 없고, 게임이 지을 때 짓는다. 게임은 set_build_ahead 로 끄고, 견줄 때는 환경 변수 `VANILLA_SHADER_BUILD_AHEAD=0` 으로 끈다.
 //! - 출시하는 게임의 꾸러미가 있는 자리는 find_installed 가 정한다. (환경 변수 `VANILLA_SHADER_PACK=<파일>`, 실행 파일의 폴더, 맥 앱 묶음의 Resources, 지금 폴더) 폴더마다 실행 파일과 이름이 같은 꾸러미를 먼저 본다. 프로그램 여럿이 한 폴더에 있어도 저마다 제 것만 싣는다.
 //==============================================================================
 use super::record::write_program_sources;
-use super::{read_sha256, write_hash_text, write_pair_file_name, ShaderPack, ShaderPackPair, ShaderTarget, SourceHash};
+use super::{read_sha256, write_hash_text, write_pair_file_name, ShaderPack, ShaderPackPair, ShaderTarget, SourceHash, UNBUILT_USE};
 use std::path::{Path, PathBuf};
 
 /// 게임과 함께 싣는 꾸러미의 파일 이름.
@@ -230,7 +230,7 @@ impl ShaderPackLibrary {
 		for entry in self.pack_list.iter().flat_map(ShaderPack::list_entries).filter(|entry| entry.target_list.contains(&self.target)) {
 			pair_table.insert([entry.vertex_hash, entry.fragment_hash], entry.first_use);
 		}
-		let mut pair_list: Vec<([SourceHash; 2], u32)> = pair_table.into_iter().collect();
+		let mut pair_list: Vec<([SourceHash; 2], u32)> = pair_table.into_iter().filter(|(_, first_use)| *first_use != UNBUILT_USE).collect();
 		pair_list.sort_by_key(|(_, first_use)| *first_use);
 		pair_list.into_iter().map(|(hashes, _)| hashes).collect()
 	}

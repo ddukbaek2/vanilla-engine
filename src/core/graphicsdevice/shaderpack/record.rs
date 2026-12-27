@@ -13,6 +13,8 @@
 //!   적는 자리와 빠뜨리지 않게 하는 시험은 core/reachableprogram.rs 에 있다. 게임이 스스로 지은 셰이더(ShaderProgram, FullscreenPass)는 엔진이 언제 지을지 모르므로 쓴 것만 적힌다.
 //!   품질의 툰 기능 덜기(ToonFeatureMask)는 네 단계의 값과 지금 값만 본다.
 //! - 파일은 짝마다 셋이다: <이름>.vert, <이름>.frag, <이름>.label(지을 때의 이름). 이름은 두 글의 해시라 여러 번 돌려도 겹치지 않고, 이미 있는 것은 다시 쓰지 않는다.
+//!   그 실행이 짓지 않고 함께 적기만 한 짝에는 빈 파일 <이름>.unbuilt 가 하나 더 있다. 꾸러미에는 실리지만 켤 때 미리 짓지 않는다. 뒤에 지으면 지워진다.
+//! - 함께 적는 것이 필요 없으면 환경 변수 `VANILLA_SHADER_RECORD_UNBUILT=0` 으로 끈다. (창의 크기와 품질을 바꾸지 않는 게임이 꾸러미를 줄일 때)
 //! - 그 프로그램으로 그린 파이프라인의 꼴마다 파일 하나를 더 쓴다: <이름>.<꼴의 해시>.pipeline. 앞단(drawcontext.rs)이 장치에 파이프라인을 고를 때 적으므로 끼운 장치로 돌 때만 적힌다.
 //!   그래서 데스크탑에서 적기를 켜면 OpenGL 을 바로 부르지 않고 엔진의 OpenGL 장치를 끼워 돈다. (platform/desktop.rs, 그림은 바이트까지 같다)
 //!   속성의 자리는 프로그램마다, OpenGL 이면 드라이버마다 다르므로 이름으로 적고, 굽는 도구가 되비추기 자료로 구운 자리로 바꾼다.
@@ -30,6 +32,9 @@ use std::sync::OnceLock;
 
 /// 적은 파이프라인 파일의 표시. (끝의 수가 꼴의 판이다)
 const PIPELINE_FILE_MARK: [u8; 8] = *b"VSPIPE\r\x01";
+
+/// 그 실행이 짓지 않은 짝의 표시. (빈 파일 <이름>.unbuilt, 지으면 지운다)
+pub const UNBUILT_EXTENSION: &str = "unbuilt";
 
 /// 적을 폴더. (처음 지을 때 한 번 읽는다)
 static RECORD_FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -51,6 +56,15 @@ pub(crate) fn is_recording() -> bool {
 }
 
 //==============================================================================
+/// 짓지 않은 것까지 적는지. (적기를 켰고 VANILLA_SHADER_RECORD_UNBUILT=0 이 아닐 때)
+//==============================================================================
+#[inline]
+pub(crate) fn is_recording_reachable() -> bool {
+	static IS_ENABLED: OnceLock<bool> = OnceLock::new();
+	is_recording() && *IS_ENABLED.get_or_init(|| std::env::var("VANILLA_SHADER_RECORD_UNBUILT").map_or(true, |value| value != "0"))
+}
+
+//==============================================================================
 /// 지을 프로그램 하나 적기. (적기를 켜지 않았으면 하는 일이 없다, 쓰지 못하면 표준 오류에 알리고 짓기는 그대로 간다)
 ///
 /// # 인자
@@ -59,27 +73,54 @@ pub(crate) fn is_recording() -> bool {
 pub(crate) fn record_program(descriptor: &ProgramDescriptor) {
 	#[cfg(test)]
 	crate::core::reachableprogram::capture::note_built(descriptor.label, descriptor.vertex_source, descriptor.fragment_source);
-	record_sources(descriptor.label, descriptor.vertex_source, descriptor.fragment_source);
-}
-
-//==============================================================================
-/// 두 글 적기. (지은 것은 record_program 이, 짓지 않았지만 나중에 지을 수 있는 것은 core/reachableprogram.rs 가 부른다)
-///
-/// # 인자
-/// - `label`: 지을 때의 이름.
-/// - `vertex_source`: 정점 셰이더의 글.
-/// - `fragment_source`: 조각 셰이더의 글.
-//==============================================================================
-pub(crate) fn record_sources(label: &str, vertex_source: &str, fragment_source: &str) {
 	if let Some(record_folder) = find_record_folder() {
-		if let Err(error_message) = write_program_sources(record_folder, label, vertex_source, fragment_source) {
+		if let Err(error_message) = write_program_sources(record_folder, descriptor.label, descriptor.vertex_source, descriptor.fragment_source) {
 			eprintln!("[셰이더 적기] {}", error_message);
 		}
 	}
 }
 
 //==============================================================================
-/// 두 글과 이름을 폴더에 쓰기. (이미 있으면 그대로 둔다)
+/// 짓지 않았지만 나중에 지을 수 있는 것 적기. (core/reachableprogram.rs 가 부른다)
+///
+/// # 인자
+/// - `label`: 지을 때의 이름.
+/// - `vertex_source`: 정점 셰이더의 글.
+/// - `fragment_source`: 조각 셰이더의 글.
+//==============================================================================
+pub(crate) fn record_reachable_sources(label: &str, vertex_source: &str, fragment_source: &str) {
+	if let Some(record_folder) = find_record_folder() {
+		if let Err(error_message) = write_reachable_sources(record_folder, label, vertex_source, fragment_source) {
+			eprintln!("[셰이더 적기] {}", error_message);
+		}
+	}
+}
+
+//==============================================================================
+/// 짓지 않은 짝을 폴더에 쓰기. (글과 함께 <이름>.unbuilt 를 둔다, 이미 지어 적은 짝이면 그대로 둔다)
+///
+/// # 인자
+/// - `folder`: 폴더. (없으면 짓는다)
+/// - `label`: 지을 때의 이름.
+/// - `vertex_source`: 정점 셰이더의 글.
+/// - `fragment_source`: 조각 셰이더의 글.
+///
+/// # 돌려줌
+/// 확장자 앞의 파일 이름. 쓰지 못했으면 까닭.
+//==============================================================================
+pub(super) fn write_reachable_sources(folder: &Path, label: &str, vertex_source: &str, fragment_source: &str) -> Result<String, String> {
+	let file_name = write_pair_file_name(&read_sha256(vertex_source.as_bytes()), &read_sha256(fragment_source.as_bytes()));
+	if !folder.join(format!("{}.frag", file_name)).exists() {
+		std::fs::create_dir_all(folder).map_err(|error| format!("{} 을 짓지 못했다. ({})", folder.display(), error))?;
+		// 글보다 먼저 쓴다. (도중에 끊겨도 지은 것으로 읽히지 않게)
+		write_whole_file(&folder.join(format!("{}.{}", file_name, UNBUILT_EXTENSION)), b"")?;
+		write_pair_files(folder, &file_name, label, vertex_source, fragment_source)?;
+	}
+	Ok(file_name)
+}
+
+//==============================================================================
+/// 지은 짝의 두 글과 이름을 폴더에 쓰기. (이미 있으면 그대로 둔다, 짓지 않은 것으로 적혀 있었으면 그 표시를 지운다)
 ///
 /// # 인자
 /// - `folder`: 폴더. (없으면 짓는다)
@@ -93,6 +134,18 @@ pub(crate) fn record_sources(label: &str, vertex_source: &str, fragment_source: 
 pub fn write_program_sources(folder: &Path, label: &str, vertex_source: &str, fragment_source: &str) -> Result<String, String> {
 	let file_name = write_pair_file_name(&read_sha256(vertex_source.as_bytes()), &read_sha256(fragment_source.as_bytes()));
 	std::fs::create_dir_all(folder).map_err(|error| format!("{} 을 짓지 못했다. ({})", folder.display(), error))?;
+	write_pair_files(folder, &file_name, label, vertex_source, fragment_source)?;
+	let mark_path = folder.join(format!("{}.{}", file_name, UNBUILT_EXTENSION));
+	if mark_path.exists() {
+		std::fs::remove_file(&mark_path).map_err(|error| format!("{} 을 지우지 못했다. ({})", mark_path.display(), error))?;
+	}
+	Ok(file_name)
+}
+
+//==============================================================================
+/// 짝 하나의 파일 셋 쓰기. (있는 것은 다시 쓰지 않는다)
+//==============================================================================
+fn write_pair_files(folder: &Path, file_name: &str, label: &str, vertex_source: &str, fragment_source: &str) -> Result<(), String> {
 	// 조각 글을 맨 뒤에 쓴다. (도구는 두 글이 다 있는 것만 본다)
 	for (extension, text) in [("label", label), ("vert", vertex_source), ("frag", fragment_source)] {
 		let path = folder.join(format!("{}.{}", file_name, extension));
@@ -100,7 +153,7 @@ pub fn write_program_sources(folder: &Path, label: &str, vertex_source: &str, fr
 			write_whole_file(&path, text.as_bytes())?;
 		}
 	}
-	Ok(file_name)
+	Ok(())
 }
 
 //==============================================================================

@@ -258,7 +258,7 @@ fn every_kind_matches_gl() {
 	};
 	let sources = [String::from(KIND_VERTEX_SOURCE), String::from(KIND_FRAGMENT_SOURCE)];
 	let hashes = [read_sha256(sources[0].as_bytes()), read_sha256(sources[1].as_bytes())];
-	let result = bake_pairs(&toolchain, &[SourcePair { name: String::from("kinds"), sources: sources.clone(), hashes }], &BakeOption::new(&[ShaderTarget::Msl, ShaderTarget::Spirv], 1));
+	let result = bake_pairs(&toolchain, &[SourcePair { name: String::from("kinds"), sources: sources.clone(), hashes, is_unbuilt: false }], &BakeOption::new(&[ShaderTarget::Msl, ShaderTarget::Spirv], 1));
 	assert!(result.failure_list.is_empty(), "{:?}", result.failure_list);
 	let gl = create_context();
 	let program = create_program(&gl, &sources).expect("GL 의 프로그램");

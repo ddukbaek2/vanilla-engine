@@ -70,7 +70,7 @@ pub(crate) fn is_recording() -> bool {
 	if capture::is_noting() {
 		return true;
 	}
-	crate::core::graphicsdevice::shaderpack::record::is_recording()
+	crate::core::graphicsdevice::shaderpack::record::is_recording_reachable()
 }
 
 //==============================================================================
@@ -191,7 +191,7 @@ impl ReachablePrograms {
 		#[cfg(test)]
 		capture::note_reachable(label, vertex_source, fragment_source);
 		#[cfg(not(target_arch = "wasm32"))]
-		crate::core::graphicsdevice::shaderpack::record::record_sources(label, vertex_source, fragment_source);
+		crate::core::graphicsdevice::shaderpack::record::record_reachable_sources(label, vertex_source, fragment_source);
 	}
 
 	//==============================================================================

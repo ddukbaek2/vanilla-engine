@@ -604,7 +604,7 @@ fn scenes_match_gl() {
 	let pair_list: Vec<SourcePair> = scene_list.iter().map(|scene| {
 		let sources = [scene.vertex_source.clone(), scene.fragment_source.clone()];
 		let hashes = [read_sha256(sources[0].as_bytes()), read_sha256(sources[1].as_bytes())];
-		SourcePair { name: String::from(scene.name), sources, hashes }
+		SourcePair { name: String::from(scene.name), sources, hashes, is_unbuilt: false }
 	}).collect();
 	let result = bake_pairs(&toolchain, &pair_list, &BakeOption::new(&[ShaderTarget::Msl], common::get_thread_count()));
 	assert!(result.failure_list.is_empty(), "{:?}", result.failure_list);
