@@ -3435,6 +3435,7 @@ name = "vanilla-engine-nativegraphics"
 version = "0.4.4"
 dependencies = [
  "vanilla-engine",
+ "vanilla-engine-directx12",
  "vanilla-engine-metal",
 ]
 

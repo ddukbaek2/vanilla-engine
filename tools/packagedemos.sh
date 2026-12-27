@@ -3,7 +3,7 @@
 # 판(릴리스)에 붙일 테크 데모 바이너리 묶음을 짓는다.
 # - 쓰는 법: tools/packagedemos.sh <판 이름> <플랫폼 이름> <실행 파일 폴더> <엔진 저장소> <낼 폴더> [셰이더 꾸러미 폴더]
 #   예: tools/packagedemos.sh 0.4.5 macos-universal target/release/examples . out out/shaders
-# - 셰이더 꾸러미는 맥의 데모를 Metal 로 그리게 하는 것이다. tools/bakedemoshaders.sh 가 데모마다 하나씩 구워 두고, 여기서 실행 파일 옆에 둔다. 맥의 묶음에는 꼭 있어야 한다. (없으면 데모가 OpenGL 로 돈다)
+# - 셰이더 꾸러미는 맥의 데모를 Metal 로, 윈도우의 데모를 DirectX 12 로 그리게 하는 것이다. tools/bakedemoshaders.sh 가 데모마다 하나씩 구워 두고, 여기서 실행 파일 옆에 둔다. 두 묶음에는 꼭 있어야 한다. (없으면 데모가 OpenGL 로 돈다)
 # - 데모는 자산을 실행할 때의 현재 폴더 기준 상대 경로로 읽는다(examples/assets/..., examples/oldface_assets).
 #   그래서 묶음 안에 vanilla-engine 폴더를 저장소와 같은 꼴로 두고, 실행 스크립트가 vanilla-engine 폴더로 들어가 실행한다.
 # - 윈도우는 실행 파일 끝에 .exe 가 붙고 실행 스크립트는 .bat, 맥은 .command, 리눅스는 .sh 다.
@@ -15,8 +15,8 @@ if [ -z "$version" ] || [ -z "$platform" ] || [ -z "$executableDirectory" ] || [
 	echo "쓰는 법: packagedemos.sh <판 이름> <플랫폼 이름> <실행 파일 폴더> <엔진 저장소> <낼 폴더> [셰이더 꾸러미 폴더]" >&2
 	exit 1
 fi
-if [[ "$platform" == macos* ]] && [ -z "$shaderPath" ]; then
-	echo "맥의 묶음에는 셰이더 꾸러미 폴더를 준다. (tools/bakedemoshaders.sh)" >&2
+if [[ "$platform" != linux* ]] && [ -z "$shaderPath" ]; then
+	echo "맥과 윈도우의 묶음에는 셰이더 꾸러미 폴더를 준다. (tools/bakedemoshaders.sh)" >&2
 	exit 1
 fi
 demoList="toonshading oldface ancientmountain neonhorizon uishowcase particleeffects timelineshowcase spriteeffects"
@@ -76,8 +76,8 @@ macOS: 서명과 공증을 하지 않은 실행 파일입니다. 처음에는 ru
 macOS: the executables are not signed or notarized. Control-click a run script and choose Open the first time,
 or run xattr -dr com.apple.quarantine <this folder> in Terminal.
 
-macOS 는 Metal, Windows 와 Linux 는 OpenGL 로 그립니다. VANILLA_GRAPHICS_DEVICE=opengl 을 주면 macOS 도 OpenGL 로 그립니다.
-The demos draw with Metal on macOS and OpenGL on Windows and Linux. Set VANILLA_GRAPHICS_DEVICE=opengl to draw with OpenGL on macOS.
+macOS 는 Metal, Windows 는 DirectX 12, Linux 는 OpenGL 로 그립니다. VANILLA_GRAPHICS_DEVICE=opengl 을 주면 어디서나 OpenGL 로 그립니다.
+The demos draw with Metal on macOS, DirectX 12 on Windows and OpenGL on Linux. Set VANILLA_GRAPHICS_DEVICE=opengl to draw with OpenGL everywhere.
 
 Linux: X11 또는 Wayland 데스크톱, OpenGL 3.3, ALSA 가 필요합니다. Linux needs an X11 or Wayland desktop, OpenGL 3.3 and ALSA.
 

@@ -7,7 +7,7 @@ cp -R tools/projecttemplate ../mygame   # 복사한 뒤 Cargo.toml 의 name 을 
 cargo run --manifest-path ../mygame/Cargo.toml
 ```
 - 빈 씬 하나에 엔진 이름과 사이트 링크만 그린다. 게임 콘텐츠는 없다.
-- main.rs 는 `vanilla_nativegraphics::install()` 로 시작한다. 맥은 Metal, 다른 곳은 OpenGL 로 그린다. 맥에서 Metal 로 개발하려면 굽는 도구를 한 번 깐다. (shaderbaker 절, 없으면 OpenGL 로 돈다)
+- main.rs 는 `vanilla_nativegraphics::install()` 로 시작한다. 맥은 Metal, 윈도우는 DirectX 12, 다른 곳은 OpenGL 로 그린다. 그 둘로 개발하려면 굽는 도구를 한 번 깐다. (shaderbaker 절, 없으면 OpenGL 로 돈다)
 - Cargo.toml 은 엔진을 git 으로 받는다. (판을 묶으려면 tag, 엔진 저장소를 옆에 두고 고치려면 path 로 바꾼다)
 - main.rs 에 `quality_level: Some(QualityLevel::High)` 한 줄이 드러나 있다. vanilla-engine 트랙 기본 셋업은 보통에서 높음이고, 낮음, 보통, 최고도 고를 수 있다. 처음 값이 이 게임의 처음 화면이다.
 - 원본 vanilla.js 의 `node tools/project.cjs create` 에 해당한다.
@@ -100,7 +100,7 @@ tools/checkexternalplatform.sh
 - 바깥 크레이트가 플랫폼을 붙이는 법은 docs/platform/external-platform.md, 그래픽 장치를 끼우는 법은 docs/platform/external-graphics-device.md.
 
 ## backends/runexamples.sh
-엔진의 예제를 고른 그래픽 백엔드로 짓고 돌린다. 예제 파일은 고치지 않는다. 그 운영체제가 처음부터 고르는 백엔드(맥의 metal)면 `cargo run --example` 로 된다.
+엔진의 예제를 고른 그래픽 백엔드로 짓고 돌린다. 예제 파일은 고치지 않는다. 그 운영체제가 처음부터 고르는 백엔드(맥의 metal, 윈도우의 directx12)면 `cargo run --example` 로 된다.
 ```bash
 backends/runexamples.sh <백엔드> [--release] [--capture <저장 폴더> <이름표>] [예제 이름...]
 ```
@@ -190,9 +190,9 @@ cargo build --release --example toonshading --example oldface --example ancientm
 tools/bakedemoshaders.sh target/release/examples . out/shaders metallib                          # 맥: 데모마다 셰이더 꾸러미 하나
 tools/packagedemos.sh <판> macos-universal <실행 파일 폴더> . out out/shaders
 ```
-- 맥의 데모는 Metal 로 그리므로 꾸러미가 꼭 든다. bakedemoshaders.sh 가 데모를 숨긴 창에서 OpenGL 로 돌리며 화면을 모두 지나가고, 그때 적힌 셰이더와 파이프라인을 `<데모>.shaderpack` 으로 굽는다. 적은 것은 남겨 두어 표적을 바꿔 다시 구울 때(`dxil`) 데모를 다시 돌리지 않는다.
+- 맥의 데모는 Metal, 윈도우의 데모는 DirectX 12 로 그리므로 꾸러미가 꼭 든다. bakedemoshaders.sh 가 데모를 숨긴 창에서 OpenGL 로 돌리며 화면을 모두 지나가고, 그때 적힌 셰이더와 파이프라인을 `<데모>.shaderpack` 으로 굽는다. 적은 것은 남겨 두어 표적을 바꿔 다시 구울 때(`dxil`) 데모를 다시 돌리지 않는다.
 - 데모에 화면이나 효과를 더하면 bakedemoshaders.sh 의 목록도 맞춘다. 두 데모(spriteeffects, particleeffects)는 환경 변수 `VANILLA_EXAMPLE_TOUR=<프레임>` 으로 모드를 저절로 넘긴다.
-- 맥의 유니버설 묶음은 arm64 와 x86_64 로 지은 것을 lipo 로 합친다. 꾸러미는 하나를 같이 쓴다. 윈도우와 리눅스의 실행 파일은 워크플로 '데모 바이너리' 가 짓고, OpenGL 로 그려 꾸러미가 없다.
+- 맥의 유니버설 묶음은 arm64 와 x86_64 로 지은 것을 lipo 로 합친다. 꾸러미는 하나를 같이 쓴다. 윈도우와 리눅스의 실행 파일은 워크플로 '데모 바이너리' 가 짓는다. 윈도우의 꾸러미는 맥에서 표적 `dxil` 로 구운 것을 tar.gz 하나로 묶어 그 주소와 해시를 워크플로에 준다. (러너에는 GPU 가 없다) 리눅스는 OpenGL 로 그려 꾸러미가 없다.
 
 ## GPU 압축 텍스처(KTX2)
 엔진은 압축 파일을 만들지 않는다. 크로노스의 ktx 도구(KTX-Software, https://github.com/KhronosGroup/KTX-Software/releases )로 만들어 게임 애셋에 넣는다. 아래 명령은 4.4.2 로 만들어 엔진이 읽는 것을 확인했다.

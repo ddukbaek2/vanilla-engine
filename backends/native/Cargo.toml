@@ -1,7 +1,7 @@
 [package]
 name = "vanilla-engine-nativegraphics"
 version = "0.4.4"
-description = "vanilla-engine 의 게임을 그 운영체제의 그래픽 API 로 그리게 하는 한 줄. 맥은 Metal 이고, 다른 표적은 OpenGL 과 WebGL2 그대로다"
+description = "vanilla-engine 의 게임을 그 운영체제의 그래픽 API 로 그리게 하는 한 줄. 맥은 Metal, 윈도우는 DirectX 12 이고, 다른 표적은 OpenGL 과 WebGL2 그대로다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다)
 authors = ["vanillapunch"]
@@ -19,6 +19,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(vanilla_external_platform)
 # 표적마다 그 운영체제의 백엔드만 받는다.
 [target.'cfg(target_os = "macos")'.dependencies]
 vanilla-engine-metal = { path = "../metal" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+vanilla-engine-directx12 = { path = "../directx12" }
 
 # 문서의 예제.
 [dev-dependencies]
