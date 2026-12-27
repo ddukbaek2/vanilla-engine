@@ -55,17 +55,6 @@ impl GlContext {
 	//==============================================================================
 	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
 	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn create_query(&self) -> Result<glow::Query, String> {
-		unsafe { self.request_opengl("create_query")?.create_query() }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
 	/// # 인자
 	/// - `renderbuffer`: glow 의 같은 인자.
 	///
@@ -1213,17 +1202,6 @@ impl GlContext {
 	#[inline]
 	pub unsafe fn copy_image_sub_data(&self, src_name: glow::Texture, src_target: u32, src_level: i32, src_x: i32, src_y: i32, src_z: i32, dst_name: glow::Texture, dst_target: u32, dst_level: i32, dst_x: i32, dst_y: i32, dst_z: i32, src_width: i32, src_height: i32, src_depth: i32) {
 		unsafe { self.read_opengl("copy_image_sub_data").copy_image_sub_data(src_name, src_target, src_level, src_x, src_y, src_z, dst_name, dst_target, dst_level, dst_x, dst_y, dst_z, src_width, src_height, src_depth) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `query`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn delete_query(&self, query: glow::Query) {
-		unsafe { self.read_opengl("delete_query").delete_query(query) }
 	}
 
 	//==============================================================================
@@ -2792,65 +2770,12 @@ impl GlContext {
 	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
 	///
 	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	/// - `query`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn begin_query(&self, target: u32, query: glow::Query) {
-		unsafe { self.read_opengl("begin_query").begin_query(target, query) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `target`: glow 의 같은 인자.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn end_query(&self, target: u32) {
-		unsafe { self.read_opengl("end_query").end_query(target) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
 	/// - `query`: glow 의 같은 인자.
 	/// - `target`: glow 의 같은 인자.
 	//==============================================================================
 	#[inline]
 	pub unsafe fn query_counter(&self, query: glow::Query, target: u32) {
 		unsafe { self.read_opengl("query_counter").query_counter(query, target) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `query`: glow 의 같은 인자.
-	/// - `parameter`: glow 의 같은 인자.
-	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn get_query_parameter_u32(&self, query: glow::Query, parameter: u32) -> u32 {
-		unsafe { self.read_opengl("get_query_parameter_u32").get_query_parameter_u32(query, parameter) }
-	}
-
-	//==============================================================================
-	/// glow 의 같은 이름 함수를 그대로 부른다. (상태 캐시와 상관없는 GL 함수)
-	///
-	/// # 인자
-	/// - `query`: glow 의 같은 인자.
-	/// - `parameter`: glow 의 같은 인자.
-	///
-	/// # 돌려줌
-	/// glow 가 돌려주는 값.
-	//==============================================================================
-	#[inline]
-	pub unsafe fn get_query_parameter_u64(&self, query: glow::Query, parameter: u32) -> u64 {
-		unsafe { self.read_opengl("get_query_parameter_u64").get_query_parameter_u64(query, parameter) }
 	}
 
 	//==============================================================================

@@ -24,7 +24,7 @@ use crate::core::glstatecache::{self, installed, GlDrawBufferList, GlStateCacheS
 use crate::core::gpumemorytracker::{self, GpuMemoryKey, GpuMemoryKind};
 use crate::core::graphic::{GlBuffer, GlFramebuffer, GlProgram, GlTexture, GlUniformLocation, GlVertexArray};
 use crate::core::graphicsdevice::drawcontext::vertexmemory::BufferContent;
-use crate::core::graphicsdevice::drawcontext::InstalledDevice;
+use crate::core::graphicsdevice::drawcontext::{InstalledDevice, TimeQueryTable};
 use crate::core::graphicsdevice::gldevice::{self, GlDevice};
 use crate::core::graphicsdevice::{BlitDescriptor, BufferDescriptor, BufferKind, DeviceLimits, FormatSupport, GraphicsDevice, IndexFormat, ProgramDescriptor, RenderTargetAttachment, RenderTargetDescriptor, ResolveDescriptor, SamplerDescriptor, SamplerHandle, SurfaceDescriptor, SurfaceHandle, TargetSignature, TextureDescriptor, TextureFormat, TextureRegion, TextureView, TimerHandle, UniformValue, VertexInputDescriptor};
 use glow::HasContext;
@@ -3267,7 +3267,7 @@ impl GlContext {
 //==============================================================================
 // 묻기와 비우는 값.
 // - 상태 캐시가 기억하지 않아 OpenGL 에서는 glow 를 그대로 부르고, 끼운 장치에서는 앞단의 기억과 장치의 능력값으로 답하는 것이다.
-// - 끼운 장치에는 GL 의 확장도 오류도 없다. (supported_extensions 는 빈 목록, get_error 는 NO_ERROR)
+// - 끼운 장치에는 GL 의 오류가 없고(get_error 는 NO_ERROR), 확장은 엔진이 이어 주는 시간 질의와 비등방 거르기뿐이다. (supported_extensions 의 EXT_disjoint_timer_query_webgl2 와 EXT_texture_filter_anisotropic, 장치가 하지 못하는 것은 빠진다)
 //==============================================================================
 impl GlContext {
 	//==============================================================================
@@ -3278,13 +3278,12 @@ impl GlContext {
 	//==============================================================================
 	#[inline]
 	pub fn supported_extensions(&self) -> &std::collections::HashSet<String> {
-		static NO_EXTENSION: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
-		match self.find_opengl() {
-			Some(context) => {
-				context.supported_extensions()
+		match self.get_route() {
+			DeviceRoute::OpenGl(device) => {
+				device.get_context().supported_extensions()
 			}
-			None => {
-				NO_EXTENSION.get_or_init(std::collections::HashSet::new)
+			DeviceRoute::Installed(installed_device) => {
+				installed_device.get_extension_set()
 			}
 		}
 	}
@@ -4369,6 +4368,169 @@ impl GlContext {
 			return self.expect_installed().write_uniform(self, location, UniformValue::Matrix4(v));
 		};
 		unsafe { context.uniform_matrix_4_f32_slice(location, transpose, v) }
+	}
+}
+
+//==============================================================================
+// GL 의 시간 질의. (게임이 패스마다의 GPU 시간을 재는 길, WebGL2 의 EXT_disjoint_timer_query_webgl2 와 같은 쓰임)
+// - OpenGL 이면 glow 를 그대로 부르고, 끼운 장치면 그 장치의 재기로 잇는다. 끼운 장치에서 되는 것은 TIME_ELAPSED 하나를 여닫고 뒤에 읽는 것이다. (다른 질의와 query_counter 는 OpenGL 에만 있다)
+// - 잴 수 없는 장치면 supported_extensions 에 이름이 없고 create_query 가 까닭을 준다.
+//==============================================================================
+impl GlContext {
+	//==============================================================================
+	/// 끼운 장치의 GL 질의 표. (OpenGL 이면 None)
+	//==============================================================================
+	fn find_time_queries(&self) -> Option<&std::cell::RefCell<TimeQueryTable>> {
+		match self.get_route() {
+			DeviceRoute::OpenGl(_) => {
+				None
+			}
+			DeviceRoute::Installed(installed_device) => {
+				Some(installed_device.get_time_queries())
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 질의 짓기. (glow 의 같은 이름 함수, 끼운 장치면 시간 질의 하나)
+	///
+	/// # 돌려줌
+	/// 질의. (다 쓰면 delete_query) 짓지 못하면 까닭.
+	//==============================================================================
+	pub unsafe fn create_query(&self) -> Result<glow::Query, String> {
+		match self.find_time_queries() {
+			// 웹에는 끼운 장치로 도는 게임이 없다.
+			#[cfg(not(target_arch = "wasm32"))]
+			Some(time_queries) if self.get_limits().has_timer => {
+				Ok(time_queries.borrow_mut().create())
+			}
+			_ => {
+				unsafe { self.request_opengl("create_query")?.create_query() }
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 질의 지우기. (glow 의 같은 이름 함수)
+	///
+	/// # 인자
+	/// - `query`: 닫은 질의. (아직 나오지 않은 것도 된다)
+	//==============================================================================
+	pub unsafe fn delete_query(&self, query: glow::Query) {
+		let Some(time_queries) = self.find_time_queries() else {
+			unsafe { self.read_opengl("delete_query").delete_query(query) };
+			return;
+		};
+		let timer = time_queries.borrow_mut().remove(query);
+		if let Some(timer) = timer {
+			self.delete_device_timer(timer);
+		}
+	}
+
+	//==============================================================================
+	/// 질의 열기. (glow 의 같은 이름 함수, 겹쳐 열지 못한다)
+	///
+	/// # 인자
+	/// - `target`: 재는 것. (끼운 장치면 glow::TIME_ELAPSED 만)
+	/// - `query`: 질의. (다시 열면 앞의 값은 사라진다)
+	//==============================================================================
+	pub unsafe fn begin_query(&self, target: u32, query: glow::Query) {
+		let time_queries = match self.find_time_queries() {
+			Some(time_queries) if target == glow::TIME_ELAPSED => time_queries,
+			Some(_) => self.stop_opengl_only("begin_query", &format!("(대상 0x{:04X})", target)),
+			None => {
+				unsafe { self.read_opengl("begin_query").begin_query(target, query) };
+				return;
+			}
+		};
+		let previous_timer = time_queries.borrow_mut().take_timer(query);
+		let timer = self.begin_device_timer(previous_timer);
+		time_queries.borrow_mut().open(query, timer);
+	}
+
+	//==============================================================================
+	/// 질의 닫기. (glow 의 같은 이름 함수)
+	///
+	/// # 인자
+	/// - `target`: 열 때의 것.
+	//==============================================================================
+	pub unsafe fn end_query(&self, target: u32) {
+		let Some(time_queries) = self.find_time_queries() else {
+			unsafe { self.read_opengl("end_query").end_query(target) };
+			return;
+		};
+		if target != glow::TIME_ELAPSED {
+			self.stop_opengl_only("end_query", &format!("(대상 0x{:04X})", target));
+		}
+		let is_measured = time_queries.borrow_mut().close();
+		if is_measured {
+			// 적어 두기만 한 비우기도 이 재기에 든다.
+			if let Some(installed_device) = self.find_installed() {
+				installed_device.prepare_command();
+			}
+			self.end_device_timer();
+		}
+	}
+
+	//==============================================================================
+	/// 질의의 값 읽기. (glow 의 같은 이름 함수, 값은 get_query_parameter_u64 와 같고 32 비트를 넘으면 가장 큰 수다)
+	///
+	/// # 인자
+	/// - `query`: 닫은 질의.
+	/// - `parameter`: glow::QUERY_RESULT_AVAILABLE 이면 값이 나왔는지(1, 0), glow::QUERY_RESULT 면 값. (나노초)
+	///
+	/// # 돌려줌
+	/// 물은 값.
+	//==============================================================================
+	pub unsafe fn get_query_parameter_u32(&self, query: glow::Query, parameter: u32) -> u32 {
+		if self.is_opengl() {
+			return unsafe { self.read_opengl("get_query_parameter_u32").get_query_parameter_u32(query, parameter) };
+		}
+		u32::try_from(self.read_time_query("get_query_parameter_u32", query, parameter)).unwrap_or(u32::MAX)
+	}
+
+	//==============================================================================
+	/// 질의의 값 읽기. (glow 의 같은 이름 함수)
+	///
+	/// # 인자
+	/// - `query`: 닫은 질의.
+	/// - `parameter`: glow::QUERY_RESULT_AVAILABLE 이면 값이 나왔는지(1, 0), glow::QUERY_RESULT 면 값. (나노초)
+	///
+	/// # 돌려줌
+	/// 물은 값.
+	//==============================================================================
+	pub unsafe fn get_query_parameter_u64(&self, query: glow::Query, parameter: u32) -> u64 {
+		if self.is_opengl() {
+			return unsafe { self.read_opengl("get_query_parameter_u64").get_query_parameter_u64(query, parameter) };
+		}
+		self.read_time_query("get_query_parameter_u64", query, parameter)
+	}
+
+	//==============================================================================
+	/// 끼운 장치의 시간 질의 읽기. (열리지 않았거나 장치가 재지 못한 것은 0 으로 나온 것으로 친다)
+	/// - 나오지 않은 값을 바로 물으면 OpenGL 처럼 나올 때까지 기다린다.
+	//==============================================================================
+	fn read_time_query(&self, function_name: &str, query: glow::Query, parameter: u32) -> u64 {
+		let timer = self.find_time_queries().and_then(|time_queries| time_queries.borrow().find_timer(query));
+		let Some(timer) = timer else {
+			return u64::from(parameter == glow::QUERY_RESULT_AVAILABLE);
+		};
+		match parameter {
+			glow::QUERY_RESULT_AVAILABLE => {
+				u64::from(self.read_device_timer(timer).is_some())
+			}
+			glow::QUERY_RESULT => {
+				self.read_device_timer(timer).unwrap_or_else(|| {
+					unsafe {
+						self.finish();
+					}
+					self.read_device_timer(timer).unwrap_or(0)
+				})
+			}
+			_ => {
+				self.stop_opengl_only(function_name, &format!("(이름 0x{:04X})", parameter))
+			}
+		}
 	}
 }
 

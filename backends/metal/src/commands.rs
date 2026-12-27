@@ -42,7 +42,7 @@ pub(crate) struct TimerRecord {
 	first_serial: u64,
 	/// 재지 않는 첫 차례. (아직 닫지 않았으면 None)
 	end_serial: Option<u64>,
-	/// 끝난 명령 버퍼의 시작과 끝. (초)
+	/// 끝난 명령 버퍼가 GPU 를 쓴 구간. (초, 앞 명령 버퍼와 겹친 앞부분은 뺀 것)
 	span_list: Vec<[f64; 2]>,
 }
 
@@ -64,6 +64,8 @@ pub(crate) struct CommandStream {
 	is_device_lost: bool,
 	/// 이어서 실패한 묶음의 수.
 	failed_submission_count: usize,
+	/// 지금까지 끝난 명령 버퍼 가운데 가장 늦은 끝. (초)
+	last_end_time: f64,
 	/// 재는 중이거나 아직 읽지 않은 것.
 	pub(crate) timer_list: Vec<(u32, TimerRecord)>,
 	/// GPU 가 낸 오류의 수. (시험이 본다)
@@ -93,6 +95,7 @@ impl CommandStream {
 			submission_list: VecDeque::new(),
 			is_device_lost: false,
 			failed_submission_count: 0,
+			last_end_time: 0.0,
 			timer_list: Vec::new(),
 			error_count: 0,
 		})
@@ -285,9 +288,15 @@ impl CommandStream {
 				eprintln!("Metal 장치: GPU 가 명령을 끝내지 못했습니다. {}({}, 코드 {})", reason, text, code);
 			});
 		}
+		// GPU 는 앞 명령 버퍼의 화소를 칠하면서 다음 것의 정점을 먼저 시작한다. 겹친 동안은 앞의 것이 쓴 시간으로 친다. (빼지 않으면 뒤의 재기가 앞의 재기만큼 부푼다)
+		let span = [command_buffer.GPUStartTime().max(self.last_end_time), command_buffer.GPUEndTime()];
+		self.last_end_time = self.last_end_time.max(span[1]);
+		if span[1] <= span[0] {
+			return;
+		}
 		for (_, timer) in &mut self.timer_list {
 			if serial >= timer.first_serial && timer.end_serial.is_none_or(|end_serial| serial < end_serial) {
-				timer.span_list.push([command_buffer.GPUStartTime(), command_buffer.GPUEndTime()]);
+				timer.span_list.push(span);
 			}
 		}
 	}
@@ -322,26 +331,18 @@ impl CommandStream {
 	}
 
 	//==============================================================================
-	/// 잰 시간. (겹친 구간은 한 번만 센다)
+	/// 잰 시간. (구간은 서로 겹치지 않는다, finish_command_buffer)
 	///
 	/// # 돌려줌
 	/// 나노초. 아직 끝나지 않았거나 모르는 재기면 None.
 	//==============================================================================
 	pub(crate) fn read_timer(&mut self, timer_index: u32) -> Option<u64> {
 		self.collect();
-		let (_, timer) = self.timer_list.iter_mut().find(|(index, _)| *index == timer_index)?;
+		let (_, timer) = self.timer_list.iter().find(|(index, _)| *index == timer_index)?;
 		if timer.end_serial? > self.completed_serial + 1 {
 			return None;
 		}
-		timer.span_list.sort_by(|left, right| left[0].total_cmp(&right[0]));
-		let (mut second_count, mut last_end) = (0.0, f64::MIN);
-		for [start, end] in &timer.span_list {
-			let start = start.max(last_end);
-			if *end > start {
-				second_count += end - start;
-				last_end = *end;
-			}
-		}
+		let second_count: f64 = timer.span_list.iter().map(|[start, end]| end - start).sum();
 		Some((second_count * 1.0e9) as u64)
 	}
 

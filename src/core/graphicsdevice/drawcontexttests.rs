@@ -480,6 +480,7 @@ fn opengl_only_functions_name_themselves() {
 	let target_text = "그리는 판은 RenderTarget 으로 짓습니다.";
 	let shader_text = "셰이더는 ShaderProgram 으로 짓고, 유니폼은 f32 와 i32 와 u32 의 1 ~ 4 성분과 3 x 3, 4 x 4 행렬로 씁니다.";
 	let timer_text = "GPU 시간은 Graphic::begin_gpu_scope 와 Engine::read_frame_profile 로 잽니다.";
+	let query = unsafe { gl.create_query() }.expect("시간 질의는 된다");
 	let common_text = "어느 장치에서나 도는 코드는 GlContext::is_opengl 로 갈라 부르지 않습니다.";
 	unsafe {
 		assert_eq!(gl.create_texture().err(), Some(expect("create_texture", texture_text)));
@@ -488,7 +489,6 @@ fn opengl_only_functions_name_themselves() {
 		assert_eq!(gl.create_program().err(), Some(expect("create_program", shader_text)));
 		assert_eq!(gl.create_shader(glow::VERTEX_SHADER).err(), Some(expect("create_shader", shader_text)));
 		assert_eq!(gl.create_sampler().err(), Some(expect("create_sampler", texture_text)));
-		assert_eq!(gl.create_query().err(), Some(expect("create_query", timer_text)));
 		assert_eq!(gl.create_named_buffer().err(), Some(expect("create_named_buffer", mesh_text)));
 		let stop_list: Vec<(String, Option<String>)> = vec![
 			(expect("tex_image_2d", texture_text), catch_stop(|| gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, 1, 1, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None)))),
@@ -500,6 +500,8 @@ fn opengl_only_functions_name_themselves() {
 			(expect("version", common_text), catch_stop(|| {
 				gl.version();
 			})),
+			(expect("begin_query(대상 0x8C2F)", timer_text), catch_stop(|| gl.begin_query(glow::ANY_SAMPLES_PASSED, query))),
+			(expect("query_counter", timer_text), catch_stop(|| gl.query_counter(query, glow::TIMESTAMP))),
 			(expect("enable(기능 0x8F9D)", common_text), catch_stop(|| gl.enable(glow::PRIMITIVE_RESTART))),
 			(expect("get_parameter_i32(이름 0x1234)", common_text), catch_stop(|| {
 				gl.get_parameter_i32(0x1234);
@@ -508,8 +510,9 @@ fn opengl_only_functions_name_themselves() {
 		for (expected, stopped) in stop_list {
 			assert_eq!(stopped, Some(expected));
 		}
-		// GL 의 확장과 오류는 끼운 장치에 없다.
-		assert!(gl.supported_extensions().is_empty());
+		// GL 의 오류는 끼운 장치에 없고, 확장은 이어 주는 것뿐이다. (이름으로 묻고 부르면 된다)
+		assert_eq!(gl.supported_extensions().iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>(), ["EXT_disjoint_timer_query_webgl2", "EXT_texture_filter_anisotropic"].into());
+		assert!(gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT) >= 2.0);
 		assert_eq!(gl.get_error(), glow::NO_ERROR);
 		// 켜져 있는 것을 켜고, 꺼져 있는 것을 끄는 것은 된다.
 		gl.enable(glow::MULTISAMPLE);

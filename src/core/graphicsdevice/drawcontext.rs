@@ -48,7 +48,8 @@ use crate::core::graphicsdevice::shaderpack::record::PipelineRecorder;
 use crate::core::graphicsdevice::types::*;
 use crate::core::graphicsdevice::GraphicsDevice;
 use crate::graphics3d::stencilstate::CompareFunction;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::mem::ManuallyDrop;
 
 pub(crate) mod vertexmemory;
@@ -103,7 +104,73 @@ pub(crate) struct InstalledDevice {
 	/// 되살린 뒤 맞지 않아 버린 그리기의 까닭을 적었는지.
 	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 	is_mismatch_reported: Cell<bool>,
+	/// 게임이 GL 식으로 지은 시간 질의.
+	time_queries: RefCell<TimeQueryTable>,
+	/// 게임이 묻는 GL 확장의 이름 가운데 이 장치에서도 되는 것. (처음 물을 때 정한다)
+	extension_set: OnceCell<HashSet<String>>,
 	thread_serial: u64,
+}
+
+//==============================================================================
+/// 게임이 GL 식으로 지은 시간 질의의 표. (GL 은 질의를 먼저 짓고 나중에 연다, 장치의 재기는 열 때 생긴다)
+//==============================================================================
+#[derive(Default)]
+pub(crate) struct TimeQueryTable {
+	/// 질의마다의 재기. (연 적이 없거나 장치가 재지 못했으면 None)
+	timer_table: HashMap<glow::Query, Option<TimerHandle>>,
+	#[cfg(not(target_arch = "wasm32"))]
+	last_index: u32,
+	/// 지금 연 질의를 장치가 재는지.
+	is_open_measured: bool,
+}
+
+impl TimeQueryTable {
+	//==============================================================================
+	/// 새 질의. (번호는 다시 쓰지 않는다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn create(&mut self) -> glow::Query {
+		self.last_index += 1;
+		let query = glow::Query::from_index(std::num::NonZeroU32::new(self.last_index).expect("1 부터 센다"));
+		self.timer_table.insert(query, None);
+		query
+	}
+
+	//==============================================================================
+	/// 질의의 재기.
+	//==============================================================================
+	pub(crate) fn find_timer(&self, query: glow::Query) -> Option<TimerHandle> {
+		self.timer_table.get(&query).copied().flatten()
+	}
+
+	//==============================================================================
+	/// 다시 열 질의의 앞 재기 꺼내기.
+	//==============================================================================
+	pub(crate) fn take_timer(&mut self, query: glow::Query) -> Option<TimerHandle> {
+		self.timer_table.get_mut(&query).and_then(Option::take)
+	}
+
+	//==============================================================================
+	/// 연 것 적기.
+	//==============================================================================
+	pub(crate) fn open(&mut self, query: glow::Query, timer: Option<TimerHandle>) {
+		self.is_open_measured = timer.is_some();
+		self.timer_table.insert(query, timer);
+	}
+
+	//==============================================================================
+	/// 닫은 것 적기. (장치가 재고 있었으면 true)
+	//==============================================================================
+	pub(crate) fn close(&mut self) -> bool {
+		std::mem::take(&mut self.is_open_measured)
+	}
+
+	//==============================================================================
+	/// 질의 잊기. (지울 재기를 돌려준다)
+	//==============================================================================
+	pub(crate) fn remove(&mut self, query: glow::Query) -> Option<TimerHandle> {
+		self.timer_table.remove(&query).flatten()
+	}
 }
 
 // SAFETY: 안의 것은 지은 스레드에서만 만진다. (get_device, get_draw_context 가 스레드를 보고 다르면 멈추고, 다른 스레드에서 버리면 장치를 놓지 않는다)
@@ -124,7 +191,7 @@ impl InstalledDevice {
 	pub(crate) fn new(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2]) -> InstalledDevice {
 		#[cfg(not(target_arch = "wasm32"))]
 		let device = ReplaceableDevice::new(device);
-		InstalledDevice { device: ManuallyDrop::new(device), draw_context: DrawContext::new(), screen_size: Cell::new(screen_size.map(|length| length.max(1))), is_mismatch_reported: Cell::new(false), thread_serial: glstatecache::ensure_thread_serial() }
+		InstalledDevice { device: ManuallyDrop::new(device), draw_context: DrawContext::new(), screen_size: Cell::new(screen_size.map(|length| length.max(1))), is_mismatch_reported: Cell::new(false), time_queries: RefCell::default(), extension_set: OnceCell::new(), thread_serial: glstatecache::ensure_thread_serial() }
 	}
 
 	//==============================================================================
@@ -133,6 +200,24 @@ impl InstalledDevice {
 	#[inline]
 	fn check_thread(&self) {
 		assert!(self.thread_serial == glstatecache::read_thread_serial(), "끼운 그래픽 장치는 지은 스레드에서만 씁니다.");
+	}
+
+	//==============================================================================
+	/// 게임이 GL 확장의 이름으로 묻는 것 가운데 이 장치에서도 GL 식의 부름으로 되는 것의 이름. (WebGL2 의 이름)
+	//==============================================================================
+	pub(crate) fn get_extension_set(&self) -> &HashSet<String> {
+		self.extension_set.get_or_init(|| {
+			let limits = self.get_device().get_limits();
+			[(limits.has_timer, "EXT_disjoint_timer_query_webgl2"), (limits.maximum_anisotropy.is_some(), "EXT_texture_filter_anisotropic")].into_iter().filter(|(is_supported, _)| *is_supported).map(|(_, name)| String::from(name)).collect()
+		})
+	}
+
+	//==============================================================================
+	/// 게임이 GL 식으로 지은 시간 질의의 표.
+	//==============================================================================
+	pub(crate) fn get_time_queries(&self) -> &RefCell<TimeQueryTable> {
+		self.check_thread();
+		&self.time_queries
 	}
 
 	//==============================================================================

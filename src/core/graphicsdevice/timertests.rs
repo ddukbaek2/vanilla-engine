@@ -73,3 +73,49 @@ fn devices_without_timers_answer_none() {
 	assert_eq!(gl.begin_device_timer(None), None);
 	assert_eq!(gl.begin_device_timer(Some(TimerHandle::from_index(std::num::NonZeroU32::new(3).expect("번호")))), None);
 }
+
+//==============================================================================
+/// 게임이 GL 식으로 재는 길은 끼운 장치에서도 된다. 먼저 지은 질의를 나중에 열고, 여럿을 이어 재고, 나온 뒤에 읽고, 다시 연다.
+//==============================================================================
+#[test]
+fn gl_time_queries_reach_installed_devices() {
+	let gl = super::drawcontexttests::create_installed();
+	assert!(!gl.is_opengl() && gl.supported_extensions().iter().any(|name| name.contains("timer_query")));
+	let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
+	let texture = gl.create_device_texture(&TextureDescriptor::new_target_plane("시험", TextureFormat::Rgba16Float, [512, 512], sampler)).expect("텍스처");
+	let target = gl.create_device_render_target(&RenderTargetDescriptor { label: "시험", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None }).expect("판");
+	unsafe {
+		gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target));
+		let query_list = [gl.create_query().expect("질의"), gl.create_query().expect("질의")];
+		assert_ne!(query_list[0], query_list[1]);
+		// 열지 않은 질의는 0 으로 나온 것이다.
+		assert_eq!((gl.get_query_parameter_u32(query_list[0], glow::QUERY_RESULT_AVAILABLE), gl.get_query_parameter_u64(query_list[0], glow::QUERY_RESULT)), (1, 0));
+		// 비우기뿐이라 맥의 OpenGL 은 0 을 주기도 한다. 값이 드는지는 backends/metal/tests/graphics.rs 가 본다.
+		for _ in 0..2 {
+			for query in query_list {
+				gl.begin_query(glow::TIME_ELAPSED, query);
+				for index in 0..16 {
+					gl.clear_buffer_f32_slice(glow::COLOR, 0, &[index as f32, 0.0, 0.0, 1.0]);
+				}
+				gl.end_query(glow::TIME_ELAPSED);
+			}
+			// 바로 물으면 나올 때까지 기다린다.
+			let last_value = gl.get_query_parameter_u64(query_list[1], glow::QUERY_RESULT);
+			for query in query_list {
+				assert_eq!(gl.get_query_parameter_u32(query, glow::QUERY_RESULT_AVAILABLE), 1);
+			}
+			assert_eq!(u64::from(gl.get_query_parameter_u32(query_list[1], glow::QUERY_RESULT)), last_value);
+		}
+		query_list.into_iter().for_each(|query| gl.delete_query(query));
+	}
+}
+
+//==============================================================================
+/// 재지 못하는 끼운 장치에는 시간 질의의 확장이 없고, 지으려 하면 까닭을 준다.
+//==============================================================================
+#[test]
+fn installed_devices_without_timers_refuse_queries() {
+	let gl = GlContext::new_installed(Box::new(NullDevice::new(1)), [16, 16]);
+	assert!(!gl.supported_extensions().iter().any(|name| name.contains("timer_query")));
+	assert!(unsafe { gl.create_query() }.expect_err("재지 못한다").contains("create_query"));
+}

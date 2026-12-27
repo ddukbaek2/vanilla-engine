@@ -137,6 +137,45 @@ fn system_text_matches_opengl() {
 }
 
 //==============================================================================
+/// 게임이 GL 식으로 재는 GPU 시간. (create_query, begin_query, get_query_parameter_u64) 이어 잰 둘이 서로의 시간을 더하지 않는다: 무거운 것 바로 뒤에 잰 가벼운 것은 짧다.
+//==============================================================================
+#[test]
+fn gl_time_queries_measure_drawing() {
+	if !has_shader_tools() {
+		return;
+	}
+	let mut graphic = create_metal_graphic(true);
+	let [width, height] = [1024, 1024];
+	let render_target = RenderTarget::new(graphic.get_gl(), width, height, false, None).expect("판");
+	// 다른 프로그램이 GPU 를 함께 쓰면 짧은 재기도 길게 나온다. 몇 번 안에 한 번은 맞는지 본다.
+	let measure = |graphic: &mut Graphic| {
+		// SAFETY: 이 스레드의 그래픽이고, 지은 질의만 넘긴다.
+		let query_list = [80, 1].map(|count| unsafe {
+			let query = graphic.get_gl().create_query().expect("질의");
+			graphic.get_gl().begin_query(glow::TIME_ELAPSED, query);
+			render_target.bind(graphic.get_gl());
+			graphic.apply_settings(width, height);
+			for index in 0..count {
+				graphic.set_fill_color(if index % 2 == 0 { "rgba(255, 128, 0, 0.5)" } else { "rgba(0, 128, 255, 0.5)" });
+				graphic.draw_rect(Rect::create(0.0, 0.0, f64::from(width), f64::from(height)));
+			}
+			graphic.end_frame();
+			graphic.get_gl().end_query(glow::TIME_ELAPSED);
+			query
+		});
+		query_list.map(|query| unsafe {
+			let nanoseconds = graphic.get_gl().get_query_parameter_u64(query, glow::QUERY_RESULT);
+			assert_eq!(graphic.get_gl().get_query_parameter_u32(query, glow::QUERY_RESULT_AVAILABLE), 1);
+			graphic.get_gl().delete_query(query);
+			nanoseconds
+		})
+	};
+	let time_list: Vec<[u64; 2]> = (0..8).map(|_| measure(&mut graphic)).collect();
+	println!("GPU 시간 (나노초, 여든 번과 한 번): {:?}", time_list);
+	assert!(time_list.iter().any(|[heavy, light]| *light > 0 && *heavy > light * 4), "{:?}", time_list);
+}
+
+//==============================================================================
 /// 3D 장면(그림자, 환경맵과 실수 판과 후처리, 뼈대, 멀티샘플 풀기, 인스턴스와 밉)이 OpenGL 과 같다. (장면마다 봐줄 화소의 수까지)
 //==============================================================================
 #[test]

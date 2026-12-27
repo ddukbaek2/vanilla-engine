@@ -366,6 +366,10 @@ ewebsock = "0.8"
 # 데스크탑: 창(winit)과 GL 3.3 코어 컨텍스트(glutin), 클립보드(arboard), 게임패드(gilrs), 소리 내기(cpal), 시스템 언어(sys-locale).
 # 바깥 갈래(rustflags 에 --cfg vanilla_external_platform 을 준 빌드, platform/external.rs)에서는 빠진다. 기능(feature)이 아니라 cfg 인 까닭: 어떤 기계로 짓는지는 빌드 전체에 한 번 걸리고,
 # 의존하는 크레이트 하나가 켜서 섞여 들어올 수 없다.
+# 제3자 라이선스 모음(THIRD_PARTY_LICENSES.md)에 함께 넣는 크레이트. (엔진은 기대지 않지만 데모와 한 줄을 부른 게임에 든다, tools/licenses)
+[package.metadata.vanilla-engine-licenses]
+companions = ["vanilla-engine-nativegraphics"]
+
 # 예제가 쓰는 것. (예제도 게임처럼 시작 파일의 한 줄로 그 운영체제의 그래픽 API 를 고른다. 그 크레이트가 다시 엔진에 기대지만 개발 의존이라 되고, 엔진을 쓰는 게임에는 딸려 가지 않는다)
 [dev-dependencies]
 vanilla-engine-nativegraphics = { path = "backends/native" }

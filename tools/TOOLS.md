@@ -183,6 +183,17 @@ cargo run --release -p vanilla-engine-shaderbaker -- inspect <꾸러미> [이름
 - 꾸러미의 꼴, 묶는 자리의 번호, 축과 깊이에서 그래픽 장치가 맞출 것은 src/core/graphicsdevice/shaderpack.rs 의 머리말에 있다.
 - 시험: `cargo test -p vanilla-engine-shaderbaker`. glslang 과 spirv-cross 와 dxc 와 (맥에서는) metal 이 없으면 그것이 드는 시험은 건너뛰었다고 적는다. (`VANILLA_REQUIRE_SHADER_TOOLS=1` 이면 건너뛰지 않고 실패한다) 맥에서는 엔진의 셰이더 모두를 떠내 굽고, 되비추기 자료를 진짜 GL 의 답과 견주고, MSL 을 Metal 로 파이프라인까지 짓고, 장면 열하나를 GL 과 Metal 로 그려 견준다. DXIL 은 엔진의 셰이더 모두를 지어 해시와 두 단계의 이음과 묶는 자원이 되비추기 자료에 있는지 본다. GitHub Actions 의 'DirectX 12 확인' 에서 work 를 '셰이더' 로 고르면 윈도우의 dxc 로도 굽는다.
 
+## 테크 데모 묶음
+판(릴리스)에 붙이는 데모 여덟의 실행 파일과 자산과 실행 스크립트를 압축 파일 하나로 만든다.
+```bash
+cargo build --release --example toonshading --example oldface --example ancientmountain --example neonhorizon --example uishowcase --example particleeffects --example timelineshowcase --example spriteeffects
+tools/bakedemoshaders.sh target/release/examples . out/shaders metallib                          # 맥: 데모마다 셰이더 꾸러미 하나
+tools/packagedemos.sh <판> macos-universal <실행 파일 폴더> . out out/shaders
+```
+- 맥의 데모는 Metal 로 그리므로 꾸러미가 꼭 든다. bakedemoshaders.sh 가 데모를 숨긴 창에서 OpenGL 로 돌리며 화면을 모두 지나가고, 그때 적힌 셰이더와 파이프라인을 `<데모>.shaderpack` 으로 굽는다. 적은 것은 남겨 두어 표적을 바꿔 다시 구울 때(`dxil`) 데모를 다시 돌리지 않는다.
+- 데모에 화면이나 효과를 더하면 bakedemoshaders.sh 의 목록도 맞춘다. 두 데모(spriteeffects, particleeffects)는 환경 변수 `VANILLA_EXAMPLE_TOUR=<프레임>` 으로 모드를 저절로 넘긴다.
+- 맥의 유니버설 묶음은 arm64 와 x86_64 로 지은 것을 lipo 로 합친다. 꾸러미는 하나를 같이 쓴다. 윈도우와 리눅스의 실행 파일은 워크플로 '데모 바이너리' 가 짓고, OpenGL 로 그려 꾸러미가 없다.
+
 ## GPU 압축 텍스처(KTX2)
 엔진은 압축 파일을 만들지 않는다. 크로노스의 ktx 도구(KTX-Software, https://github.com/KhronosGroup/KTX-Software/releases )로 만들어 게임 애셋에 넣는다. 아래 명령은 4.4.2 로 만들어 엔진이 읽는 것을 확인했다.
 ```bash
