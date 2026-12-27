@@ -80,6 +80,12 @@ fn deferred_programs_build_in_the_background() {
 	assert!(device.is_program_built(abandoned));
 	assert!(device.finish_program(abandoned).is_err());
 	device.end_frame().expect("프레임");
+	// 끝난다고 알리면 뒤의 짓기가 돌아온 뒤에 돌아오고, 남은 것은 부른 스레드가 짓는다.
+	let last_list: Vec<ProgramHandle> = [COLOR_SOURCE, PLANE_SOURCE, COLOR_SOURCE, PLANE_SOURCE].iter().map(|source| device.create_program(&describe(source)).expect("맡기기")).collect();
+	device.prepare_exit();
+	last_list.iter().for_each(|program| device.finish_program(*program).expect("끝난다고 알린 뒤의 짓기"));
+	let late = device.create_program(&describe(COLOR_SOURCE)).expect("맡기기");
+	device.finish_program(late).expect("뒤에 맡긴 것");
 }
 
 //==============================================================================

@@ -1376,4 +1376,11 @@ impl GraphicsDevice for VulkanDevice {
 		let serial = state.submit_commands();
 		state.commands.wait_for(serial);
 	}
+
+	//==============================================================================
+	/// 프로그램이 끝난다고 알리기. (남은 짓기는 버리고 하던 것만 끝낸다)
+	//==============================================================================
+	fn prepare_exit(&self) {
+		self.state.borrow().shader_builder.get_workers().stop();
+	}
 }

@@ -4,7 +4,7 @@
 //! - 그래픽은 OpenGL 의 함수 주소나 플랫폼이 지은 그래픽 장치로 짓는다. (PlatformGraphicSource) 장치를 주면 프레임을 열 때 화면의 크기를 넘기고(begin_frame), 닫을 때(end_frame) 장치가 화면을 넘긴다. present_screen 은 그 뒤에 부른다.
 //! - 끼운 장치를 잃으면 create_screen 을 다시 불러 새 장치를 받는다. 그동안 게임이 받는 알림과 다시 해 보는 사이는 데스크탑과 같다. (NativeFrame::recover_device)
 //! - 루프: 최대 FPS 차례 기다리기 → 사건 받기 → 게임에 알리기 → 엔진 프레임 → 화면 넘기기. 크기 맞추기와 입력 넣기, 화면 늘이기는 데스크탑과 같은 코드다. (platform/nativeframe.rs)
-//! - 끝: 플랫폼 서비스를 끝내고(Engine::remove_platform_service) 내고 있던 소리를 끝내고(stop_audio) 플랫폼의 shutdown 을 부른다. 화면을 만들지 못해 끝날 때도 같다.
+//! - 끝: 끼운 그래픽 장치가 뒤에서 하던 일을 멈추고(GraphicsDevice::prepare_exit) 플랫폼 서비스를 끝내고(Engine::remove_platform_service) 내고 있던 소리를 끝내고(stop_audio) 플랫폼의 shutdown 을 부른다. 화면을 만들지 못해 끝날 때도 같다.
 //!
 //! # 예제
 //! 끼운 플랫폼에 화면을 묻기 (어느 갈래에서나 같은 이름이다)
@@ -214,6 +214,7 @@ fn run_frames(mut engine_runner: EngineRunner) -> Result<(), String> {
 		}
 		external_application.update_frame();
 	}
+	external_application.native_frame.prepare_device_exit(&external_application.engine_runner);
 	external_application.fatal_error.map_or(Ok(()), Err)
 }
 

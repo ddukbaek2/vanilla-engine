@@ -283,6 +283,7 @@ end_frame                                화면의 패스를 열었으니 화면
 | `begin_timer`, `end_timer` | 둘 다(프레임 안) | GPU 시간 재기. 못 재는 기기면 `None` 이고 한도의 `has_timer` 가 거짓이다. |
 | `read_timer`, `take_timer_disjoint`, `delete_timer` | 둘 다 | 나노초. 아직이면 `None`. |
 | `wait_idle` | 밖 | 맡긴 명령이 모두 끝나기를 기다리기. |
+| `prepare_exit` | 밖 | 프로그램이 끝난다고 알리기. 뒤 스레드에서 짓던 셰이더와 파이프라인을 멈추고 기다린다. 뒤에서 하는 일이 없는 장치는 구현하지 않아도 된다. |
 
 ## 7. 좌표와 깊이와 색의 약속
 

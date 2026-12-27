@@ -1843,4 +1843,8 @@ impl GraphicsDevice for CheckDevice {
 		self.expect_no_pass(&self.borrow_memory(), "wait_idle");
 		self.inner.wait_idle();
 	}
+
+	fn prepare_exit(&self) {
+		self.inner.prepare_exit();
+	}
 }

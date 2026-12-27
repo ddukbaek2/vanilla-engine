@@ -1054,6 +1054,13 @@ impl GraphicsDevice for ReplaceableDevice {
 	fn wait_idle(&self) {
 		self.call((), |device| device.wait_idle());
 	}
+
+	//==============================================================================
+	/// 프로그램이 끝난다고 알리기.
+	//==============================================================================
+	fn prepare_exit(&self) {
+		self.call((), |device| device.prepare_exit());
+	}
 }
 
 #[cfg(test)]

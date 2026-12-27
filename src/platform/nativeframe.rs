@@ -378,6 +378,15 @@ impl NativeFrame {
 	}
 
 	//==============================================================================
+	/// 끼운 그래픽 장치에 프로그램이 끝난다고 알리기. (프레임 고리가 끝날 때, 뒤에서 짓던 셰이더를 멈춘다)
+	//==============================================================================
+	pub(crate) fn prepare_device_exit(&self, engine_runner: &EngineRunner) {
+		if let Some(graphic) = engine_runner.get_graphic() {
+			graphic.prepare_device_exit();
+		}
+	}
+
+	//==============================================================================
 	/// 엔진 프레임 하나 돌기. (preserve_drawing_buffer 면 앞에 지난 프레임 그림을 되그리고 뒤에 떠 둔다)
 	//==============================================================================
 	pub(crate) fn update_engine(&mut self, engine_runner: &mut EngineRunner) {

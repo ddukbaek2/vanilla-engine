@@ -3767,6 +3767,16 @@ impl GlContext {
 			installed_device.end_frame();
 		}
 	}
+
+	//==============================================================================
+	/// 끼운 장치에 프로그램이 끝난다고 알리기. (플랫폼의 프레임 고리가 끝날 때 부른다, OpenGL 은 하는 일이 없다)
+	//==============================================================================
+	#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+	pub(crate) fn prepare_device_exit(&self) {
+		if let Some(installed_device) = self.find_installed() {
+			installed_device.prepare_exit();
+		}
+	}
 }
 
 //==============================================================================

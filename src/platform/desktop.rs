@@ -2198,10 +2198,11 @@ impl ApplicationHandler for DesktopApplication {
 	}
 
 	//==============================================================================
-	/// 이벤트 루프가 끝남. (플랫폼 서비스를 끝내고, 잠근 포인터를 풀어 둔다, 맥의 잠금은 화면 전체 커서를 묶는다)
+	/// 이벤트 루프가 끝남. (플랫폼 서비스와 그래픽 장치가 뒤에서 하던 일을 끝내고, 잠근 포인터를 풀어 둔다, 맥의 잠금은 화면 전체 커서를 묶는다)
 	//==============================================================================
 	fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
 		self.engine_runner.engine.remove_platform_service();
+		self.native_frame.prepare_device_exit(&self.engine_runner);
 		if let Some(window_state) = &self.window_state {
 			let window = window_state.window.clone();
 			unlock_pointer(&window);
