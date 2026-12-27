@@ -3471,9 +3471,11 @@ version = "0.4.4"
 dependencies = [
  "ash",
  "glow",
+ "serde_json",
  "vanilla-engine",
  "vanilla-engine-backendshared",
  "vanilla-engine-testscenes",
+ "web-time",
 ]
 
 [[package]]
