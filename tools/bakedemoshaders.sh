@@ -4,6 +4,7 @@
 # - 쓰는 법: tools/bakedemoshaders.sh <실행 파일 폴더> <엔진 저장소> <낼 폴더> <표적>
 #   예: tools/bakedemoshaders.sh target/release/examples . out/shaders metallib   (맥에 싣는 것, MSL 도 함께 든다)
 #       tools/bakedemoshaders.sh target/release/examples . out/shaders-dxil dxil   (윈도우에 싣는 것, 맥에서 구워도 된다)
+#       tools/bakedemoshaders.sh target/release/examples . out/shaders-spirv spirv (리눅스에 싣는 것, 맥에서 구워도 된다)
 # - 실행 파일은 이 기계의 것이다. 데모를 숨긴 창에서 OpenGL 로 돌려 셰이더와 파이프라인을 적고(VANILLA_SHADER_RECORD_PATH), 데모마다 <낼 폴더>/<데모>.shaderpack 으로 굽는다.
 #   적은 글은 <낼 폴더>/record/<데모> 에 남는다. 표적을 바꿔 다시 부르면 그것을 쓰고 데모를 다시 돌리지 않는다. (지우거나 데모의 실행 파일이 바뀌면 다시 돌린다)
 # - 데모가 화면마다 셰이더를 늦게 지으므로 화면을 모두 지나가게 돌린다. 아래 목록의 한 줄이 한 번의 실행이다: 데모, 돌릴 프레임, 환경 변수들.

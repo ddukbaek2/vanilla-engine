@@ -3447,6 +3447,7 @@ dependencies = [
  "vanilla-engine",
  "vanilla-engine-directx12",
  "vanilla-engine-metal",
+ "vanilla-engine-vulkan",
 ]
 
 [[package]]

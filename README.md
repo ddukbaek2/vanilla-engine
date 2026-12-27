@@ -7,7 +7,7 @@
 [![version](https://img.shields.io/badge/version-0.4.4-d4b06a?style=flat-square)](UPDATE.md)
 [![license](https://img.shields.io/badge/license-MIT-3f3f46?style=flat-square)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-2021-3f3f46?style=flat-square)](Cargo.toml)
-[![renderer](https://img.shields.io/badge/renderer-Metal%20%2F%20DirectX%2012%20%2F%20OpenGL%203.3%20%2F%20WebGL2-3f3f46?style=flat-square)](src/core/graphic.rs)
+[![renderer](https://img.shields.io/badge/renderer-Metal%20%2F%20DirectX%2012%20%2F%20Vulkan%20%2F%20OpenGL%203.3%20%2F%20WebGL2-3f3f46?style=flat-square)](src/core/graphic.rs)
 [![platform](https://img.shields.io/badge/platform-desktop%20%2F%20web%20%28wasm%29-3f3f46?style=flat-square)](src/platform)
 
 [소개](#소개) / [장점](#장점) / [설치와 빠른 시작](#설치와-빠른-시작) / [샘플](#샘플) / [문서](#문서) / [업데이트 기록](UPDATE.md)
@@ -92,11 +92,12 @@ fn main() {
 cargo run --example quickstart
 ```
 
-`vanilla_nativegraphics::install()` 한 줄이 그 운영체제의 그래픽 API 를 고릅니다. 맥은 Metal(맥 11 부터, 그 앞의 맥은 OpenGL), 윈도우는 DirectX 12, 다른 곳은 OpenGL 과 WebGL2 입니다. Metal 과 DirectX 12 는 미리 구운 셰이더로 그리므로 개발 기계에는 굽는 도구를 한 번 깝니다. 깔지 않아도 게임은 OpenGL 로 돕니다. (출시할 때 셰이더를 굽는 법은 [TOOLS.md](tools/TOOLS.md) 의 shaderbaker 절)
+`vanilla_nativegraphics::install()` 한 줄이 그 운영체제의 그래픽 API 를 고릅니다. 맥은 Metal(맥 11 부터, 그 앞의 맥은 OpenGL), 윈도우는 DirectX 12, 리눅스는 Vulkan, 웹은 WebGL2 입니다. Metal 과 DirectX 12 와 Vulkan 은 미리 구운 셰이더로 그리므로 개발 기계에는 굽는 도구를 한 번 깝니다. 깔지 않아도 게임은 OpenGL 로 돕니다. (출시할 때 셰이더를 굽는 법은 [TOOLS.md](tools/TOOLS.md) 의 shaderbaker 절)
 
 ```bash
 brew install glslang spirv-cross                                          # 맥
 winget install KhronosGroup.VulkanSDK Microsoft.DirectX.ShaderCompiler    # 윈도우
+sudo apt install glslang-tools spirv-cross                                # 리눅스 (우분투, 데비안)
 cargo install --path tools/shaderbaker
 ```
 

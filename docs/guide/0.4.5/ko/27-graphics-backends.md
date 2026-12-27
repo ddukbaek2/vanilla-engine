@@ -1,6 +1,6 @@
 # 그래픽 백엔드
 
-데스크탑의 게임은 처음에 OpenGL 로 그립니다. 시작 파일에 한 줄을 더하면 그 운영체제의 그래픽 API(맥은 Metal, 윈도우는 DirectX 12)로 그립니다. 이 장은 백엔드를 고르는 법, 백엔드마다 필요한 것, 쓸 수 없는 기계에서 일어나는 일, 확인할 때 쓰는 환경 변수를 다룹니다. 게임의 그리기 코드는 어느 백엔드에서나 같습니다.
+데스크탑의 게임은 처음에 OpenGL 로 그립니다. 시작 파일에 한 줄을 더하면 그 운영체제의 그래픽 API(맥은 Metal, 윈도우는 DirectX 12, 리눅스는 Vulkan)로 그립니다. 이 장은 백엔드를 고르는 법, 백엔드마다 필요한 것, 쓸 수 없는 기계에서 일어나는 일, 확인할 때 쓰는 환경 변수를 다룹니다. 게임의 그리기 코드는 어느 백엔드에서나 같습니다.
 
 ## 한 줄로 고르기
 
@@ -48,7 +48,7 @@ fn main() {
 | --- | --- | --- |
 | macOS | Metal | OpenGL 3.3 |
 | 윈도우 | DirectX 12 | OpenGL 3.3 |
-| 리눅스 | OpenGL 3.3 | OpenGL 3.3 |
+| 리눅스 | Vulkan 1.1 | OpenGL 3.3 |
 | 웹 | WebGL2 | WebGL2 |
 
 - 어느 대상에서도 컴파일되므로 `cfg` 로 가르지 않습니다. 고를 것이 없는 대상에서는 하는 일이 없습니다.
@@ -69,7 +69,7 @@ OpenGL 과 웹은 셰이더의 글을 그대로 컴파일합니다. Metal, Direc
 brew install glslang spirv-cross
 # Windows
 winget install KhronosGroup.VulkanSDK Microsoft.DirectX.ShaderCompiler
-# Linux (only for the Vulkan backend)
+# Linux (Ubuntu, Debian)
 sudo apt install glslang-tools spirv-cross
 # Every system, from the engine repository
 cargo install --path tools/shaderbaker
@@ -101,29 +101,29 @@ VANILLA_SHADER_BAKER="$(command -v shaderbaker)" cargo run --release
 
 ### 백엔드를 직접 고르기
 
-`vanilla-engine-nativegraphics` 대신 백엔드의 크레이트를 바로 쓸 수 있습니다. 백엔드의 크레이트는 다른 운영체제에서 비어 있으므로 의존성과 부르는 줄을 대상으로 가릅니다. 아래는 리눅스에서 Vulkan 을 고르고, 다른 곳은 그 운영체제의 것을 쓰는 보기입니다.
+`vanilla-engine-nativegraphics` 대신 백엔드의 크레이트를 바로 쓸 수 있습니다. 백엔드의 크레이트는 다른 운영체제에서 비어 있으므로 의존성과 부르는 줄을 대상으로 가릅니다. 아래는 윈도우에서 DirectX 12 대신 Vulkan 을 고르고, 다른 곳은 그 운영체제의 것을 쓰는 보기입니다.
 
 ```toml
 [dependencies]
 vanilla-engine = { git = "https://github.com/ddukbaek2/vanilla-engine" }
 vanilla-engine-nativegraphics = { git = "https://github.com/ddukbaek2/vanilla-engine" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(target_os = "windows")'.dependencies]
 vanilla-engine-vulkan = { git = "https://github.com/ddukbaek2/vanilla-engine" }
 ```
 
 ```rust,ignore
 fn install_graphics() {
-	#[cfg(target_os = "linux")]
+	#[cfg(target_os = "windows")]
 	vanilla_vulkan::install();
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(not(target_os = "windows"))]
 	vanilla_nativegraphics::install();
 }
 ```
 
-### Vulkan 을 고르기 전에
+### Vulkan 을 확인한 기계
 
-Vulkan 백엔드는 맥의 MoltenVK 와, 리눅스의 소프트웨어 드라이버인 메사 lavapipe(X11 과 웨이랜드)에서 확인했습니다. 진짜 GPU 의 드라이버에서는 아직 돌려 보지 않았습니다. 그래서 `vanilla-engine-nativegraphics` 는 Vulkan 을 고르지 않고, 리눅스는 OpenGL 로 그립니다. Vulkan 을 고른 게임은 내기 전에 대상 기계에서 돌려 봅니다.
+Vulkan 백엔드는 윈도우의 AMD 그래픽카드(Radeon Pro 5500M), 리눅스의 소프트웨어 드라이버인 메사 lavapipe(X11 과 웨이랜드), 맥의 MoltenVK 에서 확인했습니다. 리눅스의 실물 그래픽카드와 NVIDIA, 인텔 그래픽카드에서는 아직 돌려 보지 않았습니다. 리눅스 게임은 내기 전에 대상 기계에서 돌려 봅니다. 문제가 있으면 `VANILLA_GRAPHICS_DEVICE=opengl` 로 OpenGL 과 견줍니다.
 
 소프트웨어 GPU 밖에 없는 기계에서는 Vulkan 대신 OpenGL 로 그립니다. 그런 기계에서 Vulkan 을 시험하려면 `VANILLA_VULKAN_ADAPTER` 로 이름을 줍니다.
 

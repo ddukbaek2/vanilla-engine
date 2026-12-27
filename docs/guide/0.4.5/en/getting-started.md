@@ -71,7 +71,7 @@ cargo run
 
 Inside the engine repository the same code is in `examples/quickstart.rs`. (`cargo run --example quickstart`, only the window title differs)
 
-- Call `vanilla_nativegraphics::install()` once, before `Engine::new`. macOS draws with Metal and Windows with DirectX 12, while Linux stays on OpenGL and the web on WebGL2. Without the call, every desktop uses OpenGL. (The "Graphics Backends" chapter)
+- Call `vanilla_nativegraphics::install()` once, before `Engine::new`. macOS draws with Metal, Windows with DirectX 12 and Linux with Vulkan, while the web stays on WebGL2. Without the call, every desktop uses OpenGL. (The "Graphics Backends" chapter)
 - A scene implements the `Scene` trait. The only required functions are `get_scene_base` and `get_scene_base_mut`, which hand out the shared scene state (`SceneBase`); override only the other hooks you need (`load`, `initialize`, `tick`, `pre_draw`, `draw` and so on). Hook names and arguments are the same as the original (`load(engine)`, `tick(time_delta)`, `draw(graphic)`; in hooks that do not receive the engine, use `Engine::get_engine()`).
 - `SceneBase::draw_scene_background`, called in `pre_draw`, fills the whole window with the scene background color (black at first) and switches the following drawing to view coordinates. So `Rect::create(100.0, 100.0, 200.0, 120.0)` in `draw` is a position inside the 1280 x 720 reference resolution.
 - The default `draw` draws the scene's node tree. This example has no nodes, so the overridden `draw` only draws the rectangle. A scene that uses nodes also calls `self.scene_base.draw(graphic)` in its overridden `draw`.
@@ -82,14 +82,16 @@ Inside the engine repository the same code is in `examples/quickstart.rs`. (`car
 
 ## Tools to install for development
 
-Metal and DirectX 12 draw with shaders translated beforehand. Install the baking tools once on your development machine, and a debug build of the game bakes a shader it has not seen on the spot. Get the engine repository and run the last line at its root.
+Metal, DirectX 12 and Vulkan draw with shaders translated beforehand. Install the baking tools once on your development machine, and a debug build of the game bakes a shader it has not seen on the spot. Get the engine repository and run the last line at its root.
 
 ```bash
 # macOS
 brew install glslang spirv-cross
 # Windows
 winget install KhronosGroup.VulkanSDK Microsoft.DirectX.ShaderCompiler
-# Both, from the engine repository
+# Linux (Ubuntu, Debian)
+sudo apt install glslang-tools spirv-cross
+# Every system, from the engine repository
 cargo install --path tools/shaderbaker
 ```
 

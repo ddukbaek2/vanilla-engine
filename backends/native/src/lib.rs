@@ -6,7 +6,7 @@
 //! |---|---|
 //! | 맥 | Metal (backends/metal) |
 //! | 윈도우 | DirectX 12 (backends/directx12) |
-//! | 리눅스 | OpenGL |
+//! | 리눅스 | Vulkan (backends/vulkan). 소프트웨어 Vulkan 밖에 없으면 OpenGL |
 //! | 웹 | WebGL2 |
 //!
 //! # 쓰는 법
@@ -22,11 +22,12 @@
 //! ```
 //!
 //! # 셰이더
-//! Metal 과 DirectX 12 는 미리 구운 셰이더 꾸러미로 그린다. (vanilla::graphicsdevice::shaderpack)
+//! Metal 과 DirectX 12 와 Vulkan 은 미리 구운 셰이더 꾸러미로 그린다. (vanilla::graphicsdevice::shaderpack)
 //! - 개발 중에는 굽는 도구를 한 번 깐다. 디버그 빌드가 PATH 에서 찾아, 처음 보는 셰이더를 그 자리에서 굽고 임시 폴더에 남긴다.
 //!   ```text
 //!   brew install glslang spirv-cross                                                      (맥)
 //!   winget install KhronosGroup.VulkanSDK Microsoft.DirectX.ShaderCompiler                (윈도우)
+//!   sudo apt install glslang-tools spirv-cross                                            (리눅스, 우분투와 데비안)
 //!   cargo install --path tools/shaderbaker
 //!   ```
 //! - 출시할 때는 게임을 `VANILLA_GRAPHICS_DEVICE=opengl VANILLA_SHADER_RECORD_PATH=<폴더>` 로 돌려 셰이더를 적고, `shaderbaker <폴더> --output shaders.shaderpack` 으로 구워 실행 파일 옆이나 앱 묶음의 Resources 에 둔다. 같은 폴더에 프로그램이 여럿이면 `<실행 파일의 이름>.shaderpack` 으로 저마다 둔다.
@@ -50,4 +51,6 @@ pub fn install() {
 	vanilla_metal::install();
 	#[cfg(all(target_os = "windows", not(vanilla_external_platform)))]
 	vanilla_directx12::install();
+	#[cfg(all(target_os = "linux", not(vanilla_external_platform)))]
+	vanilla_vulkan::install();
 }
