@@ -9,16 +9,13 @@ use crate::format::FormatTable;
 use crate::windowtarget::{WindowSurface, WindowTarget};
 use ash::vk;
 use std::ffi::{c_void, CStr, CString};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// 검사 층의 이름.
 const VALIDATION_LAYER_NAME: &CStr = c"VK_LAYER_KHRONOS_validation";
 /// 받는 Vulkan 의 가장 낮은 판.
 const MINIMUM_API_VERSION: u32 = vk::API_VERSION_1_1;
-
-/// 이 프로세스가 진짜 GPU 로 장치를 지은 적이 있는지. (그 뒤에는 소프트웨어 GPU 로 되살리지 않는다)
-static HAS_USED_HARDWARE: AtomicBool = AtomicBool::new(false);
 
 //==============================================================================
 /// 무엇을 하다 났는지와 함께 오류를 글로.
@@ -239,7 +236,7 @@ fn read_kind_order(kind: vk::PhysicalDeviceType) -> u32 {
 
 //==============================================================================
 /// 쓸 GPU 고르기. (따로 단 GPU 가 먼저이고, 환경 변수 VANILLA_VULKAN_ADAPTER 를 주면 이름에 그 글이 든 것만 본다)
-/// - CPU 로 흉내 내는 것(lavapipe)은 이름으로 고르거나 그것 하나뿐일 때만 쓴다. 진짜 GPU 로 돌던 게임이 드라이버를 까는 동안 그것으로 되살아나면 끝까지 느리므로, 한 번 진짜로 돈 뒤에는 이름으로 고를 때만 쓴다.
+/// - CPU 로 흉내 내는 것(lavapipe)은 창에 붙일 때는 이름으로 고른 때만 쓴다. Vulkan 의 드라이버가 그것뿐인 기계에서 진짜 GPU 의 OpenGL 을 버리지 않고, 드라이버를 까는 동안 그것으로 되살아나지 않는다. 창 없이 지을 때는 그것 하나뿐이면 쓴다.
 /// - 표면을 주면 그 창에 넘길 수 있는 것만 본다. 그리는 큐가 넘기기도 하는 것이라야 한다. (데스크탑의 드라이버는 모두 그렇다)
 //==============================================================================
 fn select_physical_device(instance: &ash::Instance, surface: Option<&WindowSurface>) -> Result<Candidate, String> {
@@ -257,12 +254,8 @@ fn select_physical_device(instance: &ash::Instance, surface: Option<&WindowSurfa
 				reason_list.push(format!("{} (VANILLA_VULKAN_ADAPTER 의 이름이 아니다)", name));
 				continue;
 			}
-			if properties.device_type == vk::PhysicalDeviceType::CPU && wanted_name.is_none() && !is_single {
-				reason_list.push(format!("{} (소프트웨어 GPU 라 쓰지 않는다)", name));
-				continue;
-			}
-			if properties.device_type == vk::PhysicalDeviceType::CPU && wanted_name.is_none() && HAS_USED_HARDWARE.load(Ordering::Relaxed) {
-				reason_list.push(format!("{} (앞서 진짜 GPU 로 돌아 소프트웨어 GPU 로 되살리지 않는다)", name));
+			if properties.device_type == vk::PhysicalDeviceType::CPU && wanted_name.is_none() && (surface.is_some() || !is_single) {
+				reason_list.push(format!("{} (소프트웨어 GPU 라 쓰지 않는다. 쓰려면 VANILLA_VULKAN_ADAPTER 로 이름을 준다)", name));
 				continue;
 			}
 			if properties.api_version < MINIMUM_API_VERSION {
@@ -385,7 +378,6 @@ impl Gpu {
 		let (device, supported, is_portable, has_portable_volume_targets, has_bresenham_lines) = created.inspect_err(|_| destroy_reporter(&debug_reporter))?;
 		// SAFETY: 이 장치의 것들이고, 큐는 장치와 함께 산다.
 		let (queue, pipeline_cache) = unsafe { (device.get_device_queue(queue_family, 0), device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None).unwrap_or(vk::PipelineCache::null())) };
-		HAS_USED_HARDWARE.fetch_or(properties.device_type != vk::PhysicalDeviceType::CPU, Ordering::Relaxed);
 		let limits = properties.limits;
 		let features = GpuFeatures {
 			has_independent_blend: supported.independent_blend == vk::TRUE,
