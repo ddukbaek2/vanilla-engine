@@ -164,12 +164,19 @@ pub(crate) fn create_state(gpu: &Arc<Gpu>, render_passes: &RenderPassTable, part
 	let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(read_sample_flags(u32::from(parts.target.sample_count))).alpha_to_coverage_enable(parts.is_alpha_to_coverage);
 	let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(parts.blend_list);
 	let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::STENCIL_REFERENCE, vk::DynamicState::BLEND_CONSTANTS]);
+	// 표본이 하나인 판의 선은 OpenGL 의 법으로 그린다. (표본이 여럿이면 OpenGL 도 네모로 덮는다)
+	let is_line = [vk::PrimitiveTopology::LINE_LIST, vk::PrimitiveTopology::LINE_STRIP].contains(&parts.topology);
+	let mut line_state = vk::PipelineRasterizationLineStateCreateInfoEXT::default().line_rasterization_mode(vk::LineRasterizationModeEXT::BRESENHAM);
+	let mut rasterizer = parts.rasterizer;
+	if is_line && parts.target.sample_count <= 1 && !parts.is_alpha_to_coverage && gpu.features.has_bresenham_lines {
+		rasterizer = rasterizer.push_next(&mut line_state);
+	}
 	let information = vk::GraphicsPipelineCreateInfo::default()
 		.stages(&stage_list)
 		.vertex_input_state(&vertex_input)
 		.input_assembly_state(&input_assembly)
 		.viewport_state(&viewport)
-		.rasterization_state(&parts.rasterizer)
+		.rasterization_state(&rasterizer)
 		.multisample_state(&multisample)
 		.depth_stencil_state(&parts.depth_stencil)
 		.color_blend_state(&color_blend)

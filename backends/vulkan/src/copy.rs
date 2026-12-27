@@ -301,7 +301,9 @@ impl DeviceState {
 			self.resolve_color(&copy.source, &scratch);
 			copy.source = scratch;
 		}
-		if is_same_format && copy.source.sample_count == copy.target.sample_count && copy.is_direct() && !self.is_same_plane(&copy) {
+		// 깊이와 스텐실이 한 이미지인 것의 한 면만 옮기라고 해도 두 면을 다 옮기는 드라이버가 있다. (메사의 lavapipe 와 맥의 MoltenVK) 표본이 하나면 네모를 그려 그 면만 옮긴다.
+		let is_single_aspect = is_depth && is_main_aspect != is_stencil && copy.target.format.has_stencil();
+		if is_same_format && copy.source.sample_count == copy.target.sample_count && copy.is_direct() && !self.is_same_plane(&copy) && (!is_single_aspect || copy.target.sample_count > 1) {
 			let aspects = match (is_depth, is_main_aspect, is_stencil) {
 				(false, _, _) => vk::ImageAspectFlags::COLOR,
 				(true, true, true) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,

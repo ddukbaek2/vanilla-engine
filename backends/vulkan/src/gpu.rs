@@ -52,6 +52,8 @@ pub(crate) struct GpuFeatures {
 	pub(crate) has_scaled_attributes: bool,
 	/// 3D 텍스처의 한 깊이를 2D 로 보고 그릴 수 있는지. (없으면 임시 판에 그려 옮긴다)
 	pub(crate) has_volume_targets: bool,
+	/// 선을 OpenGL 처럼 화소의 길로 그릴 수 있는지. (VK_EXT_line_rasterization, 없으면 폭이 1 인 네모로 덮는 GPU 에서 선의 끝 화소가 하나 다를 수 있다)
+	pub(crate) has_bresenham_lines: bool,
 	/// 파이프라인 하나에 동적 자리로 걸 수 있는 유니폼 블록의 수. (넘는 것은 자리까지 서술자에 적는다)
 	pub(crate) maximum_dynamic_block_count: usize,
 	/// GPU 시각의 눈금 하나의 나노초. (재지 못하는 큐면 None)
@@ -339,6 +341,13 @@ impl Gpu {
 					instance.get_physical_device_features2(physical_device, &mut features);
 				}
 				portability.p_next = std::ptr::null_mut();
+				let mut line_support = vk::PhysicalDeviceLineRasterizationFeaturesEXT::default();
+				if !is_minimal && extension_list.iter().any(|extension| extension.extension_name_as_c_str() == Ok(ash::ext::line_rasterization::NAME)) {
+					let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut line_support);
+					instance.get_physical_device_features2(physical_device, &mut features);
+				}
+				let has_bresenham_lines = line_support.bresenham_lines == vk::TRUE;
+				let mut line_features = vk::PhysicalDeviceLineRasterizationFeaturesEXT::default().bresenham_lines(true);
 				let enabled = vk::PhysicalDeviceFeatures {
 					// 버퍼 밖을 읽는 그리기가 다른 메모리를 읽지 않게 한다. (모든 GPU 가 받는다, Direct3D 와 WebGL 도 그렇게 지킨다)
 					robust_buffer_access: vk::TRUE,
@@ -352,14 +361,17 @@ impl Gpu {
 				};
 				// 옮기는 층은 이 확장을 반드시 켜야 하고, 되는 것을 그대로 켠다.
 				let portability_name = is_portable.then_some(ash::khr::portability_subset::NAME.as_ptr());
-				let extension_name_list: Vec<*const std::ffi::c_char> = portability_name.into_iter().chain(surface.map(|_| ash::khr::swapchain::NAME.as_ptr())).collect();
+				let extension_name_list: Vec<*const std::ffi::c_char> = portability_name.into_iter().chain(surface.map(|_| ash::khr::swapchain::NAME.as_ptr())).chain(has_bresenham_lines.then_some(ash::ext::line_rasterization::NAME.as_ptr())).collect();
 				let queue_list = [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&[1.0])];
 				let mut information = vk::DeviceCreateInfo::default().queue_create_infos(&queue_list).enabled_features(&enabled).enabled_extension_names(&extension_name_list);
 				if is_portable {
 					information = information.push_next(&mut portability);
 				}
+				if has_bresenham_lines {
+					information = information.push_next(&mut line_features);
+				}
 				let device = explain("장치 짓기", instance.create_device(physical_device, &information, None))?;
-				Ok((device, supported, is_portable, portability.image_view2_d_on3_d_image == vk::TRUE))
+				Ok((device, supported, is_portable, portability.image_view2_d_on3_d_image == vk::TRUE, has_bresenham_lines))
 			})
 		};
 		let destroy_reporter = |debug_reporter: &Option<DebugReporter>| {
@@ -370,7 +382,7 @@ impl Gpu {
 				}
 			}
 		};
-		let (device, supported, is_portable, has_portable_volume_targets) = created.inspect_err(|_| destroy_reporter(&debug_reporter))?;
+		let (device, supported, is_portable, has_portable_volume_targets, has_bresenham_lines) = created.inspect_err(|_| destroy_reporter(&debug_reporter))?;
 		// SAFETY: 이 장치의 것들이고, 큐는 장치와 함께 산다.
 		let (queue, pipeline_cache) = unsafe { (device.get_device_queue(queue_family, 0), device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None).unwrap_or(vk::PipelineCache::null())) };
 		HAS_USED_HARDWARE.fetch_or(properties.device_type != vk::PhysicalDeviceType::CPU, Ordering::Relaxed);
@@ -384,6 +396,7 @@ impl Gpu {
 				format_properties.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER)
 			},
 			has_volume_targets: !is_minimal && (!is_portable || has_portable_volume_targets),
+			has_bresenham_lines,
 			maximum_dynamic_block_count: if is_minimal { 1 } else { limits.max_descriptor_set_uniform_buffers_dynamic as usize },
 			timestamp_period: (timestamp_bit_count > 0 && limits.timestamp_period > 0.0).then_some(limits.timestamp_period),
 			timestamp_mask: if timestamp_bit_count >= 64 { u64::MAX } else { (1 << timestamp_bit_count) - 1 },
