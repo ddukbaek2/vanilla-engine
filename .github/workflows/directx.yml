@@ -13,6 +13,7 @@
 # - 통과는 검사 층의 오류 0, 약속의 어긋남 0, 2D 예제에서 채널 차이 8 을 넘는 화소가 1% 아래이고 그 가운데 모서리 밖의 것이 0.02% 아래인 것이다. 래스터가 달라 모서리는 한 화소까지 갈린다. 3D 예제는 표만 낸다.
 #   asyncawait 는 견주지 않는다. (CLOCK_EXAMPLES) 애셋을 다 받은 때부터 시간이 가는 장면이라, 읽는 데 걸린 시간에 따라 화면 전환이 한 프레임쯤 어긋난다. 돌려서 검사 층과 약속만 본다.
 # [되풀이] 장면의 시험을 GPU 쪽 검사를 켜고 여러 번 돌려, 걸린 것이 늘 같은지 센다. (그 검사는 GPU 에서 돌아 답이 흔들릴 수 있다. WARP 에서 상태를 따라가는 것이 그래서, 그것은 끄고 명령을 적을 때 스스로 묻는다)
+# [창] 보이는 창의 시험을 여러 번 돌려, 크기를 바꾸고 접는 동안 스왑체인이 늘 따라오는지 센다.
 #
 # 손으로만 돌린다. (workflow_dispatch)
 name: DirectX 12 확인
@@ -28,9 +29,10 @@ on:
           - 셰이더
           - 장치
           - 되풀이
+          - 창
         default: GLon12
       rounds:
-        description: GPU 쪽 검사를 켠 시험을 돌릴 횟수 (되풀이)
+        description: 시험을 돌릴 횟수 (되풀이, 창)
         required: false
         default: "10"
       examples:
@@ -315,6 +317,65 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: repeat
+          path: vanilla-engine/out
+          retention-days: 14
+
+  window:
+    name: 창
+    if: inputs.work == '창'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      VANILLA_DIRECTX12_ADAPTER: warp
+    defaults:
+      run:
+        shell: bash
+        working-directory: vanilla-engine
+    steps:
+      - name: 엔진 받기
+        uses: actions/checkout@v7
+        with:
+          path: vanilla-engine
+
+      - name: 러스트
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 빌드 캐시
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: vanilla-engine
+          cache-on-failure: true
+
+      - name: 윈도우의 그래픽 도구 (검사 층)
+        shell: pwsh
+        timeout-minutes: 15
+        run: Add-WindowsCapability -Online -Name "Tools.Graphics.DirectX~~~~0.0.1.0" -ErrorAction Continue
+
+      - name: 시험 짓기
+        run: cargo test -p vanilla-engine-directx12 --test window --no-run
+
+      # 검사 층을 켠 것과 끈 것을 번갈아 돌린다. (켠 쪽만 크기를 바꾸지 못한 까닭을 적는다)
+      - name: 되풀이해 돌리기 (보이는 창)
+        env:
+          VANILLA_REQUIRE_WINDOW: 1
+          VANILLA_WINDOW_TEST_VISIBLE: 1
+        run: |
+          mkdir -p out
+          failure_count=0
+          for round in $(seq 1 "$(jq -r '.inputs.rounds // "10"' "$GITHUB_EVENT_PATH" | tr -dc '0-9')"); do
+            if (( round % 2 )); then export VANILLA_DIRECTX12_DEBUG=1; else unset VANILLA_DIRECTX12_DEBUG; fi
+            result=통과
+            cargo test -p vanilla-engine-directx12 --test window > "out/window_$round.log" 2>&1 || { result=실패; failure_count=$((failure_count + 1)); }
+            echo "$round: $result, 다시 부른 것 $(grep -c '다시 부른다' "out/window_$round.log" || true), 바꾸지 못한 것 $(grep -c '크기 바꾸기 에 실패' "out/window_$round.log" || true)"
+          done
+          grep -hE '다시 부른다|크기 바꾸기 에 실패|panicked' out/window_*.log | sort | uniq -c | sort -rn | head -40 || true
+          [ "$failure_count" = 0 ]
+
+      - name: 결과 올리기
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: window
           path: vanilla-engine/out
           retention-days: 14
 

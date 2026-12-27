@@ -284,6 +284,16 @@ mod checks {
 				}
 				assert!(run("크기를 바꾼 뒤", 30) >= 28);
 			}
+			// 창의 모서리를 끌 때처럼 거의 프레임마다 바뀌어도 버퍼가 따라온다.
+			let error_count = device.get_monitor().read_error_count();
+			for index in 0..60 {
+				// SAFETY: 위와 같다.
+				unsafe {
+					SetWindowPos(window, None, 0, 0, 400 + index * 7, 300 + index % 9 * 11, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).expect("크기 바꾸기");
+				}
+				run("끄는 동안", 1 + index as u32 % 3);
+			}
+			assert_eq!(device.get_monitor().read_error_count(), error_count, "크기를 바꾸다 오류가 났다");
 			show(SW_SHOWMINNOACTIVE);
 			assert_eq!(run("접은 동안", 30), 0, "접은 창에 넘겼다");
 			show(SW_SHOWNOACTIVATE);

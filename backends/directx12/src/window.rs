@@ -239,6 +239,24 @@ impl WindowOutput {
 	}
 
 	//==============================================================================
+	/// 버퍼마다 쥔 것의 수. (크기를 바꾸지 못했을 때 까닭을 적는 데, 물으려고 받은 것은 뺀다)
+	//==============================================================================
+	pub(crate) fn count_buffer_holders(&self) -> Vec<u32> {
+		(0..WINDOW_BUFFER_COUNT)
+			.map(|index| {
+				// SAFETY: 받은 것 하나를 바로 돌려주고, 그때 남은 수를 읽는다.
+				unsafe {
+					self.swap_chain.GetBuffer::<ID3D12Resource>(index).map_or(0, |buffer| {
+						let buffer = buffer.into_raw();
+						let release = (**buffer.cast::<*const windows::core::IUnknown_Vtbl>()).Release;
+						release(buffer)
+					})
+				}
+			})
+			.collect()
+	}
+
+	//==============================================================================
 	/// 넘길 수 있는 창인지. (숨기지도 접지도 않은 것)
 	//==============================================================================
 	fn is_shown(&self) -> bool {

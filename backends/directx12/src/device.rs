@@ -20,6 +20,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use vanilla::core::graphic::GlUniformLocation;
 use vanilla::graphics3d::stencilstate::CompareFunction;
 use vanilla::graphicsdevice::shaderpack::ShaderPackLibrary;
@@ -33,6 +34,8 @@ use windows::Win32::Graphics::Dxgi::*;
 
 /// 겹쳐 도는 프레임의 수. (CPU 가 적는 하나와 GPU 가 그리는 둘)
 const FRAME_COUNT_IN_FLIGHT: usize = 3;
+/// 스왑체인의 버퍼가 놓이기를 기다리는 가장 긴 시간. (넘으면 앞단이 같은 프레임을 한 번 더 연다)
+const RESIZE_PATIENCE: Duration = Duration::from_millis(100);
 /// 비어 있는 유니폼 블록과 정점 버퍼에 거는 0 의 바이트. (유니폼 블록 하나의 한도)
 const ZERO_BYTE_COUNT: usize = 64 * 1024;
 /// 화면으로 그리는 판의 색 형식.
@@ -305,7 +308,17 @@ impl DeviceState {
 		self.commands.drain();
 		window.release_buffers();
 		self.commands.collect();
-		let result = window.resize_buffers(screen_size);
+		let mut result = window.resize_buffers(screen_size);
+		// 우리가 다 놓았어도 화면을 합치는 쪽이 버퍼를 잠깐 더 쥐고 있을 수 있다. 그때 주는 것이 INVALID_CALL 이라, 조금 쉬었다가 다시 부른다.
+		let start_instant = Instant::now();
+		while result.as_ref().is_err_and(|error| error.code() == DXGI_ERROR_INVALID_CALL) && start_instant.elapsed() < RESIZE_PATIENCE {
+			if self.commands.is_state_checked() {
+				eprintln!("DirectX 12 장치: 스왑체인의 크기를 아직 바꿀 수 없어 다시 부른다. ({:.1} ms 지남, 버퍼마다 쥔 수 {:?}, 무덤에 {})", start_instant.elapsed().as_secs_f64() * 1000.0, window.count_buffer_holders(), self.commands.graveyard.count());
+			}
+			std::thread::sleep(Duration::from_millis(1));
+			self.commands.drain();
+			result = window.resize_buffers(screen_size);
+		}
 		let is_resized = self.commands.check_result("스왑체인의 크기 바꾸기", result).is_some();
 		let result = if is_resized { window.open_buffers(&mut self.builder) } else { Ok(()) };
 		self.window = Some(window);
