@@ -47,7 +47,7 @@
 //! - 점의 변형으로 그리면 32 비트 상수 넷이 더 있다. (정점의 b0, space4, write_point_constants)
 //! - 셰이더가 쓰는 자원은 되비추기 자료에 모두 있다. 거꾸로 자료에 있는 것을 셰이더가 쓰지 않을 수는 있다. (컴파일러가 더 줄인다)
 //!
-//! DirectX 12 의 변형 (ShaderVariant, DXIL 에만 있다)
+//! DirectX 12 와 Vulkan 의 변형 (ShaderVariant, DXIL 에는 둘 다, SPIR-V 에는 IntegerAttributes 만 있다)
 //! - DirectX 12 에 없는 것 둘을 덧붙인 셰이더로 푼다. 백엔드가 파이프라인을 지을 때 ShaderCode::find_stages 로 고른다.
 //!
 //! | 변형 | 언제 고르나 | 있는 짝 | 달라지는 것 |
@@ -56,6 +56,7 @@
 //! | PointQuads | 점을 그린다 (DirectX 12 의 점은 늘 한 화소다) | gl_PointSize 를 쓰는 정점 | 점 하나가 인스턴스 하나이고 정점 넷의 이어진 삼각형이다. 조각은 gl_PointCoord 를 읽을 때만 다르다 |
 //!
 //! - 둘을 함께 쓰는 셰이더는 굽지 않는다. find_stages 가 까닭을 준다.
+//! - Vulkan 은 점을 크기대로 그리고 정수를 실수로 읽는 꼴(USCALED)도 있지만, 그 꼴은 받지 않는 GPU 가 많다. 백엔드가 물어보고, 받지 않으면 정수로 받는 꼴(UINT)로 걸며 IntegerAttributes 를 고른다.
 //! - 점을 그리는 법: 삼각형 파이프라인(TRIANGLESTRIP)으로 `DrawInstanced(4, 점의 수, 0, first)` 를 부른다. 정점마다의 속성은 모두 인스턴스마다(PER_INSTANCE_DATA, 걸음 1)로 건다. 면 버리기는 끄고 FrontCounterClockwise 는 거짓으로 둔다. (gl_FrontFacing 이 GL 의 점처럼 참이다)
 //!   - 상수 넷은 뷰포트의 폭과 높이(f32), first, 인스턴스 번호(i32)다. SV_InstanceID 와 SV_VertexID 는 first 를 더하지 않아 gl_VertexID 를 셰이더가 first 로 맞추고, gl_InstanceID 는 상수를 그대로 읽는다.
 //!   - 점을 인스턴스로 여러 번 그리면 인스턴스마다 한 번씩 부르며 상수와 인스턴스마다의 속성 자리를 바꾼다. 색인으로 그리는 점은 색인의 차례대로 정점을 옮겨 담아야 한다. (인스턴스에는 색인이 없다)
@@ -917,14 +918,15 @@ pub struct ShaderCode {
 	pub vertex: Vec<u8>,
 	/// 조각 단계.
 	pub fragment: Vec<u8>,
-	/// 덧붙인 셰이더. (갈래의 차례, DXIL 이 아니면 비었다)
+	/// 덧붙인 셰이더. (갈래의 차례, DXIL 과 SPIR-V 가 아니면 비었다)
 	pub variants: Vec<ShaderVariant>,
 }
 
 impl ShaderCode {
 	//==============================================================================
 	/// 정점 꼴과 도형에 맞는 두 단계 고르기. (파이프라인을 지을 때)
-	/// - DXIL 이 아니면 늘 본래 것이다. (Metal 과 Vulkan 은 점의 크기와 정수를 실수로 읽는 꼴을 받는다)
+	/// - Metal 의 것이면 늘 본래 것이다. (점의 크기와 정수를 실수로 읽는 꼴을 받는다)
+	/// - SPIR-V 면 점은 본래 것으로 그린다. 정수를 실수로 읽는 꼴은 받지 않는 GPU 가 있어, 백엔드가 그런 GPU 에서만 integer_attributes 를 넘긴다.
 	///
 	/// # 인자
 	/// - `integer_attributes`: 셰이더의 실수 속성 가운데 VertexFormat::Uscaled16x4 가 묶인 것의 이름. (차례는 상관없다, 셰이더가 읽지 않는 속성은 넣지 않는다)
@@ -946,7 +948,8 @@ impl ShaderCode {
 	/// ```
 	//==============================================================================
 	pub fn find_stages(&self, integer_attributes: &[&str], is_point: bool) -> Result<[&[u8]; 2], String> {
-		if self.target != ShaderTarget::Dxil || (integer_attributes.is_empty() && !is_point) {
+		let is_point = is_point && self.target == ShaderTarget::Dxil;
+		if matches!(self.target, ShaderTarget::Msl | ShaderTarget::Metallib) || (integer_attributes.is_empty() && !is_point) {
 			return Ok([&self.vertex, &self.fragment]);
 		}
 		if is_point && !integer_attributes.is_empty() {

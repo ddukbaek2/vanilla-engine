@@ -8,7 +8,7 @@
 //!   - 글 폴더: 짝마다 <이름>.vert 와 <이름>.frag, 있으면 그 셰이더로 그린 파이프라인(*.pipeline)과 적은 실행이 짓지 않았다는 표시(<이름>.unbuilt, 게임이 켜질 때 미리 짓지 않는다). (게임을 VANILLA_SHADER_RECORD_PATH=<폴더> 로 돌리면 엔진이 적는다)
 //!   - --target: 낼 표적. (주지 않으면 msl, dxil, spirv 와, 이 기계에 애플의 Metal 컴파일러가 있으면 metallib. dxil 을 낼 때만 dxc 가 있어야 한다. metallib 를 고르면 msl 도 낸다)
 //!   - --merge: 앞서 구운 꾸러미의 짝과 파이프라인을 합친다. 같은 판의 도구로 구운 짝은 다시 굽지 않는다.
-//!   - --integer-attribute: vertexJoints 처럼 16 비트 정수로 넣는 실수 정점 속성의 이름. 그 속성을 정수로 받는 DXIL 도 굽는다. (여러 번 줄 수 있다)
+//!   - --integer-attribute: vertexJoints 처럼 16 비트 정수로 넣는 실수 정점 속성의 이름. 그 속성을 정수로 받는 DXIL 과 SPIR-V 도 굽는다. (여러 번 줄 수 있다)
 //!   - --hlsl-folder: DXIL 로 짓기 앞의 HLSL 글을 이 폴더에 쓴다. (표적과 상관없다, 저마다의 컴파일러로 짓는 백엔드와 디버그가 쓴다) 이름은 `<정점 해시 16 글자>-<조각 해시 16 글자>.vert.hlsl` 이고 변형은 해시 뒤에 `.integer` 나 `.point` 가 붙는다. --merge 와 같이 주면 이미 구운 짝도 다시 굽는다.
 //!   - --glslang, --spirv-cross, --dxc, --metal: 부를 프로그램. (주지 않으면 PATH, metal 은 xcrun 이 고른 것)
 //!   - --threads: 스레드 수. (처음은 기계의 코어 수, 몇으로 해도 결과는 바이트까지 같다)

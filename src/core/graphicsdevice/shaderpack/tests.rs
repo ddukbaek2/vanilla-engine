@@ -141,7 +141,8 @@ fn stages_are_chosen() {
 	expect(dxil_code, &["vertexMarks", "vertexJoints"], false, ["정수 정점 1", "조각 dxil 2"]);
 	expect(dxil_code, &[], true, ["점 정점 1", "점 조각 2"]);
 	expect(metal_code, &["vertexJoints"], true, ["정점 msl 1", "조각 msl 2"]);
-	expect(vulkan_code, &["other"], false, ["정점 spirv 1", "조각 spirv 2"]);
+	expect(vulkan_code, &[], true, ["정점 spirv 1", "조각 spirv 2"]);
+	assert!(vulkan_code.find_stages(&["other"], true).expect_err("굽지 않은 것").contains("--integer-attribute"));
 	for (integer_attributes, is_point, expected_text) in [(&["vertexJoints", "vertexMarks"][..], true, "점을 그리면서"), (&["vertexJoints"], false, "--integer-attribute"), (&["vertexJoints", "other"], false, "vertexJoints, vertexMarks"), (&["vertexJoints", "vertexMarks", "other"], false, "other")] {
 		let error_message = dxil_code.find_stages(integer_attributes, is_point).expect_err("굽지 않은 것");
 		assert!(error_message.contains(expected_text), "{}", error_message);

@@ -7,12 +7,12 @@
 //==============================================================================
 mod common;
 
-use shaderbaker::bake::{bake_pairs, BakeOption, BakeResult, SourcePair};
+use shaderbaker::bake::{bake_pairs, remove_baked_pairs, BakeOption, BakeResult, SourcePair};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Instant;
 use vanilla::graphicsdevice::shaderpack::record::{write_recorded_pipeline, RecordedPipeline};
-use vanilla::graphicsdevice::shaderpack::{read_msl_screen_axis, read_sha256, write_pair_file_name, write_shader_pack, ShaderPack, ShaderPipeline, ShaderTarget, UNBUILT_USE};
+use vanilla::graphicsdevice::shaderpack::{read_msl_screen_axis, read_sha256, write_pair_file_name, write_shader_pack, ShaderPack, ShaderPackPair, ShaderPipeline, ShaderTarget, ShaderVariantKind, UNBUILT_USE};
 use vanilla::graphicsdevice::{RenderState, TargetSignature, TextureFormat, Topology, VertexAttribute, VertexBufferLayout, VertexFormat};
 
 const VERTEX_SOURCE: &str = "#version 300 es\nin vec2 vertexPosition;\nuniform vec2 offset;\nout vec2 uv;\nvoid main() {\n\tuv = vertexPosition;\n\tgl_Position = vec4(vertexPosition + offset, 0.0, 1.0);\n}\n";
@@ -327,7 +327,7 @@ fn failures_are_reported_after_baking_the_rest() {
 	assert_eq!(ShaderPack::open(&folder.path.join("test.shaderpack")).expect("구운 것은 담는다").list_entries().len(), 1);
 	// 짝이 맞지 않는 폴더, 없는 폴더, 모르는 인자.
 	std::fs::write(folder.path.join("sources/alone.vert"), VERTEX_SOURCE).expect("글");
-	let output = folder.run(&["sources", "--output", "test.shaderpack"]);
+	let output = folder.run(&["sources", "--output", "test.shaderpack", "--target", "msl"]);
 	assert!(String::from_utf8_lossy(&output.stderr).contains("alone.frag"));
 	for argument_list in [&["missing", "--output", "a.shaderpack"][..], &["sources"], &["sources", "--output"], &["sources", "--output", "a.shaderpack", "--target", "glsl"], &["sources", "--output", "a.shaderpack", "--unknown"]] {
 		assert_eq!(folder.run(argument_list).status.code(), Some(1), "{:?}", argument_list);
@@ -487,4 +487,38 @@ fn output_folder_is_clean() {
 	assert!(folder.run(&["sources", "--output", "packs/test.shaderpack", "--target", "msl", "--quiet"]).status.success());
 	let read_names = |path: &Path| std::fs::read_dir(path).expect("폴더").flatten().map(|entry| entry.file_name().into_string().expect("이름")).collect::<Vec<_>>();
 	assert_eq!(read_names(&folder.path.join("packs")), ["test.shaderpack"]);
+}
+
+//==============================================================================
+/// SPIR-V 에는 정수로 받는 속성의 변형만 붙는다. (점의 변형은 없다) MSL 은 변형 없이 그대로고, 앞서 구운 것에 그 변형이 없으면 다시 굽는다.
+//==============================================================================
+#[test]
+fn spirv_has_only_the_integer_variant() {
+	let Some(toolchain) = common::find_toolchain() else {
+		return;
+	};
+	let vertex_source = "#version 300 es\nin vec3 vertexPosition;\nin vec4 vertexJoints;\nvoid main() {\n\tgl_Position = vec4(vertexPosition + vertexJoints.xyz, 1.0);\n\tgl_PointSize = 4.0;\n}\n";
+	let fragment_source = "#version 300 es\nprecision highp float;\nout vec4 outputColor;\nvoid main() {\n\toutputColor = vec4(1.0);\n}\n";
+	let pair = create_pair("관절", vertex_source, fragment_source);
+	let option = BakeOption { target_list: vec![ShaderTarget::Msl, ShaderTarget::Spirv], keeps_hlsl: false, ..create_option(1) };
+	let result = bake_pairs(&toolchain, std::slice::from_ref(&pair), &option);
+	assert!(result.failure_list.is_empty(), "{:?}", result.failure_list);
+	let baked_pair = &result.pair_list[0];
+	let [metal_code, vulkan_code] = [ShaderTarget::Msl, ShaderTarget::Spirv].map(|target| baked_pair.code_list.iter().find(|code| code.target == target).expect("표적"));
+	assert!(metal_code.variants.is_empty());
+	assert_eq!(vulkan_code.variants.iter().map(|variant| (variant.kind, variant.integer_attributes.clone(), variant.fragment.is_none())).collect::<Vec<_>>(), [(ShaderVariantKind::IntegerAttributes, vec![String::from("vertexJoints")], true)]);
+	let stages = vulkan_code.find_stages(&["vertexJoints"], true).expect("변형");
+	assert_ne!(stages[0], &vulkan_code.vertex[..]);
+	assert_eq!(stages[1], &vulkan_code.fragment[..]);
+	// 앞서 구운 것과 견주기.
+	let tool = toolchain.write_version_text();
+	let count_left = |baked_pair: &ShaderPackPair| {
+		let mut pair_list = vec![create_pair("관절", vertex_source, fragment_source)];
+		remove_baked_pairs(&ShaderPack::from_bytes(write_shader_pack(&tool, std::slice::from_ref(baked_pair))).expect("꾸러미"), &tool, &option, &mut pair_list);
+		pair_list.len()
+	};
+	assert_eq!(count_left(baked_pair), 0);
+	let mut old_pair = baked_pair.clone();
+	old_pair.code_list.iter_mut().for_each(|code| code.variants.clear());
+	assert_eq!(count_left(&old_pair), 1);
 }

@@ -247,6 +247,8 @@ impl<Work: Clone + Eq + std::hash::Hash> WorkList<Work> {
 struct PairPlan {
 	/// Metal 과 Vulkan 의 정점과 조각. (metallib 는 그것을 지을 MSL 의 번호다)
 	code_list: Vec<(ShaderTarget, [usize; 2])>,
+	/// Vulkan 의 정수 속성 변형. (바꾼 속성과 정점, 조각은 본래 것이다)
+	spirv_variant_list: Vec<(Vec<String>, usize)>,
 	/// DirectX 의 글들. (본래 것이 앞이고 변형이 뒤, DXIL 도 HLSL 도 내지 않으면 비었다)
 	hlsl_list: Vec<HlslPlan>,
 }
@@ -274,6 +276,7 @@ struct HlslPlan {
 pub fn bake_pairs(toolchain: &Toolchain, pair_list: &[SourcePair], option: &BakeOption) -> BakeResult {
 	let thread_count = option.thread_count;
 	let is_dxil_baked = option.target_list.contains(&ShaderTarget::Dxil);
+	let is_spirv_baked = option.target_list.contains(&ShaderTarget::Spirv);
 	let is_metallib_baked = option.target_list.contains(&ShaderTarget::Metallib);
 	assert!(!is_metallib_baked || option.target_list.contains(&ShaderTarget::Msl), "metallib 를 구우면 MSL 도 구워야 합니다.");
 	let is_hlsl_converted = is_dxil_baked || option.keeps_hlsl;
@@ -289,13 +292,13 @@ pub fn bake_pairs(toolchain: &Toolchain, pair_list: &[SourcePair], option: &Bake
 		}
 	}
 	let compiled_list = run_parallel(&stage_list, thread_count, |(stage, source)| compile_source(toolchain, *stage, source));
-	// 2. 짝마다 두 단계를 맞춰 자리를 매기고, DirectX 로 옮기면 변형도 짓는다.
+	// 2. 짝마다 두 단계를 맞춰 자리를 매기고, DirectX 나 Vulkan 으로 옮기면 변형도 짓는다.
 	let linked_list: Vec<Result<(LinkedPair, Vec<ModuleVariant>), String>> = run_parallel(pair_list, thread_count, |pair| {
 		let get_stage = |stage: usize| compiled_list[stage_table[&(stage, pair.hashes[stage])]].as_ref();
 		match (get_stage(VERTEX_STAGE), get_stage(FRAGMENT_STAGE)) {
 			(Ok(vertex), Ok(fragment)) => {
 				let linked = link_stages([vertex, fragment])?;
-				let variant_list = if is_hlsl_converted { create_variants(&linked, &option.integer_attribute_names) } else { Vec::new() };
+				let variant_list = if is_hlsl_converted || is_spirv_baked { create_variants(&linked, &option.integer_attribute_names) } else { Vec::new() };
 				Ok((linked, variant_list))
 			}
 			(vertex, fragment) => {
@@ -310,7 +313,7 @@ pub fn bake_pairs(toolchain: &Toolchain, pair_list: &[SourcePair], option: &Bake
 		let (linked, variant_list) = linked.as_ref().ok()?;
 		let module_bytes = [linked.modules[VERTEX_STAGE].write(), linked.modules[FRAGMENT_STAGE].write()];
 		let mut add = |stage: usize, form: ConversionForm, spirv_bytes: Vec<u8>| conversion_list.add(Conversion { stage, form, spirv_bytes });
-		let mut plan = PairPlan { code_list: Vec::new(), hlsl_list: Vec::new() };
+		let mut plan = PairPlan { code_list: Vec::new(), spirv_variant_list: Vec::new(), hlsl_list: Vec::new() };
 		for target in &option.target_list {
 			let form = match target {
 				ShaderTarget::Msl | ShaderTarget::Metallib => ConversionForm::Text(ShaderText::Msl),
@@ -318,6 +321,11 @@ pub fn bake_pairs(toolchain: &Toolchain, pair_list: &[SourcePair], option: &Bake
 				ShaderTarget::Dxil => continue,
 			};
 			plan.code_list.push((*target, [VERTEX_STAGE, FRAGMENT_STAGE].map(|stage| add(stage, form, module_bytes[stage].clone()))));
+		}
+		if is_spirv_baked {
+			// 점은 Vulkan 이 크기대로 그리므로 변형이 필요 없다.
+			let integer_variants = variant_list.iter().filter(|variant| variant.kind == ShaderVariantKind::IntegerAttributes);
+			plan.spirv_variant_list.extend(integer_variants.map(|variant| (variant.integer_attributes.clone(), add(VERTEX_STAGE, ConversionForm::Spirv, variant.vertex.write()))));
 		}
 		if is_hlsl_converted {
 			let form = ConversionForm::Text(ShaderText::Hlsl);
@@ -365,7 +373,13 @@ pub fn bake_pairs(toolchain: &Toolchain, pair_list: &[SourcePair], option: &Bake
 			let plan = plan.ok_or("맞춘 짝에 옮길 일이 없다.")?;
 			let mut code_list = Vec::new();
 			for (target, [vertex_index, fragment_index]) in &plan.code_list {
-				code_list.push(ShaderCode { target: *target, vertex: read_code(*target, *vertex_index)?, fragment: read_code(*target, *fragment_index)?, variants: Vec::new() });
+				let variant_plan_list = if *target == ShaderTarget::Spirv { &plan.spirv_variant_list[..] } else { &[] };
+				let variants = variant_plan_list.iter().map(|(integer_attributes, variant_index)| {
+					let kind = ShaderVariantKind::IntegerAttributes;
+					let vertex = read_code(*target, *variant_index).map_err(|error_message| format!("{}{}", write_variant_text(kind), error_message))?;
+					Ok(ShaderVariant { kind, integer_attributes: integer_attributes.clone(), vertex, fragment: None })
+				}).collect::<Result<Vec<ShaderVariant>, String>>()?;
+				code_list.push(ShaderCode { target: *target, vertex: read_code(*target, *vertex_index)?, fragment: read_code(*target, *fragment_index)?, variants });
 			}
 			let hlsl_list = if option.keeps_hlsl { collect_hlsl(pair, &plan.hlsl_list, &converted_list)? } else { Vec::new() };
 			if is_dxil_baked {
@@ -553,15 +567,16 @@ pub fn remove_baked_pairs(pack: &ShaderPack, tool: &str, option: &BakeOption, pa
 			return true;
 		};
 		// 깨져서 읽지 못하면 다시 굽는다.
-		is_dxil_baked && !pack.read_pair(entry).is_ok_and(|baked_pair| has_integer_variant(&baked_pair, &option.integer_attribute_names))
+		let variant_target_list: Vec<ShaderTarget> = option.target_list.iter().copied().filter(|target| matches!(target, ShaderTarget::Dxil | ShaderTarget::Spirv)).collect();
+		!variant_target_list.is_empty() && !pack.read_pair(entry).is_ok_and(|baked_pair| variant_target_list.iter().all(|target| has_integer_variant(&baked_pair, *target, &option.integer_attribute_names)))
 	});
 }
 
 //==============================================================================
-/// 짝의 DXIL 이 지금 이름들로 지을 정수 속성의 변형을 그대로 가졌는지.
+/// 짝의 한 표적(DXIL 이나 SPIR-V)이 지금 이름들로 지을 정수 속성의 변형을 그대로 가졌는지.
 //==============================================================================
-fn has_integer_variant(pair: &ShaderPackPair, name_list: &[String]) -> bool {
-	let baked_names = pair.code_list.iter().flat_map(|code| &code.variants).find(|variant| variant.kind == ShaderVariantKind::IntegerAttributes).map_or(&[][..], |variant| &variant.integer_attributes);
+fn has_integer_variant(pair: &ShaderPackPair, target: ShaderTarget, name_list: &[String]) -> bool {
+	let baked_names = pair.code_list.iter().filter(|code| code.target == target).flat_map(|code| &code.variants).find(|variant| variant.kind == ShaderVariantKind::IntegerAttributes).map_or(&[][..], |variant| &variant.integer_attributes);
 	baked_names == list_integer_attributes(&pair.reflection, name_list)
 }
 
