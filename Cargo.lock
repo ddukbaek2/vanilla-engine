@@ -3470,6 +3470,7 @@ name = "vanilla-engine-vulkan"
 version = "0.4.4"
 dependencies = [
  "ash",
+ "glow",
  "vanilla-engine",
  "vanilla-engine-backendshared",
  "vanilla-engine-testscenes",

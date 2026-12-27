@@ -1,7 +1,9 @@
+//==============================================================================
 //! 버퍼의 기억. (정점 묶음의 꼴과 기억은 backends/shared 의 vertexlayout.rs)
 //! - 쓰기는 앞서 맡긴 그리기가 쓰기 전의 내용을 읽게 한다. GPU 가 아직 읽을 수 있는 자리면 새 자리를 받아 쓰고 다음 그리기부터 그 자리를 건다. 나머지를 버리지 않는 쓰기면 앞의 내용을 옮겨 온다.
 //! - 다만 한 번도 쓰지 않은 자리에 잇는 쓰기는 새 자리를 받지 않는다. 앞서 맡긴 그리기가 읽을 내용이 없던 자리다.
 //! - 거의 고치지 않는 정점과 색인은 GPU 의 메모리에 두고 앞 명령에서 옮겨 쓴다. 나머지(유니폼도)는 CPU 가 바로 쓰는 메모리에 둔다.
+//==============================================================================
 use crate::commands::CommandStream;
 use crate::memory::{BufferArena, BufferSlice, BufferSource, StaticBufferArena};
 use std::cell::Cell;
@@ -19,7 +21,9 @@ pub(crate) struct BufferMemory {
 }
 
 impl BufferMemory {
+	//==============================================================================
 	/// 빈 메모리.
+	//==============================================================================
 	pub(crate) fn new(source: BufferSource) -> BufferMemory {
 		BufferMemory {
 			transient: BufferArena::new(source.clone(), "vanilla-engine 고리 버퍼"),
@@ -29,12 +33,16 @@ impl BufferMemory {
 		}
 	}
 
+	//==============================================================================
 	/// 버퍼의 수.
+	//==============================================================================
 	pub(crate) fn count_chunks(&self) -> usize {
 		self.transient.count_chunks() + self.versioned.count_chunks() + self.fixed.count_chunks()
 	}
 
+	//==============================================================================
 	/// 오래 쉰 버퍼 놓기.
+	//==============================================================================
 	pub(crate) fn trim(&mut self, serials: [u64; 2]) {
 		self.transient.trim(serials);
 		self.versioned.trim(serials);
@@ -59,7 +67,9 @@ pub(crate) struct BufferRecord {
 }
 
 impl BufferRecord {
+	//==============================================================================
 	/// 버퍼 짓기.
+	//==============================================================================
 	pub(crate) fn new(memory: &mut BufferMemory, commands: &mut CommandStream, descriptor: &BufferDescriptor) -> Result<BufferRecord, String> {
 		if let Some(initial_bytes) = descriptor.initial_bytes {
 			if initial_bytes.len() != descriptor.byte_count {
@@ -78,7 +88,9 @@ impl BufferRecord {
 		Ok(record)
 	}
 
+	//==============================================================================
 	/// 지금 자리에 바이트 담기. (GPU 의 메모리면 고리 버퍼를 거쳐 앞 명령에서 옮긴다)
+	//==============================================================================
 	fn store(&mut self, memory: &mut BufferMemory, commands: &mut CommandStream, byte_offset: usize, bytes: &[u8], is_overlapped: bool) -> Result<(), String> {
 		let Some(slice) = &self.slice else {
 			return Ok(());
@@ -94,6 +106,7 @@ impl BufferRecord {
 		Ok(())
 	}
 
+	//==============================================================================
 	/// 바이트 쓰기.
 	///
 	/// # 인자
@@ -105,6 +118,7 @@ impl BufferRecord {
 	///
 	/// # 돌려줌
 	/// 자리가 바뀌었으면 true. (정점 묶음을 다시 건다)
+	//==============================================================================
 	pub(crate) fn write(&mut self, memory: &mut BufferMemory, commands: &mut CommandStream, byte_offset: usize, bytes: &[u8], is_rest_discarded: bool) -> Result<bool, String> {
 		let is_read_by_gpu = self.last_use_serial.get() > commands.read_serials()[1];
 		if is_rest_discarded {
@@ -143,7 +157,9 @@ impl BufferRecord {
 		Ok(is_moved)
 	}
 
+	//==============================================================================
 	/// 앞 자리의 내용을 새 자리로 옮기기.
+	//==============================================================================
 	fn move_content(&mut self, commands: &mut CommandStream, slice: &BufferSlice) {
 		let Some(previous_slice) = &self.slice else {
 			return;
@@ -157,7 +173,9 @@ impl BufferRecord {
 		self.copy_serial = commands.get_serial();
 	}
 
+	//==============================================================================
 	/// 새 자리 받기.
+	//==============================================================================
 	fn allocate(&self, memory: &mut BufferMemory, commands: &CommandStream, byte_count: usize) -> Result<BufferSlice, String> {
 		if self.is_fixed {
 			return memory.fixed.allocate(&self.label, byte_count);

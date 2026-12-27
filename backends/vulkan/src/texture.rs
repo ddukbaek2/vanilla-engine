@@ -1,9 +1,11 @@
+//==============================================================================
 //! 텍스처와 샘플러와 표면과 렌더 판에 붙은 것.
 //! - 텍스처와 표면은 모두 GPU 의 메모리에 둔다. 올리기와 읽기는 버퍼를 거친다.
 //! - 이미지의 상태(레이아웃과 마지막으로 쓴 단계)는 하위 자원(밉 단계, 층)마다 센다. 모두 같을 때가 대부분이라 그때는 하나로 든다. 옮기는 것은 commands.rs 가 한다. 깊이와 스텐실의 면은 늘 함께 옮긴다.
 //! - 셰이더에는 보기를 건다. 읽을 밉 단계의 범위(level_range)와, 세 채널 형식의 알파 1 이 보기에 들어 있다.
 //! - 압축하지 않았고 밉 단계가 둘 이상인 텍스처는 모두 그릴 수 있게 짓는다. (밉맵을 그려서 짓는다)
 //! - 보기는 이미지보다 먼저 놓는다. 그래서 둘을 함께 쥐는 구조체는 보기의 칸이 앞이다.
+//==============================================================================
 use crate::format::{read_aspects, read_compare_function, read_sample_flags, read_support, read_target_usage, supports_sample_count};
 use crate::gpu::{explain, Gpu};
 use crate::memory::{Graveyard, MemoryArena, MemoryKind, MemoryLease, Retired};
@@ -26,7 +28,9 @@ pub(crate) struct Subresources {
 }
 
 impl Subresources {
+	//==============================================================================
 	/// 한 단계의 한 층.
+	//==============================================================================
 	pub(crate) const fn new_single(level: u32, slice: u32) -> Subresources {
 		Subresources { first_level: level, level_count: 1, first_slice: slice, slice_count: 1 }
 	}
@@ -50,10 +54,12 @@ pub(crate) enum ImageState {
 }
 
 impl ImageState {
+	//==============================================================================
 	/// 레이아웃과 단계와 접근.
 	///
 	/// # 인자
 	/// - `is_depth`: 깊이 형식인지.
+	//==============================================================================
 	pub(crate) fn read_access(self, is_depth: bool) -> (vk::ImageLayout, vk::PipelineStageFlags, vk::AccessFlags) {
 		use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 		let depth_stages = Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS;
@@ -70,7 +76,9 @@ impl ImageState {
 		}
 	}
 
+	//==============================================================================
 	/// 이 상태면 바라는 것도 되는지.
+	//==============================================================================
 	pub(crate) fn covers(self, wanted: ImageState) -> bool {
 		self == wanted || self == ImageState::SampledInVertex && wanted == ImageState::Sampled
 	}
@@ -92,6 +100,7 @@ pub(crate) struct TextureResource {
 	/// 면 모두.
 	pub(crate) aspects: vk::ImageAspectFlags,
 	pub(crate) is_depth: bool,
+	pub(crate) is_volume: bool,
 	level_count: u32,
 	slice_count: u32,
 	pub(crate) state_table: RefCell<StateTable>,
@@ -103,27 +112,37 @@ pub(crate) struct TextureResource {
 }
 
 impl TextureResource {
+	//==============================================================================
 	/// 하위 자원의 수.
+	//==============================================================================
 	pub(crate) fn count_subresources(&self) -> u32 {
 		self.level_count * self.slice_count
 	}
 
+	//==============================================================================
 	/// 하위 자원 모두.
+	//==============================================================================
 	pub(crate) fn select_all(&self) -> Subresources {
 		Subresources { first_level: 0, level_count: self.level_count, first_slice: 0, slice_count: self.slice_count }
 	}
 
+	//==============================================================================
 	/// 모두를 고른 것인지.
+	//==============================================================================
 	pub(crate) fn is_whole(&self, selection: Subresources) -> bool {
 		selection.level_count == self.level_count && selection.slice_count == self.slice_count
 	}
 
+	//==============================================================================
 	/// 하위 자원 하나의 번호.
+	//==============================================================================
 	pub(crate) fn read_subresource(&self, level: u32, slice: u32) -> usize {
 		(level + slice * self.level_count) as usize
 	}
 
+	//==============================================================================
 	/// 고른 것이 모두 그 상태로 되는지.
+	//==============================================================================
 	pub(crate) fn is_ready(&self, selection: Subresources, state: ImageState) -> bool {
 		let state_table = self.state_table.borrow();
 		match state_table.uniform {
@@ -138,7 +157,9 @@ impl TextureResource {
 }
 
 impl Drop for TextureResource {
+	//==============================================================================
 	/// 버리기. (GPU 가 다 쓴 뒤에 놓는다)
+	//==============================================================================
 	fn drop(&mut self) {
 		if let Some(lease) = self.lease.take() {
 			self.graveyard.bury(self.last_use_serial.get(), Retired::Image(self.image, lease));
@@ -157,7 +178,9 @@ pub(crate) struct ImageView {
 }
 
 impl Drop for ImageView {
+	//==============================================================================
 	/// 버리기. (GPU 가 다 쓴 뒤에 놓는다)
+	//==============================================================================
 	fn drop(&mut self) {
 		self.graveyard.bury(self.last_use_serial.get(), Retired::View(self.view));
 	}
@@ -209,29 +232,39 @@ struct SamplerKey {
 /// 밉맵을 읽지 않는 샘플러의 가장 큰 단계 값. (가장 가까운 단계는 0 인 채로 줄이는 거르기가 골라지게 0 보다 크게 둔다, Vulkan 의 명세가 GL 을 흉내 내는 값이다)
 const UNMIPPED_MAXIMUM_LOD: f32 = 0.25;
 
+//==============================================================================
 /// 알파를 1 로 읽는 성분 고르기.
+//==============================================================================
 fn read_component_mapping(is_opaque: bool) -> vk::ComponentMapping {
 	vk::ComponentMapping { a: if is_opaque { vk::ComponentSwizzle::ONE } else { vk::ComponentSwizzle::IDENTITY }, ..Default::default() }
 }
 
 impl TextureBuilder {
+	//==============================================================================
 	/// 생성.
+	//==============================================================================
 	pub(crate) fn new(gpu: Arc<Gpu>, memory: Rc<MemoryArena>, graveyard: Rc<Graveyard>) -> TextureBuilder {
 		TextureBuilder { gpu, memory, graveyard, next_number: 0, sampler_table: HashMap::new(), target_table: HashMap::new() }
 	}
 
+	//==============================================================================
 	/// 겹치지 않는 번호 하나. (1 부터)
+	//==============================================================================
 	fn create_number(&mut self) -> u32 {
 		self.next_number += 1;
 		self.next_number
 	}
 
+	//==============================================================================
 	/// 판에 붙일 수 있는 형식인지.
+	//==============================================================================
 	fn is_target_format(&mut self, format: TextureFormat) -> bool {
 		*self.target_table.entry(format).or_insert_with(|| read_support(&self.gpu.instance, self.gpu.physical_device, &self.gpu.formats, format).is_render_target)
 	}
 
+	//==============================================================================
 	/// 이미지 짓기. (내용은 정해지지 않는다)
+	//==============================================================================
 	pub(crate) fn create_resource(&mut self, label: &str, plan: &ResourcePlan) -> Result<Rc<TextureResource>, String> {
 		let mut format = self.gpu.formats.find(plan.format).ok_or_else(|| format!("Vulkan 장치: '{}' 의 형식 {:?} 이 없습니다.", label, plan.format))?;
 		if plan.is_signed {
@@ -279,6 +312,7 @@ impl TextureBuilder {
 			format,
 			aspects: read_aspects(plan.format),
 			is_depth,
+			is_volume: matches!(plan.shape, TextureShape::Volume(_)),
 			level_count: plan.level_count,
 			slice_count,
 			state_table: RefCell::new(StateTable { uniform: Some(ImageState::Undefined), state_list: Vec::new() }),
@@ -288,7 +322,9 @@ impl TextureBuilder {
 		}))
 	}
 
+	//==============================================================================
 	/// 보기 하나 짓기.
+	//==============================================================================
 	fn create_view(&mut self, resource: &TextureResource, view_type: vk::ImageViewType, aspects: vk::ImageAspectFlags, selection: Subresources, components: vk::ComponentMapping) -> Result<Rc<ImageView>, String> {
 		let range = vk::ImageSubresourceRange { aspect_mask: aspects, base_mip_level: selection.first_level, level_count: selection.level_count, base_array_layer: selection.first_slice, layer_count: selection.slice_count };
 		let information = vk::ImageViewCreateInfo::default().image(resource.image).view_type(view_type).format(resource.format).components(components).subresource_range(range);
@@ -297,6 +333,7 @@ impl TextureBuilder {
 		Ok(Rc::new(ImageView { view, number: self.create_number(), last_use_serial: resource.last_use_serial.clone(), graveyard: self.graveyard.clone() }))
 	}
 
+	//==============================================================================
 	/// 셰이더에 걸 보기 짓기.
 	///
 	/// # 인자
@@ -304,6 +341,7 @@ impl TextureBuilder {
 	/// - `format`: 형식.
 	/// - `shape`: 꼴.
 	/// - `selection`: 읽을 단계와 층.
+	//==============================================================================
 	pub(crate) fn create_sampled_view(&mut self, resource: &TextureResource, format: TextureFormat, shape: TextureShape, selection: Subresources) -> Result<Rc<ImageView>, String> {
 		let view_type = match shape {
 			TextureShape::Flat => vk::ImageViewType::TYPE_2D,
@@ -315,6 +353,7 @@ impl TextureBuilder {
 		self.create_view(resource, view_type, aspects, selection, read_component_mapping(is_alpha_ignored(format)))
 	}
 
+	//==============================================================================
 	/// 한 장을 읽는 보기 짓기. (장치가 네모를 그릴 때 읽는다)
 	///
 	/// # 인자
@@ -322,6 +361,7 @@ impl TextureBuilder {
 	/// - `format`: 형식.
 	/// - `selection`: 단계 하나와 층 하나.
 	/// - `is_stencil`: 스텐실의 면을 읽는지.
+	//==============================================================================
 	pub(crate) fn create_plane_view(&mut self, resource: &TextureResource, format: TextureFormat, selection: Subresources, is_stencil: bool) -> Result<Rc<ImageView>, String> {
 		let aspects = match (format.is_depth(), is_stencil) {
 			(true, true) => vk::ImageAspectFlags::STENCIL,
@@ -331,6 +371,7 @@ impl TextureBuilder {
 		self.create_view(resource, vk::ImageViewType::TYPE_2D, aspects, selection, read_component_mapping(is_alpha_ignored(format)))
 	}
 
+	//==============================================================================
 	/// 판에 붙은 것 짓기. (붙일 수 없는 텍스처면 보기가 없고, 옮기고 읽는 데만 쓴다)
 	///
 	/// # 인자
@@ -340,6 +381,7 @@ impl TextureBuilder {
 	/// - `sample_count`: 표본 수.
 	/// - `level`, `slice`, `volume_plane`: 단계와 층과 3D 의 깊이.
 	/// - `is_target`: 판에 붙일 수 있게 지은 것인지.
+	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn create_attachment(&mut self, resource: &Rc<TextureResource>, format: TextureFormat, size: [u32; 2], sample_count: u32, level: u32, slice: u32, volume_plane: Option<u32>, is_target: bool) -> Result<TargetAttachment, String> {
 		let mut attachment = TargetAttachment { view: None, resource: resource.clone(), format, size, sample_count, level, slice, depth_plane: volume_plane.unwrap_or(0), is_volume: volume_plane.is_some() };
@@ -351,8 +393,10 @@ impl TextureBuilder {
 		Ok(attachment)
 	}
 
+	//==============================================================================
 	/// 값에 맞는 샘플러. (없으면 짓는다)
 	/// - 이방성은 늘릴 때와 줄일 때가 모두 선형일 때만 건다. (DirectX 12 의 장치와 같다)
+	//==============================================================================
 	pub(crate) fn find_sampler(&mut self, sampler: &SamplerDescriptor) -> Result<Rc<Sampler>, String> {
 		let maximum_anisotropy = self.gpu.features.maximum_anisotropy.unwrap_or(1.0).min(16.0);
 		let is_all_linear = sampler.is_magnify_linear && sampler.is_minify_linear;
@@ -397,7 +441,9 @@ impl TextureBuilder {
 }
 
 impl Drop for TextureBuilder {
+	//==============================================================================
 	/// 버리기. (GPU 가 쉬고 있을 때, 샘플러는 이 표가 끝까지 든다)
+	//==============================================================================
 	fn drop(&mut self) {
 		for sampler in self.sampler_table.values() {
 			// SAFETY: 이 장치의 샘플러를 한 번 버린다.
@@ -430,12 +476,16 @@ pub(crate) struct TextureRecord {
 	written_region_list: RefCell<(u64, Vec<TextureRegion>)>,
 }
 
+//==============================================================================
 /// 밉 단계 하나의 크기.
+//==============================================================================
 pub(crate) fn read_level_size(size: [u32; 2], level: u32) -> [u32; 2] {
 	size.map(|length| (length >> level).max(1))
 }
 
+//==============================================================================
 /// 밉 단계 하나의 장 수. (큐브는 면, 배열은 층, 3D 는 그 단계의 깊이)
+//==============================================================================
 pub(crate) fn read_layer_count(shape: TextureShape, level: u32) -> u32 {
 	match shape {
 		TextureShape::Flat => 1,
@@ -445,7 +495,9 @@ pub(crate) fn read_layer_count(shape: TextureShape, level: u32) -> u32 {
 	}
 }
 
+//==============================================================================
 /// 지을 텍스처의 값이 이 장치에 맞는지.
+//==============================================================================
 fn check_descriptor(descriptor: &TextureDescriptor, limits: &DeviceLimits, is_known_format: bool) -> Result<(), String> {
 	if descriptor.sample_count > 1 {
 		return Err(format!("GraphicsDevice::create_texture: '{}' 은 표본이 {} 개인 판이라 텍스처로 짓지 않습니다. GraphicsDevice::create_surface 로 짓습니다.", descriptor.label, descriptor.sample_count));
@@ -480,7 +532,9 @@ fn check_descriptor(descriptor: &TextureDescriptor, limits: &DeviceLimits, is_kn
 }
 
 impl TextureRecord {
+	//==============================================================================
 	/// 텍스처 짓기. (바이트는 부르는 쪽이 올린다)
+	//==============================================================================
 	pub(crate) fn new(builder: &mut TextureBuilder, descriptor: &TextureDescriptor, limits: &DeviceLimits) -> Result<TextureRecord, String> {
 		let is_known_format = read_support(&builder.gpu.instance, builder.gpu.physical_device, &builder.gpu.formats, descriptor.format).is_sampled;
 		check_descriptor(descriptor, limits, is_known_format)?;
@@ -511,7 +565,9 @@ impl TextureRecord {
 		Ok(record)
 	}
 
+	//==============================================================================
 	/// 붙은 샘플러 바꾸기.
+	//==============================================================================
 	pub(crate) fn set_sampler(&mut self, builder: &mut TextureBuilder, sampler: &SamplerDescriptor) -> Result<(), String> {
 		self.sampler_state = builder.find_sampler(sampler)?;
 		if self.sampler.level_range != sampler.level_range {
@@ -521,7 +577,9 @@ impl TextureRecord {
 		Ok(())
 	}
 
+	//==============================================================================
 	/// 읽을 단계에 맞는 보기 고르기. (없으면 짓는다)
+	//==============================================================================
 	fn select_view(&mut self, builder: &mut TextureBuilder, level_range: [u8; 2]) -> Result<(), String> {
 		let last_level = self.level_count - 1;
 		let first = u32::from(level_range[0]).min(last_level);
@@ -542,7 +600,9 @@ impl TextureRecord {
 		Ok(())
 	}
 
+	//==============================================================================
 	/// 이 묶음에서 앞서 옮겨 쓴 네모와 겹치는지. (겹치면 장벽으로 차례를 지킨다) 새 네모를 적어 둔다.
+	//==============================================================================
 	pub(crate) fn remember_write(&self, serial: u64, region: &TextureRegion) -> bool {
 		let (known_serial, region_list) = &mut *self.written_region_list.borrow_mut();
 		if *known_serial != serial {
@@ -569,7 +629,9 @@ pub(crate) struct SurfaceRecord {
 }
 
 impl SurfaceRecord {
+	//==============================================================================
 	/// 표면 짓기. (표본 수는 이 GPU 가 받는 수 가운데 청한 것 이상)
+	//==============================================================================
 	pub(crate) fn new(builder: &mut TextureBuilder, descriptor: &SurfaceDescriptor, limits: &DeviceLimits) -> Result<SurfaceRecord, String> {
 		let format = builder.gpu.formats.find(descriptor.format).filter(|_| builder.is_target_format(descriptor.format)).ok_or_else(|| format!("GraphicsDevice::create_surface: '{}' 의 형식 {:?} 은 표면으로 짓지 못합니다.", descriptor.label, descriptor.format))?;
 		if descriptor.size.iter().any(|length| *length > limits.maximum_texture_size) {
@@ -602,12 +664,16 @@ pub(crate) struct TargetAttachment {
 }
 
 impl TargetAttachment {
+	//==============================================================================
 	/// 이 장의 하위 자원.
+	//==============================================================================
 	pub(crate) const fn select(&self) -> Subresources {
 		Subresources::new_single(self.level, self.slice)
 	}
 
+	//==============================================================================
 	/// 옮기는 명령이 보는 자리. (면을 골라)
+	//==============================================================================
 	pub(crate) const fn read_layers(&self, aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceLayers {
 		vk::ImageSubresourceLayers { aspect_mask: aspects, mip_level: self.level, base_array_layer: self.slice, layer_count: 1 }
 	}

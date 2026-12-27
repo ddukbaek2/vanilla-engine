@@ -1,3 +1,4 @@
+//==============================================================================
 //! 명령의 흐름. (명령 버퍼를 열고 내고 기다리기, 장벽 모으기, 렌더 패스의 여닫음, GPU 시간 재기)
 //! - 한 번에 내는 묶음은 명령 버퍼 둘이다: 앞 명령(prelude)과 본 명령(main). 앞 명령에는 본 명령이 이 묶음에서 아직 쓰지 않은 텍스처의 올리기와 장벽, 버퍼 쓰기만 모은다. 그래서 패스가 열린 채로 받은 쓰기가 앞선 그리기 사이에 끼지 않고, 렌더 패스도 끊기지 않는다.
 //! - 낼 때마다 차례 번호(serial)가 하나 오르고 펜스 하나를 건다. 자원은 마지막으로 쓴 차례를 기억하고, 끝난 차례(completed_serial)와 견줘 다시 써도 되는지 안다. 기다리는 곳은 프레임 열기, 되읽기, wait_idle 뿐이다.
@@ -5,6 +6,7 @@
 //!   장벽은 버퍼마다 모아 두었다가, 본 명령은 렌더 패스를 열거나 옮기기 앞에, 앞 명령은 옮기기 앞과 끝에 한 번에 낸다. 렌더 패스 안에서는 장벽을 내지 못하므로, 본 명령에 장벽이나 옮기기를 적으려면 연 렌더 패스를 먼저 닫는다. (내용은 남아 이어 그린다)
 //! - 같은 판에 이어 그리는 렌더 패스 사이의 차례는 장벽이 아니라 렌더 패스의 의존이 지킨다. (renderpass.rs)
 //! - GPU 시각은 렌더 패스 밖에서만 찍는다. 타일로 그리는 GPU 는 패스 가운데의 시각을 가르지 못한다.
+//==============================================================================
 use crate::gpu::{explain, Gpu};
 use crate::memory::{BufferSlice, Graveyard};
 use crate::monitor::{add_count, MonitorCounts};
@@ -49,12 +51,16 @@ struct PendingBarrier {
 	image: vk::Image,
 	aspects: vk::ImageAspectFlags,
 	is_depth: bool,
+	/// 3D 면 층을 모두로 적는다. (깊이를 층으로 세는 새 확장에서도 뜻이 같게)
+	is_volume: bool,
 	selection: Subresources,
 	before: ImageState,
 	after: ImageState,
 }
 
+//==============================================================================
 /// 두 구간이 겹치는지.
+//==============================================================================
 fn is_overlapped(left: &Subresources, right: &Subresources) -> bool {
 	left.first_level < right.first_level + right.level_count && right.first_level < left.first_level + left.level_count && left.first_slice < right.first_slice + right.slice_count && right.first_slice < left.first_slice + left.slice_count
 }
@@ -93,10 +99,12 @@ pub(crate) struct CommandStream {
 }
 
 impl CommandStream {
+	//==============================================================================
 	/// 시작.
 	///
 	/// # 돌려줌
 	/// 흐름. 짓지 못하면 까닭.
+	//==============================================================================
 	pub(crate) fn new(gpu: Arc<Gpu>, graveyard: Rc<Graveyard>, monitor: Rc<MonitorCounts>) -> Result<CommandStream, String> {
 		let query_pool = match gpu.features.timestamp_period {
 			// SAFETY: 이 장치의 것이다.
@@ -128,29 +136,39 @@ impl CommandStream {
 		})
 	}
 
+	//==============================================================================
 	/// 지금 모으는 묶음의 차례.
+	//==============================================================================
 	#[inline]
 	pub(crate) fn get_serial(&self) -> u64 {
 		self.serial
 	}
 
+	//==============================================================================
 	/// 지금 모으는 묶음의 차례와 GPU 가 끝낸 마지막 차례. (끝낸 차례는 collect 를 부른 때의 것)
+	//==============================================================================
 	#[inline]
 	pub(crate) fn read_serials(&self) -> [u64; 2] {
 		[self.serial, self.completed_serial]
 	}
 
+	//==============================================================================
 	/// 장치를 잃었는지.
+	//==============================================================================
 	pub(crate) fn is_device_lost(&self) -> bool {
 		self.is_device_lost
 	}
 
+	//==============================================================================
 	/// GPU 시간을 잴 수 있는지.
+	//==============================================================================
 	pub(crate) fn has_timer(&self) -> bool {
 		self.query_pool.is_some()
 	}
 
+	//==============================================================================
 	/// 실패를 적고 세기. (장치를 잃은 뒤의 실패는 모두 그 탓이라 다시 적지 않는다)
+	//==============================================================================
 	fn check_result<T>(&mut self, what: &str, result: Result<T, vk::Result>) -> Option<T> {
 		match result {
 			Ok(value) => {
@@ -167,7 +185,9 @@ impl CommandStream {
 		}
 	}
 
+	//==============================================================================
 	/// 새 명령 버퍼. (쉬는 것이 있으면 그것)
+	//==============================================================================
 	fn open_pair(&mut self) -> CommandPair {
 		add_count(&self.monitor.command_buffer_count, 1);
 		let device = &self.gpu.device;
@@ -191,7 +211,9 @@ impl CommandStream {
 		result.unwrap_or_else(|error| panic!("{} 메모리가 모자랍니다.", error))
 	}
 
+	//==============================================================================
 	/// 본 명령 버퍼. (없으면 연다, 렌더 패스와 모아 둔 장벽은 그대로 둔다)
+	//==============================================================================
 	#[inline]
 	pub(crate) fn open_main(&mut self) -> vk::CommandBuffer {
 		if let Some(pair) = &self.main {
@@ -203,7 +225,9 @@ impl CommandStream {
 		pair.buffer
 	}
 
+	//==============================================================================
 	/// 렌더 패스를 닫고 모아 둔 장벽을 낸 본 명령 버퍼. (옮기는 명령 앞에)
+	//==============================================================================
 	pub(crate) fn open_ready_main(&mut self) -> vk::CommandBuffer {
 		let buffer = self.open_main();
 		self.suspend_rendering();
@@ -211,7 +235,9 @@ impl CommandStream {
 		buffer
 	}
 
+	//==============================================================================
 	/// 앞 명령 버퍼. (없으면 연다, 모아 둔 장벽은 내지 않는다)
+	//==============================================================================
 	fn open_prelude(&mut self) -> vk::CommandBuffer {
 		if let Some(pair) = &self.prelude {
 			return pair.buffer;
@@ -221,7 +247,9 @@ impl CommandStream {
 		pair.buffer
 	}
 
+	//==============================================================================
 	/// 모아 둔 장벽을 낸 앞 명령 버퍼. (옮기는 명령 앞에)
+	//==============================================================================
 	pub(crate) fn open_ready_prelude(&mut self) -> vk::CommandBuffer {
 		let buffer = self.open_prelude();
 		let mut barrier_list = std::mem::take(&mut self.prelude_barrier_list);
@@ -230,10 +258,12 @@ impl CommandStream {
 		buffer
 	}
 
+	//==============================================================================
 	/// 렌더 패스 열기. (모아 둔 장벽을 먼저 낸다)
 	///
 	/// # 돌려줌
 	/// 연 번호. (is_rendering_as 에 준다)
+	//==============================================================================
 	pub(crate) fn begin_rendering(&mut self, information: &vk::RenderPassBeginInfo) -> u64 {
 		let buffer = self.open_ready_main();
 		// SAFETY: 렌더 패스와 프레임버퍼는 이 차례가 끝날 때까지 산다.
@@ -247,13 +277,17 @@ impl CommandStream {
 		self.render_generation
 	}
 
+	//==============================================================================
 	/// 그 번호로 연 렌더 패스가 아직 열려 있는지.
+	//==============================================================================
 	#[inline]
 	pub(crate) fn is_rendering_as(&self, generation: u64) -> bool {
 		self.is_rendering && self.render_generation == generation
 	}
 
+	//==============================================================================
 	/// 열린 렌더 패스 닫기. (판의 내용은 남는다, 열려 있지 않으면 하는 일이 없다)
+	//==============================================================================
 	pub(crate) fn suspend_rendering(&mut self) {
 		if !self.is_rendering {
 			return;
@@ -268,7 +302,9 @@ impl CommandStream {
 		}
 	}
 
+	//==============================================================================
 	/// 본 명령의 모아 둔 장벽 내기. (렌더 패스 밖에서)
+	//==============================================================================
 	fn flush_main_barriers(&mut self) {
 		if self.main_barrier_list.is_empty() {
 			return;
@@ -280,7 +316,9 @@ impl CommandStream {
 		self.main_barrier_list = barrier_list;
 	}
 
+	//==============================================================================
 	/// 장벽들을 한 번에 적고 비우기.
+	//==============================================================================
 	fn record_barriers(&self, buffer: vk::CommandBuffer, barrier_list: &mut Vec<PendingBarrier>) {
 		if barrier_list.is_empty() {
 			return;
@@ -299,7 +337,7 @@ impl CommandStream {
 				.src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
 				.dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
 				.image(barrier.image)
-				.subresource_range(vk::ImageSubresourceRange { aspect_mask: barrier.aspects, base_mip_level: barrier.selection.first_level, level_count: barrier.selection.level_count, base_array_layer: barrier.selection.first_slice, layer_count: barrier.selection.slice_count })
+				.subresource_range(vk::ImageSubresourceRange { aspect_mask: barrier.aspects, base_mip_level: barrier.selection.first_level, level_count: barrier.selection.level_count, base_array_layer: barrier.selection.first_slice, layer_count: if barrier.is_volume { vk::REMAINING_ARRAY_LAYERS } else { barrier.selection.slice_count } })
 		}).collect();
 		add_count(&self.monitor.barrier_count, image_barrier_list.len() as u64);
 		add_count(&self.monitor.barrier_call_count, 1);
@@ -310,7 +348,9 @@ impl CommandStream {
 		}
 	}
 
+	//==============================================================================
 	/// 장벽 하나 모으기. (같은 하위 자원의 장벽이 이미 있으면 하나로 합친다)
+	//==============================================================================
 	fn push_barrier(&mut self, texture: &TextureResource, selection: Subresources, before: ImageState, after: ImageState, is_prelude: bool) {
 		let find_barriers = |stream: &CommandStream| {
 			let barrier_list = if is_prelude { &stream.prelude_barrier_list } else { &stream.main_barrier_list };
@@ -337,9 +377,10 @@ impl CommandStream {
 			}
 			return;
 		}
-		barrier_list.push(PendingBarrier { image: texture.image, aspects: texture.aspects, is_depth: texture.is_depth, selection, before, after });
+		barrier_list.push(PendingBarrier { image: texture.image, aspects: texture.aspects, is_depth: texture.is_depth, is_volume: texture.is_volume, selection, before, after });
 	}
 
+	//==============================================================================
 	/// 이미지의 하위 자원들을 한 상태로 옮기기. (장벽은 모아 둔다. 본 명령이면 부르는 쪽이 렌더 패스를 닫아 두거나, 다음 명령을 open_ready_main 으로 연다)
 	///
 	/// # 인자
@@ -348,6 +389,7 @@ impl CommandStream {
 	/// - `state`: 바라는 상태.
 	/// - `is_prelude`: 앞 명령에 적는지. (본 명령이 이 묶음에서 쓰지 않은 이미지만)
 	/// - `is_ordered`: 이미 옮겨 쓰는 상태여도 앞선 쓰기와 차례를 지키는지.
+	//==============================================================================
 	pub(crate) fn transition(&mut self, texture: &TextureResource, selection: Subresources, state: ImageState, is_prelude: bool, is_ordered: bool) {
 		texture.last_use_serial.set(self.serial);
 		if !is_prelude {
@@ -385,12 +427,14 @@ impl CommandStream {
 		}
 	}
 
+	//==============================================================================
 	/// 본 명령이 다음에 쓸 이미지를 그 상태로. (이 묶음에서 처음 쓰면 앞 명령에 적어 렌더 패스를 끊지 않고, 아니면 렌더 패스를 닫고 본 명령에 적는다)
 	///
 	/// # 인자
 	/// - `texture`: 이미지.
 	/// - `selection`: 하위 자원들.
 	/// - `state`: 바라는 상태.
+	//==============================================================================
 	pub(crate) fn prepare_use(&mut self, texture: &TextureResource, selection: Subresources, state: ImageState) {
 		if !texture.is_ready(selection, state) {
 			let is_prelude = texture.main_use_serial.get() != self.serial;
@@ -403,6 +447,7 @@ impl CommandStream {
 		texture.main_use_serial.set(self.serial);
 	}
 
+	//==============================================================================
 	/// 버퍼에서 버퍼로 옮기기. (앞 명령에서)
 	///
 	/// # 인자
@@ -411,6 +456,7 @@ impl CommandStream {
 	/// - `target_offset`: 대상의 자리 안의 시작.
 	/// - `byte_count`: 바이트.
 	/// - `is_ordered`: 이 앞 명령에서 앞서 쓴 것과 겹칠 수 있는지.
+	//==============================================================================
 	pub(crate) fn copy_buffer(&mut self, source: &BufferSlice, target: &BufferSlice, target_offset: usize, byte_count: usize, is_ordered: bool) {
 		source.mark_used(self.serial);
 		target.mark_used(self.serial);
@@ -428,7 +474,9 @@ impl CommandStream {
 		self.is_buffer_written = true;
 	}
 
+	//==============================================================================
 	/// 옮긴 것을 CPU 가 읽을 수 있게 하는 장벽. (되읽는 명령 뒤에)
+	//==============================================================================
 	pub(crate) fn publish_to_host(&self, buffer: vk::CommandBuffer) {
 		let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
 		// SAFETY: 열린 명령 버퍼이고 렌더 패스 밖이다.
@@ -437,7 +485,9 @@ impl CommandStream {
 		}
 	}
 
+	//==============================================================================
 	/// 앞 명령의 끝에서 장벽을 내고 버퍼 닫기.
+	//==============================================================================
 	fn close_prelude(&mut self) -> Option<CommandPair> {
 		if self.prelude.is_none() && self.prelude_barrier_list.is_empty() {
 			return None;
@@ -457,7 +507,9 @@ impl CommandStream {
 		self.close_pair(pair)
 	}
 
+	//==============================================================================
 	/// 명령 버퍼 닫기. (닫지 못하면 까닭을 적고, 내지 않는다)
+	//==============================================================================
 	fn close_pair(&mut self, pair: CommandPair) -> Option<CommandPair> {
 		// SAFETY: 연 버퍼를 닫는다.
 		let result = unsafe { self.gpu.device.end_command_buffer(pair.buffer) };
@@ -468,7 +520,9 @@ impl CommandStream {
 		Some(pair)
 	}
 
+	//==============================================================================
 	/// 닫은 버퍼들을 큐에 내기.
+	//==============================================================================
 	fn execute(&mut self, pair_list: Vec<CommandPair>, fence: vk::Fence) {
 		let buffer_list: Vec<vk::CommandBuffer> = pair_list.iter().map(|pair| pair.buffer).collect();
 		if !self.is_device_lost {
@@ -480,17 +534,21 @@ impl CommandStream {
 		self.executed_list.extend(pair_list);
 	}
 
+	//==============================================================================
 	/// 앞 명령을 먼저 내기. (올릴 것이 많이 쌓였을 때, 차례는 그대로다)
+	//==============================================================================
 	pub(crate) fn commit_prelude(&mut self) {
 		if let Some(pair) = self.close_prelude() {
 			self.execute(vec![pair], vk::Fence::null());
 		}
 	}
 
+	//==============================================================================
 	/// 모은 것을 내기. (모은 것이 없으면 하는 일이 없다)
 	///
 	/// # 돌려줌
 	/// 낸 차례. (모은 것이 없으면 마지막으로 낸 차례)
+	//==============================================================================
 	pub(crate) fn submit(&mut self) -> u64 {
 		self.suspend_rendering();
 		self.flush_main_barriers();
@@ -519,7 +577,9 @@ impl CommandStream {
 		self.serial - 1
 	}
 
+	//==============================================================================
 	/// 끝난 묶음 거두기. (기다리지 않는다, 장치를 잃었으면 모두 끝난 것으로 친다)
+	//==============================================================================
 	pub(crate) fn collect(&mut self) {
 		while let Some(submission) = self.submission_list.front() {
 			if !self.is_device_lost && submission.fence != vk::Fence::null() {
@@ -541,7 +601,9 @@ impl CommandStream {
 		self.graveyard.sweep(self.completed_serial);
 	}
 
+	//==============================================================================
 	/// 그 차례가 끝날 때까지 기다리기. (낸 것만)
+	//==============================================================================
 	pub(crate) fn wait_for(&mut self, serial: u64) {
 		if serial > self.completed_serial && serial < self.serial && !self.is_device_lost {
 			let fence = self.submission_list.iter().find(|submission| submission.serial >= serial).map(|submission| submission.fence).filter(|fence| *fence != vk::Fence::null());
@@ -554,10 +616,12 @@ impl CommandStream {
 		self.collect();
 	}
 
+	//==============================================================================
 	/// 재기 시작. (렌더 패스를 닫고 시각을 찍는다)
 	///
 	/// # 돌려줌
 	/// 열었으면 true. (칸이 없으면 false)
+	//==============================================================================
 	pub(crate) fn begin_timer(&mut self, timer_index: u32) -> bool {
 		self.delete_timer(timer_index);
 		let (Some(query_pool), Some(first_query)) = (self.query_pool, self.free_query_list.pop()) else {
@@ -574,7 +638,9 @@ impl CommandStream {
 		true
 	}
 
+	//==============================================================================
 	/// 재기 끝. (마지막에 연 것을 닫는다)
+	//==============================================================================
 	pub(crate) fn end_timer(&mut self) {
 		let buffer = self.open_ready_main();
 		let serial = self.serial;
@@ -588,10 +654,12 @@ impl CommandStream {
 		}
 	}
 
+	//==============================================================================
 	/// 잰 시간.
 	///
 	/// # 돌려줌
 	/// 나노초. 아직 나오지 않았거나 모르는 재기면 None.
+	//==============================================================================
 	pub(crate) fn read_timer(&mut self, timer_index: u32) -> Option<u64> {
 		self.collect();
 		let timer = self.timer_list.iter().find(|timer| timer.index == timer_index)?;
@@ -608,7 +676,9 @@ impl CommandStream {
 		Some((tick_count as f64 * f64::from(features.timestamp_period?)) as u64)
 	}
 
+	//==============================================================================
 	/// 재기 지우기. (아직 나오지 않은 것도, 칸은 바로 다시 쓴다. 비우는 명령이 앞의 것이 끝나기를 기다린다)
+	//==============================================================================
 	pub(crate) fn delete_timer(&mut self, timer_index: u32) {
 		if let Some(position) = self.timer_list.iter().position(|timer| timer.index == timer_index) {
 			self.free_query_list.insert(0, self.timer_list.remove(position).first_query);
@@ -617,7 +687,9 @@ impl CommandStream {
 }
 
 impl Drop for CommandStream {
+	//==============================================================================
 	/// 버리기. (모으던 것은 내지 않고 버리고, 낸 것이 끝나기를 기다린다)
+	//==============================================================================
 	fn drop(&mut self) {
 		let device = &self.gpu.device;
 		// SAFETY: 이 장치의 것들을 GPU 가 다 쓴 뒤에 한 번씩 버린다. 잃은 장치면 끝나지 않을 수 있어 끝까지 기다리지 않는다.

@@ -1,8 +1,10 @@
+//==============================================================================
 //! 메모리. (GPU 의 메모리 나누기, 버퍼의 자리, GPU 가 다 쓴 뒤에 놓기)
 //! - 드라이버가 받는 메모리의 수에는 한도가 있어(4096 까지는 보장한다) 큰 덩어리(MemoryBlock)로 받아 나눠 쓴다. 이미지와 버퍼는 서로 가까이 두지 못하는 GPU 가 있어 덩어리를 가른다. (bufferImageGranularity)
 //! - 자주 고치는 것(유니폼, 프레임마다의 정점, 올릴 바이트)은 CPU 가 바로 쓰는 메모리의 버퍼에서 잘라 쓴다.
 //! - 거의 고치지 않는 정점과 색인은 GPU 의 메모리의 버퍼에서 잘라 쓴다. 쓰기는 앞 명령에서 옮긴다. (commands.rs)
 //! - 명령은 물건을 붙들지 않는다. 그래서 버린 것은 무덤(Graveyard)에 마지막으로 쓴 차례와 함께 넣고, GPU 가 그 차례를 끝낸 뒤에 놓는다.
+//==============================================================================
 use crate::gpu::{explain, Gpu};
 use ash::vk;
 use std::cell::{Cell, RefCell};
@@ -50,7 +52,9 @@ struct MemoryBlock {
 }
 
 impl Drop for MemoryBlock {
+	//==============================================================================
 	/// 버리기. (여기에 묶인 것은 모두 먼저 버렸다)
+	//==============================================================================
 	fn drop(&mut self) {
 		// SAFETY: 이 장치의 메모리를 한 번 놓는다. 열어 둔 것은 함께 닫힌다.
 		unsafe {
@@ -67,12 +71,16 @@ pub(crate) struct MemoryLease {
 }
 
 impl MemoryLease {
+	//==============================================================================
 	/// 메모리와 그 안의 자리.
+	//==============================================================================
 	pub(crate) fn read_place(&self) -> (vk::DeviceMemory, u64) {
 		(self.block.memory, self.start)
 	}
 
+	//==============================================================================
 	/// CPU 가 보는 자리. (GPU 만 보는 메모리면 빈 포인터)
+	//==============================================================================
 	fn read_contents(&self) -> *mut u8 {
 		if self.block.contents.is_null() {
 			return std::ptr::null_mut();
@@ -83,7 +91,9 @@ impl MemoryLease {
 }
 
 impl Drop for MemoryLease {
+	//==============================================================================
 	/// 구간 돌려주기.
+	//==============================================================================
 	fn drop(&mut self) {
 		self.block.free_ranges.borrow_mut().give(self.start, self.byte_count);
 	}
@@ -97,13 +107,17 @@ pub(crate) struct MemoryArena {
 }
 
 impl MemoryArena {
+	//==============================================================================
 	/// 빈 것.
+	//==============================================================================
 	pub(crate) fn new(gpu: Arc<Gpu>) -> MemoryArena {
 		MemoryArena { gpu, block_table: RefCell::default() }
 	}
 
+	//==============================================================================
 	/// 쓸 수 있는 메모리의 타입들. (바라는 성질이 모두 있는 것이 앞이고, 모자란 것이 뒤다)
 	/// - 드라이버가 빠른 것부터 놓으므로 차례를 지킨다. 특별한 기능을 켜야 하는 타입(보호 메모리, 제조사의 것)과 타일 안에만 사는 메모리는 뺀다.
+	//==============================================================================
 	fn list_types(&self, type_bits: u32, kind: MemoryKind) -> Vec<u32> {
 		use vk::MemoryPropertyFlags as Flags;
 		let plain_flags = Flags::DEVICE_LOCAL | Flags::HOST_VISIBLE | Flags::HOST_COHERENT | Flags::HOST_CACHED;
@@ -118,6 +132,7 @@ impl MemoryArena {
 		wanted_list.into_iter().map(|(index, _)| index as u32).collect()
 	}
 
+	//==============================================================================
 	/// 구간 받기.
 	///
 	/// # 인자
@@ -128,6 +143,7 @@ impl MemoryArena {
 	///
 	/// # 돌려줌
 	/// 구간. 메모리가 모자라면 까닭.
+	//==============================================================================
 	pub(crate) fn allocate(&self, what: &str, requirements: &vk::MemoryRequirements, kind: MemoryKind, is_image: bool) -> Result<MemoryLease, String> {
 		let mut last_error = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
 		for type_index in self.list_types(requirements.memory_type_bits, kind) {
@@ -143,14 +159,17 @@ impl MemoryArena {
 		explain(&format!("{} 에 쓸 메모리 {} 바이트 받기", what, requirements.size), Err(last_error))
 	}
 
+	//==============================================================================
 	/// 한 타입의 메모리에서 구간 받기. (작은 것은 덩어리에서 자르고, 큰 것은 메모리 하나를 통째로 쓴다)
+	//==============================================================================
 	fn allocate_from(&self, type_index: u32, requirements: &vk::MemoryRequirements, kind: MemoryKind, is_image: bool) -> Result<MemoryLease, vk::Result> {
 		let memory_type = self.gpu.memory_properties.memory_types[type_index as usize];
 		let heap_byte_count = self.gpu.memory_properties.memory_heaps[memory_type.heap_index as usize].size;
 		let block_byte_count = if kind == MemoryKind::Local { LOCAL_BLOCK_BYTE_COUNT } else { HOST_BLOCK_BYTE_COUNT }.min((heap_byte_count / 8).next_multiple_of(1024 * 1024));
 		if requirements.size > block_byte_count / 4 {
 			let block = self.create_block(type_index, requirements.size, kind)?;
-			return Ok(MemoryLease { start: block.free_ranges.borrow_mut().take(requirements.size, 1).unwrap_or(0), block, byte_count: requirements.size });
+			let start = block.free_ranges.borrow_mut().take(requirements.size, 1).unwrap_or(0);
+			return Ok(MemoryLease { block, start, byte_count: requirements.size });
 		}
 		let mut block_table = self.block_table.borrow_mut();
 		let block_list = block_table.entry((type_index, is_image)).or_default();
@@ -163,7 +182,9 @@ impl MemoryArena {
 		cut(&block).ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
 	}
 
+	//==============================================================================
 	/// 메모리 덩어리 하나 받기.
+	//==============================================================================
 	fn create_block(&self, type_index: u32, byte_count: u64, kind: MemoryKind) -> Result<Rc<MemoryBlock>, vk::Result> {
 		let device = &self.gpu.device;
 		// SAFETY: 이 장치의 메모리이고, 여는 데 실패하면 바로 놓는다.
@@ -177,12 +198,16 @@ impl MemoryArena {
 		}
 	}
 
+	//==============================================================================
 	/// 나눠 쓰는 덩어리의 수.
+	//==============================================================================
 	pub(crate) fn count_blocks(&self) -> usize {
 		self.block_table.borrow().values().map(Vec::len).sum()
 	}
 
+	//==============================================================================
 	/// 빈 덩어리 놓기. (갈래마다 하나는 남긴다)
+	//==============================================================================
 	pub(crate) fn trim(&self) {
 		for block_list in self.block_table.borrow_mut().values_mut() {
 			let mut empty_count = 0;
@@ -207,8 +232,19 @@ pub(crate) enum Retired {
 	BufferRange(Rc<BufferChunk>, usize, usize),
 	/// 판에 붙은 것의 묶음.
 	Framebuffer(vk::Framebuffer),
-	/// 서술자의 모음.
-	DescriptorPool(vk::DescriptorPool),
+}
+
+/// 무덤의 문지기. (장치의 맨 뒤에 두어, 자원을 모두 놓은 뒤에 무덤을 비운다)
+/// - 버퍼의 구간은 버퍼를 쥔 채로 무덤에 들고 그 버퍼는 무덤을 쥔다. 비우지 않으면 서로 쥐어 끝까지 남는다.
+pub(crate) struct GraveyardCloser(pub(crate) Rc<Graveyard>);
+
+impl Drop for GraveyardCloser {
+	//==============================================================================
+	/// 모두 놓기. (GPU 가 쉰 뒤에)
+	//==============================================================================
+	fn drop(&mut self) {
+		self.0.sweep(u64::MAX);
+	}
 }
 
 /// 무덤. (GPU 가 다 쓰기를 기다리는 것들)
@@ -218,26 +254,34 @@ pub(crate) struct Graveyard {
 }
 
 impl Graveyard {
+	//==============================================================================
 	/// 빈 무덤.
+	//==============================================================================
 	pub(crate) fn new(gpu: Arc<Gpu>) -> Graveyard {
 		Graveyard { gpu, entry_list: RefCell::default() }
 	}
 
+	//==============================================================================
 	/// 넣기.
 	///
 	/// # 인자
 	/// - `last_use_serial`: 마지막으로 쓴 차례.
 	/// - `retired`: 놓을 것.
+	//==============================================================================
 	pub(crate) fn bury(&self, last_use_serial: u64, retired: Retired) {
 		self.entry_list.borrow_mut().push((last_use_serial, retired));
 	}
 
+	//==============================================================================
 	/// 기다리는 것의 수.
+	//==============================================================================
 	pub(crate) fn count(&self) -> usize {
 		self.entry_list.borrow().len()
 	}
 
+	//==============================================================================
 	/// 끝난 것 놓기. (넣은 차례대로, 놓다가 다시 들어오는 것도 있어 꺼낸 뒤에 놓는다)
+	//==============================================================================
 	pub(crate) fn sweep(&self, completed_serial: u64) {
 		loop {
 			let dead_list: Vec<(u64, Retired)> = {
@@ -255,7 +299,9 @@ impl Graveyard {
 		}
 	}
 
+	//==============================================================================
 	/// 하나 놓기.
+	//==============================================================================
 	fn destroy(&self, retired: Retired) {
 		let device = &self.gpu.device;
 		// SAFETY: GPU 가 다 썼고, 이것을 쥔 것이 없다. 물건을 먼저 놓고 자리를 비운다.
@@ -280,9 +326,6 @@ impl Graveyard {
 				Retired::Framebuffer(framebuffer) => {
 					device.destroy_framebuffer(framebuffer, None);
 				}
-				Retired::DescriptorPool(pool) => {
-					device.destroy_descriptor_pool(pool, None);
-				}
 			}
 		}
 	}
@@ -299,7 +342,9 @@ pub(crate) struct BufferSource {
 }
 
 impl BufferSource {
+	//==============================================================================
 	/// 생성.
+	//==============================================================================
 	pub(crate) fn new(gpu: Arc<Gpu>, memory: Rc<MemoryArena>, graveyard: Rc<Graveyard>) -> BufferSource {
 		BufferSource { gpu, memory, graveyard, next_number: Rc::new(Cell::new(1)) }
 	}
@@ -321,6 +366,7 @@ pub(crate) struct BufferChunk {
 }
 
 impl BufferChunk {
+	//==============================================================================
 	/// 버퍼 짓기.
 	///
 	/// # 인자
@@ -331,6 +377,7 @@ impl BufferChunk {
 	///
 	/// # 돌려줌
 	/// 버퍼. 한도를 넘거나 메모리가 모자라면 까닭.
+	//==============================================================================
 	pub(crate) fn new(source: &BufferSource, label: &str, byte_count: usize, kind: MemoryKind) -> Result<Rc<BufferChunk>, String> {
 		if byte_count > MAXIMUM_BUFFER_BYTE_COUNT {
 			return Err(format!("Vulkan 장치: '{}' 의 버퍼 {} 바이트는 버퍼 하나의 한도 {} 바이트를 넘습니다.", label, byte_count, MAXIMUM_BUFFER_BYTE_COUNT));
@@ -357,14 +404,18 @@ impl BufferChunk {
 		Ok(Rc::new(BufferChunk { buffer, number, contents: lease.read_contents(), lease: Cell::new(Some(lease)), byte_count, last_use_serial: Cell::new(0), free_ranges: RefCell::new(None), graveyard: source.graveyard.clone() }))
 	}
 
+	//==============================================================================
 	/// GPU 의 메모리에 있어 CPU 가 보지 못하는지.
+	//==============================================================================
 	pub(crate) fn is_static(&self) -> bool {
 		self.contents.is_null()
 	}
 }
 
 impl Drop for BufferChunk {
+	//==============================================================================
 	/// 버리기. (GPU 가 다 쓴 뒤에 놓는다)
+	//==============================================================================
 	fn drop(&mut self) {
 		if let Some(lease) = self.lease.take() {
 			self.graveyard.bury(self.last_use_serial.get(), Retired::Buffer(self.buffer, lease));
@@ -381,7 +432,9 @@ pub(crate) struct RangeLease {
 }
 
 impl Drop for RangeLease {
+	//==============================================================================
 	/// 구간 돌려주기.
+	//==============================================================================
 	fn drop(&mut self) {
 		self.chunk.graveyard.bury(self.last_use_serial.get(), Retired::BufferRange(self.chunk.clone(), self.start, self.byte_count));
 	}
@@ -398,13 +451,17 @@ pub(crate) struct BufferSlice {
 }
 
 impl BufferSlice {
+	//==============================================================================
 	/// 버퍼 하나를 통째로 쓰는 자리.
+	//==============================================================================
 	pub(crate) fn new_whole(chunk: Rc<BufferChunk>) -> BufferSlice {
 		let capacity = chunk.byte_count;
 		BufferSlice { chunk, byte_offset: 0, capacity, lease: None }
 	}
 
+	//==============================================================================
 	/// 바이트 쓰기. (CPU 가 보는 버퍼의, GPU 가 읽고 있지 않은 자리에만 부른다)
+	//==============================================================================
 	pub(crate) fn write(&self, byte_offset: usize, bytes: &[u8]) {
 		assert!(!self.chunk.is_static() && byte_offset.checked_add(bytes.len()).is_some_and(|end| end <= self.capacity), "Vulkan 장치: 버퍼 밖에 쓰려고 합니다. (자리 {}, {} 바이트, 버퍼 {} 바이트)", byte_offset, bytes.len(), self.capacity);
 		// SAFETY: 위에서 본 대로 버퍼 안이고, 메모리는 버퍼가 사는 동안 열려 있다.
@@ -413,14 +470,18 @@ impl BufferSlice {
 		}
 	}
 
+	//==============================================================================
 	/// 바이트 읽기. (CPU 가 보는 버퍼만)
+	//==============================================================================
 	pub(crate) fn read(&self, byte_count: usize) -> &[u8] {
 		assert!(!self.chunk.is_static() && byte_count <= self.capacity, "Vulkan 장치: 버퍼 밖을 읽으려고 합니다.");
 		// SAFETY: 버퍼 안이고, 쓰는 것은 이 스레드가 이 자리를 빌리지 않은 때뿐이다. GPU 가 쓰는 자리(되읽기)는 다 쓴 뒤에 읽는다.
 		unsafe { std::slice::from_raw_parts(self.chunk.contents.add(self.byte_offset), byte_count) }
 	}
 
+	//==============================================================================
 	/// 이 명령에서 쓴다고 적기.
+	//==============================================================================
 	#[inline]
 	pub(crate) fn mark_used(&self, serial: u64) {
 		self.chunk.last_use_serial.set(serial);
@@ -443,17 +504,22 @@ pub(crate) struct BufferArena {
 	large_chunk_list: Vec<Rc<BufferChunk>>,
 }
 
+//==============================================================================
 /// 다시 써도 되는 버퍼인지. (쥔 쪽이 이 목록뿐이고 GPU 가 다 썼다)
+//==============================================================================
 fn is_reusable(chunk: &Rc<BufferChunk>, completed_serial: u64) -> bool {
 	Rc::strong_count(chunk) == 1 && chunk.last_use_serial.get() <= completed_serial
 }
 
 impl BufferArena {
+	//==============================================================================
 	/// 빈 모음.
+	//==============================================================================
 	pub(crate) fn new(source: BufferSource, label: &'static str) -> BufferArena {
 		BufferArena { source, label, current: None, cursor: 0, chunk_list: Vec::new(), large_chunk_list: Vec::new() }
 	}
 
+	//==============================================================================
 	/// 자리 받기. (내용은 정해지지 않는다, 시작은 256 의 배수다)
 	///
 	/// # 인자
@@ -462,6 +528,7 @@ impl BufferArena {
 	///
 	/// # 돌려줌
 	/// 자리. 메모리가 모자라면 까닭.
+	//==============================================================================
 	pub(crate) fn allocate(&mut self, byte_count: usize, serials: [u64; 2]) -> Result<BufferSlice, String> {
 		let [serial, completed_serial] = serials;
 		if byte_count > MAXIMUM_SLICE_BYTE_COUNT {
@@ -491,7 +558,9 @@ impl BufferArena {
 		Ok(BufferSlice { chunk, byte_offset: 0, capacity: byte_count, lease: None })
 	}
 
+	//==============================================================================
 	/// 큰 자리 받기. (버퍼 하나를 통째로, 크기가 맞는 쉬는 것이 있으면 그것을)
+	//==============================================================================
 	fn allocate_large(&mut self, byte_count: usize, serials: [u64; 2]) -> Result<BufferSlice, String> {
 		let fitting_chunk = self.large_chunk_list.iter().filter(|chunk| (byte_count..=byte_count.saturating_mul(2)).contains(&chunk.byte_count) && is_reusable(chunk, serials[1])).min_by_key(|chunk| chunk.byte_count).cloned();
 		let chunk = match fitting_chunk {
@@ -509,19 +578,25 @@ impl BufferArena {
 		Ok(BufferSlice::new_whole(chunk))
 	}
 
+	//==============================================================================
 	/// 바이트를 새 자리에 쓰기.
+	//==============================================================================
 	pub(crate) fn upload(&mut self, bytes: &[u8], serials: [u64; 2]) -> Result<BufferSlice, String> {
 		let slice = self.allocate(bytes.len(), serials)?;
 		slice.write(0, bytes);
 		Ok(slice)
 	}
 
+	//==============================================================================
 	/// 버퍼의 수.
+	//==============================================================================
 	pub(crate) fn count_chunks(&self) -> usize {
 		self.chunk_list.len() + self.large_chunk_list.len() + usize::from(self.current.is_some())
 	}
 
+	//==============================================================================
 	/// 오래 쉰 버퍼 놓기. (프레임마다 부른다)
+	//==============================================================================
 	pub(crate) fn trim(&mut self, serials: [u64; 2]) {
 		for chunk_list in [&mut self.chunk_list, &mut self.large_chunk_list] {
 			chunk_list.retain(|chunk| !is_reusable(chunk, serials[1]) || chunk.last_use_serial.get() + IDLE_SERIAL_COUNT > serials[0]);
@@ -536,16 +611,20 @@ pub(crate) struct StaticBufferArena {
 }
 
 impl StaticBufferArena {
+	//==============================================================================
 	/// 빈 모음.
+	//==============================================================================
 	pub(crate) fn new(source: BufferSource) -> StaticBufferArena {
 		StaticBufferArena { source, chunk_list: Vec::new() }
 	}
 
+	//==============================================================================
 	/// 자리 받기. (내용은 정해지지 않는다)
 	///
 	/// # 인자
 	/// - `label`: 버퍼의 이름.
 	/// - `byte_count`: 바이트.
+	//==============================================================================
 	pub(crate) fn allocate(&mut self, label: &str, byte_count: usize) -> Result<BufferSlice, String> {
 		if byte_count > MAXIMUM_STATIC_SLICE_BYTE_COUNT {
 			return Ok(BufferSlice::new_whole(BufferChunk::new(&self.source, label, byte_count, MemoryKind::Local)?));
@@ -562,19 +641,25 @@ impl StaticBufferArena {
 		StaticBufferArena::cut(&chunk, byte_count).ok_or_else(|| String::from("Vulkan 장치: 새 버퍼에서 자리를 받지 못했습니다."))
 	}
 
+	//==============================================================================
 	/// 버퍼에서 자르기.
+	//==============================================================================
 	fn cut(chunk: &Rc<BufferChunk>, byte_count: usize) -> Option<BufferSlice> {
 		let start = chunk.free_ranges.borrow_mut().as_mut()?.take(byte_count as u64, BUFFER_ALIGNMENT as u64)? as usize;
 		let lease = Rc::new(RangeLease { chunk: chunk.clone(), start, byte_count, last_use_serial: Cell::new(0) });
 		Some(BufferSlice { chunk: chunk.clone(), byte_offset: start, capacity: byte_count, lease: Some(lease) })
 	}
 
+	//==============================================================================
 	/// 버퍼의 수.
+	//==============================================================================
 	pub(crate) fn count_chunks(&self) -> usize {
 		self.chunk_list.len()
 	}
 
+	//==============================================================================
 	/// 빈 버퍼 놓기. (하나는 남긴다)
+	//==============================================================================
 	pub(crate) fn trim(&mut self) {
 		let mut empty_count = 0;
 		self.chunk_list.retain(|chunk| {

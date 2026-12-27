@@ -1,7 +1,9 @@
+//==============================================================================
 //! 로더와 인스턴스와 장치. (GPU 고르기, 있으면 쓰는 기능, 검사 층의 글)
 //! - 로더(libvulkan, vulkan-1.dll)는 실행 중에 연다. 없으면 까닭을 주고 물러선다. 링크하지 않아 Vulkan 이 없는 기계에서도 실행 파일이 켜진다.
 //! - 바닥은 Vulkan 1.1 이다. 그 뒤의 판에 든 것과 확장에는 기대지 않는다. 있으면 나은 것(GpuFeatures)은 장치에 묻고, 없을 때의 길을 따로 둔다.
 //! - 장치와 여기서 나온 것은 여러 스레드가 나눠 쥔다(Arc). 마지막에 놓일 때 장치와 인스턴스를 버린다. 큐에 내는 것은 그리는 스레드만 한다.
+//==============================================================================
 use crate::format::FormatTable;
 use ash::vk;
 use std::ffi::{c_void, CStr, CString};
@@ -13,7 +15,9 @@ const VALIDATION_LAYER_NAME: &CStr = c"VK_LAYER_KHRONOS_validation";
 /// 받는 Vulkan 의 가장 낮은 판.
 const MINIMUM_API_VERSION: u32 = vk::API_VERSION_1_1;
 
+//==============================================================================
 /// 무엇을 하다 났는지와 함께 오류를 글로.
+//==============================================================================
 pub(crate) fn explain<T>(what: &str, result: Result<T, vk::Result>) -> Result<T, String> {
 	result.map_err(|error| format!("Vulkan 장치: {} 에 실패했습니다. ({:?} {})", what, error.as_raw(), error))
 }
@@ -80,12 +84,23 @@ struct Candidate {
 	timestamp_bit_count: u32,
 }
 
+/// 이 장치의 잘못이 아니라 적지도 세지도 않는 글. (Metal 위에서 도는 드라이버에서만 나온다)
+/// - 앞의 둘: 검사 층은 시험 중인 확장(VK_KHR_portability_subset)을 모르고 지어져, 규격이 켜라고 한 확장과 구조체를 모른다고 적는다.
+/// - 셋째: Metal 은 띠를 끊는 색인을 끄지 못한다. 엔진의 다른 장치도 그 색인으로 그리지 않는다.
+/// - 넷째: MoltenVK 는 섞기를 끈 정수 판에도 섞는다고 적는다. (판을 여럿 건 파이프라인에서, 섞기를 끈 것을 적어 보고 확인했다) 정말 섞게 지었으면 검사 층이 따로 적는다.
+const KNOWN_MESSAGE_LIST: [&str; 4] = ["unknown VkStructureType (1000163000)", "VK_KHR_portability_subset is not a known extension string", "Metal does not support disabling primitive restart", "VK_ERROR_FEATURE_NOT_PRESENT: Blending is enabled for attachment"];
+
+//==============================================================================
 /// 검사 층의 글을 표준 오류에 적고 세기.
+//==============================================================================
 unsafe extern "system" fn report_message(severity: vk::DebugUtilsMessageSeverityFlagsEXT, _kind: vk::DebugUtilsMessageTypeFlagsEXT, data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>, user_data: *mut c_void) -> vk::Bool32 {
 	// SAFETY: 층이 부르는 동안 살아 있는 글과, 메신저보다 오래 사는 셈의 자리다.
 	unsafe {
 		if let (Some(data), Some(message_count)) = (data.as_ref(), user_data.cast::<MessageCount>().as_ref()) {
 			let text = data.message_as_c_str().map_or_else(Default::default, CStr::to_string_lossy);
+			if KNOWN_MESSAGE_LIST.iter().any(|known_text| text.contains(known_text)) {
+				return vk::FALSE;
+			}
 			message_count.count.fetch_add(1, Ordering::Relaxed);
 			eprintln!("Vulkan 검사 층: {} {}", if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) { "오류" } else { "경고" }, text);
 		}
@@ -93,7 +108,9 @@ unsafe extern "system" fn report_message(severity: vk::DebugUtilsMessageSeverity
 	vk::FALSE
 }
 
+//==============================================================================
 /// 로더 열기. (환경 변수 VANILLA_VULKAN_LIBRARY 가 있으면 그 파일, 없으면 운영체제가 찾는 이름)
+//==============================================================================
 fn open_loader() -> Result<ash::Entry, String> {
 	let library_path = std::env::var_os("VANILLA_VULKAN_LIBRARY").filter(|path| !path.is_empty());
 	// SAFETY: Vulkan 의 로더는 여는 것만으로 다른 것을 건드리지 않는다.
@@ -106,11 +123,14 @@ fn open_loader() -> Result<ash::Entry, String> {
 	result.map_err(|error| format!("Vulkan 장치: Vulkan 로더를 열지 못했습니다. ({}) 그래픽 드라이버를 깔거나, 로더의 경로를 환경 변수 VANILLA_VULKAN_LIBRARY 로 줍니다.", error))
 }
 
+//==============================================================================
 /// 이름 하나가 목록에 있는지.
+//==============================================================================
 fn has_name(name_list: &[&CStr], name: &CStr) -> bool {
 	name_list.contains(&name)
 }
 
+//==============================================================================
 /// 인스턴스 짓기.
 ///
 /// # 인자
@@ -119,6 +139,7 @@ fn has_name(name_list: &[&CStr], name: &CStr) -> bool {
 ///
 /// # 돌려줌
 /// 인스턴스와, 검사 층을 켰는지.
+//==============================================================================
 fn create_instance(entry: &ash::Entry, debug_level: u32) -> Result<(ash::Instance, bool), String> {
 	// SAFETY: 로더의 물음들이고, 받은 목록은 이 함수가 쥔다.
 	unsafe {
@@ -171,7 +192,9 @@ fn create_instance(entry: &ash::Entry, debug_level: u32) -> Result<(ash::Instanc
 	}
 }
 
+//==============================================================================
 /// 검사 층의 글을 받기 시작하기.
+//==============================================================================
 fn open_debug_reporter(entry: &ash::Entry, instance: &ash::Instance) -> Result<DebugReporter, String> {
 	let loader = ash::ext::debug_utils::Instance::new(entry, instance);
 	let message_count = Box::new(MessageCount::default());
@@ -185,7 +208,9 @@ fn open_debug_reporter(entry: &ash::Entry, instance: &ash::Instance) -> Result<D
 	Ok(DebugReporter { loader, messenger, message_count })
 }
 
+//==============================================================================
 /// 갈래마다의 차례. (작은 것부터 고른다)
+//==============================================================================
 fn read_kind_order(kind: vk::PhysicalDeviceType) -> u32 {
 	match kind {
 		vk::PhysicalDeviceType::DISCRETE_GPU => 0,
@@ -196,8 +221,10 @@ fn read_kind_order(kind: vk::PhysicalDeviceType) -> u32 {
 	}
 }
 
+//==============================================================================
 /// 쓸 GPU 고르기. (따로 단 GPU 가 먼저이고, 환경 변수 VANILLA_VULKAN_ADAPTER 를 주면 이름에 그 글이 든 것만 본다)
 /// - CPU 로 흉내 내는 것(lavapipe)은 이름으로 고르거나 그것 하나뿐일 때만 쓴다.
+//==============================================================================
 fn select_physical_device(instance: &ash::Instance) -> Result<Candidate, String> {
 	let wanted_name = std::env::var("VANILLA_VULKAN_ADAPTER").ok().filter(|name| !name.is_empty()).map(|name| name.to_lowercase());
 	// SAFETY: 이 인스턴스의 물음들이다.
@@ -235,10 +262,12 @@ fn select_physical_device(instance: &ash::Instance) -> Result<Candidate, String>
 }
 
 impl Gpu {
+	//==============================================================================
 	/// 로더를 열고 GPU 를 골라 장치 짓기.
 	///
 	/// # 돌려줌
 	/// 장치. Vulkan 1.1 을 받는 GPU 가 없으면 까닭.
+	//==============================================================================
 	pub(crate) fn open() -> Result<Arc<Gpu>, String> {
 		let debug_level = std::env::var("VANILLA_VULKAN_DEBUG").ok().and_then(|value| value.parse::<u32>().ok()).unwrap_or(0);
 		let entry = open_loader()?;
@@ -258,7 +287,9 @@ impl Gpu {
 		}
 	}
 
+	//==============================================================================
 	/// 인스턴스에서 장치까지 짓기. (짓지 못하면 인스턴스는 부르는 쪽이 버린다)
+	//==============================================================================
 	fn create(entry: &ash::Entry, instance: &ash::Instance, has_reporter: bool) -> Result<Gpu, String> {
 		let candidate = select_physical_device(instance)?;
 		let Candidate { physical_device, properties, name, queue_family, timestamp_bit_count } = candidate;
@@ -278,6 +309,8 @@ impl Gpu {
 				}
 				portability.p_next = std::ptr::null_mut();
 				let enabled = vk::PhysicalDeviceFeatures {
+					// 버퍼 밖을 읽는 그리기가 다른 메모리를 읽지 않게 한다. (모든 GPU 가 받는다, Direct3D 와 WebGL 도 그렇게 지킨다)
+					robust_buffer_access: vk::TRUE,
 					independent_blend: supported.independent_blend,
 					sampler_anisotropy: supported.sampler_anisotropy,
 					large_points: supported.large_points,
@@ -341,12 +374,16 @@ impl Gpu {
 		})
 	}
 
+	//==============================================================================
 	/// 검사 층이 준 글의 수. (켜지 않았으면 0)
+	//==============================================================================
 	pub(crate) fn read_message_count(&self) -> u64 {
 		self.debug_reporter.as_ref().map_or(0, |reporter| reporter.message_count.count.load(Ordering::Relaxed))
 	}
 
+	//==============================================================================
 	/// 물건에 이름 붙이기. (디버그 도구와 검사 층의 글에 보인다, 검사 층을 켰을 때만)
+	//==============================================================================
 	pub(crate) fn set_label<H: vk::Handle>(&self, handle: H, label: &str) {
 		let Some(debug_device) = &self.debug_device else {
 			return;
@@ -360,7 +397,9 @@ impl Gpu {
 }
 
 impl Drop for Gpu {
+	//==============================================================================
 	/// 버리기. (여기서 나온 것은 모두 먼저 버렸고 GPU 는 쉬고 있다)
+	//==============================================================================
 	fn drop(&mut self) {
 		// SAFETY: 이 장치에서 나온 것은 모두 이것을 쥐고 있어 이미 버려졌다.
 		unsafe {
