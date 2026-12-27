@@ -54,6 +54,7 @@
 //! ```
 //! <!-- image: toon-style.webp -->
 //==============================================================================
+use crate::core::reachableprogram::{self, ReachablePrograms};
 use crate::core::glcontext::GlContext;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -717,6 +718,21 @@ impl ScreenOutline {
 	}
 
 	//==============================================================================
+	/// 지을 수 있는 프로그램을 모두 셰이더 적기에 알리기. (지을 때의 아홉과 선의 판 변형)
+	/// - 품질이 켜는 모서리 어둠과 깊이 림과 화면 공간 반사도 이것을 미리 그리기로 쓴다. 그때 무엇이 담길지는 적는 실행이 모르므로 변형을 모두 적는다. (작은 셰이더다)
+	/// - 재질 텍스처(LINE_VARIANT_MATERIAL)는 재질 판(LINE_VARIANT_MATERIAL_TARGET)과 함께만 쓴다.
+	//==============================================================================
+	pub(crate) fn note_reachable_programs(programs: &ReachablePrograms, color_space: ColorSpace) {
+		for (index, (vertex_shader, fragment_shader)) in ScreenOutline::read_program_sources(color_space, false).iter().enumerate() {
+			programs.add(&format!("ScreenOutline [{}]", index), vertex_shader, fragment_shader);
+		}
+		for variant_index in (1..LINE_VARIANT_COUNT).filter(|variant_index| variant_index & LINE_VARIANT_MATERIAL == 0 || variant_index & LINE_VARIANT_MATERIAL_TARGET != 0) {
+			let (vertex_shader, fragment_shader) = read_line_variant_sources(variant_index);
+			programs.add(&format!("ScreenOutline/line {:b}", variant_index), &vertex_shader, &fragment_shader);
+		}
+	}
+
+	//==============================================================================
 	/// 생성. (아홉 프로그램과 빈 버텍스 어레이를 짓는다, 선의 판은 첫 begin_line_ids 에서, 색 공간은 엔진의 것)
 	///
 	/// # 인자
@@ -740,6 +756,7 @@ impl ScreenOutline {
 	/// 새 화면 공간 바깥선. 셰이더를 짓지 못하거나 버텍스 어레이를 못 만들면 Err(오류 글).
 	//==============================================================================
 	pub fn new_with_options(gl: &GlContext, options: ScreenOutlineOptions) -> Result<ScreenOutline, String> {
+		reachableprogram::note_once(("ScreenOutline", options.color_space), |programs| ScreenOutline::note_reachable_programs(programs, options.color_space));
 		let joint_block_buffer = JointBlockBuffer::new(gl)?;
 		let line_program = ShaderProgram::create_with_attribute_locations(gl, LINE_VERTEX_SHADER, LINE_FRAGMENT_SHADER, &read_line_attribute_locations())?;
 		let seed_program = ShaderProgram::new(gl, SCREEN_TRIANGLE_VERTEX_SHADER, SEED_FRAGMENT_SHADER)?;

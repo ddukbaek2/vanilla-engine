@@ -235,7 +235,7 @@ impl ShaderProgramCache {
 	//==============================================================================
 	/// 요청의 이름. (셰이더와 패스, 재질의 이름, 켠 것과 키워드 마스크, 그래픽 장치의 오류 글과 디버그 도구에 나온다)
 	//==============================================================================
-	fn describe_request(shader: &Shader, request: &ShaderProgramRequest) -> String {
+	pub(crate) fn describe_request(shader: &Shader, request: &ShaderProgramRequest) -> String {
 		let mut name = format!("{} {}", shader.get_name(), request.pass.map(|pass| pass.as_str()).unwrap_or("none"));
 		if let Some(material) = request.material {
 			name.push_str(&format!(" '{}'", material.get_name()));

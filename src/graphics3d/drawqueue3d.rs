@@ -69,6 +69,7 @@ use crate::graphics3d::materialbase::read_render_queue_value;
 use crate::graphics3d::skinnedmodel::SkinnedModel;
 use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOptions3D};
 use crate::graphics3d::stencilstate::CompareFunction;
+use crate::graphics3d::toon::toonlightset::ToonLightSet;
 use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_cull_mode, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, HairShadowDraw, HairShadowDrawKind, FAKE_SHADOW_VARIANT_HAIR, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toondissolve::{is_dissolvable_material, ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
 use crate::graphics3d::screenoutline::{read_line_surface_variant, read_reflector_textures, LineDrawOptions, ScreenOutline, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_MATERIAL, LINE_VARIANT_MORPH, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
@@ -1307,6 +1308,39 @@ impl<'a> DrawQueue3D<'a> {
 	}
 
 	//==============================================================================
+	/// 담은 것 가운데 품질이 켜야 그려지는 것을 셰이더 적기에 알리기. (적기를 켜지 않았으면 하는 일이 없다)
+	/// - 그림자를 끈 품질로 적으면 드리우기만 하는 것이, 앞머리 그림자의 길은 고르지 않은 쪽이 한 번도 그려지지 않는다. 몸의 변형은 렌더러가 그리기마다 적는다.
+	/// - 후처리의 모서리 어둠과 화면 공간 반사는 끈 품질이어도 켜질 수 있다고 렌더러에 알린다.
+	//==============================================================================
+	pub(crate) fn note_reachable_items(&self, renderer: &ToonRenderer) {
+		if !crate::core::reachableprogram::is_recording() {
+			return;
+		}
+		if let Some(post_process) = self.post_process.borrow().as_ref() {
+			post_process.mark_reachable_features();
+		}
+		let is_hair_shadow_drawn = self.is_hair_shadow_drawn();
+		for item in &self.item_list {
+			let is_drawn_caster = !item.is_transparent && !item.options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item));
+			let hair_shadow_roles = (is_hair_shadow_drawn && is_hair_shadow_caster(item), is_hair_shadow_drawn && is_hair_shadow_receiver(item));
+			renderer.note_reachable_shadows(&item.options, item.mesh, item.instance_buffer.map(|instance_buffer| instance_buffer.get_layout()), is_drawn_caster, hair_shadow_roles);
+		}
+	}
+
+	//==============================================================================
+	/// 담은 것에 건 빛 묶음. (같은 것은 한 번, 렌더러의 기본 빛 묶음은 빼고, 셰이더 적기가 쓴다)
+	//==============================================================================
+	pub(crate) fn list_light_sets(&self) -> Vec<&'a ToonLightSet> {
+		let mut light_set_list: Vec<&'a ToonLightSet> = Vec::new();
+		for light_set in self.item_list.iter().filter_map(|item| item.options.light_set) {
+			if !light_set_list.iter().any(|listed| std::ptr::eq(*listed, light_set)) {
+				light_set_list.push(light_set);
+			}
+		}
+		light_set_list
+	}
+
+	//==============================================================================
 	/// 선의 판에 쓰일 갈래를 넣은 선의 판의 목록. (선의 판에 그려질 불투명한 것이 모프 타깃, 디졸브, 양면 재질, 알파 시험을 쓰고 선의 판 주인이 있음, 원본 readProgramRequests 의 lineProgramList)
 	/// - 선의 판 주인은 화면 공간 바깥선, 없으면 모서리 어둠이나 깊이 림이나 반사하는 것이 있는 화면 공간 반사를 켠 후처리의 미리 그리기다. (원본 readLineSource)
 	///
@@ -1621,6 +1655,7 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	pub fn draw(&self, gl: &GlContext, renderer: &mut ToonRenderer, camera: &Camera3D) {
 		crate::core::frameprofiler::begin_gpu_scope(gl, "toonDrawQueue");
+		self.note_reachable_items(renderer);
 		apply_engine_frame_time(renderer); // 셰이더 시간 애니메이션의 프레임 시각. (엔진이 없으면 렌더러 값 그대로)
 		let is_ambient_occlusion_applied = if renderer.is_camera_relative_rendering() {
 			// 카메라 상대 렌더링이면 선의 판, 모서리 어둠, 비치는 것의 깊이, 후처리 뒤 그리기도 렌더러와 같은 상대 보기와 원점(카메라 눈)으로 한다.
@@ -1664,6 +1699,7 @@ impl<'a> DrawQueue3D<'a> {
 	//==============================================================================
 	pub fn draw_with_matrices(&self, gl: &GlContext, renderer: &mut ToonRenderer, view_matrix: &Matrix4, projection_matrix: &Matrix4) {
 		crate::core::frameprofiler::begin_gpu_scope(gl, "toonDrawQueue");
+		self.note_reachable_items(renderer);
 		apply_engine_frame_time(renderer); // 셰이더 시간 애니메이션의 프레임 시각. (엔진이 없으면 렌더러 값 그대로)
 		let is_ambient_occlusion_applied = if renderer.is_camera_relative_rendering() {
 			let (relative_view_matrix, render_origin) = read_relative_view(view_matrix);

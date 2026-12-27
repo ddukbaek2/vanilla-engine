@@ -65,6 +65,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
+use crate::core::reachableprogram::{self, ReachableFeature, ReachablePrograms};
 use crate::core::glcontext::GlContext;
 use crate::core::gluniform::GlUniformF64;
 
@@ -80,7 +81,7 @@ use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTa
 use crate::graphics3d::screenoutline::{LineTarget, OutlineWidthUnit, ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::subsurfacescatteringpass::{read_subsurface_scattering_settings, SubsurfaceScatteringPass, SubsurfaceScatteringSettings};
 use crate::graphics3d::screenreflection::{create_strength_reflector, read_screen_reflection_settings, ScreenReflectionEffect, ScreenReflectionSettings, ScreenReflector};
-use crate::graphics3d::toon::toonrenderer::read_ambient_occlusion_color_value;
+use crate::graphics3d::toon::toonrenderer::{is_ambient_occlusion_color_used, read_ambient_occlusion_color_value};
 use crate::graphics3d::toon::toonview3d::ToonViewOutput;
 use crate::core::qualitysettings::{AmbientOcclusionMethod, QualityItem, QualityValues};
 use crate::graphics3d::shaderprogramcache::{ShaderProgramKey, ShaderProgramPrewarm, ShaderProgramPrewarmSource};
@@ -2056,6 +2057,7 @@ impl PostProcessStack {
 		};
 		let scene_options = RenderTargetOptions { color_attachment_count: 1, use_float_color, use_depth_texture: options.use_depth_texture, sample_count: requested_sample_count, depth_bits, use_stencil: options.use_stencil };
 		let scene_render_target = RenderTarget::new(gl, width.max(1), height.max(1), true, Some(scene_options))?;
+		reachableprogram::note_once(("PostProcessStack", options.color_space), |programs| PostProcessStack::note_reachable_programs(programs, options.color_space));
 		let mut bloom_effect = BloomEffect::new(gl)?;
 		bloom_effect.resize(gl, width.max(1), height.max(1))?;
 		bloom_effect.set_threshold(0.9, 1.6);
@@ -2157,6 +2159,59 @@ impl PostProcessStack {
 			post_process.apply_quality_values(gl, quality_values)?;
 		}
 		Ok(post_process)
+	}
+
+	//==============================================================================
+	/// 끈 품질이어도 켜질 수 있는 것을 몸을 그리는 렌더러에 알리기. (셰이더 적기를 켰을 때만, 그리기 줄과 모서리 어둠의 셈이 프레임마다 부른다)
+	/// - 모서리 어둠을 받는 몸과 화면 공간 반사가 바꿀 몫을 적는 몸은 변형이 따로다. 렌더러는 지금 프레임에 받은 것만 안다.
+	//==============================================================================
+	pub(crate) fn mark_reachable_features(&self) {
+		if !reachableprogram::is_recording() {
+			return;
+		}
+		if self.is_quality_following(QualityItem::AmbientOcclusion) || self.ambient_occlusion.get().is_enabled || !self.capsule_occlusion.capsules.is_empty() {
+			reachableprogram::mark_reachable_feature(ReachableFeature::AmbientOcclusion);
+			if is_ambient_occlusion_color_used(self.get_ambient_occlusion_color(), self.is_ambient_occlusion_multi_bounce()) {
+				reachableprogram::mark_reachable_feature(ReachableFeature::AmbientOcclusionColor);
+			}
+		}
+		if self.is_screen_reflection_enabled() || (self.is_quality_following(QualityItem::ScreenSpaceReflection) && self.screen_reflection.get().is_enabled) {
+			reachableprogram::mark_reachable_feature(ReachableFeature::ScreenReflection);
+		}
+	}
+
+	//==============================================================================
+	/// 품질 항목이 켜고 바꾸는 패스를 셰이더 적기에 알리기. (follow_quality_settings 가 거는 것마다, 후처리를 지은 게임에서만)
+	/// - FXAA 를 끄면 후처리 뒤 그리기가 옮기기 패스를 쓴다. (둘 다 알파를 나르는 꼴이 따로다)
+	/// - 모서리 어둠은 켬과 셈 방식을, 화면 공간 반사는 켬과 해상도 배율을 품질이 정한다. 모두 미리 그리기(ScreenOutline)가 있어야 그린다.
+	/// - 합성의 갈래(톤매핑, 색 표, 알파)와 다단 블룸, 표면 아래 흐림은 게임이 고르는 것이라 쓸 때 적힌다.
+	//==============================================================================
+	fn note_reachable_programs(programs: &ReachablePrograms, color_space: ColorSpace) {
+		let capsule_upsample = read_capsule_upsample_fragment_shader();
+		let light_capsule_upsample = read_light_capsule_upsample_fragment_shader();
+		for (name, fragment_shader) in [
+			("fxaa", FXAA_FRAGMENT_SHADER),
+			("fxaa alpha", FXAA_ALPHA_FRAGMENT_SHADER),
+			("after copy", AFTER_POST_PROCESS_COPY_FRAGMENT_SHADER),
+			("after copy alpha", AFTER_POST_PROCESS_COPY_ALPHA_FRAGMENT_SHADER),
+			("glare extract", GLARE_EXTRACT_FRAGMENT_SHADER),
+			("glare streak", GLARE_STREAK_FRAGMENT_SHADER),
+			("glare add", GLARE_ADD_FRAGMENT_SHADER),
+			("depth rim", DEPTH_RIM_FRAGMENT_SHADER),
+			("ambient occlusion", AMBIENT_OCCLUSION_FRAGMENT_SHADER),
+			("ambient occlusion blur", AMBIENT_OCCLUSION_BLUR_FRAGMENT_SHADER),
+			("ambient occlusion upsample", AMBIENT_OCCLUSION_UPSAMPLE_FRAGMENT_SHADER),
+			("light ambient occlusion", AMBIENT_OCCLUSION_LIGHT_FRAGMENT_SHADER),
+			("light ambient occlusion blur", AMBIENT_OCCLUSION_LIGHT_BLUR_FRAGMENT_SHADER),
+			("light ambient occlusion upsample", AMBIENT_OCCLUSION_LIGHT_UPSAMPLE_FRAGMENT_SHADER),
+			("capsule occlusion", AMBIENT_OCCLUSION_CAPSULE_FRAGMENT_SHADER),
+			("capsule occlusion upsample", &capsule_upsample),
+			("light capsule occlusion upsample", &light_capsule_upsample),
+		] {
+			programs.add_fullscreen(&format!("PostProcessStack/{}", name), fragment_shader);
+		}
+		ScreenReflectionEffect::note_reachable_programs(programs);
+		ScreenOutline::note_reachable_programs(programs, color_space);
 	}
 
 	//==============================================================================
@@ -4467,6 +4522,7 @@ impl PostProcessStack {
 	/// set_ambient_occlusion 으로 켰거나 is_capsule_occlusion_applied 면 true.
 	//==============================================================================
 	pub fn is_ambient_occlusion_enabled(&self) -> bool {
+		self.mark_reachable_features(); // 묻는 것은 켜졌으면 그리려는 것이다. (끈 품질로 적으면 여기서 그친다)
 		self.ambient_occlusion.get().is_enabled || self.is_capsule_occlusion_applied()
 	}
 
@@ -5399,6 +5455,7 @@ impl PostProcessStack {
 	/// ```
 	//==============================================================================
 	pub fn draw_ambient_occlusion_with_prepass_and_render_origin(&mut self, gl: &GlContext, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) -> Option<GlTexture> {
+		self.mark_reachable_features();
 		let prepass = self.ambient_occlusion_prepass.take()?;
 		let texture = match prepass.get_line_target() {
 			Some(line_target) => {
@@ -5463,6 +5520,7 @@ impl PostProcessStack {
 	/// ```
 	//==============================================================================
 	pub fn draw_ambient_occlusion_with_render_origin(&mut self, gl: &GlContext, line_target: &LineTarget, view_matrix: &Matrix4, projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) -> Option<GlTexture> {
+		self.mark_reachable_features();
 		let ambient_occlusion = self.ambient_occlusion.get();
 		let is_capsule_occlusion_applied = self.is_capsule_occlusion_applied();
 		if !ambient_occlusion.is_enabled && !is_capsule_occlusion_applied {

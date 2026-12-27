@@ -53,6 +53,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::core::qualitysettings::QualityItem;
+use crate::core::reachableprogram::{branch_states, read_switch_values};
 use crate::graphics3d::environmentmap::EnvironmentMap;
 use crate::graphics3d::lightmap::Lightmap;
 use crate::graphics3d::lightprobegroup::LightProbeGroup;
@@ -273,6 +274,19 @@ pub struct LightEnvironment {
 	sky_blur: f64,
 	/// 환경의 값을 바꿀 때마다 오르는 번호.
 	environment_version: u64,
+}
+
+//==============================================================================
+/// 장면 빛에서 품질이 정하는 값 한 벌. (셰이더 적기가 하나씩 걸어 보며 변형을 고른다, follow_quality_settings 가 거는 것과 같은 항목)
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LightQualityState {
+	point_light_limit: usize,
+	is_reflection_enabled: bool,
+	is_reflection_probe_blending: bool,
+	is_reflection_probe_box_projection: bool,
+	is_lightmap_directional: bool,
+	is_lightmap_bicubic: bool,
 }
 
 //==============================================================================
@@ -799,6 +813,94 @@ impl LightEnvironment {
 		if self.is_lightmap_bicubic_quality_following.get() {
 			self.is_lightmap_bicubic.set(quality_values.lightmap_bicubic);
 		}
+	}
+
+	//==============================================================================
+	/// 지금의 품질 값 한 벌. (셰이더 적기가 값을 걸어 본 뒤 되돌릴 때)
+	//==============================================================================
+	pub(crate) fn read_quality_state(&self) -> LightQualityState {
+		LightQualityState {
+			point_light_limit: self.point_light_limit.get(),
+			is_reflection_enabled: self.is_reflection_enabled.get(),
+			is_reflection_probe_blending: self.is_reflection_probe_blending.get(),
+			is_reflection_probe_box_projection: self.is_reflection_probe_box_projection.get(),
+			is_lightmap_directional: self.is_lightmap_directional.get(),
+			is_lightmap_bicubic: self.is_lightmap_bicubic.get(),
+		}
+	}
+
+	//==============================================================================
+	/// 품질 값 한 벌 걸기. (셰이더 적기만 쓴다, 셰이더에 올릴 값이 아니라 변형을 고르는 셈에만 쓰므로 판 번호를 올리지 않는다)
+	//==============================================================================
+	pub(crate) fn apply_quality_state(&self, state: &LightQualityState) {
+		self.point_light_limit.set(state.point_light_limit);
+		self.is_reflection_enabled.set(state.is_reflection_enabled);
+		self.is_reflection_probe_blending.set(state.is_reflection_probe_blending);
+		self.is_reflection_probe_box_projection.set(state.is_reflection_probe_box_projection);
+		self.is_lightmap_directional.set(state.is_lightmap_directional);
+		self.is_lightmap_bicubic.set(state.is_lightmap_bicubic);
+	}
+
+	//==============================================================================
+	/// 품질이 바뀌며 가질 수 있는 값 한 벌의 목록. (셰이더 적기만 쓴다, follow_quality_settings 가 거는 항목마다, 변형을 가르지 못하는 것은 지금 값만)
+	///
+	/// # 인자
+	/// - `is_reflection_read`: 환경 반사와 반사 프로브를 읽는 셰이더인지.
+	/// - `has_lightmap`: 라이트맵을 받는 그리기인지.
+	//==============================================================================
+	pub(crate) fn list_quality_states(&self, is_reflection_read: bool, has_lightmap: bool) -> Vec<LightQualityState> {
+		let current = self.read_quality_state();
+		let mut state_list = vec![current];
+		if self.is_point_light_limit_quality_following.get() {
+			branch_states(&mut state_list, &self.list_point_light_limits(), |state, point_light_limit| state.point_light_limit = point_light_limit);
+		}
+		if is_reflection_read && (self.environment_map.is_some() || self.reflection_probes.is_some()) {
+			branch_states(&mut state_list, read_switch_values(self.is_reflection_quality_following.get(), current.is_reflection_enabled), |state, is_enabled| state.is_reflection_enabled = is_enabled);
+		}
+		if is_reflection_read && self.reflection_probes.is_some() {
+			branch_states(&mut state_list, read_switch_values(self.is_reflection_probe_blending_quality_following.get(), current.is_reflection_probe_blending), |state, is_blending| state.is_reflection_probe_blending = is_blending);
+			branch_states(&mut state_list, read_switch_values(self.is_reflection_probe_box_projection_quality_following.get(), current.is_reflection_probe_box_projection), |state, is_enabled| state.is_reflection_probe_box_projection = is_enabled);
+		}
+		if has_lightmap {
+			branch_states(&mut state_list, read_switch_values(self.is_lightmap_directional_quality_following.get(), current.is_lightmap_directional), |state, is_enabled| state.is_lightmap_directional = is_enabled);
+			branch_states(&mut state_list, read_switch_values(self.is_lightmap_bicubic_quality_following.get(), current.is_lightmap_bicubic), |state, is_enabled| state.is_lightmap_bicubic = is_enabled);
+		}
+		state_list
+	}
+
+	//==============================================================================
+	/// 점광 수의 한도 가운데 변형을 가를 수 있는 것. (0 과, 앞에서부터 센 점광들의 꼴이 달라지는 수)
+	/// - 셰이더는 점광의 수가 아니라 있는지와, 그 가운데 스포트라이트, 거리 감쇠, 반지름, 구운 빛이 있는지로 갈린다.
+	//==============================================================================
+	fn list_point_light_limits(&self) -> Vec<usize> {
+		let mut limit_list = vec![0];
+		let mut known_shape = None;
+		let mut shape = (false, false, false, false, false);
+		for (index, point_light) in self.point_light_list.iter().enumerate() {
+			let is_baked = point_light.bake_mode == LightBakeMode::Baked;
+			shape = (shape.0 || point_light.direction.is_some(), shape.1 || point_light.decay > 0.0, shape.2 || point_light.range > 0.0, shape.3 || is_baked, shape.4 || !is_baked);
+			if known_shape != Some(shape) {
+				known_shape = Some(shape);
+				limit_list.push(index + 1);
+			}
+		}
+		limit_list
+	}
+
+	//==============================================================================
+	/// 변형을 고르는 셈이 읽는 장면 빛의 꼴. (셰이더 적기만 쓴다, 같으면 같은 변형들이 나온다)
+	//==============================================================================
+	pub(crate) fn read_variant_shape(&self) -> impl std::hash::Hash {
+		let is_following_list = [&self.is_point_light_limit_quality_following, &self.is_reflection_quality_following, &self.is_reflection_probe_blending_quality_following, &self.is_reflection_probe_box_projection_quality_following, &self.is_lightmap_directional_quality_following, &self.is_lightmap_bicubic_quality_following].map(Cell::get);
+		let point_light_shape_list: Vec<_> = self.list_point_light_limits().into_iter().filter(|limit| *limit > 0).map(|limit| {
+			let point_light = &self.point_light_list[limit - 1];
+			(point_light.direction.is_some(), point_light.decay > 0.0, point_light.range > 0.0, point_light.bake_mode == LightBakeMode::Baked)
+		}).collect();
+		(
+			(is_following_list, self.read_quality_state(), point_light_shape_list, self.read_baked_light_mask()),
+			(self.fill_color != [0.0; 3], self.fog.is_some(), self.environment_map.is_some(), self.is_reflection_active(), self.read_active_indirect_mode(), self.indirect_mode),
+			(self.reflection_probes.is_some(), self.read_active_reflection_probes().is_some(), self.read_active_light_probes().is_some(), self.light_probes.as_ref().is_some_and(LightProbeGroup::has_baked_lights)),
+		)
 	}
 
 	//==============================================================================

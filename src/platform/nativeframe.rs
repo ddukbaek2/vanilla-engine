@@ -172,6 +172,7 @@ impl NativeFrame {
 	/// 생성. (배율 1, 캔버스 자리는 resize 가 정한다)
 	//==============================================================================
 	pub(crate) fn new() -> NativeFrame {
+		crate::core::reachableprogram::note_once("NativeFrame", renderscaler::RenderScaler::note_reachable_programs);
 		NativeFrame {
 			next_frame_instant: Instant::now(),
 			screen_scale_factor: 1.0,

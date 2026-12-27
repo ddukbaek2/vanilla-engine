@@ -12,6 +12,7 @@ use crate::core::fullscreenpass::FullscreenPass;
 use crate::core::glcontext::GlContext;
 use crate::core::gluniform::GlUniformF64;
 use crate::core::graphic::GlTexture;
+use crate::core::reachableprogram::ReachablePrograms;
 use crate::core::graphicsdevice::{BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, TextureUsage, WrapMode};
 use crate::graphics3d::lightbakescene::LightBakeModel;
 use crate::graphics3d::rendertarget::RenderTarget;
@@ -832,6 +833,17 @@ pub(crate) struct ScreenReflectionEffect {
 }
 
 impl ScreenReflectionEffect {
+	//==============================================================================
+	/// 지을 수 있는 패스를 모두 셰이더 적기에 알리기. (켬과 해상도 배율은 품질이, 재질의 텍스처를 따르는지는 그 프레임에 담긴 것이 정한다, ensure_passes 가 짓는 글 그대로)
+	//==============================================================================
+	pub(crate) fn note_reachable_programs(programs: &ReachablePrograms) {
+		let hit_fragment_shader = read_hit_fragment_shader();
+		for (name, fragment_shader) in [("hit", hit_fragment_shader.as_str()), ("resolve", SCREEN_REFLECTION_RESOLVE_FRAGMENT_SHADER), ("trace", SCREEN_REFLECTION_TRACE_FRAGMENT_SHADER), ("blend", SCREEN_REFLECTION_BLEND_FRAGMENT_SHADER)] {
+			programs.add_fullscreen(&format!("ScreenReflection/{}", name), fragment_shader);
+			programs.add_fullscreen(&format!("ScreenReflection/{} textured", name), &compose_textured_shader(fragment_shader));
+		}
+	}
+
 	//==============================================================================
 	/// 생성. (GL 객체는 처음 그릴 때 짓는다)
 	//==============================================================================

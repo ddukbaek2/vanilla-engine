@@ -31,9 +31,8 @@ fn find_record_folder() -> Option<&'static Path> {
 }
 
 //==============================================================================
-/// 적기를 켰는지. (데스크탑이 장치를 고를 때만 묻는다)
+/// 적기를 켰는지. (데스크탑이 장치를 고를 때와, 엔진이 나중에 지을 수 있는 것을 적을지 볼 때 묻는다, core/reachableprogram.rs)
 //==============================================================================
-#[cfg_attr(any(vanilla_external_platform, target_os = "android", target_os = "ios"), allow(dead_code))]
 pub(crate) fn is_recording() -> bool {
 	find_record_folder().is_some()
 }
@@ -45,8 +44,22 @@ pub(crate) fn is_recording() -> bool {
 /// - `descriptor`: 지을 프로그램.
 //==============================================================================
 pub(crate) fn record_program(descriptor: &ProgramDescriptor) {
+	#[cfg(test)]
+	crate::core::reachableprogram::capture::note_built(descriptor.label, descriptor.vertex_source, descriptor.fragment_source);
+	record_sources(descriptor.label, descriptor.vertex_source, descriptor.fragment_source);
+}
+
+//==============================================================================
+/// 두 글 적기. (지은 것은 record_program 이, 짓지 않았지만 나중에 지을 수 있는 것은 core/reachableprogram.rs 가 부른다)
+///
+/// # 인자
+/// - `label`: 지을 때의 이름.
+/// - `vertex_source`: 정점 셰이더의 글.
+/// - `fragment_source`: 조각 셰이더의 글.
+//==============================================================================
+pub(crate) fn record_sources(label: &str, vertex_source: &str, fragment_source: &str) {
 	if let Some(record_folder) = find_record_folder() {
-		if let Err(error_message) = write_program_sources(record_folder, descriptor.label, descriptor.vertex_source, descriptor.fragment_source) {
+		if let Err(error_message) = write_program_sources(record_folder, label, vertex_source, fragment_source) {
 			eprintln!("[셰이더 적기] {}", error_message);
 		}
 	}

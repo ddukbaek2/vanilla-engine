@@ -16,6 +16,7 @@ use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlFramebuffer, GlTexture, GlVertexArray};
 use crate::core::graphicsdevice::{BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, ResolveDescriptor, SamplerDescriptor, SurfaceDescriptor, SurfaceHandle, TextureDescriptor, TextureFormat, WrapMode};
 use crate::core::qualitysettings::ScreenMsaaResolvePath;
+use crate::core::reachableprogram::ReachablePrograms;
 use crate::core::samplecount::{choose_sample_count, read_supported_sample_count_list};
 use crate::core::shaderprogram::ShaderProgram;
 
@@ -173,6 +174,13 @@ pub(crate) struct ScreenFramebuffer {
 }
 
 impl ScreenFramebuffer {
+	//==============================================================================
+	/// 처음 쓸 때 짓는 프로그램을 셰이더 적기에 알리기. (Graphic 을 지을 때 부른다, 창이 멀티샘플인지는 기계와 품질이 정한다)
+	//==============================================================================
+	pub(crate) fn note_reachable_programs(programs: &ReachablePrograms) {
+		programs.add("ScreenFramebuffer/composite", COMPOSITE_VERTEX_SHADER_SOURCE, COMPOSITE_FRAGMENT_SHADER_SOURCE);
+	}
+
 	//==============================================================================
 	/// 생성. (판은 첫 begin_frame 에서 짓는다)
 	///

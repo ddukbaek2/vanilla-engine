@@ -473,6 +473,10 @@ impl LodGroup {
 	/// - `fade_mode`: 단계 바꾸기 꼴. (기본 None)
 	//==============================================================================
 	pub fn set_fade_mode(&mut self, fade_mode: LodFadeMode) {
+		if fade_mode == LodFadeMode::CrossFade {
+			// 단계가 바뀌는 거리는 품질 항목 LodBias 를 따른다. 적는 실행에서 바뀌지 않아도 디더를 넣은 변형을 적게 한다.
+			crate::core::reachableprogram::mark_reachable_feature(crate::core::reachableprogram::ReachableFeature::LodFade);
+		}
 		self.fade_mode = fade_mode;
 		if fade_mode == LodFadeMode::None {
 			self.fading_level = None;

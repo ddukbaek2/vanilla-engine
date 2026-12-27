@@ -22,6 +22,7 @@ use crate::core::fullscreenpass::FullscreenPass;
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlFramebuffer, GlTexture};
 use crate::core::graphicsdevice::{BlitDescriptor, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::reachableprogram::ReachablePrograms;
 use std::collections::HashMap;
 
 //==============================================================================
@@ -445,6 +446,19 @@ impl BackdropBlurRenderer {
 			frame_serial: 0,
 			last_pass_count: 0,
 		}
+	}
+
+	//==============================================================================
+	/// 처음 쓸 때 짓는 프로그램을 셰이더 적기에 알리기. (줄이는 단계 수는 화면의 배율과 해상도 배율이, 가리기를 겸하는지는 줄였는지가 정한다)
+	//==============================================================================
+	pub(crate) fn note_reachable_programs(programs: &ReachablePrograms) {
+		for merged_step_count in 1..=BACKDROP_BLUR_MAXIMUM_MERGED_STEP_COUNT {
+			programs.add_fullscreen(&format!("BackdropBlurRenderer/downsample {}", merged_step_count), &build_downsample_fragment_shader_source(merged_step_count));
+		}
+		programs.add_fullscreen("BackdropBlurRenderer/gaussian", &build_gaussian_fragment_shader_source(false));
+		programs.add_fullscreen("BackdropBlurRenderer/gaussian round", &build_gaussian_fragment_shader_source(true));
+		programs.add_fullscreen("BackdropBlurRenderer/round rect mask", &build_round_rect_mask_fragment_shader_source());
+		programs.add_fullscreen("BackdropBlurRenderer/round rect blend", &build_round_rect_blend_fragment_shader_source());
 	}
 
 	//==============================================================================

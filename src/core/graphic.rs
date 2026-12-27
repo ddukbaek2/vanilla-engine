@@ -32,6 +32,7 @@ use crate::core::dynamicatlas::{read_atlas_minimum_scale, read_atlas_padding, Dy
 use crate::core::image::Image;
 use crate::core::imagetexturecache::ImageTextureCache;
 use crate::core::polylinestroke::PolylineStroke;
+use crate::core::reachableprogram::{self, ReachablePrograms};
 use crate::core::backdropblurrenderer::{BackdropBlurRenderer, BackdropBlurSource, BACKDROP_BLUR_IDENTITY_SIGMA};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::textshaping::ShapingDirection;
@@ -2344,6 +2345,7 @@ impl Graphic {
 		// 기본 셰이더, 버텍스 어레이, 버텍스 버퍼, 흰 텍스처, 고정 렌더 상태.
 		let vertex_data = vec![0.0f32; VERTEX_CAPACITY * FLOATS_PER_VERTEX];
 		let (shader_program, vertex_array, vertex_buffer, white_texture) = Graphic::create_core_resources(&gl, &vertex_data)?;
+		reachableprogram::note_once("Graphic", Graphic::note_reachable_programs);
 		// 창(캔버스) 기본 프레임 버퍼의 표본 수. (원본 #canvasSampleCount, 멀티샘플이 아니면 0)
 		let canvas_sample_count = unsafe { crate::core::glstatecache::get_parameter_i32(&gl, glow::SAMPLES) }.max(0);
 
@@ -2496,6 +2498,18 @@ impl Graphic {
 			retained_batch_count: 0,
 			last_frame_retained_batch_count: 0,
 		})
+	}
+
+	//==============================================================================
+	/// 처음 쓸 때 짓는 프로그램을 셰이더 적기에 알리기. (어느 게임에서나 쓸 수 있어 그래픽을 지을 때 적는다)
+	/// - 묶어 그리기의 글은 텍스처 칸 수가 정한다. 적는 기계의 칸이 모자라도 다른 기계는 한도까지 쓰므로 가장 많은 것을 적는다. (적는 기계의 것은 지을 때 적힌다)
+	//==============================================================================
+	fn note_reachable_programs(programs: &ReachablePrograms) {
+		programs.add("Graphic/batch", BATCH_VERTEXSHADER_SOURCE, &create_batch_fragment_shader_source(BATCH_TEXTURE_SLOT_LIMIT));
+		programs.add("Graphic/blend", VERTEXSHADER_SOURCE, BLEND_FRAGMENTSHADER_SOURCE);
+		programs.add("Graphic/particle", PARTICLE_VERTEXSHADER_SOURCE, PARTICLE_FRAGMENTSHADER_SOURCE);
+		programs.add("Graphic/particle blend", PARTICLE_VERTEXSHADER_SOURCE, PARTICLE_BLEND_FRAGMENTSHADER_SOURCE);
+		crate::core::screenframebuffer::ScreenFramebuffer::note_reachable_programs(programs);
 	}
 
 	//==============================================================================
@@ -6478,6 +6492,8 @@ impl Graphic {
 	/// 그리면 참.
 	//==============================================================================
 	pub fn is_backdrop_blur_enabled(&self) -> bool {
+		// 묻는 것은 흐림을 그리려는 것이다. 끈 품질로 적으면 그리지 않아 빠지므로 여기서 적는다.
+		reachableprogram::note_once("BackdropBlurRenderer", BackdropBlurRenderer::note_reachable_programs);
 		self.is_backdrop_blur_enabled
 	}
 
@@ -6630,7 +6646,7 @@ impl Graphic {
 	/// ```
 	//==============================================================================
 	pub fn draw_backdrop_blur(&mut self, rect: Rect, round_size: f64, sigma: f64) -> bool {
-		if !self.is_backdrop_blur_enabled || self.batch_suspend_depth > 0 || !(sigma > 0.0) || !(rect.size.x > 0.0) || !(rect.size.y > 0.0) {
+		if !self.is_backdrop_blur_enabled() || self.batch_suspend_depth > 0 || !(sigma > 0.0) || !(rect.size.x > 0.0) || !(rect.size.y > 0.0) {
 			return false;
 		}
 		let transform_matrix = self.transform_matrix;

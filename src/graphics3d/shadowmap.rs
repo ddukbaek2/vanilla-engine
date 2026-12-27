@@ -1352,6 +1352,10 @@ impl ShadowMap {
 	/// ```
 	//==============================================================================
 	pub fn set_character_shadow_enabled(&mut self, gl: &crate::GlContext, is_enabled: bool) {
+		if is_enabled {
+			// 칸이 있는지는 품질 항목 CharacterShadowResolution 이 정한다. 지금 품질에서 칸이 없어도 받는 몸의 변형을 적게 한다.
+			crate::core::reachableprogram::mark_reachable_feature(crate::core::reachableprogram::ReachableFeature::CharacterShadow);
+		}
 		self.is_character_shadow_enabled.set(is_enabled);
 		self.applied_character_quality_change_serial.set(None);
 		self.follow_quality_settings(gl);

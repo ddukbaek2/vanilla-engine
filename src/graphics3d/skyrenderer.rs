@@ -96,6 +96,13 @@ impl SkyRenderer {
 	/// 생성.
 	//==============================================================================
 	pub(crate) fn new(gl: &GlContext, color_space: ColorSpace) -> Result<SkyRenderer, String> {
+		// 흐린 배경은 거른 반사 큐브가 지어졌을 때만 그것을 읽고, 아니면 원본을 읽는다.
+		crate::core::reachableprogram::note_once(("SkyRenderer", color_space), |programs| {
+			for path in [SkyPath::Equirectangular, SkyPath::Cube, SkyPath::Filtered, SkyPath::Sky] {
+				let (vertex_shader, fragment_shader) = SkyRenderer::read_program_sources(path, color_space);
+				programs.add(&format!("SkyRenderer/{}", path as usize), &vertex_shader, &fragment_shader);
+			}
+		});
 		let vertex_array = gl.create_device_vertex_input(&crate::core::graphicsdevice::VertexInputDescriptor::default())?;
 		Ok(SkyRenderer { color_space, vertex_array, program_list: [const { None }; SKY_PATH_COUNT], is_failure_reported: false })
 	}

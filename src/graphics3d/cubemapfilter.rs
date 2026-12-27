@@ -178,6 +178,37 @@ enum FilterProgram {
 
 const FILTER_PROGRAM_COUNT: usize = 6;
 
+impl FilterProgram {
+	/// 모든 프로그램. (칸의 차례)
+	const ALL: [FilterProgram; FILTER_PROGRAM_COUNT] = [FilterProgram::Equirectangular, FilterProgram::Cube, FilterProgram::Sky, FilterProgram::Filter, FilterProgram::OctahedralCopy, FilterProgram::OctahedralFilter];
+
+	//==============================================================================
+	/// 조각 셰이더의 글. (정점은 모두 FACE_VERTEXSHADER_SOURCE 다)
+	//==============================================================================
+	fn read_fragment_source(self) -> &'static str {
+		match self {
+			FilterProgram::Equirectangular => {
+				EQUIRECTANGULAR_FRAGMENTSHADER_SOURCE
+			}
+			FilterProgram::Cube => {
+				CUBE_FRAGMENTSHADER_SOURCE
+			}
+			FilterProgram::Sky => {
+				SKY_FRAGMENTSHADER_SOURCE
+			}
+			FilterProgram::Filter => {
+				FILTER_FRAGMENTSHADER_SOURCE
+			}
+			FilterProgram::OctahedralCopy => {
+				OCTAHEDRAL_COPY_FRAGMENTSHADER_SOURCE
+			}
+			FilterProgram::OctahedralFilter => {
+				OCTAHEDRAL_FILTER_FRAGMENTSHADER_SOURCE
+			}
+		}
+	}
+}
+
 //==============================================================================
 /// 그릴 곳. (큐브의 밉 하나의 면 하나, size 는 밉 0 의 한 변)
 //==============================================================================
@@ -230,6 +261,12 @@ impl CubeMapFilter {
 	/// 생성.
 	//==============================================================================
 	pub(crate) fn new(gl: &GlContext) -> Result<CubeMapFilter, String> {
+		// 반사 큐브와 프로브는 반사를 켠 품질에서만 거른다. (EnvironmentReflection)
+		crate::core::reachableprogram::note_once("CubeMapFilter", |programs| {
+			for filter_program in FilterProgram::ALL {
+				programs.add(&format!("CubeMapFilter/{:?}", filter_program), FACE_VERTEXSHADER_SOURCE, filter_program.read_fragment_source());
+			}
+		});
 		// 그릴 면은 그리기마다 붙인다.
 		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "CubeMapFilter", colors: &[None], depth_stencil: None, resolve_source: None })?;
 		let vertex_array = gl.create_device_vertex_input(&crate::core::graphicsdevice::VertexInputDescriptor::default())?;
@@ -391,27 +428,7 @@ impl CubeMapFilter {
 		let mut program_list = self.program_list.borrow_mut();
 		let slot = &mut program_list[filter_program as usize];
 		if slot.is_none() {
-			let fragment_shader_source = match filter_program {
-				FilterProgram::Equirectangular => {
-					EQUIRECTANGULAR_FRAGMENTSHADER_SOURCE
-				}
-				FilterProgram::Cube => {
-					CUBE_FRAGMENTSHADER_SOURCE
-				}
-				FilterProgram::Sky => {
-					SKY_FRAGMENTSHADER_SOURCE
-				}
-				FilterProgram::Filter => {
-					FILTER_FRAGMENTSHADER_SOURCE
-				}
-				FilterProgram::OctahedralCopy => {
-					OCTAHEDRAL_COPY_FRAGMENTSHADER_SOURCE
-				}
-				FilterProgram::OctahedralFilter => {
-					OCTAHEDRAL_FILTER_FRAGMENTSHADER_SOURCE
-				}
-			};
-			*slot = Some(ShaderProgram::create_named(gl, &format!("CubeMapFilter/{:?}", filter_program), FACE_VERTEXSHADER_SOURCE, fragment_shader_source, &[], false)?);
+			*slot = Some(ShaderProgram::create_named(gl, &format!("CubeMapFilter/{:?}", filter_program), FACE_VERTEXSHADER_SOURCE, filter_program.read_fragment_source(), &[], false)?);
 		}
 		let Some(program) = slot.as_ref() else {
 			return Err(String::from("CubeMapFilter: 프로그램이 없다."));

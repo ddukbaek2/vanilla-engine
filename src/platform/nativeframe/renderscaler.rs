@@ -9,6 +9,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::fullscreenpass::FullscreenPass;
 use crate::core::graphic::GlUniformLocation;
+use crate::core::reachableprogram::ReachablePrograms;
 use crate::platform::nativeframe::canvascopy::CanvasCopy;
 
 /// 렌더 영역을 늘여 그리는 셰이더.
@@ -34,6 +35,13 @@ pub(crate) struct RenderScaler {
 }
 
 impl RenderScaler {
+	//==============================================================================
+	/// 처음 늘일 때 짓는 프로그램을 셰이더 적기에 알리기. (창의 크기나 비, 렌더 배율이 바뀌면 어느 게임에서나 늘인다, NativeFrame 을 지을 때 부른다)
+	//==============================================================================
+	pub(crate) fn note_reachable_programs(programs: &ReachablePrograms) {
+		programs.add_fullscreen("RenderScaler", RENDER_SCALE_FRAGMENTSHADER_SOURCE);
+	}
+
 	//==============================================================================
 	/// 생성. (셰이더, 텍스처는 처음 늘일 때 짓는다)
 	//==============================================================================

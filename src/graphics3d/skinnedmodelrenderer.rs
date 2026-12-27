@@ -45,6 +45,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlProgram, GlTexture, GlVertexArray};
 use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::reachableprogram::{self, ReachableFeature};
 use crate::core::shaderprogram::{ProgramUse, ShaderProgram};
 use crate::graphics3d::environmentlight::{EnvironmentBlockBuffer, ProbeFeatures, ENVIRONMENT_REFLECTION_SAMPLER_NAME, ENVIRONMENT_REFLECTION_TEXTURE_UNIT, LIGHTMAP_DIRECTION_SAMPLER_NAME, LIGHTMAP_DIRECTION_TEXTURE_UNIT, LIGHTMAP_SAMPLER_NAME, LIGHTMAP_SCALE_OFFSET_NAME, LIGHTMAP_SETTINGS_NAME, LIGHTMAP_TEXTURE_UNIT, LIGHT_PROBE_VALUES_NAME, REFLECTION_PROBE_SAMPLER_NAME, REFLECTION_PROBE_TEXTURE_UNIT, REFLECTION_PROBE_VALUES_NAME};
 use crate::graphics3d::reflectionprobe::ReflectionProbeSelection;
@@ -758,6 +759,9 @@ impl SkinnedModelRenderer {
 			let shadow_extinction = if self.is_shadow_extinction_enabled.get() && self.shadow_region.is_some() && shadow_input.is_some() { material.get_shadow_extinction() } else { 0.0 };
 			let is_shadow_extinction = shadow_extinction > 0.0;
 			let material_variant = read_material_variant(drawable);
+			if reachableprogram::is_recording() {
+				self.note_reachable_variants(material.get_shadow_extinction() > 0.0, material_variant);
+			}
 			if !matches!(&current, Some((_, _, is_extinction_program, program_material_variant)) if *is_extinction_program == is_shadow_extinction && *program_material_variant == material_variant) {
 				if is_shadow_depth_read {
 					self.bind_shadow_depth_sampler(gl, false);
@@ -1052,11 +1056,77 @@ impl SkinnedModelRenderer {
 	/// 그리기에 쓸 본 패스 프로그램. (원본 readDrawShaderProgram, get_active_shader_program 과 같고, 그림자 꿰뚫음을 켠 재질이면 그 갈래를, 재질 변형이 있으면 그 정의를 넣은 변형)
 	//==============================================================================
 	pub(crate) fn read_draw_shader_program(&self, gl: &GlContext, is_shadow_extinction: bool, material_variant: u32) -> Rc<ShaderProgram> {
+		self.note_reachable_variants(is_shadow_extinction, material_variant);
 		let variant_mask = self.read_variant_mask(self.shadow_filter.get()) | if is_shadow_extinction { VARIANT_SHADOW_EXTINCTION & self.supported_variant_mask } else { 0 } | self.read_material_variant_mask(material_variant);
 		if variant_mask == 0 {
 			return self.shader_program.clone();
 		}
 		self.read_filter_shader_program(gl, variant_mask)
+	}
+
+	//==============================================================================
+	/// 품질이 바뀌면 지을 본 패스 변형을 셰이더 적기에 알리기. (적기를 켰을 때만, 그리기마다 품질 값 한 벌씩을 걸어 보며 read_variant_mask 로 고른다)
+	/// - 셰이더를 주지 않은 렌더러의 보통 그리기는 품은 툰 렌더러가 적는다. (공통 길)
+	///
+	/// # 인자
+	/// - `is_shadow_extinction_given`: 재질이 그림자 꿰뚫음을 주었는지. (품질이 껐어도)
+	/// - `material_variant`: 재질이 고르는 변형. (read_skin_shading_mask 의 비트)
+	//==============================================================================
+	fn note_reachable_variants(&self, is_shadow_extinction_given: bool, material_variant: u32) {
+		if !reachableprogram::is_recording() {
+			return;
+		}
+		let light_environment = &self.light_environment;
+		light_environment.follow_quality_settings();
+		let lightmap = light_environment.read_lightmap(self.lightmap_index);
+		let has_character_shadow = self.received_shadow.as_ref().map(|received_shadow| received_shadow.target.get().character_resolution > 0);
+		let is_character_reachable = has_character_shadow == Some(true) || (has_character_shadow.is_some() && reachableprogram::is_feature_reachable(ReachableFeature::CharacterShadow));
+		let owner_key = (light_environment.get_id(), self.supported_variant_mask);
+		let state_shape = (self.shadow_filter.get(), self.is_shadow_filter_quality_following.get(), is_shadow_extinction_given, material_variant, has_character_shadow, is_character_reachable);
+		let light_shape = (light_environment.read_variant_shape(), lightmap.map(|lightmap| lightmap.get_direction_texture().is_some()), self.is_lightmap_drawn.get(), self.draw_light_probe_sphere.get().is_some());
+		if !reachableprogram::is_first_note(&("SkinnedModelRenderer", owner_key, state_shape, light_shape)) {
+			return;
+		}
+		let shadow_filter_list: &[ShadowFilter] = if self.is_shadow_filter_quality_following.get() { &[ShadowFilter::Hard, ShadowFilter::Pcf3x3, ShadowFilter::Pcss16] } else { &[self.shadow_filter.get()] };
+		let material_mask = self.read_material_variant_mask(material_variant);
+		let current_state = light_environment.read_quality_state();
+		let current_selection = self.draw_probe_selection.take();
+		for light_state in light_environment.list_quality_states(true, lightmap.is_some()) {
+			light_environment.apply_quality_state(&light_state);
+			// 프로브와 반사 큐브는 반사를 켠 품질에서만 지어진다. 다 지어진 뒤의 것도 본다.
+			let is_reflection_enabled = light_environment.is_reflection_enabled();
+			let is_probe_reachable = is_reflection_enabled && light_environment.get_reflection_probes().is_some();
+			for is_probe_lit in if is_probe_reachable { [false, true].as_slice() } else { &[false] } {
+				*self.draw_probe_selection.borrow_mut() = is_probe_lit.then(ReflectionProbeSelection::default);
+				let is_cube_read = is_reflection_enabled && light_environment.get_environment_map().is_some() && (!is_probe_lit || light_environment.is_reflection_probe_blending());
+				for shadow_filter in shadow_filter_list {
+					let variant_mask = self.read_variant_mask(*shadow_filter) & !VARIANT_CHARACTER_SHADOW | material_mask;
+					for (is_added, added_bit) in [(true, 0), (is_character_reachable, VARIANT_CHARACTER_SHADOW), (is_shadow_extinction_given, VARIANT_SHADOW_EXTINCTION), (is_character_reachable && is_shadow_extinction_given, VARIANT_CHARACTER_SHADOW | VARIANT_SHADOW_EXTINCTION)] {
+						if !is_added {
+							continue;
+						}
+						for cube_bit in [0, if is_cube_read { VARIANT_ENVIRONMENT_REFLECTION } else { 0 }] {
+							self.note_reachable_variant(owner_key, (variant_mask | added_bit | cube_bit) & self.supported_variant_mask);
+						}
+					}
+				}
+			}
+		}
+		*self.draw_probe_selection.borrow_mut() = current_selection;
+		light_environment.apply_quality_state(&current_state);
+	}
+
+	//==============================================================================
+	/// 본 패스 변형 하나 적기. (변형이 없는 것은 지을 때 적힌다)
+	//==============================================================================
+	fn note_reachable_variant(&self, owner_key: (u32, u32), variant_mask: u32) {
+		if variant_mask == 0 {
+			return;
+		}
+		reachableprogram::note_once(("SkinnedModelRenderer/variant", owner_key, variant_mask), |programs| {
+			let (vertex_shader_source, fragment_shader_source) = self.read_variant_sources(variant_mask);
+			programs.add(&format!("SkinnedModelRenderer {}", SkinnedModelRenderer::list_variant_defines(variant_mask).join(" ")), &vertex_shader_source, &fragment_shader_source);
+		});
 	}
 
 	//==============================================================================
@@ -1255,7 +1325,33 @@ impl SkinnedModelRenderer {
 		if let Some((_, program)) = self.filter_shader_program_list.borrow().iter().find(|(listed_mask, _)| *listed_mask == variant_mask) {
 			return program.clone();
 		}
-		let define_name_list: Vec<&str> = VARIANT_DEFINE_LIST.iter().filter(|(variant_bit, _)| variant_mask & variant_bit != 0).map(|(_, define_name)| *define_name).collect();
+		let (vertex_shader_source, fragment_shader_source) = self.read_variant_sources(variant_mask);
+		let define_name_list = SkinnedModelRenderer::list_variant_defines(variant_mask);
+		let program = match ShaderProgram::create_named(gl, &format!("SkinnedModelRenderer {}", define_name_list.join(" ")), &vertex_shader_source, &fragment_shader_source, &[], false) {
+			Ok(program) => {
+				Rc::new(if self.common_path.is_some() { program.watch_use(self.program_use.clone()) } else { program })
+			}
+			Err(error) => {
+				eprintln!("[SkinnedModelRenderer] 본 패스 변형 {} 을 짓지 못해 기본 프로그램으로 그린다: {}", define_name_list.join(", "), error);
+				self.shader_program.clone()
+			}
+		};
+		self.filter_shader_program_list.borrow_mut().push((variant_mask, program.clone()));
+		program
+	}
+
+	//==============================================================================
+	/// 변형이 켠 정의의 이름. (VARIANT_DEFINE_LIST 의 차례)
+	//==============================================================================
+	fn list_variant_defines(variant_mask: u32) -> Vec<&'static str> {
+		VARIANT_DEFINE_LIST.iter().filter(|(variant_bit, _)| variant_mask & variant_bit != 0).map(|(_, define_name)| *define_name).collect()
+	}
+
+	//==============================================================================
+	/// 본 패스 변형의 두 글. (정점, 조각, 지을 때와 셰이더 적기가 같이 쓴다)
+	//==============================================================================
+	fn read_variant_sources(&self, variant_mask: u32) -> (String, String) {
+		let define_name_list = SkinnedModelRenderer::list_variant_defines(variant_mask);
 		let define_text: String = define_name_list.iter().map(|define_name| format!("#define {}\n", define_name)).collect();
 		let is_harmonics = variant_mask & VARIANT_ENVIRONMENT_DIFFUSE != 0;
 		let is_reflection = variant_mask & VARIANT_ENVIRONMENT_REFLECTION != 0;
@@ -1281,17 +1377,7 @@ impl SkinnedModelRenderer {
 		let vertex_shader_source = if variant_mask & VARIANT_LIGHTMAP != 0 { insert_skinned_lightmap_uv(&self.vertex_shader_source) } else { self.vertex_shader_source.clone() };
 		let vertex_shader_source = if variant_mask & VARIANT_SKIN_HAIR != 0 { insert_skin_shading_defines(&vertex_shader_source, &[SKIN_SHADING_KEYWORD_DEFINE_TABLE[1].1]) } else { vertex_shader_source };
 		let vertex_shader_source = if variant_mask & VARIANT_CHARACTER_SHADOW != 0 { insert_skinned_character_shadow(&vertex_shader_source) } else { vertex_shader_source };
-		let program = match ShaderProgram::create_named(gl, &format!("SkinnedModelRenderer {}", define_name_list.join(" ")), &vertex_shader_source, &fragment_shader_source, &[], false) {
-			Ok(program) => {
-				Rc::new(if self.common_path.is_some() { program.watch_use(self.program_use.clone()) } else { program })
-			}
-			Err(error) => {
-				eprintln!("[SkinnedModelRenderer] 본 패스 변형 {} 을 짓지 못해 기본 프로그램으로 그린다: {}", define_name_list.join(", "), error);
-				self.shader_program.clone()
-			}
-		};
-		self.filter_shader_program_list.borrow_mut().push((variant_mask, program.clone()));
-		program
+		(vertex_shader_source, fragment_shader_source)
 	}
 
 
@@ -1339,6 +1425,9 @@ impl SkinnedModelRenderer {
 				}
 			}
 			return ShaderProgramPrewarm::new(unit_list.into_iter().map(ShaderProgramKey::create_prewarm_unit).collect());
+		}
+		for material_variant in self.prewarm_material_variant_list.borrow().iter() {
+			self.note_reachable_variants(false, *material_variant);
 		}
 		let mut variant_mask_list: Vec<u32> = Vec::new();
 		// 프로브를 건 장면이면 프로브를 받는 변형도. (찍기 전이면 찍은 뒤의 것으로 본다)

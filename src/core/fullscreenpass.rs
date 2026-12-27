@@ -92,12 +92,20 @@ impl FullscreenPass {
 	/// 이름을 주고 생성. (엔진이 한곳에서 셰이더 여럿을 지을 때, 이름은 그래픽 장치의 오류 글과 디버그 도구에 나온다)
 	//==============================================================================
 	pub(crate) fn create_named(gl: &GlContext, name: &str, fragment_shader_source: &str) -> Result<FullscreenPass, String> {
-		let shader_program = ShaderProgram::create_named(gl, name, FULLSCREEN_VERTEXSHADER_SOURCE.trim(), fragment_shader_source.trim(), &[], false)?;
+		let (vertex_shader_source, fragment_shader_source) = FullscreenPass::read_program_sources(fragment_shader_source);
+		let shader_program = ShaderProgram::create_named(gl, name, vertex_shader_source, fragment_shader_source, &[], false)?;
 		let vertex_array = gl.create_device_vertex_input(&VertexInputDescriptor::default())?;
 		Ok(FullscreenPass {
 			shader_program,
 			vertex_array,
 		})
+	}
+
+	//==============================================================================
+	/// 패스가 짓는 두 글. (정점, 조각, 앞뒤 빈칸을 뗀 것)
+	//==============================================================================
+	pub(crate) fn read_program_sources(fragment_shader_source: &str) -> (&'static str, &str) {
+		(FULLSCREEN_VERTEXSHADER_SOURCE.trim(), fragment_shader_source.trim())
 	}
 
 	//==============================================================================

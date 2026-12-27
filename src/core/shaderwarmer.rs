@@ -11,6 +11,7 @@
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::GlProgram;
 use crate::core::graphicsdevice::ProgramDescriptor;
+use crate::core::reachableprogram;
 use crate::core::shaderprogram::describe_caller;
 
 /// 미리 링크할 소스 하나. (정점 셰이더, 조각 셰이더, 어트리뷰트 위치 목록)
@@ -73,6 +74,12 @@ impl ShaderWarmer {
 	pub fn new(gl: &GlContext, program_source_list: &[ShaderWarmerSource]) -> ShaderWarmer {
 		let caller = std::panic::Location::caller();
 		let is_supported = gl.get_limits().has_parallel_program_build;
+		// 뒤에서 짓지 못하는 기계에서는 아래에서 짓지 않지만, 다른 기계에서는 짓는다.
+		reachableprogram::note_once(("ShaderWarmer", program_source_list), |programs| {
+			for (index, (vertex_shader_source, fragment_shader_source, _)) in program_source_list.iter().enumerate() {
+				programs.add(&format!("{} [{}]", describe_caller(caller), index), vertex_shader_source, fragment_shader_source);
+			}
+		});
 		let mut shader_warmer = ShaderWarmer { is_supported, pending_program_list: Vec::new() };
 		if !is_supported {
 			return shader_warmer;

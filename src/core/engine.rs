@@ -4081,6 +4081,19 @@ pub(crate) fn read_global_quality_snapshot() -> Option<(u64, crate::core::qualit
 }
 
 //==============================================================================
+/// 전역 엔진의 품질 단계마다의 값 읽기. (셰이더 적기만 쓴다, 하는 사람이 단계를 바꾸면 가질 값, 엔진이 없거나 빌려 쓰는 중이면 빈 목록)
+//==============================================================================
+pub(crate) fn read_global_quality_level_values() -> Vec<crate::core::qualitysettings::QualityValues> {
+	let Ok(engine) = crate::core::globalengine::get_global_engine() else {
+		return Vec::new();
+	};
+	let Ok(quality_settings) = engine.quality_settings.try_borrow() else {
+		return Vec::new();
+	};
+	QualityLevel::ALL.iter().map(|level| quality_settings.read_level_values(*level)).collect()
+}
+
+//==============================================================================
 /// 개발 정보 출력. (원본 drawStatistics, 왼쪽 위 1.4 배에 엔진 판, 플랫폼, 화면, 입력, 시간, 그리기 수를 줄마다 16 씩)
 /// - 변환을 장치 픽셀 단위 기본으로 되돌리고 1.4 배로 그린다. 배경 판(검정 60%, 둥근 모서리 12)은 앞 프레임에 쌓은 글 영역으로 그린다.
 /// - 글꼴은 "16px DOSGothic"(없으면 시스템 글꼴), 왼쪽 위 기준, 흰색. 빈 글 줄은 그리지 않고 자리만 16 내린다.

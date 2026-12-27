@@ -130,6 +130,8 @@ impl BloomEffect {
 	/// 새 블룸 이펙트. (임계 0.5 ~ 0.95, 반복 2, RGBA8 판) 셰이더 컴파일이나 GL 객체 만들기에 실패하면 Err(오류 글).
 	//==============================================================================
 	pub fn new(gl: &GlContext) -> Result<BloomEffect, String> {
+		// 배율을 기본보다 낮출 때만 짓는 것. (set_resolution_scale, 품질 항목 BloomResolutionScale)
+		crate::core::reachableprogram::note_once("BloomEffect", |programs| programs.add_fullscreen("BloomEffect/wide bright", WIDE_BRIGHTPASS_FRAGMENTSHADER_SOURCE));
 		let bright_pass = FullscreenPass::new(gl, BRIGHTPASS_FRAGMENTSHADER_SOURCE)?;
 		let blur_pass = match FullscreenPass::new(gl, BLUR_FRAGMENTSHADER_SOURCE) {
 			Ok(blur_pass) => {
