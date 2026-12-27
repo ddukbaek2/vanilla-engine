@@ -1,16 +1,17 @@
 //==============================================================================
 //! 그래픽 백엔드의 시험이 같이 쓰는 장면. (장치에 바로 넣는 부름, 엔진의 2D 와 3D 그리기)
 //! - 장면은 `GraphicsDevice` 나 `Graphic` 하나를 받아 그리고, 읽은 화소를 그림첩(Album)에 담는다. 어느 백엔드인지 모르므로 같은 부름이 그대로 들어간다.
-//! - OpenGL 이 없는 기계에서도 견줄 수 있게, 맥의 OpenGL 로 그린 그림첩을 기준으로 파일에 떠 둔다. (src/bin/makereference.rs) 윈도우의 백엔드(directx12)는 그 기준과 견준다. 맥의 백엔드(metal)는 그 자리에서 OpenGL 로 그려(opengl.rs) 견주므로 기준이 없어도 된다.
+//! - OpenGL 이 없는 기계에서도 견줄 수 있게, 맥의 OpenGL 로 그린 그림첩을 기준으로 파일에 떠 둔다. (src/bin/makereference.rs) 윈도우의 백엔드(directx12)와 맥이 아닌 곳의 vulkan 은 그 기준과 견준다. 맥에서 도는 백엔드(metal, vulkan)는 그 자리에서 OpenGL 로 그려(opengl.rs) 견주므로 기준이 없어도 된다.
 //! - 셰이더는 만든 것을 모두 적어 두었다가(list_program_sources) 꾸러미로 굽는다. 기준과 한 폴더에 둔다.
 //!
 //! # 기준 폴더
 //! | 파일 | 내용 |
 //! |---|---|
 //! | pictures.bin | 그림첩. (reference.rs 의 꼴, 장면마다 zlib) |
-//! | dxil.shaderpack | 장면의 셰이더를 DXIL 로 구운 꾸러미 |
+//! | dxil.shaderpack | 장면의 셰이더를 DXIL 로 구운 꾸러미. (dxc 를 주었을 때) |
+//! | spirv.shaderpack | 장면의 셰이더를 SPIR-V 로 구운 꾸러미 |
 //!
-//! - 둘 자리는 `backends/testscenes/reference` 이고, 환경 변수 `VANILLA_REFERENCE_PATH` 로 바꾼다. 둘을 합쳐 7 MB 남짓이고 다시 뜨면 통째로 바뀌므로 저장소에 넣지 않는다. (.gitignore)
+//! - 둘 자리는 `backends/testscenes/reference` 이고, 환경 변수 `VANILLA_REFERENCE_PATH` 로 바꾼다. 합쳐 7 MB 남짓이고 다시 뜨면 통째로 바뀌므로 저장소에 넣지 않는다. (.gitignore)
 //! - 새로 뜨는 법(맥): `cargo run -p vanilla-engine-testscenes --bin makereference -- <폴더> --shaderbaker <도구의 경로> --dxc <dxc 의 경로>`. 장면이나 엔진의 셰이더를 고치면 다시 뜬다.
 //! - 장면을 더할 때는 list_device_scenes 의 목록에 넣는다.
 //==============================================================================

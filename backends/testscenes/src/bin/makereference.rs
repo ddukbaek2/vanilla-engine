@@ -1,6 +1,6 @@
 //==============================================================================
-//! 기준 뜨기. (맥의 OpenGL 로 장면을 모두 그려 그림첩으로 묶고, 장면의 셰이더를 DXIL 로 굽는다)
-//! - 사용: `makereference <폴더> --shaderbaker <도구의 경로> --dxc <dxc 의 경로>`. 도구를 주지 않으면 그림만 뜬다.
+//! 기준 뜨기. (맥의 OpenGL 로 장면을 모두 그려 그림첩으로 묶고, 장면의 셰이더를 SPIR-V 와 DXIL 로 굽는다)
+//! - 사용: `makereference <폴더> --shaderbaker <도구의 경로> --dxc <dxc 의 경로>`. 도구를 주지 않으면 그림만 뜨고, dxc 를 주지 않으면 SPIR-V 만 굽는다.
 //! - 창을 띄우지 않는다. 맥이 아니면 하는 일이 없다.
 //==============================================================================
 #[cfg(target_os = "macos")]
@@ -18,14 +18,19 @@ mod maker {
 	use vanilla::Graphic;
 
 	/// 사용법.
-	const USAGE: &str = "사용: makereference <폴더> [--shaderbaker <도구의 경로> --dxc <dxc 의 경로>]";
+	const USAGE: &str = "사용: makereference <폴더> [--shaderbaker <도구의 경로> [--dxc <dxc 의 경로>]]";
 
 	//==============================================================================
 	/// 셰이더 굽기.
 	//==============================================================================
-	fn bake_shaders(source_folder: &Path, output_path: &Path, baker_path: &Path, compiler_path: &Path) -> Result<(), String> {
+	fn bake_shaders(source_folder: &Path, output_path: &Path, baker_path: &Path, target_name: &str, compiler_path: Option<&Path>) -> Result<(), String> {
 		// 정점 묶음의 장면이 16 비트 정수로 넣는 실수 속성.
-		let output = std::process::Command::new(baker_path).arg(source_folder).arg("--output").arg(output_path).args(["--target", "dxil", "--integer-attribute", "jointNumbers", "--dxc"]).arg(compiler_path).output().map_err(|error| format!("{} 을 부르지 못했다. ({})", baker_path.display(), error))?;
+		let mut command = std::process::Command::new(baker_path);
+		command.arg(source_folder).arg("--output").arg(output_path).args(["--target", target_name, "--integer-attribute", "jointNumbers"]);
+		if let Some(compiler_path) = compiler_path {
+			command.arg("--dxc").arg(compiler_path);
+		}
+		let output = command.output().map_err(|error| format!("{} 을 부르지 못했다. ({})", baker_path.display(), error))?;
 		print!("{}", String::from_utf8_lossy(&output.stdout));
 		if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).into_owned()) }
 	}
@@ -82,8 +87,11 @@ mod maker {
 		println!("3D | 그림 {}", album.picture_list.borrow().len());
 		reference.album_list.push((String::from("3D"), album));
 		reference.save(&folder.join("pictures.bin"))?;
-		if let (Some(baker_path), Some(compiler_path)) = (baker_path, compiler_path) {
-			bake_shaders(&source_folder, &folder.join("dxil.shaderpack"), &baker_path, &compiler_path)?;
+		if let Some(baker_path) = baker_path {
+			bake_shaders(&source_folder, &folder.join("spirv.shaderpack"), &baker_path, "spirv", None)?;
+			if let Some(compiler_path) = compiler_path {
+				bake_shaders(&source_folder, &folder.join("dxil.shaderpack"), &baker_path, "dxil", Some(&compiler_path))?;
+			}
 		}
 		std::fs::remove_dir_all(&source_folder).map_err(|error| error.to_string())
 	}
