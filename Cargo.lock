@@ -3476,6 +3476,7 @@ dependencies = [
  "vanilla-engine-backendshared",
  "vanilla-engine-testscenes",
  "web-time",
+ "x11-dl",
 ]
 
 [[package]]

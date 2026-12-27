@@ -6,6 +6,8 @@
 //! - 장치는 한 번에 하나만 짓는다. (시험의 스레드가 GPU 를 나눠 쓰면 재는 것과 세는 것이 섞인다)
 //==============================================================================
 #![allow(dead_code)]
+pub mod windowcontrol;
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use testscenes::{Album, DeviceScene};
 use vanilla::graphicsdevice::shaderpack::{ShaderPackLibrary, ShaderTarget};

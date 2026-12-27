@@ -36,6 +36,10 @@ web-time = "1"
 # 맥에서 견줄 OpenGL 의 상태를 맞추는 것. (엔진이 이미 쓰는 판이라 더 받는 크레이트가 없다)
 glow = "0.18"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# 시험이 X11 의 창을 밖에서 만지는 것. (엔진이 이미 쓰는 판이라 더 받는 크레이트가 없다)
+x11-dl = "2.21"
+
 # 창에 내기. (창은 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다)
 [[test]]
 name = "window"

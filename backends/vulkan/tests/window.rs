@@ -1,7 +1,7 @@
 //==============================================================================
 //! 창에 내기의 시험. (엔진이 지은 창에 장치를 붙이고, 넘긴 버퍼를 화면 텍스처와 견준다)
 //! - 창은 주 스레드에서만 지어지므로 시험 틀 없이 main 으로 돈다. 확인은 숨긴 창이고, 셰이더 없이 비우기만으로 그린다.
-//! - 환경 변수 VANILLA_WINDOW_TEST_VISIBLE=1 이면 창을 화면에 보이고 넘긴 수와 기다리는 시간까지 본 뒤, 엔진의 프레임 고리로도 돌린다. (자동 확인 기계에서 켠다. 사람이 쓰는 화면에는 창이 뜬다)
+//! - 환경 변수 VANILLA_WINDOW_TEST_VISIBLE=1 이면 창을 화면에 보이고 크기 바꾸기(연달아 예순 번도), 접기와 되돌리기, 넘긴 수와 기다리는 시간까지 본 뒤, 엔진의 프레임 고리로도 돌린다. 창을 밖에서 만지는 것은 X11 뿐이고, 접기는 창 관리자가 있어야 한다. (tests/common/windowcontrol.rs) (자동 확인 기계에서 켠다. 사람이 쓰는 화면에는 창이 뜬다)
 //! - 창이 크기를 정하는 곳(윈도우, X11)에서는 창을 두고 화면의 크기만 바꾸면 버퍼가 따라가지 않는다. 그때는 넘기지 않고 화면은 그대로 그려지는 것을 본다. 맥과 웨이랜드에서는 버퍼가 따라가는 것까지 본다.
 //! - 구운 셰이더가 있으면(VANILLA_SHADER_PACK, 맥에서는 그 자리에서 굽는다) 엔진이 도는 도중에 장치를 잃게 하고 두 번 지어지지 않게 한 뒤 같은 창에서 되살아나는지 본다.
 //! - Vulkan 에는 장치를 정말로 잃게 하는 물음이 없어 잃은 척하기로 본다.
@@ -13,6 +13,7 @@ mod common;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod checks {
 	use crate::common;
+	use crate::common::windowcontrol::WindowControl;
 	use std::cell::{Cell, RefCell};
 	use std::rc::Rc;
 	use std::time::{Duration, Instant};
@@ -126,8 +127,10 @@ mod checks {
 			let mut request = given_request.clone();
 			request.sample_count = expected_sample_count;
 			let device = create_window_device(&request).expect("앞서 지었다");
-			println!("{}, 화면의 표본 {}", device.get_adapter_name(), expected_sample_count);
-			assert_eq!(u32::from(device.read_target_signature(None).sample_count), expected_sample_count, "화면의 표본 수");
+			let sample_count = u32::from(device.read_target_signature(None).sample_count);
+			println!("{}, 화면의 표본 {} (바란 것 {})", device.get_adapter_name(), sample_count, expected_sample_count);
+			// 1 과 4 는 모든 GPU 가 받는다. 2 를 받지 않으면 그보다 작은 1 로 짓는다.
+			assert!(sample_count == expected_sample_count || expected_sample_count == 2 && sample_count == 1, "화면의 표본 수");
 			device.keep_presented_screen();
 
 			// 화면에 그리지 않은 프레임은 넘기지 않는다.
@@ -235,7 +238,9 @@ mod checks {
 				assert_eq!(device.read_window_values().map(|(_, count)| count), Some(0), "숨긴 창에 넘겼다");
 			}
 			assert!(second_count < 3.0, "숨긴 창에서 화면을 기다렸다");
-			assert!(!use_vertical_sync || second_count > 0.08, "넘기지 않는 프레임이 쉬지 않고 돌았다");
+			// 넘긴 프레임의 걸음은 화면 서버가 맞춘다. 소프트웨어 GPU 의 X11 에서는 기다리지 않는다.
+			let is_presented = device.read_window_values().is_some_and(|(_, count)| count > 0);
+			assert!(!use_vertical_sync || is_presented || second_count > 0.08, "넘기지 않는 프레임이 쉬지 않고 돌았다");
 		}
 
 		// 이 운영체제의 창이 아니거나 손잡이가 비었으면 까닭을 준다.
@@ -249,36 +254,123 @@ mod checks {
 	}
 
 	//==============================================================================
-	/// 보이는 창의 확인. (넘긴 수와 화면을 기다리는 시간)
+	/// 보이는 창의 확인. (크기 바꾸기, 접기, 되돌리기, 넘긴 수와 화면을 기다리는 시간)
+	/// - X11 은 창을 밖에서 만지고, 웨이랜드와 맥은 화면의 크기만 바꾼다. (버퍼가 따라간다) 윈도우에서는 크기를 바꾸지 않는다.
 	//==============================================================================
 	fn check_visible_window(request: &GraphicsDeviceRequest) {
+		let control = WindowControl::open(request.window_handle);
 		for use_vertical_sync in [true, false] {
 			let mut request = request.clone();
 			request.use_vertical_sync = use_vertical_sync;
+			let screen_size = Cell::new(control.as_ref().map_or(request.screen_size, WindowControl::read_size));
+			request.screen_size = screen_size.get();
 			let device = create_window_device(&request).expect("보이는 창");
 			let run = |title: &str, frame_count: u32| {
+				if let Some(control) = &control {
+					screen_size.set(control.read_size());
+				}
 				let start = Instant::now();
 				let previous_count = device.read_window_values().map_or(0, |(_, count)| count);
 				let mut longest = Duration::ZERO;
 				for _ in 0..frame_count {
 					let frame_start = Instant::now();
-					device.begin_frame(request.screen_size).unwrap();
+					device.begin_frame(screen_size.get()).unwrap();
 					open_pass(&device, None, Some(BLUE));
 					device.end_pass();
 					device.end_frame().unwrap();
 					longest = longest.max(frame_start.elapsed());
 				}
 				let presented_count = device.read_window_values().map_or(0, |(_, count)| count) - previous_count;
-				println!("보이는 창, 수직 동기 {}, {}: {} 프레임 가운데 {} 을 넘김, {:.3} 초, 가장 긴 것 {:.1} ms", use_vertical_sync, title, frame_count, presented_count, start.elapsed().as_secs_f64(), longest.as_secs_f64() * 1000.0);
+				println!("보이는 창, 수직 동기 {}, {} {:?}: {} 프레임 가운데 {} 을 넘김, {:.3} 초, 가장 긴 것 {:.1} ms", use_vertical_sync, title, screen_size.get(), frame_count, presented_count, start.elapsed().as_secs_f64(), longest.as_secs_f64() * 1000.0);
 				assert!(longest < Duration::from_millis(900), "화면을 기다리다 섰다");
 				presented_count
 			};
 			// 첫 프레임부터 넘어간다.
 			assert_eq!(run("처음", 1), 1);
 			assert!(run("그대로", 120) >= 118);
+			if control.is_some() || follows_screen_size(&request) {
+				for size in [[500, 400], [900, 300], [300, 600]] {
+					match &control {
+						Some(control) => {
+							control.resize(size);
+						}
+						None => {
+							screen_size.set(size);
+						}
+					}
+					assert!(run("크기를 바꾼 뒤", 30) >= 28);
+				}
+				// 창의 모서리를 끌 때처럼 거의 프레임마다 바뀌어도 버퍼가 따라온다.
+				let (mut frame_count, mut presented_count) = (0, 0);
+				for index in 0..60 {
+					let size = [400 + index * 7, 300 + index % 9 * 11];
+					match &control {
+						Some(control) => {
+							control.request_size(size);
+						}
+						None => {
+							screen_size.set(size);
+						}
+					}
+					frame_count += 1 + index % 3;
+					presented_count += run("끄는 동안", 1 + index % 3);
+				}
+				println!("끄는 동안 모두 {} 프레임 가운데 {} 을 넘김", frame_count, presented_count);
+				// 창 관리자가 있으면 크기가 조금 뒤에 바뀌어, 잰 크기와 창의 크기가 어긋난 프레임은 넘어가지 않는다. 멈춘 뒤에는 모두 넘어간다.
+				assert!(presented_count >= frame_count / if control.as_ref().is_some_and(WindowControl::has_window_manager) { 10 } else { 2 }, "끄는 동안 화면이 멈췄다");
+				if let Some(control) = &control {
+					control.resize([500, 400]);
+				}
+				assert!(run("끌기를 멈춘 뒤", 30) >= 28);
+				assert_eq!(device.get_monitor().read_error_count(), 0, "크기를 바꾸다 오류가 났다");
+			}
+			match &control {
+				Some(control) if control.has_window_manager() => {
+					// 리눅스에서는 창이 접힌 것을 묻지 않으므로 넘긴 수는 보지 않는다. 서지 않으면 된다.
+					assert!(control.minimize(), "창이 접히지 않았다");
+					run("접은 동안", 30);
+					assert!(control.restore(), "창이 되돌아오지 않았다");
+					assert!(run("되돌린 뒤", 30) >= 28);
+				}
+				Some(_) => {
+					println!("건너뜀: 창 관리자가 없어 접지 못한다");
+				}
+				None => {
+					println!("건너뜀: 이 창은 밖에서 접고 되돌릴 길이 없다");
+				}
+			}
+			device.keep_presented_screen();
+			assert!(draw_pattern_frame(&device, screen_size.get(), 3), "보이는 창에 넘기지 않았다");
 			device.wait_idle();
 			assert_eq!(device.get_monitor().read_error_count(), 0, "GPU 나 검사 층의 오류");
 		}
+		// 다음 확인이 처음 크기로 이어지게 한다.
+		if let Some(control) = &control {
+			control.resize(request.screen_size);
+		}
+	}
+
+	//==============================================================================
+	/// 다른 스레드에서 창을 만지기. (엔진의 프레임 고리가 도는 동안, 차례대로 하나씩 하고 끝에 닫으라고 한다)
+	//==============================================================================
+	fn drive_window(window: NativeWindowHandle) {
+		let control = WindowControl::open(window).expect("만질 수 있는 창");
+		let pause = || std::thread::sleep(Duration::from_millis(700));
+		pause();
+		control.request_size([640, 480]);
+		pause();
+		if control.has_window_manager() {
+			assert!(control.minimize() && control.restore(), "접고 되돌리지 못했다");
+			pause();
+			control.set_maximized(true);
+			pause();
+			println!("가장 크게 한 창 {:?}", control.read_size());
+			control.set_maximized(false);
+			pause();
+		}
+		control.request_size([400, 700]);
+		pause();
+		control.close();
 	}
 
 	//==============================================================================
@@ -334,9 +426,25 @@ mod checks {
 		Ok(())
 	}
 
-	/// 엔진의 프레임 고리로 이백 번 그리고 끝나는 씬.
+	/// 다른 스레드에 넘기는 창의 손잡이. (그 스레드는 창의 번호만 쓴다)
+	struct SentWindow(NativeWindowHandle);
+
+	// SAFETY: 엔진의 이음(Display)은 쓰지 않고 번호로 새로 잇는다.
+	unsafe impl Send for SentWindow {}
+
+	impl SentWindow {
+		//==============================================================================
+		/// 손잡이 꺼내기.
+		//==============================================================================
+		fn take(self) -> NativeWindowHandle {
+			self.0
+		}
+	}
+
+	/// 엔진의 프레임 고리로 그리는 씬. (정한 수를 그리면 끝난다)
 	struct TestScene {
 		scene_base: SceneBase,
+		last_draw_count: u32,
 		draw_count: u32,
 	}
 
@@ -351,7 +459,7 @@ mod checks {
 
 		fn draw(&mut self, graphic: &mut Graphic) {
 			self.draw_count += 1;
-			if self.draw_count == 200 {
+			if self.draw_count == self.last_draw_count {
 				Engine::get_engine().expect("엔진").exit_application();
 			}
 			graphic.set_fill_color(Colors::WHITE);
@@ -392,7 +500,7 @@ mod checks {
 			std::env::set_var("VANILLA_CAPTURE_PATH", std::env::temp_dir().join("vanilla-vulkan-window.png"));
 		}
 		let is_checked = Rc::new(Cell::new(false));
-		let monitor_slot: Rc<RefCell<Option<VulkanMonitor>>> = Rc::default();
+		let monitor_slot: Rc<RefCell<Option<(VulkanMonitor, NativeWindowHandle)>>> = Rc::default();
 		let (shared_is_checked, shared_monitor_slot) = (is_checked.clone(), monitor_slot.clone());
 		install_graphics_device(move |request| {
 			shared_is_checked.set(true);
@@ -401,16 +509,25 @@ mod checks {
 				return Err(String::from("확인이 끝나 장치를 끼우지 않는다"));
 			}
 			let device = create_engine_device(request)?;
-			*shared_monitor_slot.borrow_mut() = Some(device.get_monitor());
+			*shared_monitor_slot.borrow_mut() = Some((device.get_monitor(), request.window_handle));
 			Ok(Box::new(device))
 		});
 		let engine = Engine::new(EngineConfiguration { window_size: Vector2::create(320.0, 200.0), auto_resize_on_window_resize: true, ..EngineConfiguration::new() });
 		assert!(is_checked.get(), "엔진이 맡긴 함수를 부르지 않았다");
 		let monitor = monitor_slot.borrow_mut().take();
-		if let Some(monitor) = monitor {
-			engine.run(Box::new(TestScene { scene_base: SceneBase::new(), draw_count: 0 })).expect("엔진");
+		if let Some((monitor, window)) = monitor {
+			// 만질 수 있는 창이면 닫으라고 할 때까지, 아니면 이백 번 그린다.
+			let is_driven = WindowControl::open(window).is_some();
+			let window_address = SentWindow(window);
+			let driver = is_driven.then(|| std::thread::spawn(move || drive_window(window_address.take())));
+			let start = Instant::now();
+			engine.run(Box::new(TestScene { scene_base: SceneBase::new(), last_draw_count: if is_driven { u32::MAX } else { 200 }, draw_count: 0 })).expect("엔진");
+			let second_count = start.elapsed().as_secs_f64();
+			if let Some(driver) = driver {
+				driver.join().expect("창을 만지는 스레드");
+			}
 			let counts = monitor.read_call_counts();
-			println!("엔진의 프레임 고리: 그리기 {}, 명령 버퍼 {}, 오류 {}", counts.draw_count, counts.command_buffer_count, monitor.read_error_count());
+			println!("엔진의 프레임 고리: {:.3} 초, 그리기 {}, 명령 버퍼 {}, 오류 {}", second_count, counts.draw_count, counts.command_buffer_count, monitor.read_error_count());
 			assert!(counts.draw_count > 60, "엔진이 그리지 않았다");
 			assert_eq!(monitor.read_error_count(), 0, "GPU 나 검사 층의 오류");
 		}
