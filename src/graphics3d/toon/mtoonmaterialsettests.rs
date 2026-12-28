@@ -349,7 +349,7 @@ fn read_moved_uv(u: f64, v: f64, motion: &TestMotion, time: f64) -> [f64; 2] {
 	}
 	let (transform_sine, transform_cosine) = MOTION_ROTATION.sin_cos();
 	let scaled = [moved[0] * MOTION_SCALE[0], moved[1] * MOTION_SCALE[1]];
-	[transform_cosine * scaled[0] - transform_sine * scaled[1] + MOTION_OFFSET[0], transform_sine * scaled[0] + transform_cosine * scaled[1] + MOTION_OFFSET[1]]
+	[transform_cosine * scaled[0] + transform_sine * scaled[1] + MOTION_OFFSET[0], transform_cosine * scaled[1] - transform_sine * scaled[0] + MOTION_OFFSET[1]]
 }
 
 //==============================================================================

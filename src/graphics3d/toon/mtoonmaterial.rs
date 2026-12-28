@@ -948,7 +948,7 @@ pub(crate) fn read_mtoon_description(json: &Value, material: &Value) -> Option<M
 	if is_scrolled || is_rotated {
 		let transform = uv_transform.filter(|_| !is_legacy).unwrap_or_else(|| read_texture_transform(&Value::Null));
 		let (sine, cosine) = transform.rotation.sin_cos();
-		let axes = [cosine * transform.scale[0], sine * transform.scale[0], 0.0 - sine * transform.scale[1], cosine * transform.scale[1]];
+		let axes = [cosine * transform.scale[0], 0.0 - sine * transform.scale[0], sine * transform.scale[1], cosine * transform.scale[1]];
 		let apply_axes = |u: f64, v: f64| -> [f64; 2] { [axes[0] * u + axes[2] * v, axes[1] * u + axes[3] * v] };
 		let is_masked = description.uv_animation_mask_texture.is_some();
 		description.uv_scroll_speed = apply_axes(description.uv_animation_scroll_x_speed_factor, description.uv_animation_scroll_y_speed_factor);

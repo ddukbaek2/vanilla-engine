@@ -6,8 +6,11 @@
 
 - 3D 씬 파일이 바이너리 FBX 모형을 읽는다. GLB 와 VRM 을 적던 자리에 .fbx 를 그대로 적는다. 파일에 적힌 단위와 축을 미터와 +Y 위로 맞추고, 뼈대가 없는 메시도 그린다. 바깥 텍스처는 파일에 적힌 상대 경로와 모형 옆에서 찾고, 찾지 못한 것은 빼고 그린 뒤 SceneObject3D::get_model_warning_list 이 알려 준다.
 - FBX 의 블렌드 셰이프를 모프 타깃으로 읽고 DeformPercent 애니메이션도 재생한다. 노드의 회전 차례, 앞뒤 회전, 회전과 크기의 중심도 따르며, 다 읽지 못한 것은 SceneObject3D::get_model_warning_list 이 이름과 함께 알려 준다.
+- VRM 의 툰 재질(MToon 1.0 과 0.x)을 읽어 툰 렌더러로 그린다. 그늘 색과 띠, 바깥선, 림, 매트캡, 이미시브, 텍스처 흐름과 회전과 마스크가 나온다. 뼈대가 있는 모형은 SkinnedModel::load_from_bytes_with_mtoon 와 MtoonMaterialSet::load_for_skinned_model 로 짓는다.
+- 툰 재질에 림 들기(ToonLightResponse::set_rim_lift)와 텍스처 회전, 마스크(ToonMaterial::set_uv_motion, ScreenOutline::set_uv_motion)를 더했다. 켜지 않은 재질의 셰이더는 전과 같다. 3D 씬 파일의 toon.rimLight 에 lift 를 적는다.
 - FBX 애니메이션에서 X, Y, Z 가운데 커브가 없는 축이 0 으로 떨어지던 것을 고쳤다. 파일이 적은 값이나 노드의 처음 값에 머문다.
-- 씬 뷰어에 FBX 를 텍스처와 함께 끌어다 놓아 연다.
+- glTF 의 KHR_texture_transform 에 회전이 있으면 텍스처가 반대로 돌던 것을 고쳤다. 크로노스의 시험 모형(TextureTransformTest)과 같은 방향이다. 회전이 없는 모형의 화면은 전과 같다.
+- 씬 뷰어를 씬 에디터(Scene Editor)로 바꿨다. 기본 도형, 라이트, 카메라, 모델(GLB, VRM, FBX 와 그 텍스처)을 끌어다 놓아 3D 씬을 배치한다. 이동/회전/스케일 기즈모, 그리드와 버텍스 스냅, 하이어라키(그룹, 부모 바꾸기, 숨기기, 잠그기), 인스펙터, 머티리얼, 실행 취소, 씬 템플릿 여섯을 갖추고, 저장한 씬을 다시 열면 같은 화면이 나온다. 도구의 주소와 폴더 이름(tools/sceneviewer), 주소 꼬리(scene, model, clip, time, lang, capture), capture 로 찍은 그림은 전과 같다.
 - GlContext::is_opengl: 지금 그래픽 장치가 OpenGL(웹은 WebGL2)인지 답한다. 게임이 다른 그래픽 백엔드(Metal, DirectX 12, Vulkan)를 끼우고 그것으로 돌 때만 거짓이다. 거짓인 장치에서는 GL 식으로 텍스처와 판과 셰이더를 짓는 함수(tex_image_2d, framebuffer_texture_2d, create_shader 같은 것)가 함수와 장치의 이름, 대신 쓸 것을 담아 멈추거나 Err 를 주고, 상태 함수와 그리기와 비우기와 유니폼은 그대로 된다. 정점과 색인을 GL 식으로 짓는 코드(create_buffer, buffer_data_u8_slice, create_vertex_array, vertex_attrib_pointer_f32 같은 것)와 묶인 텍스처의 성질을 고르는 코드(tex_parameter_i32, 밉 단계를 두고 지은 텍스처의 generate_mipmap)도 어느 장치에서나 된다. 이때 정점 속성은 f32 의 1 ~ 4 성분, u16 의 4 성분, 0 ~ 1 로 읽는 u8 의 4 성분이고 나눗수는 0 과 1 이다. 그 밖의 꼴이면 까닭을 말하며 멈춘다. 게임 코드가 어디서 막히는지는 데스크탑에서 환경 변수 VANILLA_GRAPHICS_DEVICE=opengl-explicit 로 돌려 미리 볼 수 있다. (같은 OpenGL 을 다른 그래픽 장치처럼 돌리는 검증용이다, 받는 값은 opengl, opengl-explicit, null 이다)
 - 그래픽 장치를 엔진 밖에서 끼운다. OpenGL 이 아닌 그래픽 API 로 엔진과 게임을 그리는 백엔드를 엔진 저장소를 고치지 않고 따로 둔 크레이트로 짓는다. 게임의 코드는 그대로고, 끼우지 않은 게임의 화면과 속도는 전과 같다. 쓰는 법과 약속은 docs/platform/external-graphics-device.md 에 있다. 옮길 것은 없다.
   - 모듈 vanilla::graphicsdevice: 백엔드가 구현하는 트레이트 GraphicsDevice(뿌리에도 있다), 거기 드러나는 타입, 아무 장치나 감싸 약속을 보는 CheckDevice, 아무것도 그리지 않는 NullDevice.

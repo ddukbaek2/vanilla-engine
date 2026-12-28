@@ -986,7 +986,7 @@ fn read_weight_accessor(chunks: &GlbChunks, accessor_index: usize) -> Result<Vec
 //==============================================================================
 /// 재질 텍스처의 KHR_texture_transform 을 텍스처 좌표에 구워 넣기. (변환이 없으면 받은 좌표 그대로)
 /// - 명세의 차례대로 크기, 돌림(시계 반대, 라디안), 자리를 건다. uv' = offset + R(rotation) x (scale x uv)
-///   R 은 명세의 GLSL mat3(cos, sin, 0, -sin, cos, 0, 0, 0, 1) 이다. (열 차례)
+///   R 은 u' = cos u + sin v, v' = -sin u + cos v 다. (명세의 GLSL 예는 부호가 반대지만 크로노스의 시험 모형 TextureTransformTest 와 공식 뷰어, three.js 가 이 방향이다)
 /// - 프리미티브의 텍스처 좌표는 재질의 모든 텍스처가 함께 쓰므로, 바탕 텍스처(없으면 빛남 텍스처)의 변환을 건다. (gltfpack 같은 양자화 도구는 한 재질의 텍스처에 같은 변환을 준다)
 /// - texture_info 는 재질의 텍스처 정보({ index, texCoord, extensions }), tex_coord_index 는 uvs 가 몇 번 텍스처 좌표(TEXCOORD_n)인지다.
 /// - 변환을 건 값은 32비트 실수로 반올림해 둔다. (원본의 Float32Array 와 같은 값) 변환이 없거나 다른 좌표 묶음의 것이면 받은 uvs 그대로.
@@ -1011,8 +1011,8 @@ fn apply_texture_transform(uvs: Option<Vec<f64>>, texture_info: &Value, tex_coor
 	for value_index in (0..uvs.len().saturating_sub(1)).step_by(2) {
 		let scaled_u = uvs[value_index] * scale[0];
 		let scaled_v = uvs[value_index + 1] * scale[1];
-		result[value_index] = ((offset[0] + cosine * scaled_u - sine * scaled_v) as f32) as f64;
-		result[value_index + 1] = ((offset[1] + sine * scaled_u + cosine * scaled_v) as f32) as f64;
+		result[value_index] = ((offset[0] + cosine * scaled_u + sine * scaled_v) as f32) as f64;
+		result[value_index + 1] = ((offset[1] - sine * scaled_u + cosine * scaled_v) as f32) as f64;
 	}
 	Some(result)
 }

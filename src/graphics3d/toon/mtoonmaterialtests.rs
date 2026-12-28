@@ -464,17 +464,17 @@ fn uv_transform_and_scroll() {
 	let transform = json!({ "offset": [0.5, 0], "rotation": PI / 2.0, "scale": [2, 4] });
 	let transformed = json!({ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0, "extensions": { "KHR_texture_transform": transform } } } });
 	let scrolled = read_mtoon(json!({ "uvAnimationScrollXSpeedFactor": 0.1, "uvAnimationScrollYSpeedFactor": 0.2 }), transformed.clone()).mtoon;
-	check_near(&scrolled.uv_scroll_speed, &[-0.8, 0.2], 1e-9, "흐름은 옮김의 돌림과 배를 거침");
+	check_near(&scrolled.uv_scroll_speed, &[0.8, -0.2], 1e-9, "흐름은 옮김의 돌림과 배를 거침");
 	let rotated = read_mtoon(json!({ "uvAnimationRotationSpeedFactor": 1, "parametricRimLiftFactor": 0.2, "parametricRimColorFactor": [1, 1, 1] }), Value::Null).mtoon;
 	assert!(rotated.unsupported_list.is_empty(), "돌림과 림 들기를 옮김 {:?}", rotated.unsupported_list);
 	assert_eq!(rotated.uv_motion, Some(MtoonUvMotion::default()), "옮김이 없는 돌림");
 	let mut lifted_response = ToonLightResponse::default();
 	apply_mtoon_light_response(&mut lifted_response, &rotated);
 	assert_eq!(lifted_response.get_rim_lift(), 0.2, "림 들기");
-	// 구워진 옮김의 축과 중심. (u' = 0.5 - 4 v, v' = 2 u)
+	// 구워진 옮김의 축과 중심. (u' = 0.5 + 4 v, v' = -2 u)
 	let turned = read_mtoon(json!({ "uvAnimationRotationSpeedFactor": 1 }), transformed.clone()).mtoon.uv_motion.expect("움직임");
-	check_near(&turned.pivot, &[-1.5, 1.0], 1e-9, "돌림의 중심은 옮김을 거침");
-	check_near(&turned.axes, &[0.0, 2.0, -4.0, 0.0], 1e-9, "돌림의 두 축");
+	check_near(&turned.pivot, &[2.5, -1.0], 1e-9, "돌림의 중심은 옮김을 거침");
+	check_near(&turned.axes, &[0.0, -2.0, 4.0, 0.0], 1e-9, "돌림의 두 축");
 	let masked = read_mtoon(json!({ "uvAnimationScrollXSpeedFactor": 0.1, "uvAnimationMaskTexture": { "index": 1 } }), Value::Null).mtoon;
 	assert_eq!((masked.unsupported_list.len(), masked.uv_scroll_speed), (0, [0.1, 0.0]), "마스크가 있는 흐름");
 	assert_eq!((read_index(masked.uv_animation_mask_texture), masked.uv_animation_mask_channel, masked.uv_motion.is_some(), scrolled.uv_motion), (Some(1), 2, true, None), "마스크는 B, 흐름만이면 uv_motion 이 없음");

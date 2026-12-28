@@ -4900,7 +4900,7 @@ fn read_vertex_color_array(json: &Value, binary_buffer: &[u8], accessor_index: O
 //==============================================================================
 /// 텍스처 정보의 KHR_texture_transform 을 텍스처 좌표에 구워 넣기. (변환이 없거나 다른 좌표 묶음의 것이면 그대로 둔다)
 /// - 명세의 차례대로 크기, 돌림(시계 반대, 라디안), 자리를 건다. uv' = offset + R(rotation) x (scale x uv)
-///   R 은 명세의 GLSL mat3(cos, sin, 0, -sin, cos, 0, 0, 0, 1) 이다. (열 차례)
+///   R 은 u' = cos u + sin v, v' = -sin u + cos v 다. (명세의 GLSL 예는 부호가 반대지만 크로노스의 시험 모형 TextureTransformTest 와 공식 뷰어, three.js 가 이 방향이다)
 /// - texture_info 는 재질의 텍스처 정보({ index, texCoord, extensions }), tex_coord_index 는 texture_coordinates 가 몇 번 텍스처 좌표(TEXCOORD_n)인지다.
 /// - 바꾼 값은 32비트 실수로 반올림해 둔다. (원본 Float32Array 와 같은 값)
 //==============================================================================
@@ -4922,8 +4922,8 @@ fn apply_texture_transform(texture_coordinates: &mut [f64], texture_info: &Value
 	for value_index in (0..texture_coordinates.len().saturating_sub(1)).step_by(2) {
 		let scaled_u = texture_coordinates[value_index] * scale[0];
 		let scaled_v = texture_coordinates[value_index + 1] * scale[1];
-		texture_coordinates[value_index] = ((offset[0] + cosine * scaled_u - sine * scaled_v) as f32) as f64;
-		texture_coordinates[value_index + 1] = ((offset[1] + sine * scaled_u + cosine * scaled_v) as f32) as f64;
+		texture_coordinates[value_index] = ((offset[0] + cosine * scaled_u + sine * scaled_v) as f32) as f64;
+		texture_coordinates[value_index + 1] = ((offset[1] - sine * scaled_u + cosine * scaled_v) as f32) as f64;
 	}
 }
 
@@ -5206,6 +5206,19 @@ mod tests {
 			self.binary_bytes.extend_from_slice(bytes);
 			self.buffer_view_list.push(buffer_view);
 			self.buffer_view_list.len() - 1
+		}
+	}
+
+	//==============================================================================
+	/// KHR_texture_transform 의 돌림 방향. (크로노스의 시험 모형 TextureTransformTest 의 초록 표시 쪽, 크기 다음에 돌고 자리를 더한다)
+	//==============================================================================
+	#[test]
+	fn texture_transform_rotation_direction() {
+		let texture_info = serde_json::json!({ "index": 0, "extensions": { "KHR_texture_transform": { "offset": [0.5, 0], "rotation": std::f64::consts::FRAC_PI_2, "scale": [2, 4] } } });
+		let mut texture_coordinates = [1.0, 0.0, 0.0, 1.0];
+		apply_texture_transform(&mut texture_coordinates, &texture_info, 0.0);
+		for (actual, expected) in texture_coordinates.iter().zip([0.5, -2.0, 4.5, 0.0]) {
+			assert!((actual - expected).abs() < 1e-6, "{} expected {}", actual, expected);
 		}
 	}
 
