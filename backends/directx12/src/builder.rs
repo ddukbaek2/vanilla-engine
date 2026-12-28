@@ -20,7 +20,6 @@ use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THR
 
 /// 백엔드가 같이 쓰는 타입에 DirectX 12 의 것을 끼운 이름들.
 pub(crate) type BuildSlot<T> = vanilla_backendshared::BuildSlot<T, DirectX12Shaders>;
-pub(crate) type WorkerPool = vanilla_backendshared::WorkerPool<DirectX12Shaders>;
 pub(crate) type ShaderBuilder = vanilla_backendshared::ShaderBuilder<DirectX12Shaders>;
 pub(crate) type BuiltShader = vanilla_backendshared::BuiltShader<DirectX12Shaders>;
 pub(crate) type Program = vanilla_backendshared::Program<DirectX12Shaders>;

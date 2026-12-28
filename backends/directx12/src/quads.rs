@@ -5,14 +5,14 @@
 //! - 스텐실은 비트마다 한 번씩 그려 옮긴다. 조각 셰이더가 스텐실의 값을 정하는 기능(SV_StencilRef)이 없는 GPU 가 있기 때문이다. 대상의 네모를 0 으로 비운 뒤, 비트가 꺼진 화소를 버리며 그 비트만 쓰는 마스크로 그린다.
 //! - 셰이더를 부르기 앞의 장벽과 판 걸기는 부르는 쪽이 한다. 그린 뒤에는 명령 목록에 걸린 것이 모두 바뀌어 있다.
 //==============================================================================
-use crate::builder::{BuildSlot, DirectX12Shaders, WorkerPool};
+use crate::builder::{BuildSlot, DirectX12Shaders};
 use crate::commands::CommandStream;
 use crate::descriptors::{Descriptor, DescriptorTables, TableKey};
 use crate::pipeline::{create_plain_blend, create_root_signature, create_state, StateParts};
 use std::sync::Arc;
 use std::time::Instant;
 use vanilla::graphicsdevice::TargetSignature;
-use vanilla_backendshared::{log_build, BuildPriority, QuickTable};
+use vanilla_backendshared::{log_build, QuickTable};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -147,14 +147,17 @@ impl QuadRenderer {
 	}
 
 	//==============================================================================
-	/// 미리 짓기. (일꾼에게 맡기고 돌아온다)
+	/// 이 자리에서 짓기. (품은 DXIL 을 이 드라이버가 받는지도 이것으로 안다)
+	///
+	/// # 돌려줌
+	/// 지었으면 Ok, 드라이버가 받지 않으면 까닭.
 	//==============================================================================
-	pub(crate) fn prepare(&mut self, quad: &Quad, workers: &WorkerPool) {
-		workers.add(self.open_pipeline(quad), BuildPriority::Requested);
+	pub(crate) fn build(&mut self, quad: &Quad) -> Result<(), String> {
+		self.open_pipeline(quad).wait().map(|_| ())
 	}
 
 	//==============================================================================
-	/// 파이프라인의 자리. (처음 보는 꼴이면 더한다, 짓기는 자리를 기다리거나 일꾼에게 맡길 때 시작한다)
+	/// 파이프라인의 자리. (처음 보는 꼴이면 더한다, 짓기는 자리를 기다릴 때 시작한다)
 	//==============================================================================
 	fn open_pipeline(&mut self, quad: &Quad) -> Arc<BuildSlot<ID3D12PipelineState>> {
 		let key = QuadKey { kind: quad.kind, target: quad.target, color_write: quad.color_write, stencil_write_mask: quad.stencil_write_mask };
@@ -262,7 +265,24 @@ impl QuadRenderer {
 
 #[cfg(test)]
 mod tests {
+	use super::*;
+	use crate::device::create_device;
 	use vanilla::graphicsdevice::shaderpack::{read_sha256, write_hash_text};
+	use vanilla::graphicsdevice::TextureFormat;
+
+	//==============================================================================
+	/// 창에 옮기는 네모는 그 자리에서 지어지고, 짓지 못하면 까닭이 그대로 온다. (창에 붙이기 앞에 이것으로 가른다)
+	//==============================================================================
+	#[test]
+	fn refused_pipelines_are_reported() {
+		let (device, _) = create_device().expect("장치");
+		let mut quads = QuadRenderer::new(&device).expect("네모");
+		let mut target = TargetSignature::EMPTY;
+		target.colors[0] = Some(TextureFormat::Rgba8Unorm);
+		assert_eq!(quads.build(&Quad::new(QuadKind::Float, target, [1, 1])), Ok(()));
+		quads.pipeline_table.values_mut().for_each(|slot| *slot = BuildSlot::new(|| Err(String::from("받지 않는 DXIL"))));
+		assert_eq!(quads.build(&Quad::new(QuadKind::Float, target, [1, 1])), Err(String::from("받지 않는 DXIL")));
+	}
 
 	//==============================================================================
 	/// 품은 DXIL 이 지금의 HLSL 로 지은 것이다. (글을 고치고 build.sh 를 돌리지 않으면 걸린다)

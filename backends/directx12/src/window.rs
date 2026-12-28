@@ -16,15 +16,17 @@
 //!   하나로 줄이면 CPU 와 GPU 가 겹쳐 돌지 못해, 둘의 시간을 더한 것이 주사 하나를 넘는 게임이 반의 빠르기로 떨어진다. (마이크로소프트의 'Reduce latency with DXGI 1.3 swap chains' 가 그때 2 로 두라고 한다)
 //! - 대기 객체는 부를 때마다 칸을 하나씩 준다. 첫 프레임을 넘기기 앞에도 한 번 받아 두어야 깊이가 하나 더 늘지 않는다.
 //! - 수직 동기를 끄면 대기 객체를 쓰지 않고, 받는 기계에서는 찢김을 허용해(ALLOW_TEARING) 바로 넘긴다.
-//! - 보이지 않는 창(숨김, 접음)에는 넘기지 않는다. 그동안은 화면의 주사율만큼 쉬어 프레임의 빠르기를 지킨다.
+//! - 보이지 않는 창(숨김, 접음)에는 넘기지 않는다. 그동안은 수직 동기를 껐어도 화면의 주사율만큼 쉬어 프레임의 빠르기를 지킨다.
 //! - 다른 창에 가려진 창은 그대로 넘긴다. flip 모델은 가려졌다는 답(DXGI_STATUS_OCCLUDED)을 주지 않는다. 화면이 잠기거나 꺼져 칸이 0.1 초 안에 돌아오지 않으면, 그 뒤로는 서지 않고 물어보기만 하다가 돌아오면 다시 넘긴다.
+//!   GPU 가 낸 프레임을 아직 그리고 있으면 칸이 늦는 까닭이 그것이므로 이 0.1 초를 세지 않는다. 세면 한 프레임이 0.1 초를 넘는 느린 GPU 에서 다 그린 것을 버리게 된다.
 //!   접히는 순간에 넘긴 것의 칸을 돌려주지 않는 드라이버(와인)가 있어, 2 초 더 기다려도 오지 않으면 칸 없이 하나만 넘겨 본다. 칸이 사라진 것이 아니라 늦은 것이었으면 뒤에 하나가 남으므로 그것을 거둬 깊이를 되돌린다.
+//!   칸 없이 넘기는 것은 줄이 차 있으면 빌 때까지 그 안에서 서므로, 서지 말라고(DXGI_PRESENT_DO_NOT_WAIT) 하고 아직이라는 답(DXGI_ERROR_WAS_STILL_DRAWING)이면 넘기지 않은 것으로 치고 2 초 뒤에 다시 해 본다.
 //==============================================================================
 use crate::memory::explain;
 use crate::texture::{TargetAttachment, TextureBuilder};
 use std::time::{Duration, Instant};
 use vanilla::graphicsdevice::TextureFormat;
-use windows::core::{Interface, BOOL};
+use windows::core::{Interface, BOOL, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -39,8 +41,12 @@ pub(crate) const WINDOW_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 const WINDOW_BUFFER_COUNT: u32 = 3;
 /// 넘기고 아직 화면에 나가지 않은 프레임의 한도.
 const MAXIMUM_FRAME_LATENCY: u32 = 2;
-/// 칸을 기다리는 가장 긴 시간. (밀리초, 가장 느린 24 Hz 화면의 주사 둘보다 길다. 그보다 늦으면 화면이 잠겼거나 창이 옮겨지는 중이다)
-const TURN_WAIT_MILLISECONDS: u32 = 100;
+/// GPU 가 낸 프레임을 다 그린 뒤 칸을 기다리는 가장 긴 시간. (가장 느린 24 Hz 화면의 주사 둘보다 길다. 그보다 늦으면 화면이 잠겼거나 창이 옮겨지는 중이다)
+const TURN_WAIT_DURATION: Duration = Duration::from_millis(100);
+/// GPU 가 아직 그리는 동안까지 더해 칸을 기다리는 가장 긴 시간. (윈도우가 멈춘 GPU 를 떼어 내기까지의 처음 값과 같다)
+const SLOW_TURN_WAIT_DURATION: Duration = Duration::from_secs(2);
+/// 칸을 기다리는 동안 GPU 가 끝났는지 묻는 사이. (밀리초, 칸이 오면 이만큼을 채우지 않고 바로 깬다)
+const TURN_POLL_MILLISECONDS: u32 = 10;
 /// 칸이 제때 오지 않았을 때, 오지 않아도 한 번 넘겨 볼 때까지. (칸이 사라져도 화면이 영영 멈추지 않게)
 const TURN_RETRY_DURATION: Duration = Duration::from_secs(2);
 /// 칸 없이 넘긴 뒤 남는 칸이 있는지 볼 프레임의 수.
@@ -109,6 +115,53 @@ fn read_refresh_duration(window: HWND) -> Duration {
 	// 0 과 1 은 '기본 값' 이라는 뜻이다. (DEVMODEW 의 설명)
 	let refresh_rate = if is_known && display_mode.dmDisplayFrequency > 1 { f64::from(display_mode.dmDisplayFrequency) } else { FALLBACK_REFRESH_RATE };
 	Duration::from_secs_f64(1.0 / refresh_rate)
+}
+
+//==============================================================================
+/// 버퍼를 새로 받아야 하는지. (크기가 다르거나, 앞서 다 받지 못했거나)
+///
+/// # 인자
+/// - `buffer_size`: 지금 버퍼의 크기.
+/// - `buffer_count`: 받아 둔 버퍼의 수.
+/// - `screen_size`: 화면의 크기. (접은 창의 0 이면 받지 않는다)
+//==============================================================================
+fn needs_new_buffers(buffer_size: [u32; 2], buffer_count: usize, screen_size: [u32; 2]) -> bool {
+	(buffer_size != screen_size || buffer_count != WINDOW_BUFFER_COUNT as usize) && !screen_size.contains(&0)
+}
+
+//==============================================================================
+/// 칸 기다리기를 그만둘지. (GPU 가 그리는 동안은 느린 것이라 더 기다리고, 다 그렸는데도 오지 않을 때만 짧은 한도를 쓴다)
+///
+/// # 인자
+/// - `total_duration`: 기다린 시간.
+/// - `idle_duration`: 그 가운데 GPU 가 낸 것을 다 그린 뒤의 시간. (아직 그리고 있으면 None)
+//==============================================================================
+fn is_turn_wait_over(total_duration: Duration, idle_duration: Option<Duration>) -> bool {
+	total_duration >= SLOW_TURN_WAIT_DURATION || idle_duration.is_some_and(|idle_duration| idle_duration >= TURN_WAIT_DURATION)
+}
+
+//==============================================================================
+/// 넘기지 않은 프레임이 주사 하나만큼 쉬는지. (보이지 않는 창은 수직 동기를 껐어도 쉰다)
+//==============================================================================
+fn needs_rest(is_presented: bool, use_vertical_sync: bool, is_shown: bool) -> bool {
+	!is_presented && (use_vertical_sync || !is_shown)
+}
+
+//==============================================================================
+/// 넘긴 답 읽기.
+///
+/// # 인자
+/// - `result`: 스왑체인의 답.
+/// - `is_waiting_refused`: 서지 말라고 하고 넘겼는지.
+///
+/// # 돌려줌
+/// 넘겼으면 true, 줄이 차 있어 넘기지 않았으면 false. 나머지 실패는 그 오류.
+//==============================================================================
+fn read_present_result(result: HRESULT, is_waiting_refused: bool) -> windows::core::Result<bool> {
+	if is_waiting_refused && result == DXGI_ERROR_WAS_STILL_DRAWING {
+		return Ok(false);
+	}
+	result.ok().map(|_| true)
 }
 
 impl WindowOutput {
@@ -196,23 +249,25 @@ impl WindowOutput {
 	}
 
 	//==============================================================================
-	/// 버퍼마다 판에 붙을 것 짓기. (지은 뒤와 크기를 바꾼 뒤에)
+	/// 버퍼마다 판에 붙을 것 짓기. (지은 뒤와 크기를 바꾼 뒤에, 하나라도 받지 못하면 모두 비워 두어 다음 프레임이 다시 받는다)
 	//==============================================================================
 	pub(crate) fn open_buffers(&mut self, builder: &mut TextureBuilder) -> Result<(), String> {
+		let mut buffer_list = Vec::new();
 		for index in 0..WINDOW_BUFFER_COUNT {
 			// SAFETY: 스왑체인을 지을 때 준 수 안의 번호다.
 			let buffer: ID3D12Resource = explain("스왑체인의 버퍼 받기", unsafe { self.swap_chain.GetBuffer(index) })?;
 			let resource = builder.adopt_resource(buffer);
-			self.buffer_list.push(builder.create_attachment(&resource, WINDOW_FORMAT, self.buffer_size, 1, 0, 0, None, true)?);
+			buffer_list.push(builder.create_attachment(&resource, WINDOW_FORMAT, self.buffer_size, 1, 0, 0, None, true)?);
 		}
+		self.buffer_list = buffer_list;
 		Ok(())
 	}
 
 	//==============================================================================
-	/// 버퍼의 크기를 바꿔야 하는지. (보이지 않는 창은 다시 보일 때 바꾼다)
+	/// 버퍼의 크기를 바꾸거나 다시 받아야 하는지. (보이지 않는 창은 다시 보일 때 한다)
 	//==============================================================================
 	pub(crate) fn needs_resize(&self, screen_size: [u32; 2]) -> bool {
-		self.buffer_size != screen_size && !screen_size.contains(&0) && self.is_shown()
+		needs_new_buffers(self.buffer_size, self.buffer_list.len(), screen_size) && self.is_shown()
 	}
 
 	//==============================================================================
@@ -261,6 +316,29 @@ impl WindowOutput {
 	}
 
 	//==============================================================================
+	/// 방금 넘긴 것 다음의 칸 기다리기. (GPU 가 느려 늦는 것이면 더 기다린다)
+	///
+	/// # 인자
+	/// - `is_gpu_busy`: 낸 프레임을 GPU 가 아직 그리는지 묻는 것.
+	//==============================================================================
+	fn wait_for_next_turn(&mut self, is_gpu_busy: impl Fn() -> bool) {
+		let start_instant = Instant::now();
+		let mut idle_instant = None;
+		loop {
+			self.receive_turn(TURN_POLL_MILLISECONDS);
+			if self.has_turn {
+				return;
+			}
+			if idle_instant.is_none() && !is_gpu_busy() {
+				idle_instant = Some(Instant::now());
+			}
+			if is_turn_wait_over(start_instant.elapsed(), idle_instant.map(|idle_instant| idle_instant.elapsed())) {
+				return;
+			}
+		}
+	}
+
+	//==============================================================================
 	/// 다음에 넘길 칸 받기. (칸 없이 넘긴 적이 있으면 남는 칸을 하나 거둔다)
 	///
 	/// # 인자
@@ -291,7 +369,7 @@ impl WindowOutput {
 			self.receive_turn(0);
 		}
 		if !self.has_turn && !self.is_turn_owed && self.retry_instant.is_some_and(|retry_instant| Instant::now() >= retry_instant) {
-			(self.has_turn, self.is_turn_owed, self.extra_turn_check_count) = (true, true, EXTRA_TURN_CHECK_COUNT);
+			(self.has_turn, self.is_turn_owed) = (true, true);
 		}
 		if !self.has_turn {
 			return None;
@@ -305,32 +383,46 @@ impl WindowOutput {
 	/// 그려 둔 버퍼 넘기기. (그린 명령을 낸 뒤에 부른다)
 	///
 	/// # 돌려줌
-	/// 넘겼으면 Ok. 장치를 잃었으면 그 오류.
+	/// 넘겼으면 true. 칸 없이 넘겨 보았는데 아직 받을 자리가 없으면 false. 장치를 잃었으면 그 오류.
 	//==============================================================================
-	pub(crate) fn present(&mut self) -> windows::core::Result<()> {
-		let flags = if self.is_tearing_allowed { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
+	pub(crate) fn present(&mut self) -> windows::core::Result<bool> {
+		let mut flags = if self.is_tearing_allowed { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
+		if self.is_turn_owed {
+			flags |= DXGI_PRESENT_DO_NOT_WAIT;
+		}
 		// SAFETY: 버퍼는 넘기는 상태로 옮겼다.
-		unsafe { self.swap_chain.Present(u32::from(self.use_vertical_sync), flags) }.ok()?;
-		// 넘기지 못했으면 칸을 쓰지 않은 것이라 다음 프레임이 이어 쓴다.
+		let result = unsafe { self.swap_chain.Present(u32::from(self.use_vertical_sync), flags) };
+		// 실패했으면 칸을 쓰지 않은 것이라 다음 프레임이 이어 쓴다.
+		let is_presented = read_present_result(result, self.is_turn_owed)?;
 		self.has_turn = self.turn_handle.is_none();
+		if !is_presented {
+			self.is_turn_owed = false;
+			self.retry_instant = Some(Instant::now() + TURN_RETRY_DURATION);
+			return Ok(false);
+		}
+		if self.is_turn_owed {
+			self.extra_turn_check_count = EXTRA_TURN_CHECK_COUNT;
+		}
 		self.retry_instant = None;
-		Ok(())
+		Ok(true)
 	}
 
 	//==============================================================================
 	/// 다음 프레임을 시작할 때까지 기다리기. (명령을 내고 넘긴 뒤에 부른다)
-	/// - 넘긴 프레임이면 다음 칸을 받을 때까지 선다. 넘기지 않은 프레임은 화면이 걸음을 맞춰 주지 않으므로 앞 프레임에서 주사 한 번만큼 쉰다. 수직 동기를 껐으면 어느 쪽도 기다리지 않는다.
+	/// - 넘긴 프레임이면 다음 칸을 받을 때까지 선다. (수직 동기를 껐으면 서지 않는다)
+	/// - 넘기지 않은 프레임은 화면이 걸음을 맞춰 주지 않으므로 앞 프레임에서 주사 한 번만큼 쉰다. 수직 동기를 껐으면 보이지 않는 창일 때만 쉰다.
 	///
 	/// # 인자
 	/// - `is_presented`: 이 프레임을 넘겼는지.
+	/// - `is_gpu_busy`: 이 프레임을 GPU 가 아직 그리는지 묻는 것.
 	//==============================================================================
-	pub(crate) fn wait_for_next_frame(&mut self, is_presented: bool) {
+	pub(crate) fn wait_for_next_frame(&mut self, is_presented: bool, is_gpu_busy: impl Fn() -> bool) {
 		if self.use_vertical_sync && is_presented {
-			self.receive_turn(TURN_WAIT_MILLISECONDS);
+			self.wait_for_next_turn(is_gpu_busy);
 			self.retry_instant = (!self.has_turn).then(|| Instant::now() + TURN_RETRY_DURATION);
 		}
 		let now = Instant::now();
-		if !self.use_vertical_sync || is_presented {
+		if !needs_rest(is_presented, self.use_vertical_sync, self.is_shown()) {
 			self.last_frame_instant = now;
 			return;
 		}
@@ -370,5 +462,56 @@ impl Drop for WindowOutput {
 				let _ = CloseHandle(turn_handle);
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use windows::Win32::Foundation::S_OK;
+
+	//==============================================================================
+	/// 크기가 같아도 버퍼를 다 받지 못했으면 다시 받는다. 접은 창의 크기로는 받지 않는다.
+	//==============================================================================
+	#[test]
+	fn missing_buffers_are_opened_again() {
+		let buffer_count = WINDOW_BUFFER_COUNT as usize;
+		assert!(!needs_new_buffers([640, 480], buffer_count, [640, 480]));
+		assert!(needs_new_buffers([640, 480], buffer_count, [800, 480]));
+		assert!(needs_new_buffers([640, 480], 0, [640, 480]));
+		assert!(!needs_new_buffers([640, 480], 0, [0, 480]));
+	}
+
+	//==============================================================================
+	/// GPU 가 그리는 동안은 0.1 초를 넘겨도 기다리고, 다 그린 뒤에는 0.1 초만 기다린다. 그리는 것이 끝나지 않아도 2 초면 그만둔다.
+	//==============================================================================
+	#[test]
+	fn slow_gpus_get_more_time() {
+		let milliseconds = Duration::from_millis;
+		assert!(!is_turn_wait_over(milliseconds(500), None));
+		assert!(!is_turn_wait_over(milliseconds(560), Some(milliseconds(60))));
+		assert!(is_turn_wait_over(milliseconds(600), Some(milliseconds(100))));
+		assert!(is_turn_wait_over(milliseconds(110), Some(milliseconds(100))));
+		assert!(is_turn_wait_over(milliseconds(2000), None));
+	}
+
+	//==============================================================================
+	/// 보이지 않는 창은 수직 동기를 껐어도 쉰다. 넘긴 프레임은 쉬지 않는다.
+	//==============================================================================
+	#[test]
+	fn unseen_windows_rest() {
+		assert!(needs_rest(false, true, true) && needs_rest(false, true, false) && needs_rest(false, false, false));
+		assert!(!needs_rest(false, false, true) && !needs_rest(true, true, true) && !needs_rest(true, false, false));
+	}
+
+	//==============================================================================
+	/// 서지 말라고 한 때의 아직이라는 답만 오류가 아니다.
+	//==============================================================================
+	#[test]
+	fn full_queues_are_not_errors() {
+		assert_eq!(read_present_result(S_OK, true), Ok(true));
+		assert_eq!(read_present_result(DXGI_ERROR_WAS_STILL_DRAWING, true), Ok(false));
+		assert!(read_present_result(DXGI_ERROR_WAS_STILL_DRAWING, false).is_err());
+		assert!(read_present_result(DXGI_ERROR_DEVICE_REMOVED, true).is_err());
 	}
 }

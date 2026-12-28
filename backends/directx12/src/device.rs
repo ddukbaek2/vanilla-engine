@@ -18,7 +18,6 @@ use crate::window::{WindowOutput, WINDOW_FORMAT};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use vanilla::core::graphic::GlUniformLocation;
 use vanilla::graphics3d::stencilstate::CompareFunction;
@@ -234,7 +233,9 @@ impl DeviceState {
 			(false, ShaderComponent::Int | ShaderComponent::Uint) => (TextureFormat::Rgba16Uint, &[0, 0, 0, 0, 0, 0, 1, 0][..]),
 			(false, _) => (TextureFormat::Rgba8Unorm, &[0, 0, 0, 255][..]),
 		};
-		let resource = self.builder.create_resource("vanilla-engine 빈 텍스처", &ResourcePlan { format, shape, size: [1, 1], level_count: 1, sample_count: 1, is_target: format.is_depth() })?;
+		let plan = ResourcePlan { format, shape, size: [1, 1], level_count: 1, sample_count: 1, is_target: format.is_depth() };
+		let is_signed = !binding.is_compare && binding.component == ShaderComponent::Int;
+		let resource = if is_signed { self.builder.create_signed_resource("vanilla-engine 빈 텍스처", &plan)? } else { self.builder.create_resource("vanilla-engine 빈 텍스처", &plan)? };
 		if format.is_depth() {
 			self.commands.initialize_target(&resource);
 		}
@@ -243,7 +244,7 @@ impl DeviceState {
 		}
 		self.fill_texel(&resource, format, bytes)?;
 		let selection = resource.select_all();
-		let view = if binding.component == ShaderComponent::Int { self.builder.create_signed_view(&resource, shape, selection)? } else { self.builder.create_sampled_view(&resource, format, shape, selection)? };
+		let view = if is_signed { self.builder.create_signed_view(&resource, shape, selection)? } else { self.builder.create_sampled_view(&resource, format, shape, selection)? };
 		let sampler = self.builder.find_sampler(&SamplerDescriptor { compare: binding.is_compare.then_some(CompareFunction::LessEqual), ..SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge) })?;
 		self.empty_textures.texture_table.insert(key, EmptyTexture { resource, view, sampler });
 		Ok(())
@@ -343,13 +344,16 @@ impl DeviceState {
 
 	//==============================================================================
 	/// 옮겨 둔 버퍼를 창에 넘기기.
+	///
+	/// # 돌려줌
+	/// 넘겼으면 true. 실패했거나, 아직 받을 자리가 없어 넘기지 않았으면 false.
 	//==============================================================================
 	fn present_window(&mut self) -> bool {
 		let Some(window) = &mut self.window else {
 			return false;
 		};
 		let result = window.present();
-		self.commands.check_result("화면 넘기기", result).is_some()
+		self.commands.check_result("화면 넘기기", result).unwrap_or(false)
 	}
 
 	//==============================================================================
@@ -394,16 +398,25 @@ pub struct DirectX12Device {
 	state: RefCell<DeviceState>,
 }
 
-/// 이 프로세스가 진짜 GPU 로 장치를 지은 적이 있는지. (그 뒤에는 소프트웨어 GPU 로 되살리지 않는다)
-static HAS_USED_HARDWARE: AtomicBool = AtomicBool::new(false);
+//==============================================================================
+/// 써도 되는 GPU 인지. (소프트웨어 GPU 는 청했을 때만)
+///
+/// # 인자
+/// - `adapter_flags`: GPU 의 깃발. (DXGI_ADAPTER_DESC1 의 Flags)
+/// - `is_software_wanted`: 소프트웨어 GPU 를 청했는지.
+//==============================================================================
+fn is_adapter_allowed(adapter_flags: u32, is_software_wanted: bool) -> bool {
+	is_software_wanted || !DXGI_ADAPTER_FLAG(adapter_flags as i32).contains(DXGI_ADAPTER_FLAG_SOFTWARE)
+}
 
 //==============================================================================
-/// 쓸 GPU 고르기. (성능이 높은 것부터, 소프트웨어 GPU 는 환경 변수 VANILLA_DIRECTX12_ADAPTER=warp 일 때만)
+/// 쓸 GPU 고르기. (성능이 높은 것부터, 쓸 수 없는 것은 건너뛰고 다음 것을 본다)
+/// - 소프트웨어 GPU 는 환경 변수 VANILLA_DIRECTX12_ADAPTER=warp 로 청했을 때만 쓴다. 청하지 않았는데 그것뿐이면 까닭을 주고, 엔진이 OpenGL 로 물러선다.
 /// - 부를 때마다 GPU 의 목록을 새로 받는다. 잃은 장치를 되살릴 때는 드라이버가 바뀌었거나 GPU 가 빠졌을 수 있다.
 /// - 드라이버를 까는 동안에는 윈도우의 소프트웨어 GPU 하나만 보인다. 진짜 GPU 로 돌던 게임이 그것으로 되살아나면 끝까지 느리므로, 까닭을 주고 드라이버가 돌아오기를 기다린다.
 ///
 /// # 돌려줌
-/// 지은 장치와 GPU 의 이름. 기능 단계 11_0 을 받는 GPU 가 없으면 까닭.
+/// 지은 장치와 GPU 의 이름. 기능 단계 11_0 과 셰이더 모델 6.0 을 받는 GPU 가 없으면 까닭.
 //==============================================================================
 pub(crate) fn create_device() -> Result<(ID3D12Device, String), String> {
 	// SAFETY: 결과의 자리를 주고, 받은 것은 참조 수로 산다.
@@ -420,16 +433,11 @@ pub(crate) fn create_device() -> Result<(ID3D12Device, String), String> {
 		if adapter_list.is_empty() {
 			adapter_list.extend((0..).map_while(|index| factory.EnumAdapters1(index).ok()));
 		}
-		let is_single = adapter_list.len() == 1;
 		let mut reason_list = Vec::new();
 		for adapter in adapter_list {
 			let description = explain("GPU 의 이름 묻기", adapter.GetDesc1())?;
 			let name = String::from_utf16_lossy(description.Description.split(|unit| *unit == 0).next().unwrap_or_default());
-			let is_software = DXGI_ADAPTER_FLAG(description.Flags as i32) == DXGI_ADAPTER_FLAG_SOFTWARE;
-			if is_software && !is_single {
-				continue;
-			}
-			if is_software && !is_software_wanted && HAS_USED_HARDWARE.load(Ordering::Relaxed) {
+			if !is_adapter_allowed(description.Flags, is_software_wanted) {
 				reason_list.push(format!("{} (소프트웨어 GPU 라 쓰지 않는다)", name));
 				continue;
 			}
@@ -442,7 +450,10 @@ pub(crate) fn create_device() -> Result<(ID3D12Device, String), String> {
 						reason_list.push(format!("{} (잃은 장치가 아직 남아 있다, {:#010x})", name, error.code().0));
 						continue;
 					}
-					HAS_USED_HARDWARE.fetch_or(!is_software, Ordering::Relaxed);
+					if let Err(error) = check_shader_model(&device) {
+						reason_list.push(format!("{} ({})", name, error));
+						continue;
+					}
 					return Ok((device, name));
 				}
 				Err(error) => {
@@ -456,13 +467,16 @@ pub(crate) fn create_device() -> Result<(ID3D12Device, String), String> {
 
 //==============================================================================
 /// 셰이더 모델 6.0 을 받는지. (꾸러미의 DXIL 이 6.0 이다)
+///
+/// # 돌려줌
+/// 받으면 Ok, 받지 않으면 까닭.
 //==============================================================================
-fn check_shader_model(device: &ID3D12Device, adapter_name: &str) -> Result<(), String> {
+fn check_shader_model(device: &ID3D12Device) -> Result<(), String> {
 	let mut shader_model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_0 };
 	// SAFETY: 물음의 구조체와 크기가 맞다.
 	let result = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut shader_model).cast(), std::mem::size_of_val(&shader_model) as u32) };
 	if result.is_err() || shader_model.HighestShaderModel.0 < D3D_SHADER_MODEL_6_0.0 {
-		return Err(format!("DirectX 12 장치: '{}' 은 셰이더 모델 6.0 을 받지 않습니다. (받는 것 {:#x}) 그래픽 드라이버를 새로 깔면 될 수 있습니다.", adapter_name, shader_model.HighestShaderModel.0));
+		return Err(format!("셰이더 모델 6.0 을 받지 않는다, 받는 것 {:#x}, 그래픽 드라이버를 새로 깔면 될 수 있다", shader_model.HighestShaderModel.0));
 	}
 	Ok(())
 }
@@ -550,7 +564,6 @@ impl DirectX12Device {
 			}
 		}
 		let (device, adapter_name) = create_device()?;
-		check_shader_model(&device, &adapter_name)?;
 		let supports = |sample_count: u32| [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_D32_FLOAT_S8X24_UINT].into_iter().all(|format| supports_sample_count(&device, format, sample_count));
 		let screen_sample_count = [8, 4, 2].into_iter().find(|supported_count| *supported_count <= sample_count && supports(*supported_count)).unwrap_or(1);
 		let shader_builder = ShaderBuilder::new(DirectX12Shaders::new(device.clone(), supports_alpha_factor(&device)), library, read_screen_signature(screen_sample_count));
@@ -634,12 +647,12 @@ impl DirectX12Device {
 		};
 		let mut device = DirectX12Device::create(library, request.sample_count)?;
 		let state = device.state.get_mut();
-		// 창에 한 번 붙이면 그 창에는 OpenGL 이 다시 그리지 못한다. 그래서 맨 뒤에 붙인다.
-		state.window = Some(WindowOutput::new(state.commands.get_queue(), &mut state.builder, windows::Win32::Foundation::HWND(window), request.screen_size, request.use_vertical_sync)?);
-		// 프레임마다 쓰는 네모(화면을 창의 버퍼로)가 먼저이고 꾸러미에 든 것이 뒤다.
+		// 프레임마다 쓰는 네모(화면을 창의 버퍼로)를 이 자리에서 짓는다. 품은 DXIL 을 받지 않는 드라이버면 창을 건드리기 앞에 여기서 까닭을 준다.
 		let mut window_target = TargetSignature::EMPTY;
 		window_target.colors[0] = Some(WINDOW_FORMAT);
-		state.quads.prepare(&Quad::new(QuadKind::Float, window_target, [1, 1]), state.shader_builder.get_workers());
+		state.quads.build(&Quad::new(QuadKind::Float, window_target, [1, 1]))?;
+		// 창에 한 번 붙이면 그 창에는 OpenGL 이 다시 그리지 못한다. 그래서 맨 뒤에 붙인다.
+		state.window = Some(WindowOutput::new(state.commands.get_queue(), &mut state.builder, windows::Win32::Foundation::HWND(window), request.screen_size, request.use_vertical_sync)?);
 		state.shader_builder.build_ahead();
 		Ok(device)
 	}
@@ -1220,7 +1233,10 @@ impl GraphicsDevice for DirectX12Device {
 		}
 		if let Err(error) = state.prepare_screen(screen_size) {
 			eprintln!("{}", error);
-			return Err(DeviceError::DeviceLost);
+			// 메모리가 모자란 것은 장치를 잃은 것이 아니다. 놓은 앞 화면의 메모리까지 비워 두면 부르는 쪽이 한 번 더 짓는다.
+			state.staged_byte_count = 0;
+			state.commands.drain();
+			return Err(if state.commands.is_device_lost() { DeviceError::DeviceLost } else { DeviceError::ScreenOutdated });
 		}
 		state.follow_window(screen_size)
 	}
@@ -1244,7 +1260,7 @@ impl GraphicsDevice for DirectX12Device {
 			return Err(DeviceError::DeviceLost);
 		}
 		if let Some(window) = &mut state.window {
-			window.wait_for_next_frame(is_presented);
+			window.wait_for_next_frame(is_presented, || state.commands.is_running(serial));
 		}
 		Ok(())
 	}
@@ -1456,5 +1472,77 @@ impl GraphicsDevice for DirectX12Device {
 	//==============================================================================
 	fn prepare_exit(&self) {
 		self.state.borrow().shader_builder.get_workers().stop();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use windows::core::{IUnknown, Interface};
+
+	//==============================================================================
+	/// COM 의 것을 쥔 참조의 수. (받은 것까지)
+	//==============================================================================
+	fn count_references(object: &IUnknown) -> u32 {
+		// SAFETY: 하나 늘렸다가 바로 되돌리며 그때의 수만 읽는다.
+		unsafe {
+			(object.vtable().AddRef)(object.as_raw());
+			(object.vtable().Release)(object.as_raw())
+		}
+	}
+
+	//==============================================================================
+	/// 소프트웨어 GPU 는 청했을 때만 쓴다. (원격 같은 다른 깃발은 가리지 않는다)
+	//==============================================================================
+	#[test]
+	fn software_adapters_need_a_request() {
+		let software_flags = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+		assert!(is_adapter_allowed(0, false) && is_adapter_allowed(DXGI_ADAPTER_FLAG_REMOTE.0 as u32, false));
+		assert!(!is_adapter_allowed(software_flags, false) && !is_adapter_allowed(software_flags | DXGI_ADAPTER_FLAG_REMOTE.0 as u32, false));
+		assert!(is_adapter_allowed(software_flags, true) && is_adapter_allowed(0, true));
+	}
+
+	//==============================================================================
+	/// 묶은 것이 없는 정수 샘플러의 텍스처는 자원과 보기의 부호가 같다.
+	//==============================================================================
+	#[test]
+	fn empty_integer_textures_match_their_views() {
+		let device = DirectX12Device::new(Vec::new()).expect("장치");
+		let state = &mut *device.state.borrow_mut();
+		for shape in [TextureShape::Flat, TextureShape::Cube, TextureShape::Array(4), TextureShape::Volume(4)] {
+			for (component, expected_format) in [(ShaderComponent::Int, DXGI_FORMAT_R16G16B16A16_SINT), (ShaderComponent::Uint, DXGI_FORMAT_R16G16B16A16_UINT)] {
+				let binding = SamplerBinding { shape, component, is_compare: false, slots: [None, None], unit: 0 };
+				state.prepare_empty_texture(&binding).expect("빈 텍스처");
+				// SAFETY: 서술자만 묻는다.
+				let description = unsafe { state.empty_textures.find(&binding).resource.get_resource().GetDesc() };
+				assert_eq!(description.Format, expected_format, "{:?} {:?}", shape, component);
+			}
+		}
+		let serial = state.submit_commands();
+		state.commands.wait_for(serial);
+		assert_eq!(state.commands.monitor.error_count.get(), 0);
+	}
+
+	//==============================================================================
+	/// 자원을 지우지 않은 채 장치를 버려도 GPU 의 것이 하나도 남지 않는다. (남은 자원 하나가 잃은 장치를 붙들면 새 장치를 짓지 못한다)
+	//==============================================================================
+	#[test]
+	fn dropped_devices_release_every_resource() {
+		let device = DirectX12Device::new(Vec::new()).expect("장치");
+		let bytes = [7u8; 1024];
+		// 고정 버퍼의 큰 덩어리에서 자른 것, 통째로 쓰는 것, 고치는 버퍼, 텍스처.
+		let buffer_list = [(BufferKind::Vertex, BufferUpdate::Rarely, 1024), (BufferKind::Index, BufferUpdate::Rarely, 1024), (BufferKind::Vertex, BufferUpdate::Rarely, 2 * 1024 * 1024), (BufferKind::Vertex, BufferUpdate::EveryFrame, 1024)].map(|(kind, update, byte_count)| device.create_buffer(&BufferDescriptor { label: "Drop test", kind, update, byte_count, initial_bytes: (byte_count == bytes.len()).then_some(&bytes[..]) }).expect("버퍼"));
+		device.create_texture(&TextureDescriptor::new_target_plane("Drop test", TextureFormat::Rgba8Unorm, [8, 8], SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge))).expect("텍스처");
+		let (graveyard, resource_list) = {
+			let state = device.state.borrow();
+			let mut resource_list: Vec<IUnknown> = buffer_list.iter().map(|buffer| state.buffer_table.get(buffer.read_index()).and_then(|record| record.slice.as_ref()).expect("자리").chunk.get_resource().cast().expect("자원")).collect();
+			resource_list.push(state.zero_slice.chunk.get_resource().cast().expect("자원"));
+			(Rc::downgrade(&state.commands.graveyard), resource_list)
+		};
+		// 정점과 색인은 한 덩어리를 나눠 쓰므로 시험도 그것을 둘 쥔다.
+		assert_eq!(resource_list[0], resource_list[1], "작은 고정 버퍼는 한 덩어리를 나눠 쓴다");
+		drop(device);
+		assert_eq!(graveyard.strong_count(), 0, "무덤이 남았다");
+		assert_eq!(resource_list.iter().map(count_references).collect::<Vec<_>>(), [2, 2, 1, 1, 1], "장치를 버린 뒤에도 자원을 쥔 것이 있다");
 	}
 }
