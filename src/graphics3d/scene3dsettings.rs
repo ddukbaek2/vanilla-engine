@@ -26,7 +26,7 @@ use crate::graphics3d::skinmaterial::{SkinMaterial, SkinMaterialOptions};
 use crate::graphics3d::stencilstate::{CompareFunction, StencilOperation, StencilState};
 use crate::graphics3d::subsurfacescatteringpass::SubsurfaceScatteringSettings;
 use crate::graphics3d::toon::glbmeshreader::create_surface_draw_options;
-use crate::graphics3d::toon::meshbuilder::{create_box_geometry, create_capsule_geometry, create_cylinder_geometry, create_rounded_box_geometry, create_sphere_geometry, create_torus_geometry, ToonGeometry};
+use crate::graphics3d::toon::meshbuilder::{create_box_geometry, create_capsule_geometry, create_cylinder_geometry, create_doorway_geometry, create_prism_geometry, create_pyramid_geometry, create_rounded_box_geometry, create_sphere_geometry, create_stairs_geometry, create_torus_geometry, create_wedge_geometry, ToonGeometry};
 use crate::graphics3d::toon::toonlightresponse::{ToonBacklight, ToonLightModel, ToonLightResponse, ToonRampTextureOptions, ToonRimShade, ToonShade, ToonSpecularRamp};
 use crate::graphics3d::toon::toonlightset::ToonLightSet;
 use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonDissolveMode, ToonHairTangentAxis, ToonMatcapBlend, ToonMaterial, ToonMaterialChunks, ToonOutlineBaseColorMode, ToonShadeColorBlend, ToonSunDirectionBlend, ToonSunDirectionSpace, ToonVertexDetailChannel};
@@ -897,6 +897,21 @@ pub(crate) fn create_scene_geometry(settings: &Value) -> ToonGeometry {
 				uvs: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0],
 				uvs1: Vec::new(),
 			}
+		}
+		"wedge" => {
+			create_wedge_geometry(read_size("width", 1.0), read_size("height", 1.0), read_size("depth", 1.0))
+		}
+		"prism" => {
+			create_prism_geometry(read_size("width", 1.0), read_size("height", 1.0), read_size("depth", 1.0))
+		}
+		"pyramid" => {
+			create_pyramid_geometry(read_size("width", 1.0), read_size("height", 1.0), read_size("depth", 1.0))
+		}
+		"stairs" => {
+			create_stairs_geometry(read_size("width", 1.0), read_size("height", 1.0), read_size("depth", 1.0), read_count("stepCount", 5))
+		}
+		"doorway" => {
+			create_doorway_geometry(read_size("width", 2.0), read_size("height", 2.5), read_size("depth", 0.2), read_size("openingWidth", 1.0), read_size("openingHeight", 2.0), read_size("openingBottom", 0.0), read_size("archHeight", 0.0), read_count("archSegments", 12))
 		}
 		_ => {
 			create_box_geometry(read_size("width", 1.0), read_size("height", 1.0), read_size("depth", 1.0))

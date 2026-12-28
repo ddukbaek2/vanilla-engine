@@ -402,23 +402,6 @@ fn read_translation(elements: &[f32; 16]) -> Vector3 {
 }
 
 //==============================================================================
-/// 세모를 노멀 쪽으로 감기. (부딪히는 쪽은 감는 방향이 정하고 그리는 쪽은 노멀이 정해서, 감는 방향이 거꾸로인 도형을 바로잡는다)
-//==============================================================================
-fn orient_triangles(positions: &[f32], normals: &[f32], mut indices: Vec<u32>) -> Vec<u32> {
-	for triangle in indices.chunks_exact_mut(3) {
-		let [a, b, c] = [triangle[0] as usize * 3, triangle[1] as usize * 3, triangle[2] as usize * 3];
-		let read_side = |start: usize, end: usize| -> [f64; 3] { std::array::from_fn(|axis| f64::from(positions[end + axis]) - f64::from(positions[start + axis])) };
-		let (first, second) = (read_side(a, b), read_side(a, c));
-		let cross = [first[1] * second[2] - first[2] * second[1], first[2] * second[0] - first[0] * second[2], first[0] * second[1] - first[1] * second[0]];
-		let side: [f64; 3] = std::array::from_fn(|axis| f64::from(normals[a + axis]) + f64::from(normals[b + axis]) + f64::from(normals[c + axis]));
-		if cross[0] * side[0] + cross[1] * side[1] + cross[2] * side[2] < 0.0 {
-			triangle.swap(1, 2);
-		}
-	}
-	indices
-}
-
-//==============================================================================
 /// 세로로 선 캡슐이나 축을 따라 누운 캡슐의 모양. (두 끝의 사이가 없으면 공)
 //==============================================================================
 fn create_capsule_recipe(center: [f64; 3], direction: [f64; 3], half_length: f64, radius: f64) -> ColliderRecipe {
@@ -444,6 +427,8 @@ fn read_mesh_settings(mesh: &Value) -> Value {
 		"capsule" => &[("radius", 0.25), ("length", 0.5), ("capSegments", 12.0), ("radialSegments", 32.0)],
 		"torus" => &[("radius", 0.4), ("tube", 0.1), ("radialSegments", 20.0), ("tubularSegments", 48.0)],
 		"plane" => &[("width", 1.0), ("depth", 1.0)],
+		"stairs" => &[("width", 1.0), ("height", 1.0), ("depth", 1.0), ("stepCount", 5.0)],
+		"doorway" => &[("width", 2.0), ("height", 2.5), ("depth", 0.2), ("openingWidth", 1.0), ("openingHeight", 2.0), ("openingBottom", 0.0), ("archHeight", 0.0), ("archSegments", 12.0)],
 		_ => &[("width", 1.0), ("height", 1.0), ("depth", 1.0)],
 	};
 	let mut settings = Map::new();
@@ -665,10 +650,7 @@ impl SceneColliderReader3D {
 			Some((model_key, _)) => self.acquire_source(String::from(model_key), used_source_set, || record.read_model_vertices()),
 			None => self.acquire_source(format!("mesh|{}", settings), used_source_set, || {
 				let geometry = create_scene_geometry(settings);
-				let positions: Vec<f32> = geometry.positions.iter().map(|value| *value as f32).collect();
-				let normals: Vec<f32> = geometry.normals.iter().map(|value| *value as f32).collect();
-				let indices = orient_triangles(&positions, &normals, geometry.indices);
-				(positions, indices)
+				(geometry.positions.iter().map(|value| *value as f32).collect(), geometry.indices)
 			}),
 		}
 	}
@@ -853,7 +835,7 @@ fn add_foliage_groups(record: &SceneCollisionRecord, navigation: (u8, bool), gro
 }
 
 //==============================================================================
-/// 종류를 적지 않은 충돌의 모양 고르기. (기본 도형은 같은 꼴, 고르지 않게 늘린 공과 캡슐과 원기둥은 볼록 다면체, 모형과 그 밖의 도형은 메시)
+/// 종류를 적지 않은 충돌의 모양 고르기. (기본 도형은 같은 꼴, 고르지 않게 늘린 공과 캡슐, 원기둥, 쐐기, 삼각기둥, 피라미드는 볼록 다면체, 모형과 그 밖의 도형은 메시)
 //==============================================================================
 fn choose_type(data: &Value, frame: &ColliderFrame) -> &'static str {
 	let Some(mesh) = read_given(data, "mesh") else {
@@ -865,7 +847,7 @@ fn choose_type(data: &Value, frame: &ColliderFrame) -> &'static str {
 		"box" | "roundedBox" => "box",
 		"sphere" if !frame.is_sheared && is_near(x, y) && is_near(x, z) && is_near(y, z) => "sphere",
 		"capsule" if !frame.is_sheared && is_near(x, z) => "capsule",
-		"sphere" | "capsule" | "cylinder" => "convexHull",
+		"sphere" | "capsule" | "cylinder" | "wedge" | "prism" | "pyramid" => "convexHull",
 		_ => "triangleMesh",
 	}
 }

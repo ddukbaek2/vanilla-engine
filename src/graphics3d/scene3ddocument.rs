@@ -312,9 +312,10 @@ const MATERIAL_HEAD_TABLE: SceneTable = &[
 ];
 /// 기본 도형. (만드는 함수의 인자 이름)
 const MESH_TABLE: SceneTable = &[
-	("type", Choice(&["box", "roundedBox", "sphere", "cylinder", "capsule", "torus", "plane"])), ("width", Number), ("height", Number), ("depth", Number), ("radius", Number), ("segments", Number), ("widthSegments", Number),
+	("type", Choice(&["box", "roundedBox", "sphere", "cylinder", "capsule", "torus", "plane", "wedge", "prism", "pyramid", "stairs", "doorway"])), ("width", Number), ("height", Number), ("depth", Number), ("radius", Number), ("segments", Number), ("widthSegments", Number),
 	("heightSegments", Number), ("radiusTop", Number), ("radiusBottom", Number), ("radialSegments", Number), ("length", Number), ("capSegments", Number), ("tube", Number), ("tubularSegments", Number),
 	("outlineWidth", Number),
+	("stepCount", Number), ("openingWidth", Number), ("openingHeight", Number), ("openingBottom", Number), ("archHeight", Number), ("archSegments", Number),
 ];
 /// 지형. (Terrain3D, 높이와 레이어 무게는 file 의 TerrainData 이고 레이어의 값과 그림은 여기 적는다)
 const TERRAIN_LAYER_TABLE: SceneTable = &[
@@ -370,6 +371,8 @@ const NAVIGATION_TABLE: SceneTable = &[
 ];
 /// 구역 값의 수. (NAVIGATION3D_MAXIMUM_AREAS 와 같다, 이 층은 길 찾기를 모른다)
 const NAVIGATION_AREA_COUNT: usize = 64;
+/// 값의 범위까지 살피는 도형. (맵용 도형)
+const MAP_MESH_TYPE_LIST: [&str; 5] = ["wedge", "prism", "pyramid", "stairs", "doorway"];
 /// 물체.
 const OBJECT_TABLE: SceneTable = &[
 	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("terrain", Table(TERRAIN_TABLE)), ("foliage", Table(FOLIAGE_TABLE)), ("model", File), ("isMtoonFollowed", Boolean), ("mesh", Table(MESH_TABLE)),
@@ -563,6 +566,7 @@ pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), Strin
 	if object.get("model").is_some_and(Value::is_string) && object.get("mesh").is_some_and(Value::is_object) {
 		return Err(format!("Scene3D: {} 에 model 과 mesh 가 같이 있다. 하나만 적는다.", path));
 	}
+	check_scene_mesh(object, path)?;
 	if object.get("prefab").is_some_and(Value::is_string) {
 		if let Some(excluded_name) = PREFAB_EXCLUDED_NAME_LIST.into_iter().find(|name| read_given(object, name).is_some()) {
 			return Err(format!("Scene3D: {} 에 prefab 과 {} 이(가) 같이 있다. 프리팹을 놓은 물체에는 자리와 보임, tag, userData 만 적는다.", path, excluded_name));
@@ -576,6 +580,24 @@ pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), Strin
 	}
 	check_scene_collider(object, path)?;
 	check_scene_object_navigation(object, path)
+}
+
+//==============================================================================
+/// 맵용 도형의 값 살피기. (크기와 단과 마디의 수)
+//==============================================================================
+fn check_scene_mesh(object: &Value, path: &str) -> Result<(), String> {
+	let Some(mesh) = object.get("mesh").filter(|mesh| mesh.get("type").and_then(Value::as_str).is_some_and(|mesh_type| MAP_MESH_TYPE_LIST.contains(&mesh_type))) else {
+		return Ok(());
+	};
+	let mesh_path = format!("{}.mesh", path);
+	for name in ["width", "height", "depth", "openingWidth", "openingHeight"] {
+		check_range(mesh, name, &mesh_path, &|value| value > 0.0, "0 보다 큰 수")?;
+	}
+	for name in ["openingBottom", "archHeight"] {
+		check_range(mesh, name, &mesh_path, &|value| value >= 0.0, "0 이상의 수")?;
+	}
+	check_range(mesh, "stepCount", &mesh_path, &|value| value.fract() == 0.0 && (1.0..=256.0).contains(&value), "1 ~ 256 의 정수")?;
+	check_range(mesh, "archSegments", &mesh_path, &|value| value.fract() == 0.0 && (1.0..=64.0).contains(&value), "1 ~ 64 의 정수")
 }
 
 //==============================================================================
