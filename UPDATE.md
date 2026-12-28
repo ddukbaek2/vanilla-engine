@@ -62,12 +62,14 @@
 - 3D 지형을 더했다. TerrainData 가 높이와 레이어 무게를 들고 높이와 노멀과 광선을 읽으며 붓으로 고친다(올리기, 부드럽게, 평평하게, 노이즈, 레이어 칠하기). Terrain3D 는 조각마다 단계를 골라 틈 없이 그리고 고친 네모만 다시 올린다. TerrainLayerSet 과 TerrainMaterial(PBR), TerrainToonMaterial(툰)은 레이어를 16 개까지 섞고, 높이 기준 섞기와 세 방향 입히기를 켤 수 있다. 충돌과 길 찾기에는 HeightField3D::create_from_terrain 으로 넘긴다.
 - 나무, 풀, 바위를 많이 뿌려 그리는 기능을 더했다. FoliageData 가 종류와 심은 것을 들고 붓으로 심고 지우고(scatter, erase), 고친 땅에 다시 붙이고(snap_to_surface), 바뀐 것을 돌려줘 되돌리며(revert_change), 이진 파일로 읽고 쓴다. 지형만이 아니라 높이를 돌려주는 함수면 어느 면에나 심는다. Foliage3D 는 칸 단위로 골라 종류와 단계와 부분마다 한 번에 그리고, 단계가 바뀔 때 엇갈린 화소로 섞고, 그림자 거리와 바람을 종류마다 준다. 장면의 점광이 많으면 칸마다 닿는 센 여덟을 받는다. 재질은 LitMaterial, UnlitMaterial, 툰을 받고, 불러온 모형은 Foliage3D::create_model_parts 로 뿌린다. 풀은 create_grass_tuft_arrays 와 create_cross_plane_arrays 가 짓는다. 예제 foliage.
 - 그리기 꼴에 is_shadow_only(ToonDrawOptions) 를 더했다. 몸은 그리지 않고 그림자만 드리운다.
-- 초안이던 3D 물리와 3D 길 찾기가 정식이 되었다(vanilla::physics3d, vanilla::navigation3d). PhysicsWorld3D, CharacterController3D, HeightField3D, NavigationMesh3D, NavigationCrowd3D 들을 크레이트에서 바로 부른다. 지형과 상자와 메시로 된 맵을 걷고, 길 찾기 메시를 굽고 저장하고 일부만 다시 굽는다. 초안 때의 이름과 경로(vanilla::experimental::physics3d, vanilla::experimental::navigation3d)도 그대로 돈다. 2D 물리는 아직 초안이다. 예제는 examples/navigation3d 다.
+- 초안이던 3D 물리와 3D 길 찾기가 정식이 되었다(vanilla::physics3d, vanilla::navigation3d). PhysicsWorld3D, CharacterController3D, HeightField3D, NavigationMesh3D, NavigationCrowd3D 들을 크레이트에서 바로 부른다. 지형과 상자와 메시로 된 맵을 걷고, 길 찾기 메시를 굽고 저장하고 일부만 다시 굽는다. 초안 때의 이름과 경로(vanilla::experimental::physics3d, vanilla::experimental::navigation3d)도 그대로 돈다. 예제는 examples/navigation3d 다.
+- 초안이던 2D 물리가 정식이 되었다(vanilla::physics2d). 캐릭터 컨트롤러(CharacterController2D), 미닫이 이음매, 한쪽만 막는 발판, 표면 속도, 모양 던지기, 가장 가까운 점, 세게 부딪힌 사건, 축 잠금, 얇은 벽을 뚫지 않는 연속 충돌을 더했다. 초안 때의 경로도 돌지만 create_revolute_joint 는 create_hinge_joint, JointType2D::Revolute 는 JointType2D::Hinge, is_fixed_rotation 은 motion_locks 로 이름이 바뀌었다. 예제는 examples/physics2d 다.
 - 3D 씬 파일에 충돌과 길 찾기를 적는다. 물체의 collider 칸(상자, 공, 캡슐, 볼록 다면체, 메시, 지형, 적지 않으면 도형과 모형에 맞는 것)과 뿌리기 종류의 collider 를 ScenePhysics3D 가 PhysicsWorld3D 에 넣고, 맞은 모양에서 씬의 물체를 되찾고(find_object), 고친 물체만 다시 맞춘다(synchronize). SceneNavigation3D 는 같은 모양으로 길 찾기 메시를 굽고(build), 구운 파일을 씬과 함께 저장했다 읽고(store_baked, load_baked), 맵이 바뀌어 낡았는지 알려 준다(is_stale). collider 를 적지 않은 씬은 전과 같다.
 - 예제 scenewalk(examples/scenewalk.rs)를 더했다. 씬 파일 하나를 읽어 구워 둔 길 찾기 메시로 바로 걷고, 누른 자리까지 길을 찾아 간다.
 
 ## 고친 것
 
+- 2D 물리에서 걸음 사이에 없앤 모양의 닿기 끝과 센서 나감 사건이 오지 않던 것, 겉면에서 안으로 쏜 광선이 맞지 않던 것, 받침을 옮겨도 그 위에 잠든 몸이 떠 있던 것을 고쳤다. 2D 와 3D 물리의 advance 는 한 프레임에 돈 걸음의 사건을 모두 한 번씩 남긴다. (마지막 걸음의 것만 남거나, 걸음이 없는 프레임에 지난 것이 다시 읽혔다)
 - 막 지은 렌더 타깃의 처음 내용을 어느 그래픽 장치에서나 WebGL 과 같게 했다(색 0, 깊이 1, 스텐실 0). 비우지 않고 그리면 데스크탑에서 앞서 쓰던 메모리의 값이 비쳐 보일 수 있었다.
 - 데스크탑 OpenGL 에 넘기는 셰이더에서 샘플러에 붙은 정밀도(precision highp sampler2DShadow; 와 highp sampler2D 같은 것)를 뺀다. 데스크탑 GLSL 에서는 뜻이 없는 글인데, 윈도우의 AMD 드라이버가 거기서 컴파일을 멈춰 3D 가 그려지지 않았다. 게임이 직접 쓴 셰이더에도 들고, 한 줄에 문장이 여럿이어도 된다. 웹은 그대로다.
 - 끼운 그래픽 장치(Metal, DirectX 12, Vulkan)로 도는 게임이 뒤에서 셰이더를 짓는 동안 끝나면, 짓던 것을 멈추고 기다린 뒤 끝난다. Vulkan 에서는 켜자마자 끄면 끝나는 도중에 드라이버 안에서 죽을 수 있었다. 장치를 짓는 사람은 GraphicsDevice::prepare_exit 를 구현한다. (처음 구현은 하는 일이 없다)

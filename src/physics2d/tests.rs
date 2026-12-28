@@ -1371,6 +1371,30 @@ fn physics2d_events() {
 }
 
 //==============================================================================
+// advance 의 사건. (한 프레임에 여러 걸음을 돌아도, 걸음이 없는 프레임이 끼어도 사건마다 한 번)
+//==============================================================================
+#[test]
+fn physics2d_advance_events() {
+	for frames_per_second in [16, 64, 256] {
+		let mut world = create_world(10.0);
+		world.set_fixed_step_seconds(1.0 / 64.0);
+		create_ground(&mut world);
+		create_body(&mut world, BodyType2D::Static, vector(0.0, -2.0), Polygon2D::make_box(2.0, 0.5), |_, shape| shape.is_sensor = true);
+		create_body(&mut world, BodyType2D::Dynamic, vector(0.0, -4.0), Polygon2D::make_box(0.25, 0.25), |_, shape| shape.enable_hit_events = true);
+		let mut counts = [0; 5];
+		for _ in 0..frames_per_second * 2 {
+			world.advance(1.0 / frames_per_second as f64);
+			counts[0] += world.get_contact_begin_events().len();
+			counts[1] += world.get_contact_end_events().len();
+			counts[2] += world.get_sensor_begin_events().len();
+			counts[3] += world.get_sensor_end_events().len();
+			counts[4] += world.get_contact_hit_events().len();
+		}
+		assert_eq!(counts, [1, 0, 1, 1, 1], "1 초에 {frames_per_second} 프레임일 때의 사건");
+	}
+}
+
+//==============================================================================
 /// 받침이 옮겨지거나 사라지거나 막지 않게 되면 잠든 몸이 깨어 떨어진다.
 //==============================================================================
 #[test]

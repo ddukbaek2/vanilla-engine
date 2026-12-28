@@ -561,6 +561,224 @@ assert_eq!(removed_count, 2);
 assert_eq!(node_tree.get_child_count(enemies_id), 1);
 ```
 
+## 2D physics
+
+`PhysicsWorld2D` holds the bodies and shapes and computes collisions, and the `RigidBody2D` component copies the position of a body to its node. The simulation does not depend on drawing, so it also runs on a server or in a tool.
+
+![The physics2d example: the character jumps from a moving platform to a diving board while a bridge, a windmill, a cart and a lift move on joints](../images/physics2d.webp)
+
+### Directions and units
+
+- Positions use the same screen coordinates as nodes. x grows to the right and **y grows downward**. The default gravity is `(0, 10)` meters per second squared, so bodies fall down the screen. A jump has a negative y velocity.
+- Angles are in radians and **positive is clockwise on the screen**, the same as node angles. A positive surface speed or motor speed is also clockwise.
+- The 50 in `WorldDefinition2D::new(50.0)` is the length of 1 meter. To use pixels, pass how many pixels make 1 meter. Gravity, the maximum speed, the contact margin and the sleep speed all follow this value. If you leave it out it is 1, and bodies placed in pixels seem to fall very slowly.
+- In 3D physics y points up. Everything else has the same names and structure, with `2D` or `3D` at the end.
+
+### Let a body move a node
+
+```rust,no_run
+use std::cell::RefCell;
+use std::rc::Rc;
+use vanilla::{BodyDefinition2D, BodyType2D, Color, Engine, EngineConfiguration, Paint, PhysicsWorld2D, Pivot, Polygon2D, RigidBody2D, Scene, SceneBase, Segment2D, ShapeDefinition2D, Vector2, WorldDefinition2D};
+
+struct MainScene {
+	scene_base: SceneBase,
+	world: Rc<RefCell<PhysicsWorld2D>>,
+}
+
+impl Scene for MainScene {
+	fn get_scene_base(&self) -> &SceneBase {
+		&self.scene_base
+	}
+
+	fn get_scene_base_mut(&mut self) -> &mut SceneBase {
+		&mut self.scene_base
+	}
+
+	fn initialize(&mut self, _engine: &Engine) {
+		let body_id = {
+			let mut world = self.world.borrow_mut();
+			let ground_id = world.create_body(&BodyDefinition2D::new());
+			world.create_shape(ground_id, &ShapeDefinition2D::new(), Segment2D::create(Vector2::create(0.0, 600.0), Vector2::create(1280.0, 600.0)));
+
+			let mut body_definition = BodyDefinition2D::new();
+			body_definition.body_type = BodyType2D::Dynamic;
+			body_definition.position = Vector2::create(640.0, 100.0);
+			body_definition.angle = 0.4;
+			let body_id = world.create_body(&body_definition);
+			world.create_shape(body_id, &ShapeDefinition2D::new(), Polygon2D::make_box(40.0, 40.0));
+			body_id
+		};
+
+		let root_id = self.scene_base.get_root_id();
+		let node_tree = self.scene_base.get_node_tree_mut();
+		let box_id = node_tree.create_child(root_id, "box");
+		node_tree[box_id].set_pivot(Pivot::MIDDLE_CENTER);
+		node_tree[box_id].set_content_size(Vector2::create(80.0, 80.0));
+		node_tree[box_id].add_component(Paint::new()).set_color(Color::create(0.9, 0.7, 0.3, 1.0));
+		let mut rigid_body = RigidBody2D::new();
+		rigid_body.set_body(self.world.clone(), body_id);
+		node_tree[box_id].add_component(rigid_body);
+	}
+
+	fn tick(&mut self, time_delta: f64) {
+		// Move the world first, then the nodes that follow its bodies.
+		self.world.borrow_mut().advance(time_delta);
+		self.scene_base.tick(time_delta);
+	}
+}
+
+fn main() {
+	// 50 pixels are 1 meter, so gravity is 500 pixels per second squared, down the screen.
+	let world = PhysicsWorld2D::new(&WorldDefinition2D::new(50.0));
+	let scene = MainScene { scene_base: SceneBase::new(), world: Rc::new(RefCell::new(world)) };
+	Engine::new(EngineConfiguration::new()).run(Box::new(scene)).expect("engine");
+}
+```
+
+- `advance` runs fixed steps (1/60 second with 4 sub-steps by default) and keeps the leftover time. To count steps yourself, call `step(1.0 / 60.0, 4)`.
+- The node is drawn between the last two steps, so motion is smooth at any refresh rate. Turn this off with `set_interpolation_enabled(false)`.
+- The origin of the body is the position of the node. With the pivot at the center, the node lines up with `Polygon2D::make_box`. The world position stays right even if the parent node is moved, rotated or scaled.
+- Removing the node does not remove the body. Call `world.destroy_body(body_id)` as well.
+- `PhysicsDebugDraw2D::draw(&world, graphic, 2.0)` draws the shapes and joints from inside the `draw` of a scene. Static bodies are green, kinematic blue, dynamic orange, sleeping gray and sensors light blue.
+
+### Bodies and shapes
+
+| Body | Use |
+| --- | --- |
+| `BodyType2D::Static` | The map, which does not move (default) |
+| `BodyType2D::Kinematic` | Platforms that move at a set velocity and are never pushed. `set_target_transform` makes one follow a position |
+| `BodyType2D::Dynamic` | Things that react to gravity and forces |
+
+| Shape | |
+| --- | --- |
+| `Circle2D`, `Capsule2D` | Circle and capsule |
+| `Polygon2D` | Convex polygon with up to 8 vertices and optional rounded corners |
+| `Segment2D` | Line segment that blocks from both sides |
+| `create_chain` | Ground made of connected segments. Bodies do not catch on the joints |
+
+These go into `ShapeDefinition2D`.
+
+- `friction`, `restitution`, `density` and `rolling_resistance` (makes rolling balls stop).
+- `surface_speed`: a conveyor belt. A positive value carries things on top to the right of the screen.
+- `is_one_way`: a one-way platform. It holds only what comes from the `one_way_direction` side (up by default).
+- `is_sensor`: does not block and only reports overlaps. Read them after a step with `get_sensor_begin_events` and `get_sensor_end_events`.
+- `filter`: chooses what collides with `category_bits`, `mask_bits` and `group_index`.
+- `enable_hit_events`: reports the point and speed of hard hits through `get_contact_hit_events`. Use it for sounds or breaking things.
+
+The start and end of a contact are in `get_contact_begin_events` and `get_contact_end_events`. Events stay only until the next step. If `advance` runs several steps, it keeps the events of all of them.
+
+A dynamic body does not pass through static shapes, no matter how fast it is. To stop fast bodies from passing through other moving bodies too, turn on `is_bullet` for the body. Thin walls can be a `Segment2D` or a chain.
+
+### A character that walks and jumps
+
+`CharacterController2D` is a capsule that moves by the amount you give it, not by forces. It slides along walls, climbs steps and stays on the ground when going downhill.
+
+```rust
+use vanilla::{BodyDefinition2D, BodyType2D, CharacterController2D, PhysicsWorld2D, Polygon2D, ShapeDefinition2D, Vector2, WorldDefinition2D};
+
+let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(50.0));
+let map_id = world.create_body(&BodyDefinition2D::new());
+world.create_shape(map_id, &ShapeDefinition2D::new(), Polygon2D::make_offset_box(400.0, 10.0, Vector2::create(400.0, 610.0), 0.0));
+
+// A platform that holds only what comes from above.
+let mut one_way_definition = ShapeDefinition2D::new();
+one_way_definition.is_one_way = true;
+world.create_shape(map_id, &one_way_definition, Polygon2D::make_offset_box(60.0, 5.0, Vector2::create(200.0, 535.0), 0.0));
+
+// A platform that moves to the right at 40 pixels per second.
+let mut lift_definition = BodyDefinition2D::new();
+lift_definition.body_type = BodyType2D::Kinematic;
+lift_definition.position = Vector2::create(500.0, 590.0);
+lift_definition.linear_velocity = Vector2::create(40.0, 0.0);
+let lift_id = world.create_body(&lift_definition);
+world.create_shape(lift_id, &ShapeDefinition2D::new(), Polygon2D::make_box(50.0, 5.0));
+
+let mut controller = CharacterController2D::new(14.0, 52.0);
+controller.set_foot_position(Vector2::create(200.0, 599.0));
+let step_seconds = 1.0 / 60.0;
+let mut fall_speed = 0.0;
+let mut walk = |controller: &mut CharacterController2D, direction: f64, is_jumping: bool| {
+	world.step(step_seconds, 4);
+	controller.follow_ground(&mut world, step_seconds);
+	if controller.is_grounded() {
+		fall_speed = if is_jumping { -480.0 } else { 0.0 };
+	}
+	fall_speed += 1000.0 * step_seconds;
+	controller.move_by(&mut world, Vector2::create(direction * 180.0 * step_seconds, fall_speed * step_seconds));
+};
+
+walk(&mut controller, 0.0, false);
+walk(&mut controller, 0.0, true);
+for _ in 0..90 {
+	walk(&mut controller, 0.0, false);
+}
+assert!(controller.is_grounded());
+assert!(controller.get_foot_position().y < 530.0);
+```
+
+- The game computes gravity and jumps as a vertical speed and adds it to the movement. Set the vertical speed back to 0 while the character is on the ground.
+- The default size is radius 0.4 and height 1.8. If you use pixels, pass pixels as above. The skin width and step height follow the size, and you can change them with `set_skin_width`, `set_step_height`, `set_slope_limit` and `set_ground_snap_distance`.
+- `follow_ground` lets the character ride moving platforms, turning platforms and belts. Call it after the world step and before `move_by`.
+- The character jumps through one-way platforms from below. To drop through one, keep `set_one_way_ignored(true)` on while the down key is held.
+- Dynamic bodies only block the character. To push one, call `apply_force` at the point given by `get_hits`.
+- The controller does not create a body, so sensors and other bodies do not see the character. If they should, create a kinematic body of the same size, make it follow with `set_target_transform`, and exclude it from the character with `set_ignored_body`.
+
+### Joints
+
+| Joint | What it does |
+| --- | --- |
+| `create_distance_joint` | Keeps the distance between two points. Ropes and springs |
+| `create_hinge_joint` | Turns around a point. Doors, bridges and windmills |
+| `create_slider_joint` | Slides along an axis. Lifts and pistons |
+| `create_weld_joint` | Glues two bodies. Bends if you give it a frequency |
+| `create_wheel_joint` | Wheel with suspension |
+
+Set the motor, limit and spring in the definition, or change them later on the joint from `get_joint`. Forces use the length unit of the world, so the numbers are large when you work in pixels.
+
+```rust
+use vanilla::{BodyDefinition2D, BodyType2D, HingeJointDefinition2D, PhysicsWorld2D, Polygon2D, ShapeDefinition2D, Vector2, WorldDefinition2D};
+
+let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(50.0));
+let wall_id = world.create_body(&BodyDefinition2D::new());
+let mut door_definition = BodyDefinition2D::new();
+door_definition.body_type = BodyType2D::Dynamic;
+door_definition.position = Vector2::create(640.0, 300.0);
+let door_id = world.create_body(&door_definition);
+world.create_shape(door_id, &ShapeDefinition2D::new(), Polygon2D::make_box(50.0, 5.0));
+
+let mut hinge_definition = HingeJointDefinition2D::new();
+hinge_definition.body_id_a = Some(wall_id);
+hinge_definition.body_id_b = Some(door_id);
+hinge_definition.set_world_frame(&world, Vector2::create(590.0, 300.0));
+hinge_definition.enable_limit = true;
+hinge_definition.lower_angle = 0.0;
+hinge_definition.upper_angle = std::f64::consts::FRAC_PI_4;
+let hinge_id = world.create_hinge_joint(&hinge_definition).expect("joint");
+
+for _ in 0..240 {
+	world.step(1.0 / 60.0, 4);
+}
+// Gravity turns the door clockwise until it reaches the limit.
+assert!((world.get_joint_angle(hinge_id) - std::f64::consts::FRAC_PI_4).abs() < 0.02);
+```
+
+### Queries
+
+- `cast_ray_closest`, `cast_ray_all`: rays. Pass a translation and get the shape, point, normal and fraction of the hit.
+- `cast_shape_closest`, `cast_shape_all`: push a shape along a path. Use them for wide bullets or the path of a sword.
+- `overlap_point`, `overlap_shape`, `overlap_aabb`: call back for each overlapping shape. Use them for explosion ranges or picking.
+- `find_closest_point`: the closest shape within a distance, and the point on it.
+- All of them narrow the search with `QueryFilter2D`.
+
+### Good to know
+
+- Bodies at rest fall asleep and are left out of the simulation. They wake up when something hits them, a force is applied or their support disappears. `set_transform` moves a body directly, without checking what lies on the way.
+- NaN and infinity are not accepted. Setters keep the previous value, and definitions fall back to the default. Shapes with zero size are not created and return `None`. `Polygon2D::make_polygon` wraps its points in a convex outline, so split a concave shape into convex pieces on one body.
+- The simulation uses 64-bit floats and its own trigonometry. If you create things in the same order and run the same steps, vanilla.js and vanilla-engine give bit-identical results.
+
+The example [`examples/physics2d.rs`](https://github.com/ddukbaek2/vanilla-engine/blob/release/examples/physics2d.rs) has everything from this section in one scene.
+
 ## Things to watch out for
 
 - `node_tree[node_id]` panics for a destroyed node. For nodes that may have been destroyed, take them out as an `Option` with `get_node` or `get_node_mut`, or check `contains(node_id)` first.
@@ -575,4 +793,4 @@ assert_eq!(node_tree.get_child_count(enemies_id), 1);
 
 ## Related types
 
-NodeTree, NodeId, WorldNode, NodeTransform, Component, ComponentBase, ComponentContext, RequiredComponent, TouchKind, Pivot, Paint, SceneBase, UINode
+NodeTree, NodeId, WorldNode, NodeTransform, Component, ComponentBase, ComponentContext, RequiredComponent, TouchKind, Pivot, Paint, SceneBase, UINode, BodyDefinition2D, BodyType2D, CharacterController2D, PhysicsDebugDraw2D, PhysicsWorld2D, RigidBody2D, ShapeDefinition2D, WorldDefinition2D
