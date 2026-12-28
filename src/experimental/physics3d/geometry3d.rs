@@ -9,6 +9,7 @@ use crate::base::quaternion::Quaternion;
 use crate::base::vector3::Vector3;
 use crate::experimental::jsmath::{js_max, js_min};
 use crate::experimental::physics2d::body2d::NO_INDEX;
+use crate::graphics3d::terraindata::TerrainData;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -501,6 +502,56 @@ impl HeightField3D {
 				maximum_height,
 			}),
 		})
+	}
+
+	//==============================================================================
+	/// 지형 자료로 만들기. (원본 createFromTerrain, 충돌과 길 찾기가 그리는 땅과 같은 면을 쓴다)
+	/// - 원본은 높이 배열을 나눠 쓰고 이쪽은 베낀다. (지형은 f32, 높이판은 f64 다) 지형을 고친 뒤에는 어느 쪽이든 다시 만들어 모양을 바꿔 붙인다.
+	/// - 몸은 지형의 첫 점(Terrain3D::get_position)에 둔다. 길 찾기는 NavigationMeshSource3D::add_shape 에 같은 자리로 넣는다.
+	///
+	/// # 인자
+	/// - `terrain_data`: 지형 자료.
+	///
+	/// # 돌려줌
+	/// 새 높이판.
+	///
+	/// # 예제
+	/// 지형을 충돌 모양으로
+	/// ```rust
+	/// use vanilla::experimental::physics3d::HeightField3D;
+	/// use vanilla::{TerrainBrush, TerrainData, TerrainDataOptions};
+	///
+	/// let mut options = TerrainDataOptions::default();
+	/// options.resolution = 33;
+	/// options.width = 32.0;
+	/// options.depth = 32.0;
+	/// let mut terrain_data = TerrainData::create(&options).unwrap();
+	/// let mut brush = TerrainBrush::default();
+	/// brush.x = 16.0;
+	/// brush.z = 16.0;
+	/// brush.radius = 8.0;
+	/// brush.strength = 3.0;
+	/// terrain_data.raise_heights(&brush);
+	/// let height_field = HeightField3D::create_from_terrain(&terrain_data);
+	/// assert_eq!(height_field.get_column_count(), 33);
+	/// assert_eq!(height_field.get_height(16, 16), 3.0);
+	/// ```
+	//==============================================================================
+	pub fn create_from_terrain(terrain_data: &TerrainData) -> HeightField3D {
+		let heights: Vec<f64> = terrain_data.get_heights().iter().map(|&height| f64::from(height)).collect();
+		let minimum_height = heights.iter().copied().fold(f64::INFINITY, f64::min);
+		let maximum_height = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+		HeightField3D {
+			data: Rc::new(HeightFieldData3D {
+				column_count: terrain_data.get_resolution(),
+				row_count: terrain_data.get_resolution(),
+				cell_width: terrain_data.get_cell_width(),
+				cell_depth: terrain_data.get_cell_depth(),
+				heights,
+				minimum_height,
+				maximum_height,
+			}),
+		}
 	}
 
 	//==============================================================================

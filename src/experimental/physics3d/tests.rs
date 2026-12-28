@@ -9,6 +9,8 @@ use crate::base::quaternion::Quaternion;
 use crate::base::vector3::Vector3;
 use crate::experimental::physics2d::physicsmath2d::PhysicsMath2D;
 use crate::experimental::spatial::aabb3d::AABB3D;
+use crate::graphics3d::terraindata::tests::create_brush;
+use crate::graphics3d::terraindata::{TerrainData, TerrainDataOptions};
 use std::f64::consts::PI;
 
 const STEP: f64 = 1.0 / 60.0;
@@ -964,6 +966,28 @@ fn physics3d_continuous() {
 		}
 		assert_eq!(world[plate].get_linear_velocity().x > 0.1, is_bullet);
 	}
+}
+
+//==============================================================================
+/// 지형 자료로 지은 높이판이 지형과 같은 면이다.
+//==============================================================================
+#[test]
+fn physics3d_terrain_height_field() {
+	let mut terrain_data = TerrainData::create(&TerrainDataOptions { resolution: 33, width: 48.0, depth: 40.0, ..TerrainDataOptions::default() }).expect("지형");
+	terrain_data.add_height_noise(&create_brush(24.0, 20.0, 100.0, 1.5, 0.0), 17.0, 5);
+	let height_field = HeightField3D::create_from_terrain(&terrain_data);
+	assert_eq!((height_field.get_column_count(), height_field.get_row_count()), (33, 33));
+	assert_eq!(height_field.get_height(7, 21), terrain_data.get_height(7, 21));
+	let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	create_body(&mut world, BodyType3D::Static, vector(-24.0, 3.0, -20.0), height_field, &Options::default());
+	for (x, z) in [(4.3, 9.1), (24.0, 20.0), (40.7, 33.3), (11.9, 2.2)] {
+		let hit = world.cast_ray_closest(vector(x - 24.0, 50.0, z - 20.0), vector(0.0, -100.0, 0.0), &QueryFilter3D::new()).expect("맞은 곳");
+		check_near(&[hit.point.y], &[terrain_data.read_height(x, z) + 3.0], 1e-6, "광선의 높이");
+	}
+	// 고친 뒤에는 다시 짓는다.
+	terrain_data.raise_heights(&create_brush(24.0, 20.0, 5.0, 9.0, 0.5));
+	let highest = terrain_data.get_heights().iter().copied().fold(f32::NEG_INFINITY, f32::max);
+	assert_eq!(HeightField3D::create_from_terrain(&terrain_data).data.maximum_height, f64::from(highest));
 }
 
 //==============================================================================
