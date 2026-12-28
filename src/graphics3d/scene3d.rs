@@ -121,9 +121,9 @@ use crate::graphics3d::lightenvironment::ToonPointLight;
 use crate::graphics3d::reflectionprobe::{ReflectionProbe, ReflectionProbeGroup, ReflectionProbeOptions, ReflectionProbeRefresh};
 use crate::graphics3d::renderer3d::{ToonMesh, ToonTextureOptions};
 use crate::graphics3d::scene3dbounds::{read_fit_shadow, read_fit_transform, read_fit_view, read_skinned_bounds, transform_direction, transform_position, unite_bounds, FitViewSource, SceneBounds3D};
-use crate::graphics3d::scene3ddocument::{check_scene_attachments, check_scene_camera, check_scene_material, check_scene_object, check_scene_parents, check_scene_section, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_foliage_levels, read_foliage_types, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, read_scene_prefab, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
+use crate::graphics3d::scene3ddocument::{check_scene_attachments, check_scene_camera, check_scene_material, check_scene_navigation, check_scene_object, check_scene_parents, check_scene_section, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_foliage_levels, read_foliage_types, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, read_scene_prefab, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
 use crate::graphics3d::scene3dfbx::{create_fbx_material_json, read_scene_fbx, read_scene_model_format, write_scene_fbx_texture, MissingTexture, SceneFbx, SceneModelFormat};
-use crate::graphics3d::scene3dfoliage::{create_foliage_mesh_arrays, create_foliage_mesh_part, delete_plan_meshes, list_foliage_files, list_plan_model_keys, read_foliage_surface_name, read_model_triangles, transform_triangles, SceneFoliage, SceneFoliageLevelPlan, SceneFoliagePlan, SceneTerrainSurface, SceneTriangleSurface};
+use crate::graphics3d::scene3dfoliage::{create_foliage_mesh_arrays, create_foliage_mesh_part, delete_plan_meshes, list_foliage_files, list_plan_model_keys, read_foliage_surface_name, read_model_triangles, read_model_vertices, transform_triangles, SceneFoliage, SceneFoliageLevelPlan, SceneFoliagePlan, SceneTerrainSurface, SceneTriangleSurface};
 use crate::graphics3d::scene3draycast::{intersect_ray_bounds, intersect_ray_sphere, raycast_parts, read_array_part, read_model_parts, ScenePosedParts, SceneRay, SceneRayHit, SceneRayPart};
 use crate::graphics3d::scene3dsettings::{apply_draw_options, apply_environment_settings, apply_light_settings, apply_point_lights, apply_post_process_settings, apply_screen_outline_settings, apply_sky_settings, apply_toon_settings, create_material_options, create_object_light, create_post_process, create_scene_geometry, encode_display_color, has_removed_setting, read_boolean, read_group, read_hair_shadow, read_integer, read_material_texture_entries, read_number, read_reflection_probe_options, read_scene_color_space, read_shadow_filter, read_shadow_update_mode, read_text, read_vector, FollowedMaterial, SceneDrawOptions, SceneTextureTable};
 use crate::graphics3d::scene3dterrain::{list_terrain_files, SceneTerrain, SceneTerrainPlan};
@@ -495,6 +495,34 @@ struct SceneFieldData<T> {
 	count: usize,
 	/// 읽은 뒤에 고쳤는지. (파일에 없는 것이라 물체를 빼도 남긴다)
 	is_edited: bool,
+	/// 지형의 높이를 고친 차례 번호. (충돌이 다시 지을지 안다)
+	height_revision: u64,
+}
+
+//==============================================================================
+/// 충돌과 길 찾기가 읽을 물체. (Scene3D::read_collision 이 빌려 준다, 원본 readCollisionRecords 의 칸)
+//==============================================================================
+pub(crate) struct SceneCollisionRecord<'a> {
+	pub(crate) object: SceneObject3D,
+	pub(crate) data: &'a Value,
+	pub(crate) world_matrix: &'a Matrix4,
+	/// 걸린 모형의 열쇠와 기본 자세의 모형.
+	pub(crate) model: Option<(&'a str, &'a SkinnedModel)>,
+	/// 지형 자료의 열쇠와 자료와 높이의 차례 번호.
+	pub(crate) terrain: Option<(&'a str, Rc<RefCell<TerrainData>>, u64)>,
+	/// 뿌리기 자료의 열쇠와 자료.
+	pub(crate) foliage: Option<(&'a str, Rc<RefCell<FoliageData>>)>,
+	/// 이 물체를 품은 프리팹을 놓은 물체의 값.
+	pub(crate) root: Option<&'a Value>,
+}
+
+impl SceneCollisionRecord<'_> {
+	//==============================================================================
+	/// 모형의 기본 자세의 꼭짓점과 세모. (모형 좌표, 모형이 없으면 빈 것)
+	//==============================================================================
+	pub(crate) fn read_model_vertices(&self) -> (Vec<f32>, Vec<u32>) {
+		self.model.map_or((Vec::new(), Vec::new()), |(_, model)| read_model_vertices(model))
+	}
 }
 
 //==============================================================================
@@ -929,6 +957,7 @@ fn list_document_files<'m>(data: &Map<String, Value>, object_list: &[&Value], ba
 	for object in object_list {
 		file_list.extend(list_object_files(data, object, bake_data, &find_material));
 	}
+	file_list.extend(read_text(data.get("navigation").unwrap_or(&EMPTY_VALUE), "file").map(String::from));
 	file_list.iter().map(|file| join_scene_path("", file)).collect()
 }
 
@@ -1791,6 +1820,7 @@ impl SceneState {
 				return;
 			}
 			let result = self.run_task(gl, renderer, &task.kind);
+			self.keep_navigation_file();
 			for model_entry in self.model_table.values_mut() {
 				model_entry.binary_buffer = None;
 			}
@@ -1807,6 +1837,23 @@ impl SceneState {
 				}
 			}
 			*task.result.borrow_mut() = Some(result);
+		}
+	}
+
+	//==============================================================================
+	/// 받은 길 찾기 메시를 남기기. (씬을 짓는 데는 쓰지 않아, 게임이 read_file_bytes 로 읽을 때까지 준 파일로 둔다)
+	//==============================================================================
+	fn keep_navigation_file(&mut self) {
+		let Some(key) = read_text(self.data.get("navigation").unwrap_or(&EMPTY_VALUE), "file").map(|file| join_scene_path("", file)) else {
+			return;
+		};
+		if self.given_file_table.contains_key(&key) {
+			return;
+		}
+		if let SceneFileSource::Fetch(fetcher) = &self.file_source {
+			if let Some(bytes) = fetcher.table.get(&key).and_then(AssetLoadHandle::get_bytes) {
+				self.given_file_table.insert(key, bytes);
+			}
 		}
 	}
 
@@ -2688,7 +2735,7 @@ impl SceneState {
 		if !self.terrain_data_table.contains_key(&key) {
 			let bytes = self.read_bytes(file)?;
 			let data = TerrainData::create_from_bytes(&bytes).ok_or_else(|| format!("Scene3D: 지형 {} 을(를) 읽지 못했다. (지형 자료의 꼴이 아니거나 깨졌다)", file))?;
-			self.terrain_data_table.insert(key.clone(), SceneFieldData { file: String::from(file), data: Rc::new(RefCell::new(data)), count: 0, is_edited: false });
+			self.terrain_data_table.insert(key.clone(), SceneFieldData { file: String::from(file), data: Rc::new(RefCell::new(data)), count: 0, is_edited: false, height_revision: 0 });
 		}
 		let data_entry = self.terrain_data_table.get_mut(&key).ok_or("Scene3D: 지형 자료가 없다.")?;
 		data_entry.count += 1;
@@ -2720,7 +2767,7 @@ impl SceneState {
 		if !self.foliage_data_table.contains_key(&key) {
 			let bytes = self.read_bytes(file)?;
 			let data = FoliageData::create_from_bytes(&bytes).ok_or_else(|| format!("Scene3D: 뿌리기 {} 을(를) 읽지 못했다. (뿌리기 자료의 꼴이 아니거나 깨졌다)", file))?;
-			self.foliage_data_table.insert(key.clone(), SceneFieldData { file: String::from(file), data: Rc::new(RefCell::new(data)), count: 0, is_edited: false });
+			self.foliage_data_table.insert(key.clone(), SceneFieldData { file: String::from(file), data: Rc::new(RefCell::new(data)), count: 0, is_edited: false, height_revision: 0 });
 		}
 		let data_entry = self.foliage_data_table.get_mut(&key).ok_or("Scene3D: 뿌리기 자료가 없다.")?;
 		data_entry.count += 1;
@@ -3108,6 +3155,7 @@ impl SceneState {
 			return Ok(());
 		};
 		data_entry.is_edited = true;
+		data_entry.height_revision += u64::from(is_height);
 		let data = data_entry.data.borrow();
 		self.is_probe_dirty = true;
 		for record in &mut self.record_list {
@@ -5445,6 +5493,111 @@ impl Scene3D {
 	//==============================================================================
 	pub fn set_file_bytes(&self, path: &str, bytes: Option<Vec<u8>>) {
 		self.state.borrow_mut().write_given_file(path, bytes.map(Rc::new));
+	}
+
+	//==============================================================================
+	/// 씬 파일에서 본 경로의 파일 바이트 읽기. (set_file_bytes 로 준 것, 읽는 함수의 차례, 구운 길 찾기 메시 같은 딸린 파일)
+	/// - 주소에서 읽은 씬(load_from_url)은 씬과 함께 받은 파일만 그 자리에서 준다. 그 밖의 파일은 받기를 시작하고, 받을 때까지 Err 다.
+	///
+	/// # 인자
+	/// - `path`: 씬 파일의 폴더에서 본 경로.
+	///
+	/// # 돌려줌
+	/// 바이트. (읽지 못하면 까닭을 담은 Err)
+	///
+	/// # 예제
+	/// 준 파일을 다시 읽기
+	/// ```rust,no_run
+	/// use vanilla::Scene3D;
+	///
+	/// fn read_back(scene: &Scene3D) -> Result<(), String> {
+	/// 	scene.set_file_bytes("maps/room.navigation", Some(vec![1, 2, 3]));
+	/// 	assert_eq!(scene.read_file_bytes("maps/room.navigation")?.len(), 3);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn read_file_bytes(&self, path: &str) -> Result<Vec<u8>, String> {
+		self.state.borrow_mut().read_bytes(path).map(|bytes| bytes.as_ref().clone())
+	}
+
+	//==============================================================================
+	/// 길 찾기의 값 반환. (씬 파일의 navigation, 구운 파일과 굽는 설정과 구역, 사본)
+	///
+	/// # 돌려줌
+	/// 적은 칸. (적지 않았으면 None)
+	//==============================================================================
+	pub fn get_navigation_settings(&self) -> Option<Value> {
+		self.state.borrow().data.get("navigation").filter(|value| !value.is_null()).cloned()
+	}
+
+	//==============================================================================
+	/// 길 찾기의 값 고치기. (준 칸만, null 인 칸은 지워 처음 값으로, 값 자체가 null 이면 모두 지운다)
+	/// - 화면에는 걸리지 않는다. 굽고 읽는 것은 SceneNavigation3D 가 한다.
+	///
+	/// # 인자
+	/// - `values`: 고칠 칸. (file, agentRadius, agentHeight, stepHeight, slopeLimit, cellSize, tileSize, areas 같은 씬 파일의 칸 이름)
+	///
+	/// # 돌려줌
+	/// 꼴이 틀리면 앞의 값으로 두고 Err.
+	///
+	/// # 예제
+	/// 작은 캐릭터와 물 구역
+	/// ```rust,no_run
+	/// use serde_json::json;
+	/// use vanilla::Scene3D;
+	///
+	/// fn set_small_agent(scene: &Scene3D) -> Result<(), String> {
+	/// 	scene.set_navigation_settings(json!({ "agentRadius": 0.3, "agentHeight": 1.2, "areas": [{ "index": 2, "name": "water", "cost": 4 }] }))?;
+	/// 	scene.set_navigation_settings(json!({ "agentHeight": null }))?;
+	/// 	assert!(scene.get_navigation_settings().ok_or("no navigation")?.get("agentHeight").is_none());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_navigation_settings(&self, values: Value) -> Result<(), String> {
+		let mut state = self.state.borrow_mut();
+		let next_value = match &values {
+			Value::Null => None,
+			Value::Object(changes) => Some(merge_scene_record(state.data.get("navigation"), changes)),
+			_ => Some(values.clone()),
+		};
+		check_scene_navigation(next_value.as_ref().unwrap_or(&EMPTY_VALUE))?;
+		match next_value {
+			Some(value) => {
+				state.data.insert(String::from("navigation"), value);
+			}
+			None => {
+				state.data.shift_remove("navigation");
+			}
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 충돌과 길 찾기가 읽을 물체들 빌려 주기. (문서의 차례, 프리팹 안의 것은 놓은 물체 바로 뒤, 위층의 SceneColliderReader3D 가 읽는다)
+	///
+	/// # 인자
+	/// - `callback`: 받을 함수. (안에서 이 씬의 함수를 부르지 않는다)
+	//==============================================================================
+	pub(crate) fn read_collision<R>(&self, callback: impl FnOnce(&[SceneCollisionRecord<'_>]) -> R) -> R {
+		{
+			let mut state = self.state.borrow_mut();
+			state.refresh_layout();
+			let model_key_list: Vec<String> = state.record_list.iter().filter(|record| record.data.get("collider").is_some_and(|collider| !collider.is_null())).filter_map(|record| record.source.model_key.clone()).collect();
+			model_key_list.iter().for_each(|model_key| state.refresh_rest_model(model_key));
+		}
+		let state = self.state.borrow();
+		let record_list: Vec<SceneCollisionRecord> = state.record_list.iter().map(|record| SceneCollisionRecord {
+			object: self.create_object(record),
+			data: &record.data,
+			world_matrix: &record.world_matrix,
+			model: record.source.model_key.as_ref().and_then(|model_key| state.model_table.get_key_value(model_key)).map(|(model_key, model_entry)| (model_key.as_str(), model_entry.rest_model.as_ref().unwrap_or(&model_entry.source))),
+			terrain: record.source.terrain.as_ref().map(|terrain| (terrain.get_data_key(), terrain.get_data().clone(), state.terrain_data_table.get(terrain.get_data_key()).map_or(0, |data_entry| data_entry.height_revision))),
+			foliage: record.source.foliage.as_ref().map(|foliage| (foliage.get_data_key(), foliage.get_data().clone())),
+			root: record.root_id.and_then(|root_id| state.find_record(root_id)).map(|root| &root.data),
+		}).collect();
+		callback(&record_list)
 	}
 
 	//==============================================================================

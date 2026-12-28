@@ -196,6 +196,27 @@ fn renamed_objects_keep_their_new_names_after_a_failed_change() {
 }
 
 //==============================================================================
+/// 씬 파일에 적은 구운 길 찾기 메시는 씬과 함께 받아 두고, 받지 못해도 씬은 읽힌다.
+//==============================================================================
+#[test]
+fn navigation_file_is_requested_with_the_scene() {
+	let glow_context = create_context();
+	let gl: &GlContext = &glow_context;
+	let framebuffer = create_target(gl, SIZE);
+	for is_found in [true, false] {
+		let data = json!({ "kind": "scene3d", "version": 1, "navigation": { "file": "maps/room.navigation" }, "objects": [{ "name": "box", "mesh": { "type": "box" } }] });
+		let (scene, request_table) = create_fetched_scene(gl, &data.to_string());
+		let request_list = std::mem::take(&mut *request_table.borrow_mut());
+		assert_eq!(request_list.keys().collect::<Vec<_>>(), ["maps/room.navigation"]);
+		request_list["maps/room.navigation"].finish(if is_found { Ok(vec![7, 8, 9]) } else { Err(String::from("404")) });
+		draw_scene(gl, framebuffer, &scene);
+		assert!(scene.is_ready() && scene.find_object("box").is_some());
+		assert_eq!(scene.read_file_bytes("maps/room.navigation").ok(), is_found.then(|| vec![7, 8, 9]));
+		scene.destroy(gl);
+	}
+}
+
+//==============================================================================
 /// 프리팹을 받은 뒤 그 안의 모형과 텍스처와 프리팹을 부탁한다. (받는 사이 바꾼 이름이 안쪽까지 따라가고, 받지 못하면 뺀다)
 //==============================================================================
 #[test]

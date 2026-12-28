@@ -163,6 +163,7 @@ cargo run --release --example modelviewer
 | `toonmaterial` | Toon material shader snippets, base color textures and decals, point lights with specular and rim, half-Lambert bands, additive hologram, planar mirror, persistent instance buffers |
 | `toonstyle` | Comparing toon shading and outlines: three shades, shadows, point lights and spotlights, hard highlights, rim, matcap, screen-space outlines (half-size line variant TOON_STYLE_SCALE, per-model forms TOON_STYLE_TOGGLES), shell outlines (TOON_STYLE_SHELL) |
 | `scene3d` | 3D scene file: reads `camp.scene3d.json` with `Scene3D` and shows it in a node rectangle, switches to the next camera of the scene file on a press, changes between day and evening, and puts name labels over 3D points |
+| `scenewalk` | A map made of one scene file: walks on the collision in the scene file and follows a baked navigation mesh to the place you click |
 | `audiotone` | Sound playback, sound effect pool, beeps |
 | `gamepadlist` | List of connected gamepads |
 | `uiscenelayout` | UIScene and UINode auto layout (safe area guides, margin guides, equal-width buttons, natural text size) |

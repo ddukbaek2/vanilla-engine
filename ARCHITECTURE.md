@@ -42,6 +42,7 @@ src/ui/              UIView, UIControl, UILabel, UIButton, UIToggleButton, UISli
 src/game/            GameSceneBase, GameScene 트레이트와 game_scene! (원본 GameScene: 로딩 화면, 터치 라우팅, 세이프 에어리어, 크기 바뀌면 다시 놓기, 페이드, 놀이 입력, 개발자 도구)
 src/physics3d/       3D 강체 물리: PhysicsWorld3D, Body3D, Shape3D(공, 캡슐, 상자, 다면체, 메시, 높이판), Joint3D, CharacterController3D, PhysicsDebugDraw3D
 src/navigation3d/    3D 길 찾기: NavigationMeshSource3D, NavigationMesh3D, NavigationMeshBuilder3D(나눠 굽기), NavigationCrowd3D, NavigationDebugDraw3D
+src/scenecollision3d/ 씬 파일의 충돌과 길 찾기: ScenePhysics3D(Scene3D 의 collider 를 PhysicsWorld3D 에), SceneNavigation3D(같은 모양으로 굽고 저장하고 읽기)
 src/experimental/    0.4.0 뒤 기능의 초안 (원본 import.js 의 Experimental 이름 공간 자리, API 가 바뀔 수 있다)
 src/web/             WebSocketClient (ewebsock, 데스크탑과 웹), Pane (화면 분할 패널, 웹은 DOM 요소 pane/dompane, 데스크탑은 엔진 노드 pane/nodepane)
 src/platform/        창, GL 컨텍스트, 입력 이벤트, 프레임 루프, 화면 넘기기, 애셋 바이트 읽기, 오디오 백엔드

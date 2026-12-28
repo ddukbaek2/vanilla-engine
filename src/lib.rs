@@ -67,6 +67,7 @@ pub mod navigation3d;
 pub mod physics3d;
 pub mod platform;
 pub mod resource;
+pub mod scenecollision3d;
 pub mod ui;
 pub mod web;
 
@@ -298,6 +299,8 @@ pub use crate::navigation3d::navigationmesh3d::{NavigationLinkDefinition3D, Navi
 pub use crate::navigation3d::navigationmeshsource3d::NavigationMeshSource3D;
 pub use crate::navigation3d::navigationquery3d::{NavigationEdgeResult3D, NavigationPath3D, NavigationPathPoint3D, NavigationPathStatus3D, NavigationPoint3D, NavigationQueryFilter3D, NavigationRaycastResult3D};
 pub use crate::navigation3d::navigationsettings3d::{NavigationArea3D, NavigationMeshSettings3D, NAVIGATION3D_MAXIMUM_AREAS};
+pub use crate::scenecollision3d::scenenavigation3d::SceneNavigation3D;
+pub use crate::scenecollision3d::scenephysics3d::ScenePhysics3D;
 pub use crate::graphics3d::drawqueue3d::{DrawPassCallback3D, DrawQueue3D, DrawStage3D, ShadowCasterCallback3D, ShadowCasterOptions};
 pub use crate::graphics3d::toon::toondrawqueue::ToonDrawQueue;
 pub use crate::graphics3d::toon::toonview3d::{ToonView3D, ToonViewDrawCallback, ToonViewFallbackDrawCallback, ToonViewOutput};
