@@ -821,12 +821,16 @@ impl GraphicsDevice for DirectX12Device {
 	}
 
 	//==============================================================================
-	/// 텍스처 짓기. (처음 바이트는 고리 버퍼를 거쳐 올린다)
+	/// 텍스처 짓기. (처음 바이트는 고리 버퍼를 거쳐 올린다, 판에 붙이는 텍스처는 먼저 비운다)
 	//==============================================================================
 	fn create_texture(&self, descriptor: &TextureDescriptor) -> Result<TextureHandle, String> {
 		let state = &mut *self.state.borrow_mut();
 		let record = TextureRecord::new(&mut state.builder, descriptor, &self.limits)?;
-		if record.is_target {
+		if descriptor.needs_clear() {
+			let view_list = state.builder.create_clear_views(&record.resource, record.format, record.shape, record.level_count, 1)?;
+			state.commands.initialize_cleared_target(&record.resource, &view_list, record.format.is_depth());
+		}
+		else if record.is_target {
 			state.commands.initialize_target(&record.resource);
 		}
 		else {
@@ -1010,12 +1014,14 @@ impl GraphicsDevice for DirectX12Device {
 	}
 
 	//==============================================================================
-	/// 표면 짓기.
+	/// 표면 짓기. (비워 둔다)
 	//==============================================================================
 	fn create_surface(&self, descriptor: &SurfaceDescriptor) -> Result<SurfaceHandle, String> {
 		let state = &mut *self.state.borrow_mut();
 		let record = SurfaceRecord::new(&mut state.builder, descriptor, &self.limits)?;
-		state.commands.initialize_target(&record.attachment.resource);
+		let attachment = &record.attachment;
+		let view_list = state.builder.create_clear_views(&attachment.resource, attachment.format, TextureShape::Flat, 1, attachment.sample_count)?;
+		state.commands.initialize_cleared_target(&attachment.resource, &view_list, attachment.format.is_depth());
 		Ok(SurfaceHandle::from_index(state.surface_table.insert(record)))
 	}
 

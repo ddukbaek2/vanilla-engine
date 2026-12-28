@@ -1,17 +1,19 @@
 //==============================================================================
 //! 명령의 흐름. (명령 버퍼를 열고 내고 기다리기, GPU 시간 재기)
-//! - 한 번에 내는 묶음은 명령 버퍼 둘까지다: 앞 명령(prelude)과 본 명령(main). 앞 명령에는 아직 본 명령이 쓰지 않은 텍스처의 올리기만 모은다. 그래서 패스가 열린 채로 받은 텍스처 쓰기가 패스를 끊지 않는다.
+//! - 한 번에 내는 묶음은 명령 버퍼 둘까지다: 앞 명령(prelude)과 본 명령(main). 앞 명령에는 아직 본 명령이 쓰지 않은 텍스처의 올리기와 막 지은 판의 비우기만 모은다. 그래서 패스가 열린 채로 받은 텍스처 쓰기가 패스를 끊지 않는다.
 //! - 낼 때마다 차례 번호(serial)가 하나 오른다. 자원은 마지막으로 쓴 차례를 기억하고, 끝난 차례(completed_serial)와 견줘 다시 써도 되는지 안다. 기다리는 곳은 프레임 열기, 되읽기, wait_idle 뿐이다.
 //! - 화면의 패스를 닫으면 그 명령 묶음을 바로 끝내지 않고 쥐고 있는다(ScreenTail). 다른 명령이 이어지면 표본과 깊이를 남기며 끝내고, 그대로 프레임이 끝나면 버리며 끝낸다. 타일로 그리는 GPU 는 버리는 판을 메모리에 쓰지 않는다.
 //! - 명령 버퍼는 쓰는 자원을 스스로 붙든다. 엔진이 지운 자원의 메모리는 그 자원을 쓴 명령을 GPU 가 끝낸 뒤에 놓인다.
 //! - GPU 시간은 명령 버퍼의 시작과 끝으로 잰다. 이 GPU 들은 그리기 사이에서 시각을 찍지 못해(MTLCounterSamplingPointAtDrawBoundary 가 없다) 재기를 여닫을 때 묶음을 낸다.
 //==============================================================================
 use crate::memory::MetalDeviceObject;
+use crate::texture::{read_layer_count, MetalTexture};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
-use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferError, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLRenderCommandEncoder, MTLStoreAction};
+use objc2_metal::{MTLBlitCommandEncoder, MTLClearColor, MTLCommandBuffer, MTLCommandBufferError, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLoadAction, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLStoreAction};
 use std::collections::VecDeque;
+use vanilla::graphicsdevice::{TextureFormat, TextureShape};
 
 /// 명령 버퍼.
 pub(crate) type MetalCommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
@@ -164,15 +166,76 @@ impl CommandStream {
 	}
 
 	//==============================================================================
+	/// 앞 명령 버퍼. (없으면 연다, 열린 옮기기는 닫는다)
+	//==============================================================================
+	fn open_prelude(&mut self) -> &MetalCommandBuffer {
+		if let Some(blit) = self.prelude_blit.take() {
+			blit.endEncoding();
+		}
+		if self.prelude_buffer.is_none() {
+			self.prelude_buffer = Some(self.create_command_buffer("vanilla-engine 앞 명령"));
+		}
+		self.prelude_buffer.as_ref().expect("위에서 열었다")
+	}
+
+	//==============================================================================
 	/// 앞 명령의 옮기기. (본 명령이 아직 쓰지 않은 텍스처의 올리기)
 	//==============================================================================
 	pub(crate) fn open_prelude_blit(&mut self) -> &MetalBlitEncoder {
 		if self.prelude_blit.is_none() {
-			let command_buffer = self.create_command_buffer("vanilla-engine 앞 명령");
-			self.prelude_blit = Some(command_buffer.blitCommandEncoder().expect("열린 명령 버퍼는 옮기기를 받는다"));
-			self.prelude_buffer = Some(command_buffer);
+			let blit = self.open_prelude().blitCommandEncoder().expect("열린 명령 버퍼는 옮기기를 받는다");
+			self.prelude_blit = Some(blit);
 		}
 		self.prelude_blit.as_ref().expect("위에서 열었다")
+	}
+
+	//==============================================================================
+	/// 막 지은 판의 모든 단계와 층을 비우기. (색 0, 깊이 1, 스텐실 0. 그리는 것이 없는 패스를 앞 명령에 단계마다 하나씩 적는다. 새 텍스처의 메모리에는 앞서 놓인 것이 남아 있다)
+	///
+	/// # 인자
+	/// - `texture`: 판에 붙일 수 있게 지은 텍스처.
+	/// - `format`: 형식.
+	/// - `shape`: 꼴.
+	/// - `level_count`: 밉 단계 수.
+	//==============================================================================
+	pub(crate) fn clear_fresh_target(&mut self, texture: &MetalTexture, format: TextureFormat, shape: TextureShape, level_count: u32) {
+		autoreleasepool(|_| {
+			for level in 0..level_count {
+				let descriptor = MTLRenderPassDescriptor::new();
+				let layer_count = read_layer_count(shape, level);
+				if layer_count > 1 {
+					// 여는 일은 이 수의 층 모두에 한다.
+					descriptor.setRenderTargetArrayLength(layer_count as usize);
+				}
+				if format.is_depth() {
+					let depth_descriptor = descriptor.depthAttachment();
+					depth_descriptor.setTexture(Some(texture));
+					depth_descriptor.setLevel(level as usize);
+					depth_descriptor.setLoadAction(MTLLoadAction::Clear);
+					depth_descriptor.setClearDepth(1.0);
+					depth_descriptor.setStoreAction(MTLStoreAction::Store);
+					if format.has_stencil() {
+						let stencil_descriptor = descriptor.stencilAttachment();
+						stencil_descriptor.setTexture(Some(texture));
+						stencil_descriptor.setLevel(level as usize);
+						stencil_descriptor.setLoadAction(MTLLoadAction::Clear);
+						stencil_descriptor.setClearStencil(0);
+						stencil_descriptor.setStoreAction(MTLStoreAction::Store);
+					}
+				}
+				else {
+					// SAFETY: 첫 색 판이다.
+					let color_descriptor = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+					color_descriptor.setTexture(Some(texture));
+					color_descriptor.setLevel(level as usize);
+					color_descriptor.setLoadAction(MTLLoadAction::Clear);
+					color_descriptor.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 });
+					color_descriptor.setStoreAction(MTLStoreAction::Store);
+				}
+				let encoder = self.open_prelude().renderCommandEncoderWithDescriptor(&descriptor).expect("열린 명령 버퍼는 패스를 받는다");
+				encoder.endEncoding();
+			}
+		});
 	}
 
 	//==============================================================================

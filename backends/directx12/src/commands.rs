@@ -8,6 +8,7 @@
 //! - GPU 시각은 명령 목록 가운데에서 찍고, 버퍼로 옮기는 것은 다음 묶음의 앞에서 한다. (같은 목록에서 옮기면 값이 나오지 않는 드라이버가 있다)
 //==============================================================================
 use crate::commandlist::CommandList;
+use crate::descriptors::Descriptor;
 use crate::memory::{explain, take_result, BufferChunk, Graveyard};
 use crate::monitor::{add_count, MonitorCounts};
 use crate::texture::{Subresources, TextureResource};
@@ -509,7 +510,7 @@ impl CommandStream {
 	}
 
 	//==============================================================================
-	/// 자리를 새로 받은 판을 쓸 수 있게 하기. (힙의 자리를 앞서 다른 자원이 썼을 수 있다. 판은 비우거나 버린 뒤에야 쓸 수 있어 버린다)
+	/// 자리를 새로 받은 판을 쓸 수 있게 하기. (힙의 자리를 앞서 다른 자원이 썼을 수 있다. 판은 비우거나 버린 뒤에야 쓸 수 있어 버린다. 곧 통째로 쓰거나 비우며 여는 것만 이렇게 하고, 나머지는 initialize_cleared_target 이다)
 	//==============================================================================
 	pub(crate) fn initialize_target(&mut self, texture: &TextureResource) {
 		texture.last_use_serial.set(self.serial);
@@ -526,6 +527,32 @@ impl CommandStream {
 				list.open().ResourceBarrier(&[aliasing]);
 			}
 			list.open().DiscardResource(texture.get_resource(), None);
+		}
+	}
+
+	//==============================================================================
+	/// 자리를 새로 받은 판의 모든 단계와 층을 비워 쓸 수 있게 하기. (색 0, 깊이 1, 스텐실 0. 자원을 지을 때 알린 값이라 빠르게 비우는 GPU 가 많다)
+	///
+	/// # 인자
+	/// - `texture`: 막 지은 판.
+	/// - `view_list`: 비울 보기들. (TextureBuilder::create_clear_views)
+	/// - `is_depth`: 깊이 형식인지.
+	//==============================================================================
+	pub(crate) fn initialize_cleared_target(&mut self, texture: &TextureResource, view_list: &[Rc<Descriptor>], is_depth: bool) {
+		self.initialize_plain(texture);
+		texture.last_use_serial.set(self.serial);
+		let flags = if texture.plane_count() > 1 { D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL } else { D3D12_CLEAR_FLAG_DEPTH };
+		let list = self.open_prelude();
+		for view in view_list {
+			// SAFETY: 막 지은 자원이고, 지은 상태가 판에 쓰는 상태다. 보기는 적는 순간에 읽힌다.
+			unsafe {
+				if is_depth {
+					list.open().ClearDepthStencilView(view.handle, flags, 1.0, 0, None);
+				}
+				else {
+					list.open().ClearRenderTargetView(view.handle, &[0.0; 4], None);
+				}
+			}
 		}
 	}
 

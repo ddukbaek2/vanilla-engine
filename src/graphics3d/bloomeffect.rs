@@ -520,18 +520,19 @@ mod tests {
 		assert_eq!(read_live_counts(), [0, 0, 0, 0]);
 
 		let gl = fake_gl::create_context();
-		fake_gl::fail_after(FakeGlObject::Framebuffer, 1);
+		// 판마다 프레임버퍼를 둘 짓는다. (막 지은 텍스처를 비우고 지우는 임시 판, 제 판)
+		fake_gl::fail_after(FakeGlObject::Framebuffer, 3);
 		assert!(BloomEffect::new(&gl).is_err());
 		assert_eq!(read_live_counts(), [0, 0, 0, 0]);
 
 		let gl = fake_gl::create_context();
 		let mut bloom_effect = BloomEffect::new(&gl).expect("bloom effect");
 		assert_eq!(read_live_counts(), [2, 2, 2, 2]);
-		fake_gl::fail_after(FakeGlObject::Framebuffer, 1);
+		fake_gl::fail_after(FakeGlObject::Framebuffer, 3);
 		assert!(bloom_effect.set_use_float_color(&gl, true).is_err());
 		assert_eq!(read_live_counts(), [2, 2, 2, 2]);
 		assert!(!bloom_effect.get_use_float_color());
-		fake_gl::fail_after(FakeGlObject::Framebuffer, 2);
+		fake_gl::fail_after(FakeGlObject::Framebuffer, 4);
 		bloom_effect.set_use_float_color(&gl, true).expect("float color");
 		assert!(bloom_effect.get_use_float_color());
 		assert_eq!(read_live_counts(), [2, 2, 2, 2]);

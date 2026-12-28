@@ -426,7 +426,7 @@ pub struct TextureData<'a> {
 	/// 바이트의 형식. (텍스처의 형식과 같다. 반 정밀도 실수 텍스처에는 채널 수가 같은 Rgba32Float 나 Rgb32Float 도 주고, 줄이는 것은 장치가 한다)
 	pub format: TextureFormat,
 	/// 장마다의 바이트. (0 단계부터 단계마다, 큐브는 단계마다 면 여섯, 배열과 3D 는 단계마다 층을 이어 붙인 하나, 행 사이에 빈틈이 없고 첫 행이 아래)
-	/// - 단계 수보다 적게 주면 나머지 단계의 내용은 정해지지 않는다.
+	/// - 단계 수보다 적게 주면 나머지 단계의 내용은 처음 바이트를 주지 않은 것과 같다. (TextureDescriptor 의 initial_data)
 	pub image_list: &'a [&'a [u8]],
 }
 
@@ -467,7 +467,7 @@ pub struct TextureDescriptor<'a> {
 	pub sampler: SamplerDescriptor,
 	/// 저장소를 한 번에 잡아 크기와 형식을 굳힌다. (GL 의 glTexStorage, 없는 GL 3.3 은 단계마다 빈 glTexImage 로 잡는다, 다른 백엔드는 늘 굳는다)
 	pub is_storage_immutable: bool,
-	/// 처음 채울 바이트. (None 이면 내용이 정해지지 않는다)
+	/// 처음 채울 바이트. (None 이면 렌더 판에 붙이거나 옮겨 쓰는 텍스처는 WebGL 처럼 색 0, 깊이 1, 스텐실 0 이고, 읽기만 하는 텍스처의 내용은 정해지지 않는다)
 	pub initial_data: Option<TextureData<'a>>,
 }
 
@@ -513,6 +513,36 @@ impl<'a> TextureDescriptor<'a> {
 	//==============================================================================
 	pub const fn new_target_plane(label: &'a str, format: TextureFormat, size: [u32; 2], sampler: SamplerDescriptor) -> TextureDescriptor<'a> {
 		TextureDescriptor { usage: TextureUsage { is_sampled: true, is_render_target: true, is_copied: false, is_mipmap_generated: false }, ..TextureDescriptor::new_plane(label, format, size, sampler) }
+	}
+
+	//==============================================================================
+	/// 지을 때 비워야 하는 텍스처인지. (백엔드가 create_texture 에서 묻는다)
+	/// - 렌더 판에 붙이거나 옮겨 쓰는 텍스처(is_render_target, is_copied)의 처음 내용은 색 0, 깊이 1, 스텐실 0 이다. 처음 바이트가 모든 단계를 채우면 비울 것이 없다. 압축 형식은 그릴 수 없어 비우지 않는다.
+	///
+	/// # 돌려줌
+	/// 비워야 하면 true.
+	///
+	/// # 예제
+	/// 바이트 없이 지은 판과 바이트로 채운 판
+	/// ```rust
+	/// use vanilla::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};
+	///
+	/// let sampler = SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge);
+	/// let empty = TextureDescriptor::new_target_plane("scene color", TextureFormat::Rgba8Unorm, [1, 1], sampler);
+	/// assert!(empty.needs_clear());
+	/// let filled = TextureDescriptor { initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&[255; 4]] }), ..empty };
+	/// assert!(!filled.needs_clear());
+	/// ```
+	//==============================================================================
+	pub fn needs_clear(&self) -> bool {
+		if !(self.usage.is_render_target || self.usage.is_copied) || matches!(self.format, TextureFormat::Compressed(_, _)) {
+			return false;
+		}
+		// 판에 붙이지 않고 밉맵을 짓는 텍스처의 아래 단계는 generate_mipmap 이 채운다.
+		let empty_level_count = if self.usage.is_mipmap_generated && !self.usage.is_render_target { 1 } else { self.level_count.max(1) };
+		let level_image_count = if self.shape == TextureShape::Cube { 6 } else { 1 };
+		let filled_level_count = self.initial_data.map_or(0, |initial_data| initial_data.image_list.len() as u32 / level_image_count);
+		filled_level_count < empty_level_count
 	}
 }
 
@@ -867,6 +897,7 @@ impl VertexInputBuilder {
 //==============================================================================
 /// 지을 표면. (그리기만 하고 셰이더가 읽지 않는 판, 멀티샘플 색과 깊이, 읽지 않는 깊이)
 /// - GL 은 렌더버퍼로 짓는다. Metal 과 DirectX 12 에서는 셰이더가 읽지 않는 텍스처 하나다.
+/// - 처음 내용은 색 0, 깊이 1, 스텐실 0 이다. (모든 표본)
 ///
 /// # 예제
 /// 표본 넷의 색 표면

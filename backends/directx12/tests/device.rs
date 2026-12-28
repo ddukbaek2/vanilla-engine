@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use std::time::{Duration, Instant};
 use testscenes::painter::*;
-use testscenes::{create_state, find_reference_folder, select_pipeline, to_bytes, IMAGE_LIST_SOURCE, SHIFTED_VERTEX_SOURCE};
+use testscenes::{check_fresh_targets, create_state, find_reference_folder, select_pipeline, to_bytes, IMAGE_LIST_SOURCE, SHIFTED_VERTEX_SOURCE};
 use vanilla::graphics3d::stencilstate::CompareFunction;
 use vanilla::graphicsdevice::shaderpack::{read_sha256, write_shader_pack, ShaderCode, ShaderPack, ShaderPackLibrary, ShaderPackPair, ShaderPipeline, ShaderReflection, ShaderTarget};
 use vanilla::graphicsdevice::*;
@@ -602,4 +602,19 @@ fn limits_and_format_supports_cover_the_engine() {
 	assert!(support.is_sampled && support.is_render_target, "{:?}", support);
 	assert_eq!(device.read_format_support(TextureFormat::Rgb32Float), FormatSupport::default());
 	assert_eq!(device.read_format_support(TextureFormat::Compressed(vanilla::core::compressedtexture::CompressedTextureFormat::Astc4x4, vanilla::core::colorspace::ColorSpace::Gamma)), FormatSupport::default());
+}
+
+//==============================================================================
+/// 막 지은 렌더 판의 처음 내용은 WebGL 과 같다. (색 0, 깊이 1, 스텐실 0, 모든 단계와 층과 표본)
+//==============================================================================
+#[test]
+fn fresh_targets_are_cleared() {
+	let _turn = take_turn();
+	if open_reference().is_none() {
+		return;
+	}
+	let device = create_device();
+	let failure_list = check_fresh_targets(&device);
+	assert_eq!(device.get_monitor().read_error_count(), 0, "GPU 나 검사 층의 오류");
+	assert!(failure_list.is_empty(), "\n{} 가지가 다르다.\n{}", failure_list.len(), failure_list.join("\n"));
 }

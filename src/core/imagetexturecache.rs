@@ -507,9 +507,12 @@ pub(crate) mod fake_gl {
 	}
 
 	//==============================================================================
-	/// 비운 판 적기.
+	/// 비운 판 적기. (깊이는 값이 하나라 적지 않는다)
 	//==============================================================================
 	extern "system" fn clear_buffer_f32_slice(target: u32, draw_buffer: i32, values: *const f32) {
+		if target != glow::COLOR {
+			return;
+		}
 		let value_list = unsafe { std::slice::from_raw_parts(values, 4) };
 		FAKE_GL_STATE.with(|state_cell| {
 			state_cell.borrow_mut().cleared_float_buffer_list.push((target, draw_buffer, [value_list[0], value_list[1], value_list[2], value_list[3]]));
@@ -843,10 +846,31 @@ pub(crate) mod fake_gl {
 	/// glGetIntegerv 자리. (늘 0)
 	//==============================================================================
 	extern "system" fn get_integer(parameter: u32, value: *mut i32) {
-		// 멀티샘플 렌더 타겟을 지을 수 있게 MAX_SAMPLES 만 4, 나머지는 0.
+		// 멀티샘플 렌더 타겟을 지을 수 있게 MAX_SAMPLES 만 4, 스텐실 쓰기 가리개는 처음 값(모두 쓰기), 나머지는 0.
 		unsafe {
-			*value = if parameter == glow::MAX_SAMPLES { 4 } else { 0 };
+			*value = match parameter {
+				glow::MAX_SAMPLES => 4,
+				glow::STENCIL_WRITEMASK => -1,
+				_ => 0,
+			};
 		}
+	}
+
+	//==============================================================================
+	/// glGetBooleanv 자리. (늘 참, 색 쓰기 가리개만 넷이다)
+	//==============================================================================
+	extern "system" fn get_boolean(parameter: u32, values: *mut u8) {
+		let value_count = if parameter == glow::COLOR_WRITEMASK { 4 } else { 1 };
+		unsafe {
+			std::slice::from_raw_parts_mut(values, value_count).fill(1);
+		}
+	}
+
+	//==============================================================================
+	/// glIsEnabled 자리. (늘 꺼짐)
+	//==============================================================================
+	extern "system" fn is_enabled(_feature: u32) -> u8 {
+		0
 	}
 
 	//==============================================================================
@@ -907,11 +931,13 @@ pub(crate) mod fake_gl {
 			b"glBindTexture" | b"glBindFramebuffer" | b"glBindRenderbuffer" | b"glAttachShader" | b"glDetachShader" | b"glBindBuffer" | b"glVertexAttribDivisor" => set_name_pair as *const c_void,
 			b"glCompileShader" | b"glLinkProgram" | b"glGenerateMipmap" | b"glBindVertexArray" | b"glEnableVertexAttribArray" => set_name as *const c_void,
 			b"glGetIntegerv" => get_integer as *const c_void,
+			b"glGetBooleanv" => get_boolean as *const c_void,
+			b"glIsEnabled" => is_enabled as *const c_void,
 			b"glGetRenderbufferParameteriv" => get_renderbuffer_parameter as *const c_void,
 			b"glGetUniformBlockIndex" => get_uniform_block_index as *const c_void,
 			b"glReadPixels" => read_pixels as *const c_void,
 			b"glInvalidateFramebuffer" => invalidate_framebuffer as *const c_void,
-			b"glDisable" | b"glEnable" | b"glActiveTexture" | b"glUseProgram" | b"glBlendFunc" | b"glBlendFuncSeparate" | b"glViewport" | b"glDrawArrays" | b"glUniform1i" | b"glUniform1f" | b"glUniform2f" | b"glUniform2i" | b"glUniform3f" | b"glUniform4f" | b"glScissor" | b"glColorMask" | b"glDepthMask" | b"glBlendEquation" | b"glBlendEquationSeparate" | b"glGetUniformLocation" | b"glBindAttribLocation" => do_nothing as *const c_void,
+			b"glDisable" | b"glEnable" | b"glActiveTexture" | b"glUseProgram" | b"glBlendFunc" | b"glBlendFuncSeparate" | b"glViewport" | b"glDrawArrays" | b"glUniform1i" | b"glUniform1f" | b"glUniform2f" | b"glUniform2i" | b"glUniform3f" | b"glUniform4f" | b"glScissor" | b"glColorMask" | b"glDepthMask" | b"glBlendEquation" | b"glBlendEquationSeparate" | b"glGetUniformLocation" | b"glBindAttribLocation" | b"glClearBufferfi" | b"glClearBufferuiv" => do_nothing as *const c_void,
 			b"glClearBufferfv" => clear_buffer_f32_slice as *const c_void,
 			b"glBlitFramebuffer" => blit_framebuffer as *const c_void,
 			b"glRenderbufferStorageMultisample" => renderbuffer_storage_multisample as *const c_void,
