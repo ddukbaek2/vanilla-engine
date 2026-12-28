@@ -53,12 +53,12 @@ vanilla-engine is a Rust port of the web game engine [vanilla.js](https://github
 
 | Target | Window and rendering | Verified on |
 | --- | --- | --- |
-| Desktop | winit window and a glutin OpenGL 3.3 core context (depth 24, stencil 8). With `vanilla-engine-nativegraphics`, Metal on macOS and DirectX 12 on Windows | macOS (Apple silicon) is run and verified on a local machine, and Windows and Linux (X11, Wayland) by a GitHub Actions run before each release |
+| Desktop | winit window and a glutin OpenGL 3.3 core context (depth 24, stencil 8). With `vanilla-engine-nativegraphics`, Metal on macOS, DirectX 12 on Windows and Vulkan on Linux | macOS (Apple silicon) is run and verified on a local machine, and Windows and Linux (X11, Wayland) by a GitHub Actions run before each release |
 | Web | `wasm32-unknown-unknown`, canvas and WebGL2, `requestAnimationFrame` | Run and verified in Chrome |
 | Xbox PC | The same as Windows desktop. Sign-in, achievements and saves open the DLL of the Microsoft GDK at run time | The "Xbox PC" chapter |
 | Other devices | A separate crate plugs in through `ExternalPlatform` | The "Attaching an External Platform" chapter. The engine's fake platform test runs on a Mac |
 
-The Vulkan backend for Linux and Windows is chosen separately. It has been checked with MoltenVK on macOS and Mesa lavapipe on Linux, and has not yet been run on the driver of a real GPU. (The "Graphics Backends" chapter)
+The Vulkan backend has been checked on an AMD graphics card on Windows, with Mesa lavapipe on Linux and with MoltenVK on macOS, and has not yet been run on a physical graphics card on Linux. On Windows, Vulkan is chosen separately. (The "Graphics Backends" chapter)
 
 It has not yet been run on real mobile devices.
 

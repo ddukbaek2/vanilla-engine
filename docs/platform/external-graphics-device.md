@@ -2,11 +2,11 @@
 
 엔진 저장소를 고치지 않고 OpenGL 이 아닌 그래픽 API(Metal, DirectX 12, Vulkan, 기기 전용 API)로 vanilla-engine 을 그리게 하려는 사람이 읽는 글이다. 엔진 밖의 크레이트 하나가 `GraphicsDevice` 트레이트를 구현하고, 게임의 시작 파일이나 바깥 플랫폼이 그것을 엔진에 끼운다. 게임의 코드는 그대로다.
 
-보기가 넷 있다. 저장소의 `backends/metal` 과 `backends/directx12` 는 이 트레이트를 맥의 Metal 과 윈도우의 DirectX 12 로 모두 구현한 크레이트이고(둘 다 창에 낸다. 게임은 시작 파일에서 `vanilla_metal::install();` 이나 `vanilla_directx12::install();` 한 줄을 부른다. 운영체제에 맞는 것을 고르기만 하려면 `backends/native` 의 `vanilla_nativegraphics::install();` 이다. `backends/vulkan` 은 Vulkan 1.1 로 같은 것을 짓고 `vanilla_vulkan::install();` 로 끼운다. 리눅스에서는 메사의 소프트웨어 드라이버(lavapipe)로, 맥에서는 MoltenVK 로 돌려 보았고 진짜 GPU 의 드라이버에서는 아직이다. `backends/native` 는 고르지 않는다), `tools/externalgraphicsdevice` 는 부른 수만 세는 가장 작은 장치를 두 길로 끼워 돌리는 크레이트다.
+보기가 넷 있다. 저장소의 `backends/metal` 과 `backends/directx12` 는 이 트레이트를 맥의 Metal 과 윈도우의 DirectX 12 로 모두 구현한 크레이트이고(둘 다 창에 낸다. 게임은 시작 파일에서 `vanilla_metal::install();` 이나 `vanilla_directx12::install();` 한 줄을 부른다. 운영체제에 맞는 것을 고르기만 하려면 `backends/native` 의 `vanilla_nativegraphics::install();` 이다. `backends/vulkan` 은 Vulkan 1.1 로 같은 것을 짓고 `vanilla_vulkan::install();` 로 끼운다. 리눅스에서는 메사의 소프트웨어 드라이버(lavapipe)로, 맥에서는 MoltenVK 로, 윈도우에서는 AMD 그래픽카드의 드라이버로 돌려 보았다. `backends/native` 는 리눅스에서 이것을 고른다), `tools/externalgraphicsdevice` 는 부른 수만 세는 가장 작은 장치를 두 길로 끼워 돌리는 크레이트다.
 
 ## 1. 언제 쓰는가
 
-- 데스크탑(윈도우, 맥, 리눅스)과 웹은 엔진이 OpenGL 과 WebGL2 로 이미 그리고, 맥의 Metal 과 윈도우의 DirectX 12 도 저장소에 있다. 이 글은 필요 없다.
+- 데스크탑(윈도우, 맥, 리눅스)과 웹은 엔진이 OpenGL 과 WebGL2 로 이미 그리고, 맥의 Metal 과 윈도우의 DirectX 12 와 리눅스의 Vulkan 도 저장소에 있다. 이 글은 필요 없다.
 - OpenGL 이 없는 기기나, 데스크탑에서 다른 그래픽 API 를 쓰고 싶을 때 쓴다. 기기의 SDK 가 비공개 약관 아래 있어 엔진 저장소에 코드를 둘 수 없는 백엔드도 이 자리에 붙는다.
 - 웹에는 끼울 수 없다.
 

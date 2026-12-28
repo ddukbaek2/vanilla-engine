@@ -53,12 +53,12 @@ vanilla-engine 은 웹게임 엔진 [vanilla.js](https://github.com/ddukbaek2/va
 
 | 대상 | 창과 그리기 | 확인한 곳 |
 | --- | --- | --- |
-| 데스크탑 | winit 창과 glutin 의 OpenGL 3.3 코어 컨텍스트 (깊이 24, 스텐실 8). `vanilla-engine-nativegraphics` 를 쓰면 맥은 Metal, 윈도우는 DirectX 12 | macOS(애플 실리콘)는 로컬 기계에서 돌려 확인했고, 윈도우와 리눅스(X11, 웨이랜드)는 판을 내기 전에 GitHub Actions 실행으로 확인합니다 |
+| 데스크탑 | winit 창과 glutin 의 OpenGL 3.3 코어 컨텍스트 (깊이 24, 스텐실 8). `vanilla-engine-nativegraphics` 를 쓰면 맥은 Metal, 윈도우는 DirectX 12, 리눅스는 Vulkan | macOS(애플 실리콘)는 로컬 기계에서 돌려 확인했고, 윈도우와 리눅스(X11, 웨이랜드)는 판을 내기 전에 GitHub Actions 실행으로 확인합니다 |
 | 웹 | `wasm32-unknown-unknown`, 캔버스와 WebGL2, `requestAnimationFrame` | 크롬에서 돌려 확인했습니다 |
 | 엑스박스 PC | 윈도우 데스크탑과 같음. 로그인, 도전 과제, 세이브는 Microsoft GDK 의 DLL 을 실행할 때 엽니다 | "엑스박스 PC" 장 |
 | 그 밖의 기기 | 따로 둔 크레이트가 `ExternalPlatform` 으로 잇습니다 | "바깥 플랫폼 붙이기" 장. 엔진의 가짜 플랫폼 시험은 맥에서 돕니다 |
 
-리눅스와 윈도우에서 쓰는 Vulkan 백엔드는 따로 고릅니다. 맥의 MoltenVK 와 리눅스의 메사 lavapipe 에서 확인했고, 진짜 GPU 의 드라이버에서는 아직 돌려 보지 않았습니다. ("그래픽 백엔드" 장)
+Vulkan 백엔드는 윈도우의 AMD 그래픽카드, 리눅스의 메사 lavapipe, 맥의 MoltenVK 에서 확인했고, 리눅스의 실물 그래픽카드에서는 아직 돌려 보지 않았습니다. 윈도우에서 Vulkan 을 쓰려면 따로 고릅니다. ("그래픽 백엔드" 장)
 
 실제 모바일 기기에서는 아직 돌려 보지 않았습니다.
 

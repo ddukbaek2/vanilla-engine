@@ -60,7 +60,7 @@ src/platform/        창, GL 컨텍스트, 입력 이벤트, 프레임 루프, �
   framelimiter.rs    웹 최대 FPS 의 프레임 세기
   audio/             네이티브(데스크탑과 바깥)는 엔진 믹서(desktop.rs, mixer.rs, 크롬 WebAudio 와 같은 노드 그래프와 셈), 웹 WebAudio. 믹서를 부르는 출력은 데스크탑이 cpal(cpaloutput.rs), 바깥이 external/audiooutput.rs
     decode/          데스크탑 소리 해석 (크롬 decodeAudioData 와 같게: symphonia 0.6, Opus 는 opus-pure, 앞뒤 다듬기, SincResampler, 내리기)
-backends/            따로 끼우는 그래픽 장치의 크레이트 (metal/ 은 vanilla-engine-metal, directx12/ 는 vanilla-engine-directx12. GraphicsDevice 트레이트를 맥의 Metal 과 윈도우의 DirectX 12 로 구현한다. 둘 다 창에 내고, 게임이 시작 파일에서 install() 을 부를 때만 쓰인다. vulkan/ 은 vanilla-engine-vulkan 으로, Vulkan 1.1 로 같은 트레이트를 구현하고 리눅스와 윈도우의 창에 낸다. 스스로 고를 때만 쓰인다. native/ 는 vanilla-engine-nativegraphics 로, 표적마다 알맞은 백엔드를 고르는 한 줄 vanilla_nativegraphics::install() 이다. 맥은 Metal, 윈도우는 DirectX 12 이고 나머지는 OpenGL 과 WebGL2 그대로다. 예제와 프로젝트 틀이 이 줄로 시작한다. 엔진 라이브러리는 이것들을 모르고 의존도 늘지 않는다. (예제가 쓰는 개발 의존 하나뿐이다) 구조와 약속은 저마다의 lib.rs 의 머리말. shared/ 는 vanilla-engine-backendshared 로, 두 백엔드가 같이 쓰는 그래픽 API 와 상관없는 코드(뒤에서 짓는 일꾼, 자원의 표, 유니폼, 꾸러미에서 파이프라인까지 짓는 차례)다. 다른 백엔드도 쓸 수 있다. testscenes/ 는 백엔드들이 같이 쓰는 시험의 장면과, 맥의 OpenGL 로 기준 그림을 뜨는 도구. runexamples.sh 는 예제를 고치지 않고 고른 백엔드로 짓고 찍는다)
+backends/            따로 끼우는 그래픽 장치의 크레이트 (metal/ 은 vanilla-engine-metal, directx12/ 는 vanilla-engine-directx12. GraphicsDevice 트레이트를 맥의 Metal 과 윈도우의 DirectX 12 로 구현한다. 둘 다 창에 내고, 게임이 시작 파일에서 install() 을 부를 때만 쓰인다. vulkan/ 은 vanilla-engine-vulkan 으로, Vulkan 1.1 로 같은 트레이트를 구현하고 리눅스와 윈도우의 창에 낸다. native/ 는 vanilla-engine-nativegraphics 로, 표적마다 알맞은 백엔드를 고르는 한 줄 vanilla_nativegraphics::install() 이다. 맥은 Metal, 윈도우는 DirectX 12, 리눅스는 Vulkan 이고 웹은 WebGL2 그대로다. 예제와 프로젝트 틀이 이 줄로 시작한다. 엔진 라이브러리는 이것들을 모르고 의존도 늘지 않는다. (예제가 쓰는 개발 의존 하나뿐이다) 구조와 약속은 저마다의 lib.rs 의 머리말. shared/ 는 vanilla-engine-backendshared 로, 두 백엔드가 같이 쓰는 그래픽 API 와 상관없는 코드(뒤에서 짓는 일꾼, 자원의 표, 유니폼, 꾸러미에서 파이프라인까지 짓는 차례)다. 다른 백엔드도 쓸 수 있다. testscenes/ 는 백엔드들이 같이 쓰는 시험의 장면과, 맥의 OpenGL 로 기준 그림을 뜨는 도구. runexamples.sh 는 예제를 고치지 않고 고른 백엔드로 짓고 찍는다)
 third_party/         고쳐 쓰는 남의 크레이트 (워크스페이스 밖, 엔진이 경로로 의존한다)
   rustybuzz/         rustybuzz 0.20.1 에 크롬 HarfBuzz 처럼 자리 배율(Face::set_scale, 16.16)과 축 값 정규화를 더한 판
   ttf-parser/        ttf-parser 0.25.1 에서 짝 커닝(PairPos 꼴 1)의 장치 표 기준을 HarfBuzz 처럼 바로잡은 판 (fontdue 는 crates.io 판을 쓴다)
@@ -247,7 +247,7 @@ Scene3D (scene3d.rs)          문서(serde_json 의 Value)를 쥐고 엔진 객�
 - 엔진이 있으면 파일에 적지 않은 품질 항목은 엔진의 품질 단계를 따른다. 화면 공간 반사는 켜 두어도 품질 항목 ScreenSpaceReflection 이 거짓인 단계(Low, Medium)에서는 그리지 않는다. (원본과 같다)
 - PostProcessStack, ScreenOutline, ToonLightResponse, LightEnvironment, ShadowMap, 재질에 세터를 더하면 표에도 더한다. (scene3ddocumenttests.rs 가 표의 칸마다 거는 자리가 있는지 본다)
 - 시험: scene3ddocumenttests.rs(글과 셈, GL 없음, 원본이 낸 답 tests/assets/scene3d/reference.json 과 견줌), scene3dtests.rs(받는 동안과 컨텍스트 잃음), tests/scene3d.rs(손으로 조립한 같은 장면과 바이트까지 같은지, GL 자원이 남지 않는지). 원본과 맞대기는 tests/assets/scene3d/scene3dcompare.mjs 가 두 엔진으로 같은 씬을 그려 다른 화소와 저장한 글을 견준다.
-- 도구: 원본 저장소의 tools/sceneviewer (씬 뷰어, 두 엔진이 같이 쓴다). 예제: examples/scene3d.rs.
+- 도구: 원본 저장소의 tools/sceneviewer (씬 에디터, 두 엔진이 같이 쓴다). 예제: examples/scene3d.rs.
 
 ## 7. 애셋
 

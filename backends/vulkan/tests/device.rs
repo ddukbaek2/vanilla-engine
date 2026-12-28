@@ -638,7 +638,9 @@ fn partial_writes_keep_the_rest() {
 			device.end_pass();
 			// 읽으면 기다리게 되므로 몇 걸음에 한 번만 본다.
 			if step % 5 == 4 {
-				assert!(device.read_buffer(buffer) == expected_bytes, "{:?} 의 {} 번째 걸음", update, step);
+				let read_bytes = device.read_buffer(buffer);
+				let difference_list: Vec<(usize, u8, u8)> = expected_bytes.iter().zip(&read_bytes).enumerate().filter(|(_, (expected, read))| expected != read).map(|(index, (expected, read))| (index, *expected, *read)).collect();
+				assert!(read_bytes == expected_bytes, "{:?} 의 {} 번째 걸음: 다른 바이트 {} 개, 처음 여덟 (자리, 바라는 값, 읽은 값) {:?}", update, step, difference_list.len(), &difference_list[..difference_list.len().min(8)]);
 			}
 		}
 	}

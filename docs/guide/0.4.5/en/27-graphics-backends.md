@@ -1,6 +1,6 @@
 # Graphics Backends
 
-A desktop game draws with OpenGL at first. Add one line to the start file and it draws with the operating system's own graphics API: Metal on macOS and DirectX 12 on Windows. This chapter covers choosing a backend, what each backend needs, what happens on machines that cannot use it, and the environment variables for checking. The game's drawing code is the same on every backend.
+A desktop game draws with OpenGL at first. Add one line to the start file and it draws with the operating system's own graphics API: Metal on macOS, DirectX 12 on Windows and Vulkan on Linux. This chapter covers choosing a backend, what each backend needs, what happens on machines that cannot use it, and the environment variables for checking. The game's drawing code is the same on every backend.
 
 ## Choosing with one line
 
@@ -48,7 +48,7 @@ fn main() {
 | --- | --- | --- |
 | macOS | Metal | OpenGL 3.3 |
 | Windows | DirectX 12 | OpenGL 3.3 |
-| Linux | OpenGL 3.3 | OpenGL 3.3 |
+| Linux | Vulkan 1.1 | OpenGL 3.3 |
 | Web | WebGL2 | WebGL2 |
 
 - It compiles on every target, so there is no need for `cfg`. On a target with nothing to choose, it does nothing.
@@ -69,7 +69,7 @@ Install the tools once per machine. Run the last line at the root of the engine 
 brew install glslang spirv-cross
 # Windows
 winget install KhronosGroup.VulkanSDK Microsoft.DirectX.ShaderCompiler
-# Linux (only for the Vulkan backend)
+# Linux (Ubuntu, Debian)
 sudo apt install glslang-tools spirv-cross
 # Every system, from the engine repository
 cargo install --path tools/shaderbaker
@@ -101,29 +101,29 @@ Baked shaders stay in `vanilla-shader-cache` in the temporary folder and are rea
 
 ### Choosing a backend directly
 
-You can use a backend's crate directly instead of `vanilla-engine-nativegraphics`. A backend's crate is empty on other operating systems, so split both the dependency and the call by target. The example below chooses Vulkan on Linux and the operating system's own API elsewhere.
+You can use a backend's crate directly instead of `vanilla-engine-nativegraphics`. A backend's crate is empty on other operating systems, so split both the dependency and the call by target. The example below chooses Vulkan instead of DirectX 12 on Windows, and the operating system's own API elsewhere.
 
 ```toml
 [dependencies]
 vanilla-engine = { git = "https://github.com/ddukbaek2/vanilla-engine" }
 vanilla-engine-nativegraphics = { git = "https://github.com/ddukbaek2/vanilla-engine" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(target_os = "windows")'.dependencies]
 vanilla-engine-vulkan = { git = "https://github.com/ddukbaek2/vanilla-engine" }
 ```
 
 ```rust,ignore
 fn install_graphics() {
-	#[cfg(target_os = "linux")]
+	#[cfg(target_os = "windows")]
 	vanilla_vulkan::install();
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(not(target_os = "windows"))]
 	vanilla_nativegraphics::install();
 }
 ```
 
-### Before you choose Vulkan
+### Where Vulkan has been checked
 
-The Vulkan backend has been checked with MoltenVK on macOS and with Mesa lavapipe, a software driver, on Linux (X11 and Wayland). It has not yet been run on the driver of a real GPU. That is why `vanilla-engine-nativegraphics` does not choose Vulkan and Linux draws with OpenGL. If your game chooses Vulkan, run it on the target machines before you release.
+The Vulkan backend has been checked on an AMD graphics card on Windows (Radeon Pro 5500M), with Mesa lavapipe, a software driver, on Linux (X11 and Wayland), and with MoltenVK on macOS. It has not yet been run on a physical graphics card on Linux, or on NVIDIA and Intel cards. Run a Linux game on the target machines before you release it. If something looks wrong, compare with OpenGL by setting `VANILLA_GRAPHICS_DEVICE=opengl`.
 
 On a machine that has only a software GPU, the game draws with OpenGL instead of Vulkan. To test Vulkan on such a machine, give the name with `VANILLA_VULKAN_ADAPTER`.
 

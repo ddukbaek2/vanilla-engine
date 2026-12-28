@@ -71,7 +71,7 @@ cargo run
 
 엔진 저장소 안에서는 같은 코드가 `examples/quickstart.rs` 에 있습니다. (`cargo run --example quickstart`, 창 제목만 다릅니다)
 
-- `vanilla_nativegraphics::install()` 은 `Engine::new` 앞에서 한 번 부릅니다. 맥은 Metal, 윈도우는 DirectX 12 로 그리고, 리눅스는 OpenGL, 웹은 WebGL2 그대로입니다. 부르지 않으면 데스크탑은 모두 OpenGL 입니다. ("그래픽 백엔드" 장)
+- `vanilla_nativegraphics::install()` 은 `Engine::new` 앞에서 한 번 부릅니다. 맥은 Metal, 윈도우는 DirectX 12, 리눅스는 Vulkan 으로 그리고, 웹은 WebGL2 그대로입니다. 부르지 않으면 데스크탑은 모두 OpenGL 입니다. ("그래픽 백엔드" 장)
 - 씬은 `Scene` 트레이트를 구현합니다. 꼭 구현할 것은 씬 공통 상태(`SceneBase`)를 내주는 `get_scene_base`, `get_scene_base_mut` 둘이고, 나머지 훅(`load`, `initialize`, `tick`, `pre_draw`, `draw` 같은 것)은 필요한 것만 덮어씁니다. 훅의 이름과 인자는 원본과 같습니다. (`load(engine)`, `tick(time_delta)`, `draw(graphic)`, 엔진을 받지 않는 훅에서는 `Engine::get_engine()`)
 - `pre_draw` 에서 부른 `SceneBase::draw_scene_background` 는 창 전체를 씬 배경색(처음 검정)으로 칠하고, 그다음 그리기를 뷰 좌표로 바꿉니다. 그래서 `draw` 의 `Rect::create(100.0, 100.0, 200.0, 120.0)` 은 기준 해상도 1280 x 720 안의 자리입니다.
 - 기본 `draw` 는 씬의 노드 트리를 그립니다. 이 예제는 노드가 없어 덮어쓴 `draw` 에서 사각형만 그립니다. 노드를 쓰는 씬은 덮어쓴 `draw` 에서 `self.scene_base.draw(graphic)` 을 함께 부릅니다.
@@ -82,14 +82,16 @@ cargo run
 
 ## 개발할 때 까는 도구
 
-Metal 과 DirectX 12 는 미리 옮긴 셰이더로 그립니다. 개발하는 기계에 굽는 도구를 한 번 깔아 두면, 디버그 빌드의 게임이 처음 보는 셰이더를 그 자리에서 구워 씁니다. 마지막 줄은 엔진 저장소를 받아 그 뿌리에서 부릅니다.
+Metal, DirectX 12, Vulkan 은 미리 옮긴 셰이더로 그립니다. 개발하는 기계에 굽는 도구를 한 번 깔아 두면, 디버그 빌드의 게임이 처음 보는 셰이더를 그 자리에서 구워 씁니다. 마지막 줄은 엔진 저장소를 받아 그 뿌리에서 부릅니다.
 
 ```bash
 # macOS
 brew install glslang spirv-cross
 # Windows
 winget install KhronosGroup.VulkanSDK Microsoft.DirectX.ShaderCompiler
-# Both, from the engine repository
+# Linux (Ubuntu, Debian)
+sudo apt install glslang-tools spirv-cross
+# Every system, from the engine repository
 cargo install --path tools/shaderbaker
 ```
 

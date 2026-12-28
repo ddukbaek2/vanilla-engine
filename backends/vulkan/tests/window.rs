@@ -408,6 +408,27 @@ mod checks {
 		}
 	}
 
+	#[cfg(target_os = "windows")]
+	#[link(name = "user32")]
+	unsafe extern "system" {
+		fn ShowWindow(window: *mut std::ffi::c_void, command: i32) -> i32;
+	}
+
+	//==============================================================================
+	/// 창을 보이거나 숨기기. (엔진은 장치를 다 지은 뒤에 창을 보이므로 받은 창은 아직 숨어 있다. 윈도우의 장치는 숨은 창에 넘기지 않는다, 다른 운영체제에서는 아무것도 하지 않는다)
+	//==============================================================================
+	#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+	fn show_window(request: &GraphicsDeviceRequest, is_shown: bool) {
+		#[cfg(target_os = "windows")]
+		if let NativeWindowHandle::Windows { window, .. } = request.window_handle {
+			// SW_SHOWNOACTIVATE 와 SW_HIDE.
+			// SAFETY: 엔진이 쥔 창이고 이 스레드가 지었다.
+			unsafe {
+				ShowWindow(window, if is_shown { 4 } else { 0 });
+			}
+		}
+	}
+
 	//==============================================================================
 	/// 받은 창 하나의 확인 모두. (숨긴 채의 것을 먼저 보고, 창이 보이면 보이는 창의 것도 본다)
 	//==============================================================================
@@ -418,11 +439,13 @@ mod checks {
 		if !is_visible {
 			check_hidden_window(request);
 		}
+		show_window(request, is_visible);
 		check_presented_buffers(request);
 		if is_visible {
 			check_visible_window(request);
 		}
 		check_lost_device(request);
+		show_window(request, false);
 		Ok(())
 	}
 

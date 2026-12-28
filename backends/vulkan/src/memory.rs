@@ -401,11 +401,13 @@ impl BufferChunk {
 		source.gpu.set_label(buffer, label);
 		let number = source.next_number.get();
 		source.next_number.set(number.wrapping_add(1).max(1));
-		Ok(Rc::new(BufferChunk { buffer, number, contents: lease.read_contents(), lease: Cell::new(Some(lease)), byte_count, last_use_serial: Cell::new(0), free_ranges: RefCell::new(None), graveyard: source.graveyard.clone() }))
+		// 내장 GPU 는 GPU 의 메모리도 CPU 에 보인다. 그래도 바로 읽고 쓰지 않는다. 내용은 앞 명령이 옮기므로, 아직 옮기지 않은 것을 읽게 된다.
+		let contents = if kind == MemoryKind::Local { std::ptr::null_mut() } else { lease.read_contents() };
+		Ok(Rc::new(BufferChunk { buffer, number, contents, lease: Cell::new(Some(lease)), byte_count, last_use_serial: Cell::new(0), free_ranges: RefCell::new(None), graveyard: source.graveyard.clone() }))
 	}
 
 	//==============================================================================
-	/// GPU 의 메모리에 있어 CPU 가 보지 못하는지.
+	/// GPU 의 메모리에 있어 명령으로만 읽고 쓰는지. (어느 기계에서나 같다)
 	//==============================================================================
 	pub(crate) fn is_static(&self) -> bool {
 		self.contents.is_null()

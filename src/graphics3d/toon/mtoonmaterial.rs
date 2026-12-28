@@ -89,7 +89,9 @@ const LEGACY_SCREEN_OUTLINE_WIDTH_SCALE: f64 = 0.005;
 /// ```rust
 /// use vanilla::{MtoonDescription, MtoonOutlineWidthMode};
 ///
-/// let screen_outlined = MtoonDescription { outline_width_mode: MtoonOutlineWidthMode::ScreenCoordinates, outline_width_factor: 0.005, ..MtoonDescription::default() };
+/// let mut screen_outlined = MtoonDescription::default();
+/// screen_outlined.outline_width_mode = MtoonOutlineWidthMode::ScreenCoordinates;
+/// screen_outlined.outline_width_factor = 0.005;
 /// let description_list = [MtoonDescription::default(), screen_outlined];
 /// assert_eq!(description_list.iter().filter(|mtoon| mtoon.outline_width_mode == MtoonOutlineWidthMode::ScreenCoordinates).count(), 1);
 /// assert_eq!(MtoonOutlineWidthMode::default(), MtoonOutlineWidthMode::None);
@@ -113,11 +115,13 @@ pub enum MtoonOutlineWidthMode {
 /// ```rust
 /// use vanilla::MtoonTexture;
 ///
-/// let texture = MtoonTexture { image_index: 3, ..MtoonTexture::default() };
+/// let mut texture = MtoonTexture::default();
+/// texture.image_index = 3;
 /// assert!(texture.is_repeated && texture.is_filtered);
 /// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MtoonTexture {
 	/// 그림 차례. (read_glb_images 의 차례)
 	pub image_index: usize,
@@ -150,6 +154,7 @@ impl Default for MtoonTexture {
 /// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct MtoonUvMotion {
 	/// 돌림의 중심. (구운 옮김까지 거친 좌표)
 	pub pivot: [f64; 2],
@@ -186,6 +191,7 @@ impl Default for MtoonUvMotion {
 /// ```
 //==============================================================================
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct MtoonDescription {
 	/// 확장의 판. ("1.0", VRM 0.x 의 재질이면 "0.x")
 	pub spec_version: String,
@@ -339,12 +345,16 @@ impl Default for MtoonDescription {
 /// use vanilla::{MtoonRangeDrawOptions, ToonRangeDrawOptions};
 ///
 /// let surface_options = ToonRangeDrawOptions { index_start: 6, index_count: 12, has_outline: true, ..ToonRangeDrawOptions::default() };
-/// let range_options = MtoonRangeDrawOptions { surface_options, outline_index_start: 30, outline_index_count: 60, ..MtoonRangeDrawOptions::default() };
+/// let mut range_options = MtoonRangeDrawOptions::default();
+/// range_options.surface_options = surface_options;
+/// range_options.outline_index_start = 30;
+/// range_options.outline_index_count = 60;
 /// let draw_options = range_options.read_draw_options();
 /// assert_eq!((draw_options.index_start, draw_options.outline_index_start, draw_options.outline_index_count), (6, 30, 60));
 /// ```
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct MtoonRangeDrawOptions {
 	/// glTF 재질의 면과 알파. (has_outline 은 제 껍데기가 있는 MToon 만 true)
 	pub surface_options: ToonRangeDrawOptions,
@@ -439,11 +449,14 @@ impl MtoonRangeDrawOptions {
 /// ```rust
 /// use vanilla::{MtoonDescription, MtoonMaterialRange};
 ///
-/// let range_list = [MtoonMaterialRange::default(), MtoonMaterialRange { mtoon: Some(MtoonDescription::default()), ..MtoonMaterialRange::default() }];
+/// let mut mtoon_range = MtoonMaterialRange::default();
+/// mtoon_range.mtoon = Some(MtoonDescription::default());
+/// let range_list = [MtoonMaterialRange::default(), mtoon_range];
 /// assert_eq!(range_list.iter().filter(|range| range.mtoon.is_some()).count(), 1);
 /// ```
 //==============================================================================
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct MtoonMaterialRange {
 	/// 몸의 번호 자리와 glTF 재질. (배열의 material_ranges 의 것과 같다)
 	pub material_range: ToonMaterialRange,
@@ -469,6 +482,7 @@ pub struct MtoonMaterialRange {
 /// ```
 //==============================================================================
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct MtoonMeshArrays {
 	/// 꼭짓점 배열. (ToonRenderer::create_mesh 에 넘긴다)
 	pub arrays: ToonMeshArrays,
@@ -534,6 +548,7 @@ impl MtoonMeshArrays {
 /// ```
 //==============================================================================
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct MtoonPartArrays {
 	/// 부품의 배열과 extras, 불투명도.
 	pub part_arrays: ToonPartArrays,
