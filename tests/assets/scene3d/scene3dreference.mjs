@@ -60,9 +60,15 @@ const errorList = [
 		{ objects: [{ name: "a", material: "steel" }] }, { objects: [{ name: "a", drawableMaterials: [{ drawable: 0, material: "steel" }] }] }, { objects: [{ name: "a", drawableMaterials: [{ drawable: -1 }] }] }, { objects: [{ name: "a", parent: "b" }] },
 		{ objects: [{ name: "a", parent: "b" }, { name: "b", parent: "a" }] }, { objects: [{ name: "a", drawOptions: { castsShadow: "no" } }] }, { objects: [{ name: "a", morphWeights: { smile: "1" } }] }, { reflectionProbes: [{ refresh: "always" }] }, { lightmap: "" }, { light: 3 },
 		{ toon: { lightColorUsage: { base: "yes" } } }, { objects: [{ name: "a", model: "" }] },
+		...[
+			{ terrain: {} }, { terrain: { file: "a.terrain", materialType: "unlit" } }, { terrain: { file: "a.terrain", layers: Array.from({ length: 17 }, () => ({})) } }, { terrain: { file: "a.terrain", layers: [{}, { tileSize: 0 }] } }, { terrain: { file: "a.terrain", layers: [{ baseColorTexture: 1 }] } },
+			{ terrain: { file: "a.terrain", textureSize: 4097 } }, { terrain: { file: "a.terrain", textureSize: 1.5 } }, { terrain: { file: "a.terrain", heightTransition: 1.5 } }, { terrain: { file: "a.terrain", triplanarSharpness: 0 } }, { terrain: { file: "a.terrain", pixelError: -1 } },
+			{ terrain: { file: "a.terrain", patchSize: 0 } }, { terrain: { file: "a.terrain", anisotropy: 0 } }, { terrain: { file: "a.terrain", layers: [{ roughness: 2 }] } }, { terrain: { file: "a.terrain", layers: [{ metallic: -1 }] } }, { terrain: { file: "a.terrain" }, rotation: [0, 1, 0, 0] },
+			{ terrain: { file: "a.terrain" }, scale: [1, 2, 1] }, { terrain: { file: "a.terrain" }, model: "a.glb" }, { terrain: { file: "a.terrain" }, prefab: "a.scene3d.json" }, { terrain: { file: "a.terrain", layers: [1] } }, { isMtoonFollowed: 1 },
+		].map((object) => ({ objects: [{ name: "a", ...object }] })),
 	].map((extra) => JSON.stringify({ kind: "scene3d", version: 1, ...extra })),
 ].map((text) => ({ text: text, message: readError(() => parseSceneText(text)) }));
-const passList = [{ light: { sunDirection: null }, objects: [{ name: "a", mesh: null, model: null }] }, { objects: null, cameras: null, fog: null }].map((extra) => JSON.stringify({ kind: "scene3d", version: 1, ...extra }));
+const passList = [{ light: { sunDirection: null }, objects: [{ name: "a", mesh: null, model: null }] }, { objects: null, cameras: null, fog: null }, { objects: [{ name: "a", isMtoonFollowed: true, model: "a.vrm" }, { name: "b", rotation: [0, 0, 0, 1], scale: [1, 1, 1], terrain: { file: "a.terrain", layers: [{ name: "grass", tileSize: null }] } }] }].map((extra) => JSON.stringify({ kind: "scene3d", version: 1, ...extra }));
 passList.forEach((text) => parseSceneText(text));
 const joinList = [["", "textures/./a.png"], ["", "textures/../models/fox.glb"], ["", "../shared/fox.glb"], ["room/baked", "../lightmap0.ktx2"], ["", "textures\\skin.png"], ["room", "https://example.com/a.png"], ["room", "/assets/a.png"], ["room", "../../../a.png"], ["", "a//b/"], ["", "data:image/png;base64,AA=="], ["../x", "../y"]];
 const urlList = [

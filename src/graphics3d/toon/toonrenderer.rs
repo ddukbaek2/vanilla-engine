@@ -2315,7 +2315,7 @@ void main() {
 }
 ");
 
-/// LOD 교차 페이드 디더. (원본 TOON_LOD_FADE_GLSL 과 글자까지 같다, TOON_DRAW_FEATURE_LOD_FADE 프로그램 칸의 조각 셰이더 넷이 main 바로 앞에 넣고, main 첫 줄에서 부른다, LodGroup 머리말)
+/// LOD 교차 페이드 디더. (원본 TOON_LOD_FADE_GLSL 과 글자까지 같다, TOON_DRAW_FEATURE_LOD_FADE 프로그램 칸의 조각 셰이더 넷이 main 의 맨 끝에서 부른다, LodGroup 머리말)
 /// - 화면 화소의 4x4 순서 디더(바이어 행렬) 문턱 (번호 + 0.5) / 16 을 그리기마다의 lodFade 와 견주어 버린다.
 ///   lodFade 가 0 이상이면 문턱이 lodFade 이상인 화소를, 음수면 문턱이 -lodFade 보다 작은 화소를 버린다. x 와 -x 는 서로 엇갈린 화소를 남긴다. (유니티 unity_LODFade.x 꼴)
 /// - 바이어 번호: a = x ^ y 일 때 ((a & 1) << 3) | ((y & 1) << 2) | (a & 2) | ((y >> 1) & 1). (행 y 의 0 8 2 10 / 12 4 14 6 / 3 11 1 9 / 15 7 13 5, gl_FragCoord 의 정수 자리를 4 로 나눈 나머지)
@@ -2336,7 +2336,8 @@ void applyLodFade() {
 const TOON_LOD_FADE_MAIN_TEXT: &str = "\nvoid main() {\n";
 
 //==============================================================================
-/// 조각 셰이더에 LOD 교차 페이드 디더 넣기. (원본 insertLodFadeDither, 마지막 main 바로 앞에 TOON_LOD_FADE_GLSL, main 첫 줄에 applyLodFade 부르기)
+/// 조각 셰이더에 LOD 교차 페이드 디더 넣기. (원본 insertLodFadeDither, 마지막 main 을 함수로 감싸고, 새 main 이 그것을 부른 뒤 applyLodFade 를 부른다)
+/// - 버리기는 main 의 맨 끝에서 한다. (텍스처를 읽기 전에 버리면 옆 화소의 미분이 틀어져 먼 밉이 읽히고, 알파 시험 그림의 화소가 빠진다) 먼저 끝나는 길이 있어도 되게 본문을 함수로 감싼다.
 ///
 /// # Panics
 /// main 이 없으면 패닉한다. (원본은 던진다, 툰 조각 셰이더는 늘 있다)
@@ -2346,7 +2347,7 @@ pub(crate) fn insert_lod_fade_dither(fragment_shader: &str) -> String {
 		panic!("toon fragment shader has no main for the LOD fade dither");
 	};
 	let body_index = main_index + TOON_LOD_FADE_MAIN_TEXT.len();
-	format!("{}{}{}\tapplyLodFade();\n{}", &fragment_shader[..main_index + 1], TOON_LOD_FADE_GLSL, &fragment_shader[main_index + 1..body_index], &fragment_shader[body_index..])
+	format!("{}void drawLodPixel() {{\n{}\n{}void main() {{\n\tdrawLodPixel();\n\tapplyLodFade();\n}}\n", &fragment_shader[..main_index + 1], &fragment_shader[body_index..], TOON_LOD_FADE_GLSL)
 }
 
 //==============================================================================
