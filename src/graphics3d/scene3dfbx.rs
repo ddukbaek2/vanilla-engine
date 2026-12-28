@@ -4,13 +4,14 @@
 //! - 단위와 축: 파일의 GlobalSettings(UnitScaleFactor 는 단위 하나의 센티미터, UpAxis, FrontAxis)를 뿌리 노드 하나로 풀어 미터와 +Y 위, +Z 앞이 되게 한다. (glTF 와 같은 뜻, 적지 않은 파일은 센티미터와 +Y 위)
 //! - 스킨이 없는 메시: 제 노드 하나에 매인 스킨을 붙여 그리게 한다. (노드의 클립도 그대로 따라 움직인다, 3ds Max 의 Geometric 자리도 여기 담는다)
 //! - 바깥 텍스처: 파일에 든 그림이 없으면 적힌 상대 경로, 모형 옆의 같은 이름 차례로 찾는다. 찾지 못한 것은 그 그림 없이 그리고 글로 알린다.
-//! - 읽지 않는 것: 글로 저장한 FBX, 왼손 좌표.
+//! - 읽지 않는 것: 글로 저장한 FBX 는 까닭을 담은 Err 다. 왼손 좌표, 사이 셰이프, 처음 보는 디포머, 구면 회전 차례, 부모의 크기를 달리 물려받는 노드는 되는 만큼 읽고 이름과 함께 알린다.
 //==============================================================================
 use crate::base::matrix4::Matrix4;
 use crate::graphics3d::fbxloader::{FbxCluster, FbxLoader, FbxNode, FbxNodeRecord, FbxSceneData, FbxSkinDeformer, FbxTexture, FbxVideo};
-use crate::graphics3d::fbxproperty::{read_number_property, read_vector_property};
+use crate::graphics3d::fbxpivot::FBX_PIVOT_NODE_NAME;
+use crate::graphics3d::fbxproperty::{find_property, read_fbx_object_name, read_number_property, read_vector_property};
 use crate::graphics3d::scene3ddocument::{is_absolute_path, join_scene_path, read_scene_directory};
-use crate::graphics3d::skinnedmodel::create_quaternion_from_fbx_euler;
+use crate::graphics3d::skinnedmodel::{create_quaternion_from_fbx_euler, AnimationPath, MORPH_TARGET_MAXIMUM};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -23,6 +24,19 @@ const BINARY_FBX_MAGIC: &[u8] = b"Kaydara FBX Binary";
 /// 글로 저장한 FBX 인지 볼 앞머리.
 const HEAD_BYTE_COUNT: usize = 1024;
 const METER_PER_CENTIMETER: f64 = 0.01;
+
+/// 읽는 디포머의 종류.
+const DEFORMER_TYPE_LIST: [&str; 4] = ["Skin", "Cluster", "BlendShape", "BlendShapeChannel"];
+
+/// 구면 회전 차례(SphericXYZ)의 번호.
+const SPHERIC_ROTATION_ORDER: f64 = 6.0;
+
+/// 알림 하나에 이름을 다 적을 수.
+const WARNING_NAME_COUNT: usize = 5;
+
+/// 같은 크기로 볼 차이.
+const SCALE_TOLERANCE: f64 = 1e-5;
+
 const RADIAN_TO_DEGREE: f64 = 180.0 / std::f64::consts::PI;
 
 /// 두 엔진이 모두 푸는 그림의 첫머리. (자리, 바이트)
@@ -98,7 +112,7 @@ pub(super) fn read_scene_fbx(bytes: &[u8], file: &str) -> Result<SceneFbx, Strin
 	let mut scene_data = fbx_loader.interpret(&top_node_list)?;
 	let objects_node = top_node_list.iter().find(|node| node.name == "Objects");
 	let object_record_by_id: HashMap<i64, &FbxNodeRecord> = objects_node.into_iter().flat_map(|node| &node.children).filter_map(|record| Some((record.get_object_id()?, record))).collect();
-	let mut warning_list = Vec::new();
+	let mut warning_list = list_unread_parts(&scene_data, &top_node_list, &object_record_by_id);
 	// 채널이 없는 스택은 클립이 아니다. (자세만 담는 프로그램이 남기는 빈 "Take 001")
 	scene_data.animation_list.retain(|animation| !animation.channels.is_empty());
 	add_rigid_skins(&mut scene_data, &object_record_by_id);
@@ -234,6 +248,66 @@ fn compose_image_warning(name: &str) -> String {
 }
 
 //==============================================================================
+/// 되는 만큼만 읽은 것을 알릴 글. (읽지 않는 것의 종류마다 하나, 파일에 적힌 이름과 함께)
+//==============================================================================
+fn list_unread_parts(scene_data: &FbxSceneData, top_node_list: &[FbxNodeRecord], object_record_by_id: &HashMap<i64, &FbxNodeRecord>) -> Vec<String> {
+	let mut warning_list = Vec::new();
+	let find_top_node = |name: &str| top_node_list.iter().find(|node| node.name == name);
+	let settings_record = find_top_node("GlobalSettings");
+	let right = cross_axes(read_axis(settings_record, "UpAxis", 1.0), read_axis(settings_record, "FrontAxis", 2.0));
+	let coord = read_axis(settings_record, "CoordAxis", 0.0);
+	if find_property(settings_record, "CoordAxis").is_some() && right.iter().zip(coord).map(|(left, right)| left * right).sum::<f64>() < 0.0 {
+		warning_list.push(String::from("왼손 좌표로 저장한 파일이다. 오른손 좌표로 읽어 좌우가 뒤집힌다"));
+	}
+	let mut add_warning = |name_list: Vec<String>, compose_warning: &dyn Fn(String) -> String| {
+		if !name_list.is_empty() {
+			let rest_text = if name_list.len() > WARNING_NAME_COUNT { format!(" (모두 {} 개)", name_list.len()) } else { String::new() };
+			let name_text = name_list.iter().take(WARNING_NAME_COUNT).map(|name| format!("\"{}\"", name)).collect::<Vec<_>>().join(", ");
+			warning_list.push(compose_warning(name_text + &rest_text));
+		}
+	};
+
+	let mut shape_count_by_channel: HashMap<i64, usize> = HashMap::new();
+	for connection in find_top_node("Connections").into_iter().flat_map(|node| &node.children) {
+		let [source_id, destination_id] = [1, 2].map(|index| connection.get_property(index).and_then(|property| property.as_integer()));
+		let is_shape = source_id.and_then(|source_id| object_record_by_id.get(&source_id)).is_some_and(|record| record.name == "Geometry" && record.get_string_property(2) == "Shape");
+		if let Some(destination_id) = destination_id.filter(|_| is_shape && connection.get_string_property(0) == "OO") {
+			*shape_count_by_channel.entry(destination_id).or_default() += 1;
+		}
+	}
+	let deformer_list: Vec<(i64, String, String)> = find_top_node("Objects").into_iter().flat_map(|node| &node.children).filter(|record| record.name == "Deformer").filter_map(|record| Some((record.get_object_id()?, read_fbx_object_name(&record.get_string_property(1)), record.get_string_property(2)))).collect();
+	add_warning(deformer_list.iter().filter(|(id, _, deformer_type)| deformer_type == "BlendShapeChannel" && shape_count_by_channel.get(id).is_some_and(|count| *count > 1)).map(|(_, name, _)| name.clone()).collect(), &|name_text| format!("블렌드 셰이프 {} 의 사이 셰이프는 읽지 않는다. (마지막 셰이프만 쓴다)", name_text));
+	add_warning(deformer_list.iter().filter(|(_, _, deformer_type)| !DEFORMER_TYPE_LIST.contains(&deformer_type.as_str())).map(|(_, name, deformer_type)| format!("{} ({})", name, deformer_type)).collect(), &|name_text| format!("디포머 {} 은(는) 읽지 않는 종류다", name_text));
+	add_warning(scene_data.node_list.iter().filter(|node| node.geometry_id.is_some_and(|geometry_id| scene_data.geometry_by_id.get_morph_targets(geometry_id).len() > MORPH_TARGET_MAXIMUM)).map(|node| node.name.clone()).collect(), &|name_text| format!("노드 {} 의 블렌드 셰이프는 앞의 {} 개만 그린다", name_text, MORPH_TARGET_MAXIMUM));
+
+	let model_list: Vec<(&FbxNode, Option<&FbxNodeRecord>)> = scene_data.node_list.iter().filter(|node| node.name != FBX_PIVOT_NODE_NAME).map(|node| (node, object_record_by_id.get(&node.id).copied())).collect();
+	add_warning(model_list.iter().filter(|(_, record)| read_number_property(*record, "RotationOrder", 0.0) == SPHERIC_ROTATION_ORDER).map(|(node, _)| node.name.clone()).collect(), &|name_text| format!("노드 {} 의 회전 차례 SphericXYZ 는 읽지 않는다. (XYZ 로 읽는다)", name_text));
+	add_warning(model_list.iter().filter(|(node, record)| is_scale_inherited_otherwise(scene_data, node, *record)).map(|(node, _)| node.name.clone()).collect(), &|name_text| format!("노드 {} 의 InheritType 은 읽지 않는다. (부모의 크기를 부모의 축으로 그대로 물려받는다)", name_text));
+	warning_list
+}
+
+//==============================================================================
+/// 부모의 크기를 엔진과 달리 물려받는 노드인지. (InheritType 2 는 부모의 크기를 받지 않고, 0 은 부모의 크기를 제 축으로 받는다)
+//==============================================================================
+fn is_scale_inherited_otherwise(scene_data: &FbxSceneData, node: &FbxNode, record: Option<&FbxNodeRecord>) -> bool {
+	let inherit_type = read_number_property(record, "InheritType", 0.0);
+	let find_node = |id: Option<i64>| id.and_then(|id| scene_data.node_id_to_index.get(&id)).map(|node_index| &scene_data.node_list[*node_index]);
+	let parent_node = find_node(node.parent_id);
+	let pivot_node = parent_node.filter(|parent_node| parent_node.name == FBX_PIVOT_NODE_NAME);
+	let Some(scaled_node) = pivot_node.map_or(parent_node, |pivot_node| find_node(pivot_node.parent_id)).filter(|_| inherit_type == 0.0 || inherit_type == 2.0) else {
+		return false;
+	};
+	let list_values = |id: i64, path: AnimationPath| scene_data.animation_list.iter().flat_map(|animation| &animation.channels).filter(move |channel| scene_data.node_list[channel.node_index].id == id && channel.path == path).flat_map(|channel| channel.values.iter().copied());
+	let scale_values: Vec<f64> = scaled_node.scale.into_iter().chain(list_values(scaled_node.id, AnimationPath::Scale)).collect();
+	let is_different = |left: f64, right: f64| (left - right).abs() > SCALE_TOLERANCE;
+	if inherit_type == 2.0 {
+		return scale_values.iter().any(|value| is_different(*value, 1.0));
+	}
+	let is_turned = pivot_node.is_some() || node.rotation_euler_degrees.into_iter().chain(node.pre_rotation_degrees).chain(list_values(node.id, AnimationPath::Rotation)).any(|value| value != 0.0);
+	is_turned && scale_values.iter().enumerate().any(|(index, value)| is_different(*value, scale_values[index - index % 3]))
+}
+
+//==============================================================================
 /// 스킨이 없는 메시에 제 노드 하나만 따르는 스킨 붙이기. (역바인드 자리는 3ds Max 의 Geometric 이동, 회전, 배율)
 /// - 지오메트리 하나를 노드 여럿이 나눠 쓰기도 하므로 노드마다 노드의 id 로 새 칸을 만든다. (FBX 의 id 는 파일 안에서 하나뿐이다)
 //==============================================================================
@@ -275,17 +349,12 @@ fn add_rigid_skins(scene_data: &mut FbxSceneData, object_record_by_id: &HashMap<
 fn add_root_node(scene_data: &mut FbxSceneData, top_node_list: &[FbxNodeRecord]) {
 	let record = top_node_list.iter().find(|node| node.name == "GlobalSettings");
 	let unit_scale = read_number_property(record, "UnitScaleFactor", 1.0) * METER_PER_CENTIMETER;
-	let read_axis = |name: &str, default_axis: f64| {
-		let axis = read_number_property(record, name, default_axis);
-		let sign = read_number_property(record, &format!("{}Sign", name), 1.0);
-		[0.0, 1.0, 2.0].map(|index| if index == axis { sign } else { 0.0 })
-	};
 	let root_node = FbxNode {
 		id: 0,
 		name: String::new(),
 		is_bone: false,
 		translation: [0.0; 3],
-		rotation_euler_degrees: read_axis_rotation(read_axis("UpAxis", 1.0), read_axis("FrontAxis", 2.0)),
+		rotation_euler_degrees: read_axis_rotation(read_axis(record, "UpAxis", 1.0), read_axis(record, "FrontAxis", 2.0)),
 		pre_rotation_degrees: [0.0; 3],
 		scale: [unit_scale; 3],
 		geometry_id: None,
@@ -299,6 +368,22 @@ fn add_root_node(scene_data: &mut FbxSceneData, top_node_list: &[FbxNodeRecord])
 }
 
 //==============================================================================
+/// GlobalSettings 의 축 하나. ([x, y, z], 한 칸만 1 이나 -1)
+//==============================================================================
+fn read_axis(settings_record: Option<&FbxNodeRecord>, name: &str, default_axis: f64) -> [f64; 3] {
+	let axis = read_number_property(settings_record, name, default_axis);
+	let sign = read_number_property(settings_record, &format!("{}Sign", name), 1.0);
+	[0.0, 1.0, 2.0].map(|index| if index == axis { sign } else { 0.0 })
+}
+
+//==============================================================================
+/// 두 축의 외적.
+//==============================================================================
+fn cross_axes(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
+	[left[1] * right[2] - left[2] * right[1], left[2] * right[0] - left[0] * right[2], left[0] * right[1] - left[1] * right[0]]
+}
+
+//==============================================================================
 /// 파일의 위와 앞을 +Y 와 +Z 로 돌리는 오일러 각. (도, X 먼저, 위와 앞이 곧지 않은 파일은 돌리지 않는다)
 ///
 /// # 인자
@@ -306,7 +391,7 @@ fn add_root_node(scene_data: &mut FbxSceneData, top_node_list: &[FbxNodeRecord])
 /// - `front`: 앞쪽 축.
 //==============================================================================
 fn read_axis_rotation(up: [f64; 3], front: [f64; 3]) -> [f64; 3] {
-	let right = [up[1] * front[2] - up[2] * front[1], up[2] * front[0] - up[0] * front[2], up[0] * front[1] - up[1] * front[0]];
+	let right = cross_axes(up, front);
 	if right.iter().all(|value| *value == 0.0) {
 		return [0.0; 3];
 	}
@@ -543,5 +628,14 @@ pub(super) mod tests {
 		assert_eq!(absolute_fbx.missing_texture_list[0].path_list, ["pattern.png"], "다른 기계의 경로는 이름만 쓴다");
 		let empty_fbx = read_scene_fbx(&create_test_fbx(TestFbxOptions { has_mesh: false, ..TestFbxOptions::default() }), "box.fbx").expect("FBX");
 		assert!(empty_fbx.warning_list.len() == 1 && empty_fbx.warning_list[0].contains("그릴 메시가 없다"));
+	}
+
+	#[test]
+	fn parts_read_only_as_far_as_possible_are_named() {
+		let reference: Value = serde_json::from_str(include_str!("../../tests/assets/fbxrig/reference.json")).unwrap();
+		let warning_list = read_scene_fbx(include_bytes!("../../tests/assets/fbxrig/warning.fbx"), "model.fbx").unwrap().warning_list;
+		assert_eq!(json!(warning_list), reference["warnings"]);
+		let warning_list = read_scene_fbx(include_bytes!("../../tests/assets/fbxrig/morph.fbx"), "model.fbx").unwrap().warning_list;
+		assert_eq!(warning_list, ["블렌드 셰이프 \"Blink\" 의 사이 셰이프는 읽지 않는다. (마지막 셰이프만 쓴다)"]);
 	}
 }
