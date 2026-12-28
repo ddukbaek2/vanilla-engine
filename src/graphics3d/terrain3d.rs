@@ -25,6 +25,8 @@ use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::drawqueue3d::DrawQueue3D;
 use crate::graphics3d::litmaterial::LitMaterial;
 use crate::graphics3d::renderer3d::{create_on_unit, float_slice_to_bytes, ToonMesh, NEXT_MESH_ID};
+use crate::graphics3d::scene3dbounds::SceneBounds3D;
+use crate::graphics3d::screenoutline::SCREEN_OUTLINE_MAXIMUM_LINE_ID;
 use crate::graphics3d::skinnedmodelmesh::{add_constant_attributes, create_constant_attribute_buffer};
 use crate::graphics3d::terraindata::{TerrainData, TerrainRaycastHit, TerrainRegion};
 use crate::graphics3d::texturequality::read_texture_level_count;
@@ -330,6 +332,7 @@ struct TerrainPatch {
 /// 	terrain.add_to_draw_queue(&mut draw_queue, &camera, 720.0, ToonDrawOptions::default());
 /// 	draw_queue.draw(gl, renderer, &camera);
 /// 	drop(draw_queue);
+/// 	// Upload only the rectangle that changed.
 /// 	if let Some(region) = terrain_data.raise_heights(&TerrainBrush::new(30.0, 30.0, 8.0)) {
 /// 		terrain.update_heights_in(gl, &terrain_data, region);
 /// 	}
@@ -905,12 +908,14 @@ impl Terrain3D {
 	/// - `camera`: 주 카메라.
 	/// - `viewport_height`: 그리는 화면의 세로 화소 수.
 	/// - `options`: 모든 조각의 그리기 꼴. (DrawQueue3D::add_mesh 의 꼴, casts_shadow, receives_shadow, line_id, stencil 같은 것)
+	///   line_id 를 주지 않으면 모든 조각이 첫 조각의 담은 차례 번호를 같이 쓴다. (조각 사이에 화면 바깥선이 생기지 않게)
 	///   index_start 와 index_count 는 지형이 단계마다 정하니 읽지 않는다. 단계 색 보기를 켜면 tint_color 도, 지형 재질을 걸면 material 과 mesh_material 과 on_before_draw 도 지형이 정한다.
 	//==============================================================================
 	pub fn add_to_draw_queue<'a>(&'a self, draw_queue: &mut DrawQueue3D<'a>, camera: &Camera3D, viewport_height: f64, options: ToonDrawOptions<'a>) {
 		self.select_levels(camera, viewport_height);
 		self.maps.renew();
 		let mut patch_options = options;
+		patch_options.line_id = options.line_id.or(Some(draw_queue.get_item_count() as u32 % SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1));
 		match &self.material {
 			Some(TerrainSurfaceMaterial::Lit(material)) => {
 				let lit_material: &LitMaterial = material;
@@ -937,6 +942,31 @@ impl Terrain3D {
 			}
 			draw_queue.add_mesh(&patch.mesh, &model_matrix, patch_options);
 		}
+	}
+
+	//==============================================================================
+	/// 지형 좌표의 경계 상자 반환. (첫 점이 원점, update_heights 가 올린 높이까지)
+	///
+	/// # 돌려줌
+	/// 상자. (월드의 상자는 get_position 을 더한다)
+	///
+	/// # 예제
+	/// 언덕의 높이
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, Terrain3D, Terrain3DOptions, TerrainBrush, TerrainData, TerrainDataOptions};
+	///
+	/// fn read_hill_height(gl: &GlContext) -> Result<f64, String> {
+	/// 	let mut terrain_data = TerrainData::create(&TerrainDataOptions::default()).ok_or("wrong size")?;
+	/// 	let mut brush = TerrainBrush::new(64.0, 64.0, 40.0);
+	/// 	brush.strength = 3.0;
+	/// 	terrain_data.raise_heights(&brush);
+	/// 	Ok(Terrain3D::new(gl, &terrain_data, &Terrain3DOptions::default())?.get_bounds().maximum[1])
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_bounds(&self) -> SceneBounds3D {
+		let (minimum_height, maximum_height) = self.patch_list.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(minimum, maximum), patch| (minimum.min(patch.minimum_height), maximum.max(patch.maximum_height)));
+		SceneBounds3D { minimum: [0.0, minimum_height, 0.0], maximum: [self.width, maximum_height, self.depth] }
 	}
 
 	//==============================================================================

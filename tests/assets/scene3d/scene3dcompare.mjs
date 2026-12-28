@@ -3,7 +3,7 @@
 // - 쓰는 법 (러스트 저장소에서, 원본은 읽기만 한다):
 //   NODE_PATH=$(npm root -g) node tests/assets/scene3d/scene3dcompare.mjs <원본 저장소 경로> <폴더>
 //   안에서 SCREEN_DUMP_PATH=<폴더> cargo test --lib screens_for_comparison 으로 러스트 쪽을 그린다. (--skip-rust 를 주면 이미 그린 것을 쓴다)
-// - 장면: 기본 씬 셋(스튜디오, 툰, 실사)에 여우(Survey 1.2 초)와 VRM, 예제 씬(camp)의 카메라 셋과 저녁, 여러 칸을 고친 씬, FBX(스킨 모형 마네킹과, 원본 시험의 도우미로 <폴더>/fbx 에 지은 상자: 센티미터에 +Y 위와 +Z 위, 클립, 재질 셋, 든 그림과 바깥 그림과 없는 그림, 이어받은 툰, 팔의 회전 자리, 블렌드 셰이프의 클립), 물체 144 개를 묶어 그리는 씬과 프리팹 29 개를 놓은 씬. 두 쪽 다 엔진 없이 그린다. (엔진이 있으면 품질 단계가 끼어든다, 크롬은 헤드리스)
+// - 장면: 기본 씬 셋(스튜디오, 툰, 실사)에 여우(Survey 1.2 초)와 VRM, 예제 씬(camp)의 카메라 셋과 저녁, 여러 칸을 고친 씬, FBX(스킨 모형 마네킹과, 원본 시험의 도우미로 <폴더>/fbx 에 지은 상자: 센티미터에 +Y 위와 +Z 위, 클립, 재질 셋, 든 그림과 바깥 그림과 없는 그림, 이어받은 툰, 팔의 회전 자리, 블렌드 셰이프의 클립), 물체 144 개를 묶어 그리는 씬과 프리팹 29 개를 놓은 씬, 지형 넷(후처리와 하늘과 안개와 화면 바깥선이 있는 Lit, 툰, 세 방향 입히기와 높이 기준 섞기, 지형 위의 여우와 VRM), VRM 의 MToon 재질. 두 쪽 다 엔진 없이 그린다. (엔진이 있으면 품질 단계가 끼어든다, 크롬은 헤드리스)
 // - 결과: <폴더>/compare.json (장면마다 RGB 의 평균 차이, 가장 큰 차이, 2 와 16 을 넘는 화소의 몫, 저장한 글이 같은지)과 <이름>_vanillajs.png, <이름>_vanillaengine.png, <이름>_diff.png(차이의 4 배)
 //==============================================================================
 import childProcess from "node:child_process";
@@ -89,6 +89,40 @@ for (const [name, document] of Object.entries(mapFileTable)) {
 for (const name of ["batch", "prefab"]) {
 	const scene = path.relative(enginePath, path.join(fbxPath, name + ".scene3d.json"));
 	sceneList.push({ name: "map_" + name, scene: scene, directory: path.dirname(scene) + "/", size: [960, 540] });
+}
+// 지형. (자료는 원본의 TerrainData 로 짓는다)
+const { TerrainData } = await import(pathToFileURL(path.join(originalPath, "src/graphics3d/terraindata.js")).href);
+const terrainData = TerrainData.create({ resolution: 129, width: 64, depth: 64, layerCount: 3, weightResolution: 128 });
+terrainData.raiseHeights({ x: 32, z: 32, radius: 30, strength: 3 });
+terrainData.raiseHeights({ x: 20, z: 16, radius: 12, strength: 9 });
+terrainData.addHeightNoise({ x: 32, z: 32, radius: 60, strength: 1.2, falloff: 0 }, 9, 3);
+terrainData.flattenHeights({ x: 34, z: 40, radius: 9, strength: 1 }, 3);
+terrainData.paintLayer({ x: 20, z: 16, radius: 9 }, 2);
+terrainData.paintLayer({ x: 34, z: 40, radius: 7, strength: 0.9 }, 1);
+fs.writeFileSync(path.join(fbxPath, "ground.terrain"), terrainData.writeBytes());
+["grass", "dirt", "rock"].forEach((name) => fs.copyFileSync(path.join(enginePath, `examples/assets/ancientmountain/${name}.jpg`), path.join(fbxPath, name + ".jpg")));
+fs.copyFileSync(path.join(enginePath, FOX), path.join(fbxPath, "fox.glb"));
+fs.copyFileSync(path.join(enginePath, VRM), path.join(fbxPath, "actor.vrm"));
+const layerList = ["grass", "dirt", "rock"].map((name, index) => ({ name: name, baseColorTexture: name + ".jpg", heightTexture: name + ".jpg", tileSize: [4, 3, 6][index], roughness: 0.9 }));
+const groundObject = { name: "ground", position: [-32, 0, -32], terrain: { file: "ground.terrain", layers: layerList, textureSize: 256 } };
+const terrainBase = {
+	kind: "scene3d", version: 1, colorSpace: "linear", cameras: [{ name: "main", fieldOfView: 0.8, eyePosition: [14, 14, 30], targetPosition: [0, 3, 2], nearDistance: 0.1, farDistance: 200 }],
+	shadow: { extent: 40, resolution: 2048 }, light: { sunDirection: [0.5, -0.7, -0.4], sunColor: [2.4, 2.2, 1.9] }, environment: { sky: {}, isSkyVisible: true },
+	postProcess: { toneMapping: "aces", bloom: { strength: 0.2 }, ambientOcclusion: { intensity: 0.8, radius: 1 } }, fog: { color: [0.6, 0.7, 0.8], startDistance: 30, endDistance: 90 },
+};
+const actorList = [{ name: "fox", model: "fox.glb", position: [1, 3.1, 8], scale: [0.03, 0.03, 0.03] }, { name: "actor", model: "actor.vrm", position: [3.5, 3.1, 8], scale: [2, 2, 2], isMtoonFollowed: true }];
+for (const [name, document] of Object.entries({
+	lit: { ...terrainBase, objects: [groundObject, { name: "box", mesh: { type: "box", width: 3, height: 3, depth: 3 }, position: [2, 4, 8] }] },
+	toon: { ...terrainBase, screenOutline: { width: 1.5 }, objects: [{ ...groundObject, terrain: { ...groundObject.terrain, materialType: "toon" } }, { name: "ball", mesh: { type: "sphere", radius: 2 }, position: [2, 4.6, 8] }] },
+	blended: { ...terrainBase, objects: [{ ...groundObject, terrain: { ...groundObject.terrain, isTriplanar: true, isHeightBlended: true, pixelError: 2 } }] },
+	actors: { ...terrainBase, cameras: [{ ...terrainBase.cameras[0], eyePosition: [4, 6, 18], targetPosition: [2, 4.4, 8] }], objects: [groundObject, ...actorList] },
+})) {
+	fs.writeFileSync(path.join(fbxPath, `terrain_${name}.scene3d.json`), JSON.stringify(document));
+	const scene = path.relative(enginePath, path.join(fbxPath, `terrain_${name}.scene3d.json`));
+	sceneList.push({ name: "terrain_" + name, scene: scene, directory: path.dirname(scene) + "/", size: [960, 540] });
+}
+for (const name of ["studio", "toon"]) {
+	sceneList.push({ name: name + "_mtoon", scene: `tests/assets/scene3d/${name}.scene3d.json`, size: [960, 720], model: VRM, edits: [["object:model", { isMtoonFollowed: true, material: null }]] });
 }
 fs.writeFileSync(path.join(folderText, "scenes.json"), JSON.stringify(sceneList));
 

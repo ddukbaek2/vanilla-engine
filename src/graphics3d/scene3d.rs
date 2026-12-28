@@ -14,8 +14,12 @@
 //! - 프리팹(prefab): 다른 씬 파일의 물체들을 통째로 놓은 물체다. 같은 파일을 몇 번이든 놓고, 저장에는 그 경로만 남아 원본 파일이 바뀌면 모두 따라 바뀐다. (유니티의 프리팹)
 //!   놓은 자리마다 고치는 것은 그 물체의 자리와 보임, tag, userData 다. 안의 물체는 "놓은 물체/안의 물체" 이름으로 찾아 읽기만 한다. 파일 안의 프리팹도 읽고, 자신을 가리키는 고리는 알리고 막는다.
 //!   그 파일의 카메라와 빛과 환경 같은 구역은 읽지 않는다. 모형과 텍스처의 경로는 프리팹 파일의 폴더에서 푼다.
+//! - 지형(terrain): 높이와 레이어 무게는 지형 파일(TerrainData::write_bytes)에 있고, 레이어의 값과 그림과 재질의 갈래는 씬 파일에 적는다. 물체의 자리는 지형의 첫 점(모서리)이 놓이는 곳이다.
+//!   지형은 옮기기만 한다. rotation 이나 scale 을 적으면 알리고 막는다. 부모가 돌거나 커도 지형은 부모가 옮긴 자리에 곧게 제 크기로 놓이고, 지형에 딸린 물체도 그 자리에서 셈한다. (유니티의 Terrain 과 같다)
+//!   땅의 높이는 SceneObject3D::read_terrain_height, 붓으로 고친 것은 update_terrain_heights 와 update_terrain_weights 로 올린다.
 //! - 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.
 //! - 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.
+//! - VRM 의 툰 재질: isMtoonFollowed 를 켜면 모형 파일의 MToon 재질(1.0 과 0.x)로 그린다. 바깥선과 텍스처의 흐름까지 나온다. 물체나 드로어블에 재질을 적은 것은 그 재질이 먼저다. MToon 이 없는 파일이면 켜도 그대로다.
 //! - 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다.
 //! - 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.
 //!   재질을 적지 않은 모형은 파일의 재질(LitMaterial), 기본 도형은 흰 Lit 이다.
@@ -109,12 +113,17 @@ use crate::graphics3d::scene3dbounds::{read_fit_shadow, read_fit_transform, read
 use crate::graphics3d::scene3ddocument::{check_scene_camera, check_scene_material, check_scene_object, check_scene_parents, check_scene_section, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, read_scene_prefab, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
 use crate::graphics3d::scene3dfbx::{create_fbx_material_json, read_scene_fbx, read_scene_model_format, write_scene_fbx_texture, MissingTexture, SceneFbx, SceneModelFormat};
 use crate::graphics3d::scene3dsettings::{apply_draw_options, apply_environment_settings, apply_light_settings, apply_post_process_settings, apply_screen_outline_settings, apply_sky_settings, apply_toon_settings, create_material_options, create_post_process, create_scene_geometry, encode_display_color, has_removed_setting, read_boolean, read_group, read_hair_shadow, read_integer, read_material_texture_entries, read_number, read_reflection_probe_options, read_scene_color_space, read_shadow_filter, read_shadow_update_mode, read_text, read_vector, FollowedMaterial, SceneDrawOptions, SceneTextureTable};
+use crate::graphics3d::scene3dterrain::{list_terrain_files, SceneTerrain, SceneTerrainPlan};
 use crate::graphics3d::screenoutline::{ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::shadowmap::{CharacterShadowBounds, ShadowAtlas, ShadowMap};
 use crate::graphics3d::skinnedmodel::SkinnedModel;
 use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableKey3D, DrawableOptions3D};
+use crate::graphics3d::terrain3d::Terrain3D;
+use crate::graphics3d::terraindata::{TerrainData, TerrainRegion};
 use crate::graphics3d::toon::glbmeshreader::{decode_glb_image, ToonGlbImage};
 use crate::graphics3d::toon::meshbuilder::{MeshBuilder, ToonPartOptions};
+use crate::graphics3d::toon::mtoonmaterial::{read_mtoon_description, read_mtoon_materials};
+use crate::graphics3d::toon::mtoonmaterialset::MtoonMaterialSet;
 use crate::graphics3d::toon::toonmaterial::ToonMaterial;
 use crate::graphics3d::toon::toonrenderer::{ToonDrawOptions, ToonRenderer, ToonRendererOptions};
 use crate::graphics3d::toon::toonview3d::ToonView3D;
@@ -147,7 +156,7 @@ const DEFAULT_PROBE_EXTENT: f64 = 5.0;
 /// 클립이 지나는 자리를 재는 자세의 수.
 const MOTION_SAMPLE_COUNT: usize = 12;
 /// 바뀌면 모형과 그리기 꼴을 다시 짓는 물체의 칸.
-const SOURCE_VALUE_NAME_LIST: [&str; 7] = ["prefab", "model", "mesh", "material", "drawableMaterials", "drawOptions", "lightmapName"];
+const SOURCE_VALUE_NAME_LIST: [&str; 9] = ["prefab", "terrain", "model", "isMtoonFollowed", "mesh", "material", "drawableMaterials", "drawOptions", "lightmapName"];
 
 /// 적지 않은 구역.
 static EMPTY_VALUE: Value = Value::Null;
@@ -360,6 +369,20 @@ struct SceneModel {
 	motion_bounds_table: HashMap<String, Option<SceneBounds3D>>,
 	/// 툰과 Unlit 의 색 공간으로 따로 올린 그림. ((그림 번호, 색인지) → 텍스처)
 	image_texture_table: HashMap<(usize, bool), GlTexture>,
+	/// 모형 파일의 툰 재질. (MToon 을 따라 읽은 VRM 만)
+	mtoon_set: Option<MtoonMaterialSet>,
+}
+
+//==============================================================================
+/// 지형 자료 표의 칸. (같은 파일은 하나를 나눠 쓴다)
+//==============================================================================
+struct SceneTerrainData {
+	file: String,
+	data: Rc<RefCell<TerrainData>>,
+	/// 쓰는 물체의 수.
+	count: usize,
+	/// 읽은 뒤에 고쳤는지. (파일에 없는 것이라 물체를 빼도 남긴다)
+	is_edited: bool,
 }
 
 //==============================================================================
@@ -391,6 +414,7 @@ struct SceneObjectSource {
 	model_key: Option<String>,
 	model: Option<SkinnedModel>,
 	mesh: Option<Rc<ToonMesh>>,
+	terrain: Option<SceneTerrain>,
 	/// 기본 자세의 상자. (모형 좌표)
 	rest_bounds: Option<SceneBounds3D>,
 }
@@ -409,6 +433,12 @@ struct SceneObjectDrawing {
 	is_shadow_caster: bool,
 	/// 그리는 차례를 지켜야 하는지. (다른 물체와 메시를 나눠 쓰지 않는다)
 	is_order_fixed: bool,
+	/// 모형 파일의 툰 재질로 그리는 드로어블의 번호.
+	mtoon_drawable_set: HashSet<usize>,
+	/// 물체가 텍스처의 옮김을 정했는지.
+	is_uv_transform_given: bool,
+	/// 걸린 지형을 문서에 맞출 계획. (물체에 걸 때 쓰고 비운다)
+	terrain_plan: Option<SceneTerrainPlan>,
 }
 
 //==============================================================================
@@ -571,6 +601,10 @@ struct SceneState {
 	model_table: HashMap<String, SceneModel>,
 	/// 원본 열쇠 → 도형.
 	mesh_table: HashMap<String, SceneMesh>,
+	/// 지형 파일의 열쇠 → 지형 자료. (GPU 자원이 없어 컨텍스트를 잃어도 남는다, 고친 것은 물체를 빼도 남는다)
+	terrain_data_table: HashMap<String, SceneTerrainData>,
+	/// 툰 재질의 움직임에 아직 걸지 않은 시간. (그릴 때 건다)
+	mtoon_delta_time: f64,
 	/// 읽은 프리팹 파일. (경로 → 안의 것, GPU 자원이 없어 컨텍스트를 잃어도 남는다)
 	prefab_table: HashMap<String, Rc<ScenePrefab>>,
 	/// 프리팹의 재질. ("파일#이름" → 값과 그 번호)
@@ -714,7 +748,7 @@ fn list_section_files(data: &Map<String, Value>, section: SceneSection3D, bake_d
 /// 물체 하나가 읽을 파일들. (모형과 쓰는 재질의 텍스처, 프리팹은 SceneFileFetcher::list_prefab_files)
 //==============================================================================
 fn list_object_files<'m>(data: &Map<String, Value>, object: &Value, bake_data: Option<&Value>, find_material: impl Fn(&str) -> Option<&'m Value>) -> Vec<String> {
-	let mut file_list: Vec<String> = Vec::new();
+	let mut file_list: Vec<String> = read_given(object, "terrain").map_or(Vec::new(), list_terrain_files);
 	if let Some(model_path) = read_text(object, "model") {
 		let baked_file = bake_data.and_then(|bake_data| find_baked_mesh_file(bake_data, model_path)).map(|file| join_scene_path(read_scene_directory(data.get("lightmap").and_then(Value::as_str).unwrap_or("")), file));
 		file_list.push(baked_file.unwrap_or_else(|| String::from(model_path)));
@@ -882,9 +916,28 @@ impl SceneRecord {
 	}
 
 	//==============================================================================
+	/// 화면 비율 바깥선이 볼 거리와 세로 시야각. (물체의 배율로 나눈 값, MtoonMaterialSet::update_screen_outline 의 인자)
+	//==============================================================================
+	fn read_outline_view(&self, camera: &Camera3D) -> Option<(f64, f64)> {
+		let elements = self.model_matrix.get_elements();
+		let scale = (elements[4] * elements[4] + elements[5] * elements[5] + elements[6] * elements[6]).sqrt() as f64;
+		if camera.is_orthographic() {
+			return Some((camera.get_orthographic_height() * 0.5 / scale, std::f64::consts::FRAC_PI_2));
+		}
+		let center = self.world_bounds?.read_center();
+		let eye_position = camera.get_eye_position();
+		let (x, y, z) = (center[0] - eye_position.x, center[1] - eye_position.y, center[2] - eye_position.z);
+		Some(((x * x + y * y + z * z).sqrt() / scale, camera.get_field_of_view()))
+	}
+
+	//==============================================================================
 	/// 그리기 줄에 담기. (모형은 드로어블마다의 꼴로, 숨긴 드로어블은 그림자와 선에도 들지 않게 담지 않는다)
 	//==============================================================================
-	fn add_to_queue<'a>(&'a self, queue: &mut DrawQueue3D<'a>, model_table: &'a HashMap<String, SceneModel>) {
+	fn add_to_queue<'a>(&'a self, queue: &mut DrawQueue3D<'a>, model_table: &'a HashMap<String, SceneModel>, camera: &Camera3D, viewport_height: f64) {
+		if let Some(terrain) = self.source.terrain.as_ref().and_then(SceneTerrain::get_terrain) {
+			terrain.add_to_draw_queue(queue, camera, viewport_height, self.drawing.options.read_draw_options());
+			return;
+		}
 		if let Some(mesh) = &self.source.mesh {
 			queue.add_mesh(mesh, &self.model_matrix, self.drawing.options.read_draw_options());
 			return;
@@ -894,15 +947,21 @@ impl SceneRecord {
 		let Some(model) = rest_model.or(self.source.model.as_ref()) else {
 			return;
 		};
+		let mtoon_set = self.source.model_key.as_ref().and_then(|model_key| model_table.get(model_key)).and_then(|model_entry| model_entry.mtoon_set.as_ref());
+		let outline_view = mtoon_set.and_then(|_| self.read_outline_view(camera));
+		let read_drawable_options = |drawable_index: usize, options: &'a SceneDrawOptions| match mtoon_set {
+			Some(mtoon_set) if self.drawing.mtoon_drawable_set.contains(&drawable_index) => mtoon_set.write_scene_draw_options(drawable_index, options.read_draw_options(), self.drawing.is_uv_transform_given, outline_view),
+			_ => options.read_draw_options(),
+		};
 		if !self.drawing.has_hidden_drawable {
-			let drawable_options_list: Vec<DrawableOptions3D> = self.drawing.drawable_options_list.iter().map(|(drawable_index, options)| DrawableOptions3D { drawable: DrawableKey3D::Index(*drawable_index), options: options.read_draw_options() }).collect();
+			let drawable_options_list: Vec<DrawableOptions3D> = self.drawing.drawable_options_list.iter().map(|(drawable_index, options)| DrawableOptions3D { drawable: DrawableKey3D::Index(*drawable_index), options: read_drawable_options(*drawable_index, options) }).collect();
 			queue.add_skinned_model(model, &self.model_matrix, ToonDrawOptions::default(), &drawable_options_list);
 			return;
 		}
 		// add_skinned_model 과 같은 꼴과 차례.
 		let shared_line_id = queue.get_item_count() as u32 % SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1;
 		for (drawable_index, options) in &self.drawing.drawable_options_list {
-			if let (Ok(mesh), Some(mut draw_options)) = (model.get_drawable_mesh(*drawable_index), read_skinned_draw_options(model, *drawable_index, &options.read_draw_options(), &[])) {
+			if let (Ok(mesh), Some(mut draw_options)) = (model.get_drawable_mesh(*drawable_index), read_skinned_draw_options(model, *drawable_index, &read_drawable_options(*drawable_index, options), &[])) {
 				draw_options.line_id = draw_options.line_id.or(Some(shared_line_id));
 				queue.add_mesh(mesh, &self.model_matrix, draw_options);
 				if let Some(blended_material) = draw_options.mesh_material.and_then(|mesh_material| mesh_material.read_blended_pass_material()) {
@@ -953,6 +1012,8 @@ impl SceneState {
 			toon_material_table: HashMap::new(),
 			model_table: HashMap::new(),
 			mesh_table: HashMap::new(),
+			terrain_data_table: HashMap::new(),
+			mtoon_delta_time: 0.0,
 			prefab_table: HashMap::new(),
 			prefab_material_table: HashMap::new(),
 			default_mesh_options: None,
@@ -2321,13 +2382,14 @@ impl SceneState {
 	//==============================================================================
 	/// 모형 꺼내기. (같은 파일은 한 번만 올려 나눠 쓴다, 다 쓰면 release_model)
 	//==============================================================================
-	fn acquire_model(&mut self, gl: &GlContext, key: &str, file: &str) -> Result<(), String> {
+	fn acquire_model(&mut self, gl: &GlContext, renderer: &ToonRenderer, key: &str, file: &str, is_mtoon_followed: bool) -> Result<(), String> {
 		if let Some(model_entry) = self.model_table.get_mut(key) {
 			model_entry.count += 1;
 			return Ok(());
 		}
 		let bytes = self.read_bytes(file)?;
 		let create_error = |error_message: String| format!("Scene3D: 모형 {} 을(를) 읽지 못했다. ({})", file, error_message);
+		let mut is_mtoon_used = false;
 		let (json, binary_buffer, image_bytes_list, warning_list, mut source) = match read_scene_model_format(&bytes).map_err(create_error)? {
 			SceneModelFormat::Fbx => {
 				let fbx = self.read_fbx_content(&bytes, file).map_err(create_error)?;
@@ -2338,13 +2400,23 @@ impl SceneState {
 			}
 			SceneModelFormat::Glb => {
 				let (json, binary_buffer) = SkinnedModel::read_glb_chunks(&bytes).map_err(create_error)?;
-				let source = SkinnedModel::load_from_content_with_color_space(gl, &json, &binary_buffer, None, self.color_space).map_err(create_error)?;
+				is_mtoon_used = is_mtoon_followed && read_mtoon_materials(&json).iter().any(|material| read_mtoon_description(&json, material).is_some());
+				let source = if is_mtoon_used { SkinnedModel::load_from_bytes_with_mtoon(gl, &bytes, None, self.color_space) } else { SkinnedModel::load_from_content_with_color_space(gl, &json, &binary_buffer, None, self.color_space) }.map_err(create_error)?;
 				(json, Some(binary_buffer), None, Vec::new(), source)
+			}
+		};
+		let mtoon_set = match is_mtoon_used.then(|| MtoonMaterialSet::load_for_skinned_model(gl, renderer, &bytes)).transpose() {
+			Ok(mtoon_set) => {
+				mtoon_set
+			}
+			Err(error_message) => {
+				source.destroy(gl);
+				return Err(format!("Scene3D: 모형 {} 의 툰 재질을 읽지 못했다. ({})", file, error_message));
 			}
 		};
 		source.apply_pose(&[]);
 		let rest_bounds = read_skinned_bounds(&source);
-		self.model_table.insert(String::from(key), SceneModel { file: String::from(file), source, json, binary_buffer, image_bytes_list, warning_list, count: 1, rest_bounds, rest_model: None, motion_bounds_table: HashMap::new(), image_texture_table: HashMap::new() });
+		self.model_table.insert(String::from(key), SceneModel { file: String::from(file), source, json, binary_buffer, image_bytes_list, warning_list, count: 1, rest_bounds, rest_model: None, motion_bounds_table: HashMap::new(), image_texture_table: HashMap::new(), mtoon_set });
 		Ok(())
 	}
 
@@ -2377,6 +2449,9 @@ impl SceneState {
 		if let Some(mut rest_model) = model_entry.rest_model.take() {
 			rest_model.destroy(gl);
 		}
+		if let Some(mut mtoon_set) = model_entry.mtoon_set.take() {
+			mtoon_set.destroy(gl, renderer);
+		}
 		model_entry.source.destroy(gl);
 	}
 
@@ -2396,7 +2471,11 @@ impl SceneState {
 	fn read_source_key(&self, record_id: u64, data: &Value) -> (String, Option<String>) {
 		if let Some(model_file) = read_text(data, "model") {
 			let file = self.read_model_path(model_file);
-			return (format!("model:{}:{}", self.read_file_revision(&file), file), Some(file));
+			let mtoon_key = if read_boolean(data, "isMtoonFollowed") == Some(true) { "|mtoon" } else { "" };
+			return (format!("model:{}:{}{}", self.read_file_revision(&file), file, mtoon_key), Some(file));
+		}
+		if let Some(terrain_file) = read_given(data, "terrain").and_then(|terrain| read_text(terrain, "file")) {
+			return (format!("terrain:{}", self.read_terrain_data_key(terrain_file)), None);
 		}
 		if let Some(mesh_settings) = read_given(data, "mesh") {
 			// 저만의 도형을 쓰는 것. (구운 두 번째 UV 는 구울 때의 이름마다 다르고, 그리는 차례를 지키는 것은 나눠 쓰지 않는다)
@@ -2405,6 +2484,112 @@ impl SceneState {
 			return (format!("mesh:{}:{}:{}", owner_key, lightmap_key, storagetext::stringify_json(mesh_settings, &JsonSurrogateTable::new())), None);
 		}
 		(String::new(), None)
+	}
+
+	//==============================================================================
+	/// 지형 자료의 열쇠. (파일의 번호와 경로, 레이어의 그림도 같은 꼴로 가른다)
+	//==============================================================================
+	fn read_terrain_data_key(&self, file: &str) -> String {
+		let path = join_scene_path("", file);
+		format!("{}:{}", self.read_file_revision(&path), path)
+	}
+
+	//==============================================================================
+	/// 지형 자료 꺼내기. (같은 파일은 하나를 나눠 쓴다, 다 쓰면 release_terrain_data)
+	//==============================================================================
+	fn acquire_terrain_data(&mut self, file: &str) -> Result<SceneTerrain, String> {
+		let key = self.read_terrain_data_key(file);
+		if !self.terrain_data_table.contains_key(&key) {
+			let bytes = self.read_bytes(file)?;
+			let data = TerrainData::create_from_bytes(&bytes).ok_or_else(|| format!("Scene3D: 지형 {} 을(를) 읽지 못했다. (지형 자료의 꼴이 아니거나 깨졌다)", file))?;
+			self.terrain_data_table.insert(key.clone(), SceneTerrainData { file: String::from(file), data: Rc::new(RefCell::new(data)), count: 0, is_edited: false });
+		}
+		let data_entry = self.terrain_data_table.get_mut(&key).ok_or("Scene3D: 지형 자료가 없다.")?;
+		data_entry.count += 1;
+		Ok(SceneTerrain::new(key, Rc::clone(&data_entry.data)))
+	}
+
+	//==============================================================================
+	/// 지형 자료 놓기. (아무도 쓰지 않으면 지운다, 붓으로 고친 것은 파일에 없는 것이라 파일이 바뀔 때까지 남긴다)
+	//==============================================================================
+	fn release_terrain_data(&mut self, key: &str) {
+		let Some(data_entry) = self.terrain_data_table.get_mut(key) else {
+			return;
+		};
+		data_entry.count -= 1;
+		if data_entry.count > 0 {
+			return;
+		}
+		let (is_edited, file) = (data_entry.is_edited, data_entry.file.clone());
+		if !is_edited || self.read_terrain_data_key(&file) != key {
+			self.terrain_data_table.remove(key);
+		}
+	}
+
+	//==============================================================================
+	/// 지형을 문서에 맞출 계획 짓기. (새로 쓰는 그림을 모두 읽는다, 아직 걸지 않는다)
+	//==============================================================================
+	fn load_terrain_plan(&mut self, mut plan: SceneTerrainPlan) -> Result<SceneTerrainPlan, String> {
+		let mut image_table: HashMap<String, Rc<(u32, u32, Vec<u8>)>> = HashMap::new();
+		for entry in &mut plan.image_list {
+			for (file, image) in entry.file_list.iter().zip(entry.images.iter_mut()) {
+				let Some(file) = file else {
+					continue;
+				};
+				if !image_table.contains_key(file) {
+					let bytes = self.read_bytes(file)?;
+					let decoded = decode_image_bytes(&bytes).map_err(|error_message| format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message))?;
+					image_table.insert(file.clone(), Rc::new(decoded));
+				}
+				*image = image_table.get(file).cloned();
+			}
+		}
+		Ok(plan)
+	}
+
+	//==============================================================================
+	/// 고친 지형 자료를 GPU 와 경계에 옮기기. (SceneObject3D 가 부른다)
+	///
+	/// # 인자
+	/// - `record_id`: 지형인 물체의 번호. (지형이 아니면 하지 않는다)
+	/// - `region`: 바뀐 네모. (None 이면 전체)
+	/// - `is_height`: 높이면 true, 레이어 무게면 false.
+	//==============================================================================
+	fn update_object_terrain(&mut self, gl: &GlContext, record_id: u64, region: Option<TerrainRegion>, is_height: bool) -> Result<(), String> {
+		let Some(key) = self.find_record(record_id).and_then(|record| record.source.terrain.as_ref()).map(|terrain| String::from(terrain.get_data_key())) else {
+			return Ok(());
+		};
+		let Some(data_entry) = self.terrain_data_table.get_mut(&key) else {
+			return Ok(());
+		};
+		data_entry.is_edited = true;
+		let data = data_entry.data.borrow();
+		self.is_probe_dirty = true;
+		for record in &mut self.record_list {
+			let Some(terrain) = record.source.terrain.as_mut().filter(|terrain| terrain.get_data_key() == key).and_then(SceneTerrain::get_terrain_mut) else {
+				continue;
+			};
+			match (is_height, region) {
+				(true, Some(region)) => {
+					terrain.update_heights_in(gl, &data, region);
+				}
+				(true, None) => {
+					terrain.update_heights(gl, &data);
+				}
+				(false, Some(region)) => {
+					terrain.update_weights_in(gl, &data, region)?;
+				}
+				(false, None) => {
+					terrain.update_weights(gl, &data)?;
+				}
+			}
+			if is_height {
+				record.source.rest_bounds = Some(terrain.get_bounds());
+				record.is_layout_dirty = true;
+				self.is_layout_dirty = true;
+			}
+		}
+		Ok(())
 	}
 
 	//==============================================================================
@@ -2456,6 +2641,7 @@ impl SceneState {
 			}
 			return Err(error_message);
 		}
+		let mut terrain_result = Ok(());
 		for SceneLoadedObject { record_id, source, drawing, expansion } in loaded_list {
 			expansion_list.extend(expansion);
 			let mut previous_source = None;
@@ -2466,6 +2652,10 @@ impl SceneState {
 					record.refresh_clip();
 				}
 				record.drawing = drawing;
+				if let (Some(terrain_plan), Some(terrain)) = (record.drawing.terrain_plan.take(), record.source.terrain.as_mut()) {
+					terrain_result = terrain_result.and(terrain.apply(gl, renderer, read_group(&record.data, "terrain"), &terrain_plan));
+					record.source.rest_bounds = terrain.get_terrain().map(Terrain3D::get_bounds);
+				}
 				record.is_pose_dirty = true;
 				record.is_layout_dirty = true;
 			}
@@ -2475,7 +2665,7 @@ impl SceneState {
 		}
 		self.is_layout_dirty = true;
 		self.is_probe_dirty = true;
-		Ok(())
+		terrain_result
 	}
 
 	//==============================================================================
@@ -2497,7 +2687,7 @@ impl SceneState {
 	//==============================================================================
 	/// 펼친 프리팹을 씬에 넣기. (놓은 물체 바로 뒤에, 앞에 펼쳤던 것은 놓는다)
 	//==============================================================================
-	fn place_expansions(&mut self, gl: &GlContext, renderer: &ToonRenderer, expansion_list: Vec<SceneExpansion>) {
+	fn place_expansions(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, expansion_list: Vec<SceneExpansion>) {
 		if expansion_list.is_empty() {
 			return;
 		}
@@ -2717,12 +2907,16 @@ impl SceneState {
 		else {
 			Some(match model_file {
 				Some(model_file) => {
-					self.acquire_model(gl, &source_key, &model_file)?;
+					self.acquire_model(gl, renderer, &source_key, &model_file, read_boolean(data, "isMtoonFollowed") == Some(true))?;
 					let model_entry = &self.model_table[&source_key];
-					SceneObjectSource { model: Some(model_entry.source.create_instance()?), model_key: Some(source_key.clone()), mesh: None, rest_bounds: model_entry.rest_bounds, source_key }
+					SceneObjectSource { model: Some(model_entry.source.create_instance()?), model_key: Some(source_key.clone()), rest_bounds: model_entry.rest_bounds, source_key, ..SceneObjectSource::default() }
 				}
 				None if source_key.is_empty() => {
 					SceneObjectSource::default()
+				}
+				None if source_key.starts_with("terrain:") => {
+					let terrain = self.acquire_terrain_data(read_text(read_group(data, "terrain"), "file").unwrap_or(""))?;
+					SceneObjectSource { terrain: Some(terrain), source_key, ..SceneObjectSource::default() }
 				}
 				None => {
 					let (mesh, rest_bounds) = self.acquire_mesh(gl, renderer, &source_key, data)?;
@@ -2731,8 +2925,36 @@ impl SceneState {
 			})
 		};
 		let drawn_source = source.as_ref().or_else(|| self.find_record(record_id).map(|record| &record.source));
+		let terrain_settings = read_group(data, "terrain").clone();
+		let terrain_plan = match drawn_source.and_then(|drawn_source| drawn_source.terrain.as_ref()).map(|terrain| terrain.create_plan(&terrain_settings, |file| self.read_terrain_data_key(file))) {
+			Some(terrain_plan) => match self.load_terrain_plan(terrain_plan) {
+				Ok(terrain_plan) => {
+					Some(terrain_plan)
+				}
+				Err(error_message) => {
+					if let Some(source) = source {
+						self.release_source(gl, renderer, source);
+					}
+					return Err(error_message);
+				}
+			},
+			None => None,
+		};
+		let mut source = source;
+		let drawn_source = source.as_ref().or_else(|| self.find_record(record_id).map(|record| &record.source));
 		let (has_mesh, model_key) = drawn_source.map_or((false, None), |drawn_source| (drawn_source.mesh.is_some(), drawn_source.model_key.clone()));
-		match self.create_drawing(gl, renderer, data, has_mesh, model_key.as_deref()) {
+		let drawing = self.create_drawing(gl, renderer, data, has_mesh, model_key.as_deref()).and_then(|mut drawing| {
+			drawing.terrain_plan = terrain_plan;
+			// 새로 지은 지형은 아직 걸리지 않은 것이라 여기서 다 짓는다. 걸린 지형은 다른 물체까지 다 읽은 뒤에 고친다.
+			if let Some(new_source) = source.as_mut() {
+				if let (Some(terrain_plan), Some(terrain)) = (drawing.terrain_plan.take(), new_source.terrain.as_mut()) {
+					terrain.apply(gl, renderer, &terrain_settings, &terrain_plan)?;
+					new_source.rest_bounds = terrain.get_terrain().map(Terrain3D::get_bounds);
+				}
+			}
+			Ok(drawing)
+		});
+		match drawing {
 			Ok(drawing) => {
 				Ok((source, drawing))
 			}
@@ -2813,7 +3035,7 @@ impl SceneState {
 			return Ok(SceneObjectDrawing { is_shadow_caster: options.is_shadow_caster(), options, ..SceneObjectDrawing::default() });
 		}
 		let Some(model_key) = model_key else {
-			return Ok(SceneObjectDrawing { is_shadow_caster: read_boolean(object_settings, "castsShadow") != Some(false), ..SceneObjectDrawing::default() });
+			return Ok(SceneObjectDrawing { is_shadow_caster: read_boolean(object_settings, "castsShadow") != Some(false), options: complete_options(SceneDrawOptions::default()), ..SceneObjectDrawing::default() });
 		};
 		let source = &self.model_table[model_key].source;
 		let node_list = source.get_node_list();
@@ -2824,7 +3046,7 @@ impl SceneState {
 			material: drawable.material.clone(),
 		}).collect();
 		let override_list = read_group(data, "drawableMaterials").as_array().map_or(&[][..], Vec::as_slice);
-		let mut drawing = SceneObjectDrawing { is_order_fixed, ..SceneObjectDrawing::default() };
+		let mut drawing = SceneObjectDrawing { is_order_fixed, is_uv_transform_given: read_given(object_settings, "uvTransform").is_some(), ..SceneObjectDrawing::default() };
 		for (drawable_index, drawable) in drawable_list.iter().enumerate() {
 			// 번호나 재질 이름이나 메시 노드의 이름, 여럿이 맞으면 뒤 것. (find_drawable_options 와 같은 규칙)
 			let drawable_override = override_list.iter().rev().find(|entry| match read_group(entry, "drawable") {
@@ -2839,7 +3061,13 @@ impl SceneState {
 			let material_name = drawable_override.and_then(|entry| read_text(entry, "material")).or_else(|| read_text(data, "material"));
 			let material_options = match material_name {
 				Some(material_name) => self.read_material_options(gl, renderer, material_name, Some((model_key, drawable)))?,
-				None => SceneDrawOptions::default(),
+				None => match self.model_table[model_key].mtoon_set.as_ref() {
+					Some(mtoon_set) => {
+						drawing.mtoon_drawable_set.insert(drawable_index);
+						SceneDrawOptions { values: mtoon_set.read_static_draw_options(drawable_index), ..SceneDrawOptions::default() }
+					}
+					None => SceneDrawOptions::default(),
+				},
 			};
 			let options = complete_options(material_options);
 			drawing.is_shadow_caster = drawing.is_shadow_caster || options.is_shadow_caster();
@@ -2859,12 +3087,17 @@ impl SceneState {
 	//==============================================================================
 	/// 모형과 도형 놓기.
 	//==============================================================================
-	fn release_source(&mut self, gl: &GlContext, renderer: &ToonRenderer, mut source: SceneObjectSource) {
+	fn release_source(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, mut source: SceneObjectSource) {
 		if let Some(mut model) = source.model.take() {
 			model.destroy(gl);
 		}
 		if let Some(model_key) = &source.model_key {
 			self.release_model(gl, renderer, model_key);
+		}
+		if let Some(terrain) = source.terrain.take() {
+			let data_key = String::from(terrain.get_data_key());
+			terrain.destroy(gl, renderer);
+			self.release_terrain_data(&data_key);
 		}
 		if source.mesh.take().is_some() && self.mesh_table.get(&source.source_key).is_some_and(|mesh_entry| Rc::strong_count(&mesh_entry.mesh) == 1) {
 			if let Some(mesh) = self.mesh_table.remove(&source.source_key).and_then(|mesh_entry| Rc::try_unwrap(mesh_entry.mesh).ok()) {
@@ -2876,7 +3109,7 @@ impl SceneState {
 	//==============================================================================
 	/// 물체들 빼기. (딸린 물체도 같이 뺀다, 없는 이름은 건너뛴다)
 	//==============================================================================
-	fn delete_objects<'n>(&mut self, gl: &GlContext, renderer: &ToonRenderer, name_list: impl Iterator<Item = &'n str>) {
+	fn delete_objects<'n>(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, name_list: impl Iterator<Item = &'n str>) {
 		let mut removed_index_list: Vec<usize> = name_list.filter_map(|name| self.find_record_index(name)).filter(|record_index| self.record_list[*record_index].root_id.is_none()).collect();
 		if removed_index_list.is_empty() {
 			return;
@@ -2973,6 +3206,15 @@ impl SceneState {
 		}
 		if let Some([x, y, z]) = read_vector(&record.data, "scale") {
 			world_matrix.scale(x, y, z);
+		}
+		if read_given(&record.data, "terrain").is_some() {
+			// 지형은 옮기기만 한다. (부모가 돌거나 커도 그 자리에 곧게 놓인다)
+			let elements = world_matrix.get_elements();
+			world_matrix = Matrix4::create_translation(elements[12] as f64, elements[13] as f64, elements[14] as f64);
+			if let Some(terrain) = record.source.terrain.as_mut().and_then(SceneTerrain::get_terrain_mut) {
+				let elements = world_matrix.get_elements();
+				terrain.set_position(elements[12] as f64, elements[13] as f64, elements[14] as f64);
+			}
 		}
 		record.world_matrix = world_matrix;
 		record.is_shown = is_parent_shown && read_boolean(&record.data, "isVisible") != Some(false);
@@ -3282,6 +3524,11 @@ impl SceneState {
 			self.apply_camera(&camera_settings, width as f64 / height as f64);
 			self.refresh_shadow_map(gl, renderer)
 		}).and_then(|_| self.refresh_shadow_atlas(gl, renderer));
+		// 흐르는 텍스처를 움직이고 고친 빛을 따라간다.
+		let mtoon_delta_time = std::mem::take(&mut self.mtoon_delta_time);
+		for mtoon_set in self.model_table.values_mut().filter_map(|model_entry| model_entry.mtoon_set.as_mut()) {
+			mtoon_set.update(renderer, mtoon_delta_time);
+		}
 		match result {
 			Ok(()) => {
 				for record in self.record_list.iter_mut().filter(|record| record.is_shown) {
@@ -3321,7 +3568,7 @@ impl SceneState {
 		let mut queue = DrawQueue3D::new();
 		queue.set_hair_shadow(&hair_shadow);
 		for record in self.record_list.iter().filter(|record| record.is_shown) {
-			record.add_to_queue(&mut queue, &self.model_table);
+			record.add_to_queue(&mut queue, &self.model_table, &camera, output_viewport[3].max(1) as f64);
 		}
 		if let Some(shadow_map) = &self.shadow_map {
 			queue.draw_shadows(gl, renderer, shadow_map);
@@ -3752,7 +3999,7 @@ impl SceneObject3D {
 	///
 	/// # 인자
 	/// - `gl`: 씬을 지은 GL 컨텍스트.
-	/// - `values`: 고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, model, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)
+	/// - `values`: 고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, terrain, model, isMtoonFollowed, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)
 	///
 	/// # 돌려줌
 	/// 고침의 손잡이. (꼴이 틀렸거나 그 자리에서 읽지 못하면 Err)
@@ -3810,7 +4057,7 @@ impl SceneObject3D {
 	/// 고침의 손잡이. (그 자리에서 읽지 못하면 앞의 모형을 두고 Err)
 	//==============================================================================
 	pub fn set_model(&self, gl: &GlContext, file: Option<&str>, bytes: Option<&[u8]>) -> Result<SceneTask3D, String> {
-		let values = serde_json::json!({ "prefab": null, "model": file, "mesh": null, "animation": null, "morphWeights": null });
+		let values = serde_json::json!({ "prefab": null, "terrain": null, "model": file, "mesh": null, "animation": null, "morphWeights": null });
 		self.change(gl, &values, file.zip(bytes))
 	}
 
@@ -3924,6 +4171,138 @@ impl SceneObject3D {
 			return Vec::new();
 		};
 		state.record_list[record_index + 1..=record_index + state.record_list[record_index].part_count].iter().map(|part| self.create_neighbor(part)).collect()
+	}
+
+	//==============================================================================
+	/// 그리는 지형 반환. (물체의 terrain, 광선으로 맞히기와 조각의 단계 같은 것을 볼 때)
+	///
+	/// # 돌려줌
+	/// 지형. (지형이 아니거나 아직 읽는 중이면 None, 씬의 것이라 지우지 않는다, 빌린 동안 씬을 고치거나 그리지 않는다)
+	//==============================================================================
+	pub fn get_terrain(&self) -> Option<Ref<'_, Terrain3D>> {
+		self.state.borrow_mut().refresh_layout();
+		Ref::filter_map(self.state.borrow(), |state| state.find_record(self.record_id).and_then(|record| record.source.terrain.as_ref()).and_then(SceneTerrain::get_terrain)).ok()
+	}
+
+	//==============================================================================
+	/// 지형 자료 반환. (높이와 레이어 무게, 같은 파일을 쓰는 물체는 하나를 나눠 쓴다)
+	/// - 고친 뒤에는 바뀐 네모를 update_terrain_heights_in 이나 update_terrain_weights_in 에 준다. 고친 것은 씬의 글이 아니라 write_bytes 로 낸 지형 파일에 담긴다.
+	///
+	/// # 돌려줌
+	/// 지형 자료. (지형이 아니거나 아직 읽는 중이면 None, 고치려고 빌린 것은 씬의 함수를 부르기 전에 놓는다)
+	//==============================================================================
+	pub fn get_terrain_data(&self) -> Option<Rc<RefCell<TerrainData>>> {
+		self.read_record(|record| record.source.terrain.as_ref().map(|terrain| Rc::clone(terrain.get_data()))).flatten()
+	}
+
+	//==============================================================================
+	/// 월드 자리의 땅 높이 읽기. (캐릭터의 발, 물건 놓기)
+	///
+	/// # 인자
+	/// - `x`: 월드 x.
+	/// - `z`: 월드 z.
+	///
+	/// # 돌려줌
+	/// 월드 y. (지형 밖이면 가장 가까운 가장자리, 지형이 아니거나 아직 읽는 중이면 None)
+	///
+	/// # 예제
+	/// 지형을 놓고 땅의 높이에 공 세우기
+	/// ```rust,no_run
+	/// use serde_json::json;
+	/// use vanilla::{GlContext, Scene3D, Scene3DOptions, TerrainBrush, TerrainData, TerrainDataOptions};
+	///
+	/// fn place_ball(gl: &GlContext) -> Result<(), String> {
+	/// 	let mut data_options = TerrainDataOptions::default();
+	/// 	data_options.resolution = 65;
+	/// 	data_options.width = 64.0;
+	/// 	data_options.depth = 64.0;
+	/// 	let mut terrain_data = TerrainData::create(&data_options).ok_or("wrong size")?;
+	/// 	let mut brush = TerrainBrush::new(32.0, 32.0, 20.0);
+	/// 	brush.strength = 6.0;
+	/// 	terrain_data.raise_heights(&brush);
+	/// 	let scene = Scene3D::new(gl, Scene3DOptions::default())?;
+	/// 	scene.set_file_bytes("ground.terrain", Some(terrain_data.write_bytes()));
+	/// 	let ground = scene.add_object(gl, json!({ "name": "ground", "position": [-32, 0, -32], "terrain": { "file": "ground.terrain", "layers": [{ "color": [0.2, 0.4, 0.1] }] } }))?;
+	/// 	let height = ground.read_terrain_height(0.0, 0.0).ok_or("no terrain")?;
+	/// 	assert_eq!(height, 6.0);
+	/// 	scene.add_object(gl, json!({ "name": "ball", "mesh": { "type": "sphere" }, "position": [0, height + 0.5, 0] }))?;
+	/// 	scene.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn read_terrain_height(&self, x: f64, z: f64) -> Option<f64> {
+		let terrain_data = self.get_terrain_data()?;
+		let terrain = self.get_terrain()?;
+		let height = terrain.read_world_height(&terrain_data.borrow(), x, z);
+		Some(height)
+	}
+
+	//==============================================================================
+	/// 고친 지형 높이를 모두 올리기. (같은 지형 자료를 쓰는 물체 모두, 물체와 장면의 경계 상자도 다시 잰다)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	//==============================================================================
+	pub fn update_terrain_heights(&self, gl: &GlContext) {
+		// 높이는 짓는 자원이 없어 실패하지 않는다.
+		let _ = self.state.borrow_mut().update_object_terrain(gl, self.record_id, None, true);
+	}
+
+	//==============================================================================
+	/// 고친 지형 높이의 네모 올리기. (같은 지형 자료를 쓰는 물체 모두, 물체와 장면의 경계 상자도 다시 잰다)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `region`: 바뀐 네모. (TerrainData 의 편집 함수가 돌려준 것)
+	///
+	/// # 예제
+	/// 폭발로 땅 파기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, SceneObject3D, TerrainBrush};
+	///
+	/// fn dig_hole(gl: &GlContext, ground: &SceneObject3D) {
+	/// 	let Some(terrain_data) = ground.get_terrain_data() else {
+	/// 		return;
+	/// 	};
+	/// 	let mut brush = TerrainBrush::new(20.0, 20.0, 4.0);
+	/// 	brush.strength = -1.5;
+	/// 	let region = terrain_data.borrow_mut().raise_heights(&brush);
+	/// 	if let Some(region) = region {
+	/// 		ground.update_terrain_heights_in(gl, region);
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn update_terrain_heights_in(&self, gl: &GlContext, region: TerrainRegion) {
+		let _ = self.state.borrow_mut().update_object_terrain(gl, self.record_id, Some(region), true);
+	}
+
+	//==============================================================================
+	/// 고친 지형 레이어 무게를 모두 올리기. (같은 지형 자료를 쓰는 물체 모두, 레이어 수를 바꾼 뒤에도 이것을 부른다)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	///
+	/// # 돌려줌
+	/// 텍스처를 짓지 못하면 Err(까닭).
+	//==============================================================================
+	pub fn update_terrain_weights(&self, gl: &GlContext) -> Result<(), String> {
+		self.state.borrow_mut().update_object_terrain(gl, self.record_id, None, false)
+	}
+
+	//==============================================================================
+	/// 고친 지형 레이어 무게의 네모 올리기. (같은 지형 자료를 쓰는 물체 모두)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `region`: 무게 그림의 바뀐 네모. (TerrainData::paint_layer 가 돌려준 것)
+	///
+	/// # 돌려줌
+	/// 텍스처를 짓지 못하면 Err(까닭).
+	//==============================================================================
+	pub fn update_terrain_weights_in(&self, gl: &GlContext, region: TerrainRegion) -> Result<(), String> {
+		self.state.borrow_mut().update_object_terrain(gl, self.record_id, Some(region), false)
 	}
 
 	//==============================================================================
@@ -4853,7 +5232,7 @@ impl Scene3D {
 	//==============================================================================
 	pub fn remove_object_list(&self, gl: &GlContext, name_list: &[&str]) {
 		let renderer = self.state.borrow().renderer.clone();
-		self.state.borrow_mut().delete_objects(gl, &renderer.borrow(), name_list.iter().copied());
+		self.state.borrow_mut().delete_objects(gl, &mut renderer.borrow_mut(), name_list.iter().copied());
 	}
 
 	//==============================================================================
@@ -4991,6 +5370,7 @@ impl Scene3D {
 	pub fn update(&self, delta_time: f64) {
 		let mut state = self.state.borrow_mut();
 		state.elapsed_time += delta_time;
+		state.mtoon_delta_time += delta_time;
 		if !state.is_context_alive() {
 			return;
 		}

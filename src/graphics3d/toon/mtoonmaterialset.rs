@@ -465,6 +465,38 @@ impl MtoonMaterialSet {
 	}
 
 	//==============================================================================
+	/// 드로어블 하나의 그리기 꼴에서 빌리지 않는 값. (3D 씬이 물체의 값을 얹어 둔다, 빛과 재질과 움직임은 write_scene_draw_options 가 그릴 때 채운다)
+	//==============================================================================
+	pub(crate) fn read_static_draw_options(&self, drawable_index: usize) -> ToonDrawOptions<'static> {
+		self.draw_list.get(drawable_index).map(|draw_entry| draw_entry.draw_options).unwrap_or_default()
+	}
+
+	//==============================================================================
+	/// 씬이 둔 그리기 꼴에 지금의 빛과 재질, 텍스처의 움직임, 화면 비율 바깥선의 굵기 채우기.
+	///
+	/// # 인자
+	/// - `drawable_index`: 드로어블의 번호.
+	/// - `draw_options`: read_static_draw_options 에 물체의 값을 얹은 것.
+	/// - `is_uv_transform_given`: 물체가 텍스처의 옮김을 정했는지. (정했으면 그대로 둔다)
+	/// - `outline_view`: 카메라에서 모형까지의 거리와 세로 시야각. (update_screen_outline 의 인자)
+	//==============================================================================
+	pub(crate) fn write_scene_draw_options<'a>(&'a self, drawable_index: usize, draw_options: ToonDrawOptions<'a>, is_uv_transform_given: bool, outline_view: Option<(f64, f64)>) -> ToonDrawOptions<'a> {
+		let mut draw_options = draw_options;
+		let Some(draw_entry) = self.draw_list.get(drawable_index) else {
+			return draw_options;
+		};
+		draw_options.light_set = draw_entry.light_position.map(|light_position| &self.light_list[light_position].light_set);
+		draw_options.material = draw_entry.motion.as_ref().map(|motion| &motion.material).or(self.toon_material.as_ref());
+		if !is_uv_transform_given {
+			draw_options.uv_transform = draw_entry.draw_options.uv_transform;
+		}
+		if let (Some(maximum_distance), Some((distance, field_of_view))) = (draw_entry.maximum_outline_distance, outline_view) {
+			draw_options.outline_width_scale = read_screen_outline_scale(distance, maximum_distance, field_of_view);
+		}
+		draw_options
+	}
+
+	//==============================================================================
 	/// 뼈대 모형의 드로어블마다의 꼴 반환. (load_for_skinned_model 로 지은 묶음의 것, 원본 getDrawableOptionsList)
 	///
 	/// # 돌려줌
@@ -538,7 +570,7 @@ impl MtoonMaterialSet {
 	pub fn update_screen_outline(&mut self, distance: f64, field_of_view: f64) {
 		for draw_entry in self.draw_list.iter_mut() {
 			if let Some(maximum_distance) = draw_entry.maximum_outline_distance {
-				draw_entry.draw_options.outline_width_scale = 2.0 * distance.min(maximum_distance) * (field_of_view / 2.0).tan();
+				draw_entry.draw_options.outline_width_scale = read_screen_outline_scale(distance, maximum_distance, field_of_view);
 			}
 		}
 	}
@@ -557,6 +589,13 @@ impl MtoonMaterialSet {
 		self.light_list.clear();
 		self.draw_list.clear();
 	}
+}
+
+//==============================================================================
+/// 화면 비율 바깥선의 굵기의 배. (그 거리에서 화면 높이에 드는 길이)
+//==============================================================================
+fn read_screen_outline_scale(distance: f64, maximum_distance: f64, field_of_view: f64) -> f64 {
+	2.0 * distance.min(maximum_distance) * (field_of_view / 2.0).tan()
 }
 
 //==============================================================================

@@ -149258,8 +149258,8 @@
 		{
 			"name": "graphics3d/scene3d",
 			"summary": {
-				"ko": "3D 씬. (.scene3d.json 하나로 카메라, 빛, 환경, 그림자, 툰, 후처리, 재질, 물체를 짓고 그리고 저장한다, 원본 src/graphics3d/scene3d.js, 유니티의 씬 파일, 언리얼의 레벨 자리)\n- 같은 씬 파일과 같은 모형 파일이면 어느 도구에서 열어도 같은 화면이다. 팀마다 뷰어를 따로 짓지 않고 씬 파일 하나를 나눠 쓴다.\n- 새 렌더러가 아니다. ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, SkinnedModel 을 문서대로 조립한다.\n  그래서 화면은 같은 값으로 손수 조립한 것과 바이트까지 같다.\n- 문서가 하나뿐인 원본이다. 고치는 함수는 모두 문서를 고치고 엔진 객체를 문서에 맞춘다. 그래서 to_json_text 가 곧 지금 상태이고, 읽고 저장하고 다시 읽으면 같은 화면이다.\n  엔진 객체(get_renderer, get_post_process_mut 같은 것)를 바로 고친 것은 문서에 담기지 않는다.\n- 읽기: load_from_url(애셋 경로나 주소, 손잡이) 와 load_from_url_async(엔진 작업에서 await), create_from_files(글, 파일 읽는 함수). 파일 경로는 씬 파일이 든 폴더에서의 자리다. 빈 씬은 new 로 짓는다.\n- 고치기: 구역은 set_settings(gl, SceneSection3D::X, 값), 카메라는 set_camera_settings, 재질은 set_material_settings, 물체는 add_object, remove_object, find_object 다. 값은 씬 파일의 칸 이름을 쓰는 serde_json::Value 다.\n  준 칸만 고치고 null 은 그 칸을 지워 처음 값으로 돌린다. 파일을 읽는 고침은 부른 차례대로 하나씩 한다.\n- 그리기: 프레임마다 update(흐른 시간) 와 draw(gl, ...). 엔진 씬 안에서는 attach_to_view(ToonView3D) 로 노드 사각형에 그린다.\n- 적지 않은 구역은 쓰지 않는다. (postProcess, screenOutline, shadow, fog, 환경의 sky 와 file) 빈 객체를 적으면 엔진의 처음 값으로 켠다.\n- 빈 자리(isSlot): 모형을 갈아 끼우라고 비워 둔 물체다. fit 을 적으면 모형의 기본 자세를 그 크기로 맞춰 바닥 가운데를 물체의 자리에 놓으므로, 센티미터로 만든 모형도 미터로 만든 모형도 같은 크기로 선다.\n- 프리팹(prefab): 다른 씬 파일의 물체들을 통째로 놓은 물체다. 같은 파일을 몇 번이든 놓고, 저장에는 그 경로만 남아 원본 파일이 바뀌면 모두 따라 바뀐다. (유니티의 프리팹)\n  놓은 자리마다 고치는 것은 그 물체의 자리와 보임, tag, userData 다. 안의 물체는 \"놓은 물체/안의 물체\" 이름으로 찾아 읽기만 한다. 파일 안의 프리팹도 읽고, 자신을 가리키는 고리는 알리고 막는다.\n  그 파일의 카메라와 빛과 환경 같은 구역은 읽지 않는다. 모형과 텍스처의 경로는 프리팹 파일의 폴더에서 푼다.\n- 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.\n- 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.\n- 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다.\n- 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.\n  재질을 적지 않은 모형은 파일의 재질(LitMaterial), 기본 도형은 흰 Lit 이다.\n- 반사 프로브: faceFiles 를 적지 않은 것은 그릴 때 장면을 찍고, 씬을 고치면 다시 찍는다. (클립이 움직인 것만으로는 다시 찍지 않는다, 움직이는 것까지 비추려면 refresh 를 continuous 로)\n- 색 공간: 씬 파일의 colorSpace 로 그린다. (적지 않으면 gamma) 엔진의 색 공간과 다르면 한 번 알린다. (엔진이 그리는 2D 와 다른 3D 는 이 씬의 값 그대로 맞게 나온다)\n- 품질 단계: 엔진이 있으면 파일에 적지 않은 품질 항목(그림자 해상도 같은 것)은 엔진의 품질 단계를 따른다. 어디서나 똑같아야 하는 값은 파일에 적는다.\n- 컨텍스트를 잃으면(웹) 되살아난 뒤 첫 그리기에서 문서와 파일로 다시 짓는다. (그동안 draw 는 아무것도 하지 않는다)\n- glTF 2.0 과 같은 뜻: 오른손 좌표와 +Y 위, 회전 쿼터니언 [x, y, z, w], 라디안, 선형 색, 세로 시야각, 스포트라이트의 안팎 각, 빛이 나아가는 쪽, Lit 재질의 인자.\n  다른 것: 이름이 겹치지 않아야 하고(부모와 재질을 이름으로 가리킨다), 카메라와 빛은 노드에 붙지 않는 월드 값이며, 바탕색의 알파는 opacity, 직교 카메라의 orthographicHeight 는 ymag 의 두 배다.\n  빛의 세기는 칸델라가 아니라 엔진의 배다. (light.isEnergyNormalized 를 켜면 바탕색을 π 로 나눠 칸델라와 같은 셈이 된다)\n- 원본과 다른 점: GL 을 쓰는 함수는 gl 을 받는다. 원본이 프로미스를 돌려주는 고침은 여기서 Result<SceneTask3D> 다. 꼴이 틀렸거나 그 자리에서 읽어 실패하면 바로 Err 이고(문서와 화면은 앞의 값으로 돌아간다),\n  웹처럼 파일을 받는 동안이면 아직 끝나지 않은 SceneTask3D 다. 받는 동안의 일은 draw 와 SceneTask3D 의 await 가 이어 간다.\n  Scene3D 와 SceneObject3D 는 원본의 참조처럼 나눠 드는 손잡이다. (clone 은 같은 씬을 가리킨다) 다 쓰면 destroy 를 부른다.",
-				"en": "3D scene. (builds, draws, and saves the camera, light, environment, shadows, toon, post-processing, materials, and objects from one .scene3d.json, the original src/graphics3d/scene3d.js, the place of a Unity scene file and an Unreal level)\n- The same scene file and the same model file give the same picture in any tool. Teams share one scene file instead of building a viewer each.\n- It is not a new renderer. It assembles ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, and SkinnedModel as the document says.\n  So the picture is byte for byte the same as one assembled by hand with the same values.\n- The document is the single source. Every function that changes something changes the document and makes the engine objects match it. So to_json_text is the current state, and reading, saving, and reading again gives the same picture.\n  Changes made directly to engine objects (such as get_renderer or get_post_process_mut) are not carried into the document.\n- Reading: load_from_url(asset path or url, handle) and load_from_url_async(await in an engine task), create_from_files(text, file reading function). File paths are seen from the folder that holds the scene file. An empty scene is built with new.\n- Changing: sections with set_settings(gl, SceneSection3D::X, values), cameras with set_camera_settings, materials with set_material_settings, objects with add_object, remove_object, and find_object. Values are serde_json::Value using the field names of the scene file.\n  Only the fields that are passed change, and null removes the field and returns it to the initial value. Changes that read files run one at a time in the order they were called.\n- Drawing: update(elapsed time) and draw(gl, ...) every frame. Inside an engine scene, attach_to_view(ToonView3D) draws in the rectangle of a node.\n- A section that is not written is not used. (postProcess, screenOutline, shadow, fog, the sky and file of the environment) Writing an empty object turns it on with the initial values of the engine.\n- Slot (isSlot): an object left empty so a model can be swapped in. With fit, the default pose of the model is sized to that size and the middle of its floor is placed at the position of the object, so a model made in centimeters and one made in meters stand at the same size.\n- Prefab (prefab): an object that places the objects of another scene file as a whole. The same file can be placed any number of times, only its path remains when saved, and when the original file changes they all change with it. (Unity prefab)\n  What you change per placement is the position, visibility, tag, and userData of that object. Inner objects are only found by the name \"placed object/inner object\" and read. Prefabs inside the file are read too, and a loop that points to itself is reported and blocked.\n  Sections of that file such as cameras, lights, and environment are not read. Paths of models and textures are resolved from the folder of the prefab file.\n- Automatic fitting: the fit of a camera sets the distance and the target so the object is in view, and a shadow without extent is fitted to cover every caster. Both include the places reached while a clip runs, so they are not shaken by the time of a clip.\n- Model files: GLB (.glb, .vrm) and binary FBX (.fbx). For FBX, the units and axes in the file are resolved to meters and +Y up, and meshes without a skin are drawn too. External textures are looked up at the relative path seen from the model file and next to the model. One that is not found is left out and reported by get_model_warning_list.\n- Animation: a model without animation is in the default pose of the model file. When written, that clip advances by the time of update.\n- Materials: lit, toon, unlit, skin. With isMaterialFollowed on, it inherits the material of the model file (base image, normal map, emission, faces and alpha) and only the fields that are written cover it. Whatever model comes to a slot becomes toon with its own picture.\n  A model without a written material uses the material of the file (LitMaterial), and a primitive shape is a white Lit.\n- Reflection probes: one without faceFiles photographs the scene when drawing and photographs it again when the scene changes. (a moving clip alone does not photograph again, set refresh to continuous to reflect moving things)\n- Color space: it draws in the colorSpace of the scene file. (gamma when omitted) If it differs from the color space of the engine a notice is shown once. (a 3D scene that differs from the 2D that the engine draws comes out right with this scene's value as it is)\n- Quality levels: when there is an engine, quality items that the file does not state (such as the shadow resolution) follow the quality level of the engine. Values that must be the same everywhere are written in the file.\n- When the context is lost (web), they are rebuilt from the document and the files at the first draw after it comes back. (draw does nothing in between)\n- Same meaning as glTF 2.0: right handed coordinates with +Y up, rotation quaternions [x, y, z, w], radians, linear colors, vertical field of view, inner and outer angles of a spot light, the way the light travels, the parameters of the Lit material.\n  Different: names must not repeat (parents and materials are pointed to by name), cameras and lights are world values not attached to a node, the alpha of the background color is opacity, and orthographicHeight of an orthographic camera is twice ymag.\n  The light intensity is a multiplier of the engine, not candela. (with light.isEnergyNormalized on the background color is divided by π and it matches candela)\n- Differences from the original: functions that use GL take gl. A change for which the original returns a promise is Result<SceneTask3D> here. If the shape is wrong or reading fails on the spot, it is Err at once (the document and the picture return to the previous values),\n  and while files are being received as on the web, it is a SceneTask3D that has not finished yet. The work during receiving is carried on by draw and by await of SceneTask3D.\n  Scene3D and SceneObject3D are handles held in common like references of the original. (clone points to the same scene) Call destroy when done."
+				"ko": "3D 씬. (.scene3d.json 하나로 카메라, 빛, 환경, 그림자, 툰, 후처리, 재질, 물체를 짓고 그리고 저장한다, 원본 src/graphics3d/scene3d.js, 유니티의 씬 파일, 언리얼의 레벨 자리)\n- 같은 씬 파일과 같은 모형 파일이면 어느 도구에서 열어도 같은 화면이다. 팀마다 뷰어를 따로 짓지 않고 씬 파일 하나를 나눠 쓴다.\n- 새 렌더러가 아니다. ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, SkinnedModel 을 문서대로 조립한다.\n  그래서 화면은 같은 값으로 손수 조립한 것과 바이트까지 같다.\n- 문서가 하나뿐인 원본이다. 고치는 함수는 모두 문서를 고치고 엔진 객체를 문서에 맞춘다. 그래서 to_json_text 가 곧 지금 상태이고, 읽고 저장하고 다시 읽으면 같은 화면이다.\n  엔진 객체(get_renderer, get_post_process_mut 같은 것)를 바로 고친 것은 문서에 담기지 않는다.\n- 읽기: load_from_url(애셋 경로나 주소, 손잡이) 와 load_from_url_async(엔진 작업에서 await), create_from_files(글, 파일 읽는 함수). 파일 경로는 씬 파일이 든 폴더에서의 자리다. 빈 씬은 new 로 짓는다.\n- 고치기: 구역은 set_settings(gl, SceneSection3D::X, 값), 카메라는 set_camera_settings, 재질은 set_material_settings, 물체는 add_object, remove_object, find_object 다. 값은 씬 파일의 칸 이름을 쓰는 serde_json::Value 다.\n  준 칸만 고치고 null 은 그 칸을 지워 처음 값으로 돌린다. 파일을 읽는 고침은 부른 차례대로 하나씩 한다.\n- 그리기: 프레임마다 update(흐른 시간) 와 draw(gl, ...). 엔진 씬 안에서는 attach_to_view(ToonView3D) 로 노드 사각형에 그린다.\n- 적지 않은 구역은 쓰지 않는다. (postProcess, screenOutline, shadow, fog, 환경의 sky 와 file) 빈 객체를 적으면 엔진의 처음 값으로 켠다.\n- 빈 자리(isSlot): 모형을 갈아 끼우라고 비워 둔 물체다. fit 을 적으면 모형의 기본 자세를 그 크기로 맞춰 바닥 가운데를 물체의 자리에 놓으므로, 센티미터로 만든 모형도 미터로 만든 모형도 같은 크기로 선다.\n- 프리팹(prefab): 다른 씬 파일의 물체들을 통째로 놓은 물체다. 같은 파일을 몇 번이든 놓고, 저장에는 그 경로만 남아 원본 파일이 바뀌면 모두 따라 바뀐다. (유니티의 프리팹)\n  놓은 자리마다 고치는 것은 그 물체의 자리와 보임, tag, userData 다. 안의 물체는 \"놓은 물체/안의 물체\" 이름으로 찾아 읽기만 한다. 파일 안의 프리팹도 읽고, 자신을 가리키는 고리는 알리고 막는다.\n  그 파일의 카메라와 빛과 환경 같은 구역은 읽지 않는다. 모형과 텍스처의 경로는 프리팹 파일의 폴더에서 푼다.\n- 지형(terrain): 높이와 레이어 무게는 지형 파일(TerrainData::write_bytes)에 있고, 레이어의 값과 그림과 재질의 갈래는 씬 파일에 적는다. 물체의 자리는 지형의 첫 점(모서리)이 놓이는 곳이다.\n  지형은 옮기기만 한다. rotation 이나 scale 을 적으면 알리고 막는다. 부모가 돌거나 커도 지형은 부모가 옮긴 자리에 곧게 제 크기로 놓이고, 지형에 딸린 물체도 그 자리에서 셈한다. (유니티의 Terrain 과 같다)\n  땅의 높이는 SceneObject3D::read_terrain_height, 붓으로 고친 것은 update_terrain_heights 와 update_terrain_weights 로 올린다.\n- 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.\n- 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.\n- VRM 의 툰 재질: isMtoonFollowed 를 켜면 모형 파일의 MToon 재질(1.0 과 0.x)로 그린다. 바깥선과 텍스처의 흐름까지 나온다. 물체나 드로어블에 재질을 적은 것은 그 재질이 먼저다. MToon 이 없는 파일이면 켜도 그대로다.\n- 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다.\n- 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.\n  재질을 적지 않은 모형은 파일의 재질(LitMaterial), 기본 도형은 흰 Lit 이다.\n- 반사 프로브: faceFiles 를 적지 않은 것은 그릴 때 장면을 찍고, 씬을 고치면 다시 찍는다. (클립이 움직인 것만으로는 다시 찍지 않는다, 움직이는 것까지 비추려면 refresh 를 continuous 로)\n- 색 공간: 씬 파일의 colorSpace 로 그린다. (적지 않으면 gamma) 엔진의 색 공간과 다르면 한 번 알린다. (엔진이 그리는 2D 와 다른 3D 는 이 씬의 값 그대로 맞게 나온다)\n- 품질 단계: 엔진이 있으면 파일에 적지 않은 품질 항목(그림자 해상도 같은 것)은 엔진의 품질 단계를 따른다. 어디서나 똑같아야 하는 값은 파일에 적는다.\n- 컨텍스트를 잃으면(웹) 되살아난 뒤 첫 그리기에서 문서와 파일로 다시 짓는다. (그동안 draw 는 아무것도 하지 않는다)\n- glTF 2.0 과 같은 뜻: 오른손 좌표와 +Y 위, 회전 쿼터니언 [x, y, z, w], 라디안, 선형 색, 세로 시야각, 스포트라이트의 안팎 각, 빛이 나아가는 쪽, Lit 재질의 인자.\n  다른 것: 이름이 겹치지 않아야 하고(부모와 재질을 이름으로 가리킨다), 카메라와 빛은 노드에 붙지 않는 월드 값이며, 바탕색의 알파는 opacity, 직교 카메라의 orthographicHeight 는 ymag 의 두 배다.\n  빛의 세기는 칸델라가 아니라 엔진의 배다. (light.isEnergyNormalized 를 켜면 바탕색을 π 로 나눠 칸델라와 같은 셈이 된다)\n- 원본과 다른 점: GL 을 쓰는 함수는 gl 을 받는다. 원본이 프로미스를 돌려주는 고침은 여기서 Result<SceneTask3D> 다. 꼴이 틀렸거나 그 자리에서 읽어 실패하면 바로 Err 이고(문서와 화면은 앞의 값으로 돌아간다),\n  웹처럼 파일을 받는 동안이면 아직 끝나지 않은 SceneTask3D 다. 받는 동안의 일은 draw 와 SceneTask3D 의 await 가 이어 간다.\n  Scene3D 와 SceneObject3D 는 원본의 참조처럼 나눠 드는 손잡이다. (clone 은 같은 씬을 가리킨다) 다 쓰면 destroy 를 부른다.",
+				"en": ""
 			},
 			"examples": [
 				{
@@ -149677,8 +149677,8 @@
 									"name": "values",
 									"type": "Value",
 									"description": {
-										"ko": "고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, model, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)",
-										"en": "Object of the fields to change. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, model, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)"
+										"ko": "고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, terrain, model, isMtoonFollowed, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)",
+										"en": ""
 									}
 								}
 							],
@@ -149944,6 +149944,214 @@
 									"language": "rust"
 								}
 							]
+						},
+						{
+							"kind": "method",
+							"name": "get_terrain",
+							"signature": "pub fn get_terrain(&self) -> Option<Ref<'_, Terrain3D>>",
+							"params": [],
+							"returns": {
+								"type": "Option<Ref<'_, Terrain3D>>",
+								"description": {
+									"ko": "지형. (지형이 아니거나 아직 읽는 중이면 None, 씬의 것이라 지우지 않는다, 빌린 동안 씬을 고치거나 그리지 않는다)",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "그리는 지형 반환. (물체의 terrain, 광선으로 맞히기와 조각의 단계 같은 것을 볼 때)",
+								"en": ""
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						},
+						{
+							"kind": "method",
+							"name": "get_terrain_data",
+							"signature": "pub fn get_terrain_data(&self) -> Option<Rc<RefCell<TerrainData>>>",
+							"params": [],
+							"returns": {
+								"type": "Option<Rc<RefCell<TerrainData>>>",
+								"description": {
+									"ko": "지형 자료. (지형이 아니거나 아직 읽는 중이면 None, 고치려고 빌린 것은 씬의 함수를 부르기 전에 놓는다)",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "지형 자료 반환. (높이와 레이어 무게, 같은 파일을 쓰는 물체는 하나를 나눠 쓴다)\n- 고친 뒤에는 바뀐 네모를 update_terrain_heights_in 이나 update_terrain_weights_in 에 준다. 고친 것은 씬의 글이 아니라 write_bytes 로 낸 지형 파일에 담긴다.",
+								"en": ""
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						},
+						{
+							"kind": "method",
+							"name": "read_terrain_height",
+							"signature": "pub fn read_terrain_height(&self, x: f64, z: f64) -> Option<f64>",
+							"params": [
+								{
+									"name": "x",
+									"type": "f64",
+									"description": {
+										"ko": "월드 x.",
+										"en": "World x."
+									}
+								},
+								{
+									"name": "z",
+									"type": "f64",
+									"description": {
+										"ko": "월드 z.",
+										"en": "World z."
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<f64>",
+								"description": {
+									"ko": "월드 y. (지형 밖이면 가장 가까운 가장자리, 지형이 아니거나 아직 읽는 중이면 None)",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "월드 자리의 땅 높이 읽기. (캐릭터의 발, 물건 놓기)",
+								"en": ""
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "지형을 놓고 땅의 높이에 공 세우기",
+										"en": ""
+									},
+									"code": "use serde_json::json;\nuse vanilla::{GlContext, Scene3D, Scene3DOptions, TerrainBrush, TerrainData, TerrainDataOptions};\n\nfn place_ball(gl: &GlContext) -> Result<(), String> {\n\tlet mut data_options = TerrainDataOptions::default();\n\tdata_options.resolution = 65;\n\tdata_options.width = 64.0;\n\tdata_options.depth = 64.0;\n\tlet mut terrain_data = TerrainData::create(&data_options).ok_or(\"wrong size\")?;\n\tlet mut brush = TerrainBrush::new(32.0, 32.0, 20.0);\n\tbrush.strength = 6.0;\n\tterrain_data.raise_heights(&brush);\n\tlet scene = Scene3D::new(gl, Scene3DOptions::default())?;\n\tscene.set_file_bytes(\"ground.terrain\", Some(terrain_data.write_bytes()));\n\tlet ground = scene.add_object(gl, json!({ \"name\": \"ground\", \"position\": [-32, 0, -32], \"terrain\": { \"file\": \"ground.terrain\", \"layers\": [{ \"color\": [0.2, 0.4, 0.1] }] } }))?;\n\tlet height = ground.read_terrain_height(0.0, 0.0).ok_or(\"no terrain\")?;\n\tassert_eq!(height, 6.0);\n\tscene.add_object(gl, json!({ \"name\": \"ball\", \"mesh\": { \"type\": \"sphere\" }, \"position\": [0, height + 0.5, 0] }))?;\n\tscene.destroy(gl);\n\tOk(())\n}",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "method",
+							"name": "update_terrain_heights",
+							"signature": "pub fn update_terrain_heights(&self, gl: &GlContext)",
+							"params": [
+								{
+									"name": "gl",
+									"type": "&GlContext",
+									"description": {
+										"ko": "씬을 지은 GL 컨텍스트.",
+										"en": "GL context the scene was built in."
+									}
+								}
+							],
+							"description": {
+								"ko": "고친 지형 높이를 모두 올리기. (같은 지형 자료를 쓰는 물체 모두, 물체와 장면의 경계 상자도 다시 잰다)",
+								"en": ""
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						},
+						{
+							"kind": "method",
+							"name": "update_terrain_heights_in",
+							"signature": "pub fn update_terrain_heights_in(&self, gl: &GlContext, region: TerrainRegion)",
+							"params": [
+								{
+									"name": "gl",
+									"type": "&GlContext",
+									"description": {
+										"ko": "씬을 지은 GL 컨텍스트.",
+										"en": "GL context the scene was built in."
+									}
+								},
+								{
+									"name": "region",
+									"type": "TerrainRegion",
+									"description": {
+										"ko": "바뀐 네모. (TerrainData 의 편집 함수가 돌려준 것)",
+										"en": ""
+									}
+								}
+							],
+							"description": {
+								"ko": "고친 지형 높이의 네모 올리기. (같은 지형 자료를 쓰는 물체 모두, 물체와 장면의 경계 상자도 다시 잰다)",
+								"en": ""
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "폭발로 땅 파기",
+										"en": ""
+									},
+									"code": "use vanilla::{GlContext, SceneObject3D, TerrainBrush};\n\nfn dig_hole(gl: &GlContext, ground: &SceneObject3D) {\n\tlet Some(terrain_data) = ground.get_terrain_data() else {\n\t\treturn;\n\t};\n\tlet mut brush = TerrainBrush::new(20.0, 20.0, 4.0);\n\tbrush.strength = -1.5;\n\tlet region = terrain_data.borrow_mut().raise_heights(&brush);\n\tif let Some(region) = region {\n\t\tground.update_terrain_heights_in(gl, region);\n\t}\n}",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "method",
+							"name": "update_terrain_weights",
+							"signature": "pub fn update_terrain_weights(&self, gl: &GlContext) -> Result<(), String>",
+							"params": [
+								{
+									"name": "gl",
+									"type": "&GlContext",
+									"description": {
+										"ko": "씬을 지은 GL 컨텍스트.",
+										"en": "GL context the scene was built in."
+									}
+								}
+							],
+							"returns": {
+								"type": "Result<(), String>",
+								"description": {
+									"ko": "텍스처를 짓지 못하면 Err(까닭).",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "고친 지형 레이어 무게를 모두 올리기. (같은 지형 자료를 쓰는 물체 모두, 레이어 수를 바꾼 뒤에도 이것을 부른다)",
+								"en": ""
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						},
+						{
+							"kind": "method",
+							"name": "update_terrain_weights_in",
+							"signature": "pub fn update_terrain_weights_in(&self, gl: &GlContext, region: TerrainRegion) -> Result<(), String>",
+							"params": [
+								{
+									"name": "gl",
+									"type": "&GlContext",
+									"description": {
+										"ko": "씬을 지은 GL 컨텍스트.",
+										"en": "GL context the scene was built in."
+									}
+								},
+								{
+									"name": "region",
+									"type": "TerrainRegion",
+									"description": {
+										"ko": "무게 그림의 바뀐 네모. (TerrainData::paint_layer 가 돌려준 것)",
+										"en": ""
+									}
+								}
+							],
+							"returns": {
+								"type": "Result<(), String>",
+								"description": {
+									"ko": "텍스처를 짓지 못하면 Err(까닭).",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "고친 지형 레이어 무게의 네모 올리기. (같은 지형 자료를 쓰는 물체 모두)",
+								"en": ""
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
 						},
 						{
 							"kind": "method",
@@ -207666,8 +207874,8 @@
 									"name": "options",
 									"type": "ToonDrawOptions<'a>",
 									"description": {
-										"ko": "모든 조각의 그리기 꼴. (DrawQueue3D::add_mesh 의 꼴, casts_shadow, receives_shadow, line_id, stencil 같은 것)\nindex_start 와 index_count 는 지형이 단계마다 정하니 읽지 않는다. 단계 색 보기를 켜면 tint_color 도, 지형 재질을 걸면 material 과 mesh_material 과 on_before_draw 도 지형이 정한다.",
-										"en": "Draw options of all patches. (the form of DrawQueue3D::add_mesh, such as casts_shadow, receives_shadow, line_id, stencil)\nindex_start and index_count are set by the terrain per level, so they are not read. When the level color view is on, the terrain also sets tint_color, and when a terrain material is applied, it also sets material, mesh_material, and on_before_draw."
+										"ko": "모든 조각의 그리기 꼴. (DrawQueue3D::add_mesh 의 꼴, casts_shadow, receives_shadow, line_id, stencil 같은 것)\nline_id 를 주지 않으면 모든 조각이 첫 조각의 담은 차례 번호를 같이 쓴다. (조각 사이에 화면 바깥선이 생기지 않게)\nindex_start 와 index_count 는 지형이 단계마다 정하니 읽지 않는다. 단계 색 보기를 켜면 tint_color 도, 지형 재질을 걸면 material 과 mesh_material 과 on_before_draw 도 지형이 정한다.",
+										"en": ""
 									}
 								}
 							],
@@ -207677,6 +207885,35 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terrain3d.rs"
+						},
+						{
+							"kind": "method",
+							"name": "get_bounds",
+							"signature": "pub fn get_bounds(&self) -> SceneBounds3D",
+							"params": [],
+							"returns": {
+								"type": "SceneBounds3D",
+								"description": {
+									"ko": "상자. (월드의 상자는 get_position 을 더한다)",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "지형 좌표의 경계 상자 반환. (첫 점이 원점, update_heights 가 올린 높이까지)",
+								"en": ""
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/terrain3d.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "언덕의 높이",
+										"en": ""
+									},
+									"code": "use vanilla::{GlContext, Terrain3D, Terrain3DOptions, TerrainBrush, TerrainData, TerrainDataOptions};\n\nfn read_hill_height(gl: &GlContext) -> Result<f64, String> {\n\tlet mut terrain_data = TerrainData::create(&TerrainDataOptions::default()).ok_or(\"wrong size\")?;\n\tlet mut brush = TerrainBrush::new(64.0, 64.0, 40.0);\n\tbrush.strength = 3.0;\n\tterrain_data.raise_heights(&brush);\n\tOk(Terrain3D::new(gl, &terrain_data, &Terrain3DOptions::default())?.get_bounds().maximum[1])\n}",
+									"language": "rust"
+								}
+							]
 						},
 						{
 							"kind": "method",
@@ -207812,7 +208049,7 @@
 								"ko": "언덕을 해와 그림자 아래 그리고, 고친 네모만 다시 올리기",
 								"en": "Drawing a hill under the sun and shadows, and uploading only the changed rectangle again"
 							},
-							"code": "use vanilla::{Camera3D, DrawQueue3D, Terrain3D, Terrain3DOptions, TerrainBrush, TerrainData, TerrainDataOptions, ToonDrawOptions, ToonRenderer, Vector3};\n\nfn draw_hill(gl: &vanilla::GlContext, renderer: &mut ToonRenderer) -> Result<(), String> {\n\tlet mut terrain_data = TerrainData::create(&TerrainDataOptions::default()).ok_or(\"terrain data failed\")?;\n\tlet mut brush = TerrainBrush::new(64.0, 64.0, 40.0);\n\tbrush.strength = 15.0;\n\tterrain_data.raise_heights(&brush);\n\tlet mut terrain = Terrain3D::new(gl, &terrain_data, &Terrain3DOptions::default())?;\n\tterrain.set_position(-64.0, 0.0, -64.0);\n\tlet mut camera = Camera3D::new();\n\tcamera.set_perspective(std::f64::consts::PI / 3.0, 0.1, 500.0);\n\tcamera.look_at(Vector3::create(0.0, 40.0, 80.0), Vector3::zero(), Vector3::up());\n\tlet mut draw_queue = DrawQueue3D::new();\n\tterrain.add_to_draw_queue(&mut draw_queue, &camera, 720.0, ToonDrawOptions::default());\n\tdraw_queue.draw(gl, renderer, &camera);\n\tdrop(draw_queue);\n\tif let Some(region) = terrain_data.raise_heights(&TerrainBrush::new(30.0, 30.0, 8.0)) {\n\t\tterrain.update_heights_in(gl, &terrain_data, region);\n\t}\n\tterrain.destroy(gl);\n\tOk(())\n}",
+							"code": "use vanilla::{Camera3D, DrawQueue3D, Terrain3D, Terrain3DOptions, TerrainBrush, TerrainData, TerrainDataOptions, ToonDrawOptions, ToonRenderer, Vector3};\n\nfn draw_hill(gl: &vanilla::GlContext, renderer: &mut ToonRenderer) -> Result<(), String> {\n\tlet mut terrain_data = TerrainData::create(&TerrainDataOptions::default()).ok_or(\"terrain data failed\")?;\n\tlet mut brush = TerrainBrush::new(64.0, 64.0, 40.0);\n\tbrush.strength = 15.0;\n\tterrain_data.raise_heights(&brush);\n\tlet mut terrain = Terrain3D::new(gl, &terrain_data, &Terrain3DOptions::default())?;\n\tterrain.set_position(-64.0, 0.0, -64.0);\n\tlet mut camera = Camera3D::new();\n\tcamera.set_perspective(std::f64::consts::PI / 3.0, 0.1, 500.0);\n\tcamera.look_at(Vector3::create(0.0, 40.0, 80.0), Vector3::zero(), Vector3::up());\n\tlet mut draw_queue = DrawQueue3D::new();\n\tterrain.add_to_draw_queue(&mut draw_queue, &camera, 720.0, ToonDrawOptions::default());\n\tdraw_queue.draw(gl, renderer, &camera);\n\tdrop(draw_queue);\n\t// Upload only the rectangle that changed.\n\tif let Some(region) = terrain_data.raise_heights(&TerrainBrush::new(30.0, 30.0, 8.0)) {\n\t\tterrain.update_heights_in(gl, &terrain_data, region);\n\t}\n\tterrain.destroy(gl);\n\tOk(())\n}",
 							"language": "rust"
 						}
 					]
@@ -209002,6 +209239,44 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "remove_layer",
+							"signature": "pub fn remove_layer(&mut self, layer_index: usize) -> bool",
+							"params": [
+								{
+									"name": "layer_index",
+									"type": "usize",
+									"description": {
+										"ko": "뺄 레이어 번호.",
+										"en": ""
+									}
+								}
+							],
+							"returns": {
+								"type": "bool",
+								"description": {
+									"ko": "뺐으면 true. (없는 번호이거나 레이어가 하나뿐이면 false, 지형에는 Terrain3D::update_weights 로 올린다)",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "레이어 하나 빼기. (뒤의 레이어가 한 칸씩 당겨지고, 빠진 몫은 남은 레이어가 나눠 갖는다)\n- 빠진 레이어만 덮던 칸은 레이어 0 이 덮는다.",
+								"en": ""
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/terraindata.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "가운데 레이어를 빼기",
+										"en": ""
+									},
+									"code": "use vanilla::{TerrainBrush, TerrainData, TerrainDataOptions};\n\nlet mut options = TerrainDataOptions::default();\noptions.layer_count = 3;\nlet mut terrain_data = TerrainData::create(&options).expect(\"valid size\");\nterrain_data.paint_layer(&TerrainBrush::new(64.0, 64.0, 20.0), 2);\nassert!(terrain_data.remove_layer(1));\nassert_eq!((terrain_data.get_layer_count(), terrain_data.read_dominant_layer(64.0, 64.0)), (2, 1));",
+									"language": "rust"
+								}
+							]
 						},
 						{
 							"kind": "method",
