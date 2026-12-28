@@ -266,6 +266,43 @@ pub struct SceneRaycastHit3D {
 }
 
 //==============================================================================
+/// 모형 파일에서 다 읽지 못한 것 하나. (SceneObject3D::get_model_warning_list)
+/// - 코드: noMesh (그릴 메시가 없음), textureMissing (텍스처 파일이 없음), textureUnreadable (풀지 못하는 그림), leftHandedAxes (왼손 좌표), inBetweenShape (사이 셰이프), unknownDeformer (읽지 않는 디포머), tooManyShapes (그리는 수를 넘은 블렌드 셰이프), sphericRotation (SphericXYZ 회전 차례), inheritType (InheritType).
+/// - 글로 찍으면 text 가 나온다. 다른 언어로 보이려면 코드로 글을 고른다.
+///
+/// # 예제
+/// 없는 텍스처의 이름을 영어로 알리기
+/// ```rust
+/// use vanilla::SceneModelWarning3D;
+///
+/// fn compose_message(warning: &SceneModelWarning3D) -> String {
+/// 	match warning.code.as_str() {
+/// 		"textureMissing" => format!("Missing texture: {}", warning.name_list.join(", ")),
+/// 		_ => warning.to_string(),
+/// 	}
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SceneModelWarning3D {
+	/// 무엇을 못 읽었는지의 코드.
+	pub code: String,
+	/// 파일에 적힌 이름들. (텍스처, 블렌드 셰이프, 디포머, 노드)
+	pub name_list: Vec<String>,
+	/// 찾은 자리들. (textureMissing 만)
+	pub path_list: Vec<String>,
+	/// 콘솔에 적는 글.
+	pub text: String,
+}
+
+impl std::fmt::Display for SceneModelWarning3D {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter.write_str(&self.text)
+	}
+}
+
+//==============================================================================
 /// 파일을 받는 것. (손잡이마다 하나, 웹은 받는 동안 프레임이 계속 돈다)
 //==============================================================================
 pub(super) struct SceneFileFetcher {
@@ -431,7 +468,7 @@ struct SceneModel {
 	/// FBX 의 그림. (json 의 textures 가 가리킨다, GLB 면 None)
 	image_bytes_list: Option<Vec<Rc<Vec<u8>>>>,
 	/// 다 읽지 못한 것을 알릴 글.
-	warning_list: Vec<String>,
+	warning_list: Vec<SceneModelWarning3D>,
 	/// 쓰는 물체의 수.
 	count: usize,
 	/// 기본 자세의 상자. (모형 좌표)
@@ -2520,7 +2557,7 @@ impl SceneState {
 			fbx.warning_list.extend(write_scene_fbx_texture(&mut fbx.scene_data, &missing_texture, image_bytes));
 		}
 		for warning in &fbx.warning_list {
-			eprintln!("Scene3D: 모형 {}: {}", file, warning);
+			eprintln!("Scene3D: 모형 {}: {}", file, warning.text);
 		}
 		Ok(fbx)
 	}
@@ -4717,7 +4754,7 @@ impl SceneObject3D {
 	/// 모형 파일에서 다 읽지 못한 것 반환. (FBX 가 가리키는 텍스처 파일이 없거나 풀 수 없는 꼴인 것, 메시가 없는 것, 왼손 좌표, 사이 셰이프, 읽지 않는 디포머와 노드의 칸, 되는 만큼만 그린다)
 	///
 	/// # 돌려줌
-	/// 알릴 글. (모두 읽었거나 모형이 없으면 빈 목록, 콘솔에도 모형을 읽을 때 한 번 알린다)
+	/// 다 읽지 못한 것마다 하나. (모두 읽었거나 모형이 없으면 빈 목록, 콘솔에도 모형을 읽을 때 한 번 알린다)
 	///
 	/// # 예제
 	/// 모형을 끼운 뒤 없는 텍스처를 알리기
@@ -4728,13 +4765,13 @@ impl SceneObject3D {
 	/// 	let object = scene.find_slot().ok_or("no slot")?;
 	/// 	object.set_model(gl, Some("mannequin.fbx"), Some(fbx_bytes))?;
 	/// 	for warning in object.get_model_warning_list() {
-	/// 		println!("{}", warning);
+	/// 		println!("{}: {}", warning.code, warning.name_list.join(", "));
 	/// 	}
 	/// 	Ok(())
 	/// }
 	/// ```
 	//==============================================================================
-	pub fn get_model_warning_list(&self) -> Vec<String> {
+	pub fn get_model_warning_list(&self) -> Vec<SceneModelWarning3D> {
 		let state = self.state.borrow();
 		let model_key = state.find_record(self.record_id).and_then(|record| record.source.model_key.as_ref());
 		model_key.and_then(|model_key| state.model_table.get(model_key)).map_or(Vec::new(), |model_entry| model_entry.warning_list.clone())
