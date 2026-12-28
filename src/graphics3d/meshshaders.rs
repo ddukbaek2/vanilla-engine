@@ -23,14 +23,14 @@ use crate::core::colorspace::{add_color_space_define, read_engine_color_space};
 use crate::graphics3d::environmentlight::{read_environment_indirect_glsl, replace_shader_anchor, ProbeFeatures, ENVIRONMENT_INDIRECT_GLSL, ENVIRONMENT_REFLECTION_SAMPLER_NAME, LIGHTMAP_DIRECTION_SAMPLER_NAME, LIGHTMAP_SAMPLER_NAME, REFLECTION_PROBE_SAMPLER_NAME};
 use crate::graphics3d::legacylitshader::{insert_legacy_lit_lighting, read_legacy_lit_character_shadow_body, read_legacy_lit_plain_main, read_legacy_lit_plain_vertex, read_legacy_lit_shadow_region_chunk, LEGACY_LIT_CHARACTER_SHADOW_BODY_ANCHOR, LEGACY_LIT_COLOR_CHUNK, LEGACY_LIT_FRAGMENT_INPUT_CHUNK, LEGACY_LIT_PLAIN_DEPTH_VERTEX_CHUNK, LEGACY_LIT_PLAIN_VIEW_DIRECTION_CHUNK, LEGACY_LIT_SHADOW_CHUNK, LEGACY_LIT_SURFACE_CHUNK, LEGACY_LIT_TEXTURE_CHUNK, LEGACY_LIT_VERTEX_BODY};
 use crate::graphics3d::litshader::{additional_light_glsl, additional_light_uniform_glsl, additional_lighting_glsl, lit_model_glsl, surface_light_glsl, tangent_normal_glsl};
-use crate::graphics3d::renderer3d::ATTRIBUTE_LOCATIONS_3D;
+use crate::graphics3d::renderer3d::{insert_instance_matrix, ATTRIBUTE_LOCATIONS_3D};
 use crate::graphics3d::shader::{read_material_chunk, IndirectMode, Shader, ShaderDescription, ShaderPass, ShaderPassSources, ShaderProgramRequest, ShaderSampler};
 use crate::graphics3d::shadowmap::{local_shadow_glsl, shadow_pcss_glsl};
 use crate::graphics3d::shadowregion::{CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARACTER_SHADOW_VERTEX_BODY_GLSL, CHARACTER_SHADOW_VERTEX_HEAD_ANCHOR, CHARACTER_SHADOW_VERTEX_HEAD_GLSL, SHADOW_REGION_GLSL};
 use crate::graphics3d::skinshader::{skin_hair_sway_glsl, skin_surface_glsl, SKIN_SHADING_KEYWORD_DEFINE_TABLE, SKIN_SHADING_KEYWORD_LIST};
 use crate::graphics3d::surfacefield::{lift_surface_fields, rewrite_surface_chunks};
 use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source};
-use crate::graphics3d::toon::toonrenderer::{insert_lod_fade_dither, AMBIENT_OCCLUSION_CHUNK, AMBIENT_OCCLUSION_COLOR_GLSL, COLOR_SPACE_CHUNK, DEFAULT_VERTEX_CHUNK, DEPTH_FRAGMENT_SHADER, DEPTH_VERTEX_BODY, FRAME_BLOCK_CHUNK, MORPH_VERTEX_STRUCT_CHUNK, SOLID_VERTEX_BODY, SUN_SHADOW_CHUNK, TOON_DISSOLVE_VERTEX_GLSL, TOON_MORPH_GLSL, VERTEX_COMMON_CHUNK, VERTEX_HEAD_CHUNK, VERTEX_STRUCT_CHUNK, VIEW_DIRECTION_CHUNK};
+use crate::graphics3d::toon::toonrenderer::{insert_instance_fade, insert_lod_fade_dither, INSTANCE_MATRIX_HEAD_ANCHOR, INSTANCE_MATRIX_POSITION, INSTANCE_MATRIX_TEXT, AMBIENT_OCCLUSION_CHUNK, AMBIENT_OCCLUSION_COLOR_GLSL, COLOR_SPACE_CHUNK, DEFAULT_VERTEX_CHUNK, DEPTH_FRAGMENT_SHADER, DEPTH_VERTEX_BODY, FRAME_BLOCK_CHUNK, MORPH_VERTEX_STRUCT_CHUNK, SOLID_VERTEX_BODY, SUN_SHADOW_CHUNK, TOON_DISSOLVE_VERTEX_GLSL, TOON_MORPH_GLSL, VERTEX_COMMON_CHUNK, VERTEX_HEAD_CHUNK, VERTEX_STRUCT_CHUNK, VIEW_DIRECTION_CHUNK};
 use std::rc::Rc;
 
 //==============================================================================
@@ -945,6 +945,7 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 			vertex_struct_chunk = replace_shader_anchor(&vertex_struct_chunk, VERTEX_COLOR_ALPHA_ANCHOR, VERTEX_COLOR_ALPHA_GLSL);
 		}
 	}
+	let vertex_struct_chunk = insert_instance_matrix(vertex_struct_chunk, request.instance_layout, INSTANCE_MATRIX_HEAD_ANCHOR, INSTANCE_MATRIX_TEXT, INSTANCE_MATRIX_POSITION);
 	let vertex_head = format!("{}{}{}{}{}{}{}{}", vertex_head_chunk, FRAME_BLOCK_CHUNK, VERTEX_COMMON_CHUNK, instance_chunk, if request.is_morphed { TOON_MORPH_GLSL } else { "" }, vertex_struct_chunk, vertex_chunk, if is_hair_swayed { SKIN_HAIR_SWAY_VERTEX_CHUNK } else { "" });
 	let mut attribute_locations: Vec<(String, u32)> = ATTRIBUTE_LOCATIONS_3D.iter().map(|(name, location)| (String::from(*name), *location)).collect();
 	if let Some(instance_layout) = request.instance_layout {
@@ -955,12 +956,8 @@ fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, 
 		}
 	}
 	let read_fragment = |fragment_shader: &str| -> String {
-		if request.is_lod_faded {
-			add_color_space_define(&insert_lod_fade_dither(fragment_shader), color_space)
-		}
-		else {
-			add_color_space_define(fragment_shader, color_space)
-		}
+		let faded_shader = if request.is_lod_faded { insert_lod_fade_dither(fragment_shader) } else { String::from(fragment_shader) };
+		add_color_space_define(&insert_instance_fade(faded_shader, request.instance_layout), color_space)
 	};
 	let disabled_keyword_list = shader.read_disabled_keyword_list(request.material_keyword_mask.unwrap_or(u32::MAX), request.scene_keyword_mask.unwrap_or(u32::MAX));
 	// 환경 반사와 프로브와 화면 공간 반사가 바꿀 몫은 장면 낱말에 그 비트가 있을 때만 켠다. (모두 켬을 뜻하는 None 과 u32::MAX 는 켜지 않는다) 모서리 어둠의 색은 모서리 어둠을 받는 몸에만 켠다.

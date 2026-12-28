@@ -88,7 +88,7 @@ static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(1);
 //==============================================================================
 /// 난수. (씨앗과 번호 둘로 정해지는 0 이상 1 미만, 두 엔진이 같은 값, 32 비트 정수 셈만 쓴다)
 //==============================================================================
-fn read_random(seed: u32, index: u32, counter: u32) -> f64 {
+pub(crate) fn read_random(seed: u32, index: u32, counter: u32) -> f64 {
 	let mut hash = seed.wrapping_mul(0x9E3779B1) ^ index.wrapping_mul(0x27D4EB2D) ^ counter.wrapping_mul(0x165667B1);
 	hash = (hash ^ (hash >> 15)).wrapping_mul(0x85EBCA6B);
 	hash = (hash ^ (hash >> 13)).wrapping_mul(0xC2B2AE35);

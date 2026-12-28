@@ -1867,7 +1867,7 @@ impl Renderer3D {
 			}
 		};
 		let buffer = gl.create_device_buffer(&BufferDescriptor::new_filled("InstanceBuffer", BufferKind::Vertex, update, float_slice_to_bytes(data)))?;
-		Ok(ToonInstanceBuffer { layout: instance_layout.clone(), buffer, float_count: Cell::new(data.len()), vertex_array_list: RefCell::new(Vec::new()), id: NEXT_INSTANCE_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), generation: Cell::new(0), bounds: Cell::new(read_instance_bounds(instance_layout, data)), data: RefCell::new(if instance_layout.has_matrix() { Some(data.to_vec()) } else { None }) })
+		Ok(ToonInstanceBuffer { layout: instance_layout.clone(), buffer, float_count: Cell::new(data.len()), vertex_array_list: RefCell::new(Vec::new()), id: NEXT_INSTANCE_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), generation: Cell::new(0), bounds: Cell::new(read_instance_bounds(instance_layout, data)), data: RefCell::new(if instance_layout.has_matrix() { Some(data.to_vec()) } else { None }), uniform_values: Vec::new() })
 	}
 
 	//==============================================================================
@@ -1959,6 +1959,13 @@ impl Renderer3D {
 	/// - `instance_buffer`: create_instance_buffer 의 결과.
 	//==============================================================================
 	pub fn delete_instance_buffer(&self, gl: &crate::GlContext, instance_buffer: ToonInstanceBuffer) {
+		Renderer3D::delete_instance_buffer_objects(gl, instance_buffer);
+	}
+
+	//==============================================================================
+	/// 인스턴스 버퍼의 GL 객체 지우기. (렌더러 없이, 그 버퍼로 지은 버텍스 어레이도)
+	//==============================================================================
+	pub(crate) fn delete_instance_buffer_objects(gl: &crate::GlContext, instance_buffer: ToonInstanceBuffer) {
 		for (_, body_vertex_array, outline_vertex_array) in instance_buffer.vertex_array_list.borrow().iter() {
 			gl.delete_device_vertex_input(*body_vertex_array);
 			if let Some(outline_vertex_array) = outline_vertex_array {
@@ -2799,6 +2806,8 @@ pub struct InstanceLayout3D {
 	has_matrix: bool,
 	has_tint: bool,
 	has_line_id: bool,
+	/// 인스턴스마다 모형 행렬을 짓는 정점 조각. (엔진의 뿌리기만 쓴다, 없으면 빈 글, insert_instance_matrix)
+	matrix_chunk: String,
 }
 
 //==============================================================================
@@ -2871,7 +2880,23 @@ impl InstanceLayout3D {
 			attribute_list.push(ToonInstanceAttribute { name: String::from(name), size, offset: float_count, location });
 			float_count += size;
 		}
-		Ok(InstanceLayout3D { id: NEXT_INSTANCE_LAYOUT_ID.fetch_add(1, Ordering::Relaxed), attribute_list, float_count, has_matrix, has_tint, has_line_id })
+		Ok(InstanceLayout3D { id: NEXT_INSTANCE_LAYOUT_ID.fetch_add(1, Ordering::Relaxed), attribute_list, float_count, has_matrix, has_tint, has_line_id, matrix_chunk: String::new() })
+	}
+
+	//==============================================================================
+	/// 행렬 조각을 넣은 꼴 짓기. (엔진의 뿌리기만 쓴다, mat4 readInstanceMatrix(mat4 objectMatrix, vec3 localPosition) 을 내는 GLSL, insert_instance_matrix 머리말)
+	//==============================================================================
+	pub(crate) fn new_with_matrix_chunk(attributes: &[(&str, usize)], matrix_chunk: String) -> Result<InstanceLayout3D, String> {
+		let mut instance_layout = InstanceLayout3D::new(attributes)?;
+		instance_layout.matrix_chunk = matrix_chunk;
+		Ok(instance_layout)
+	}
+
+	//==============================================================================
+	/// 인스턴스마다 모형 행렬을 짓는 정점 조각 반환. (엔진의 뿌리기만 쓴다, 없으면 빈 글)
+	//==============================================================================
+	pub(crate) fn get_matrix_chunk(&self) -> &str {
+		&self.matrix_chunk
 	}
 
 	//==============================================================================
@@ -2950,6 +2975,43 @@ impl InstanceLayout3D {
 			source.push_str(&format!("in {} {};\n", type_names[attribute.size], attribute.name));
 		}
 		source
+	}
+}
+
+//==============================================================================
+/// 정점 셰이더에 인스턴스 행렬 조각 넣기. (원본 insertInstanceMatrix, 꼴에 조각이 없으면 글이 그대로다)
+/// - 조각은 mat4 readInstanceMatrix(mat4 objectMatrix, vec3 localPosition) 하나를 낸다. objectMatrix 는 버퍼 전체의 옮김(카메라 상대, world_offset)이고, 돌려준 행렬이 그 꼭짓점의 모형 행렬이다.
+///   모프 뒤, 재질의 정점 조각과 뼈대 앞에 돈다. 몸, 바깥선 껍데기, 그림자 깊이, 선의 판이 같은 조각을 쓰니 어긋나지 않는다.
+/// - 조각은 instanceFade 도 쓴다. (flat varying, lodFade 와 같은 뜻, 1 이상이면 버리지 않는다) 조각 셰이더에는 insert_instance_fade 가 디더를 넣는다.
+///
+/// # 인자
+/// - `source`: 정점 셰이더나 그 조각.
+/// - `instance_layout`: 인스턴스 꼴.
+/// - `head_anchor`: 조각을 그 앞에 넣을 글.
+/// - `matrix_text`: 모형 행렬을 짓는 셈. (이것을 readInstanceMatrix 로 바꾼다)
+/// - `position_text`: 모형 안 자리의 이름.
+///
+/// # Panics
+/// 조각을 넣을 자리가 없으면 패닉한다. (원본은 던진다, 엔진의 정점 셰이더에는 늘 있다)
+//==============================================================================
+pub(crate) fn insert_instance_matrix(source: String, instance_layout: Option<&InstanceLayout3D>, head_anchor: &str, matrix_text: &str, position_text: &str) -> String {
+	let matrix_chunk = instance_layout.map_or("", |instance_layout| instance_layout.get_matrix_chunk());
+	if matrix_chunk.is_empty() {
+		return source;
+	}
+	let found = source.rfind(head_anchor).and_then(|head_index| source[head_index..].find(matrix_text).map(|matrix_index| (head_index, head_index + matrix_index)));
+	let Some((head_index, matrix_index)) = found else {
+		panic!("vertex shader has no place for the instance matrix");
+	};
+	format!("{}flat out highp float instanceFade;\n{}{}readInstanceMatrix(modelMatrix, {}){}", &source[..head_index], matrix_chunk, &source[head_index..matrix_index], position_text, &source[matrix_index + matrix_text.len()..])
+}
+
+//==============================================================================
+/// 인스턴스 값 올리기. (원본 uploadInstanceValues, 행렬 조각이 읽는 유니폼 배열 instanceValues, 인스턴스 버퍼마다)
+//==============================================================================
+pub(crate) fn upload_instance_values(gl: &crate::GlContext, program: &ShaderProgram, values: &[f32]) {
+	unsafe {
+		gl.uniform_4_f32_slice(program.get_uniform_location(gl, "instanceValues[0]").as_ref(), values);
 	}
 }
 
@@ -3230,6 +3292,8 @@ pub struct ToonInstanceBuffer {
 	pub(crate) generation: Cell<u64>,
 	pub(crate) bounds: Cell<Option<ToonInstanceBounds>>,
 	pub(crate) data: RefCell<Option<Vec<f32>>>,
+	/// 행렬 조각이 읽는 유니폼 값. (vec4 를 이어 담은 수, 꼴에 조각이 있을 때만, 없으면 빈 것)
+	pub(crate) uniform_values: Vec<f32>,
 }
 
 // 인스턴스 버퍼마다 다른 번호를 주는 셈. (그림자 캐시가 버퍼를 알아본다, 지우고 다시 지은 것이 같은 주소에 와도 다르게 본다)

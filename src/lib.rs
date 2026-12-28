@@ -272,6 +272,8 @@ pub use crate::graphics3d::camera3d::{Camera3D, ProjectedPoint};
 pub use crate::graphics3d::camerashake::{create_offset_view_matrix, CameraShake, CameraShakeOffset, CameraShakeOptions};
 pub use crate::graphics3d::lodgroup::{LodFadeMode, LodGroup, LodLevel};
 pub use crate::graphics3d::foliagedata::{FoliageArea, FoliageBrush, FoliageChange, FoliageData, FoliageEntries, FoliageInstance, FoliageLevel, FoliagePlacement, FoliageSurface, FoliageSurfacePoint, FoliageType, FOLIAGE_MAXIMUM_LEVELS, FOLIAGE_MAXIMUM_TYPES};
+pub use crate::graphics3d::foliage3d::{Foliage3D, FoliagePart, FoliageRaycastHit, FoliageStatistics, FoliageWind};
+pub use crate::graphics3d::foliagegeometry::{create_cross_plane_arrays, create_grass_tuft_arrays, CrossPlaneOptions, GrassTuftOptions};
 pub use crate::graphics3d::terrain3d::{Terrain3D, Terrain3DOptions};
 pub use crate::graphics3d::terraindata::{TerrainBrush, TerrainData, TerrainDataOptions, TerrainRaycastHit, TerrainRegion, TERRAIN_MAXIMUM_LAYERS, TERRAIN_MAXIMUM_RESOLUTION};
 pub use crate::graphics3d::terrainlayerset::{TerrainLayer, TerrainLayerImage, TerrainLayerSet, TerrainLayerSetOptions};

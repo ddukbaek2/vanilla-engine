@@ -67,8 +67,8 @@ use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, Mi
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::graphics3d::toon::toonmaterial::{TOON_INSTANCE_LINE_ID_LOCATION, TOON_INSTANCE_MATRIX_NAME};
-use crate::graphics3d::renderer3d::{create_shifted_matrix, draw_triangle_range, is_mirrored_mesh};
-use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, is_sphere_in_frustum, read_active_morph_weights, read_instance_buffer_sphere, toon_morph_glsl_source, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
+use crate::graphics3d::renderer3d::{create_shifted_matrix, draw_triangle_range, insert_instance_matrix, is_mirrored_mesh, upload_instance_values, InstanceLayout3D};
+use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, insert_instance_fade, is_sphere_in_frustum, read_active_morph_weights, read_instance_buffer_sphere, toon_morph_glsl_source, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
 use crate::graphics3d::toon::toonuvmotion::{uv_motion_glsl_source, ToonUvMotion};
 use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source, dissolve_vertex_body_glsl_source, dissolve_vertex_head_glsl_source, ToonDissolve, DISSOLVE_UNIFORM_NAMES};
 use crate::graphics3d::toon::toonmaterial::ToonDissolveMode;
@@ -412,6 +412,8 @@ pub struct ScreenOutline {
 	line_program: ShaderProgram,
 	/// 모프, 디졸브, 양면, 알파 시험을 넣은 선의 판 프로그램. (원본 #lineVariants, 자리는 LINE_VARIANT_ 비트의 합, 0 은 쓰지 않는다, 처음 그런 그리기 때 짓는다, 짓지 못하면 Err 를 기억해 그 갈래 없이 그린다)
 	line_variants: [Option<Result<LineVariant, String>>; LINE_VARIANT_COUNT],
+	/// 행렬 조각이 있는 인스턴스 꼴의 선의 판 프로그램. (원본 #layoutLineVariants, 열쇠는 꼴 번호와 변형 번호, 처음 그런 그리기 때 짓는다)
+	layout_line_variants: std::collections::HashMap<(u32, usize), Result<LineVariant, String>>,
 	/// 미리 짓기가 컴파일을 맡겨 둔 선의 판 프로그램. (원본 #pendingLinePrograms, 같은 자리, ToonRenderer::prewarm_draw_queue, 처음 그런 그리기나 prepare_morph_program, prepare_dissolve_program 이 끝내 쓴다)
 	pending_line_programs: [Option<ShaderProgram>; LINE_VARIANT_COUNT],
 	/// 디졸브 마스크나 알파 시험의 텍스처를 주지 않은 그리기의 흰 텍스처. (처음 그런 그리기 때 짓는다)
@@ -741,6 +743,29 @@ impl ScreenOutline {
 	}
 
 	//==============================================================================
+	/// 행렬 조각이 있는 인스턴스 꼴의 그리기 하나가 지을 수 있는 선의 판을 셰이더 적기에 알리기. (품질이 켜는 깊이 먼저 그리기도 선의 판이라 재질 판이 있는 것과 없는 것 둘, 그 꼴이 아니면 아무것도 하지 않는다)
+	///
+	/// # 인자
+	/// - `options`: 선 그리기 꼴.
+	/// - `is_uv_moved`: 텍스처 좌표의 움직임이 있는지.
+	/// - `is_morphed`: 모프 타깃을 넣어 그리는지.
+	/// - `instance_layout`: 인스턴스 버퍼의 꼴.
+	//==============================================================================
+	pub(crate) fn note_reachable_instance_programs(options: &LineDrawOptions, is_uv_moved: bool, is_morphed: bool, instance_layout: &InstanceLayout3D) {
+		if instance_layout.get_matrix_chunk().is_empty() {
+			return;
+		}
+		let is_dissolved = ToonDissolve::from_line_options(options).read_amount() > 0.0;
+		for is_material_drawn in [false, true] {
+			let variant_index = read_line_variant_index(is_morphed, is_dissolved, false, false) | read_line_surface_variant(read_line_cull_mode(options), options.mesh_material, options.alpha_cutoff, is_uv_moved, options.screen_reflection, is_material_drawn);
+			reachableprogram::note_once(("ScreenOutline/instance", instance_layout.get_id(), variant_index), |programs| {
+				let (vertex_shader, fragment_shader) = insert_line_instance_matrix(read_line_variant_sources(variant_index), instance_layout, is_morphed);
+				programs.add(&format!("ScreenOutline/line {:b} instance", variant_index), &vertex_shader, &fragment_shader);
+			});
+		}
+	}
+
+	//==============================================================================
 	/// 생성. (아홉 프로그램과 빈 버텍스 어레이를 짓는다, 선의 판은 첫 begin_line_ids 에서, 색 공간은 엔진의 것)
 	///
 	/// # 인자
@@ -779,6 +804,7 @@ impl ScreenOutline {
 		Ok(ScreenOutline {
 			line_program,
 			line_variants: std::array::from_fn(|_| None),
+			layout_line_variants: std::collections::HashMap::new(),
 			pending_line_programs: std::array::from_fn(|_| None),
 			white_texture: None,
 			line_view_projection_matrix: Matrix4::create_identity(),
@@ -1346,7 +1372,7 @@ impl ScreenOutline {
 			gl.uniform_matrix_4_f32_slice(self.line_program.get_uniform_location(gl, "viewProjectionMatrix").as_ref(), false, &view_projection_matrix.elements);
 		}
 		self.line_uniform_values.set([f32::NAN; 4]);
-		for line_variant in self.line_variants.iter_mut().flatten().flatten() {
+		for line_variant in self.line_variants.iter_mut().flatten().flatten().chain(self.layout_line_variants.values_mut().flatten()) {
 			line_variant.uniform_values = [f32::NAN; 4];
 			line_variant.is_frame_dirty = true;
 		}
@@ -1399,7 +1425,7 @@ impl ScreenOutline {
 		self.add_drawn_distance(mesh, model_matrix);
 		let is_mirrored = options.is_mirrored.unwrap_or_else(|| is_mirrored_mesh(mesh, model_matrix));
 		let (body_vertex_array, _) = mesh.get_body();
-		self.draw_with_count(gl, mesh, model_matrix, 0, line_id, 0, is_mirrored, options, body_vertex_array, None);
+		self.draw_with_count(gl, mesh, model_matrix, 0, line_id, 0, is_mirrored, options, body_vertex_array, None, None);
 	}
 
 	//==============================================================================
@@ -1449,7 +1475,7 @@ impl ScreenOutline {
 		let (body_vertex_array, _) = mesh.get_body();
 		if count == 1 {
 			let model_matrix = self.read_shifted_model_matrix(&model_matrices[0], options.world_offset);
-			self.draw_with_count(gl, mesh, &model_matrix, 0, line_ids[0], 0, is_mirrored, options, body_vertex_array, None);
+			self.draw_with_count(gl, mesh, &model_matrix, 0, line_ids[0], 0, is_mirrored, options, body_vertex_array, None, None);
 			return;
 		}
 		let float_count = count * TOON_INSTANCE_FLOAT_COUNT;
@@ -1501,7 +1527,7 @@ impl ScreenOutline {
 			}
 		};
 		self.instance_data = instance_data;
-		self.draw_with_count(gl, mesh, &Matrix4::create_identity(), count as i32, line_ids[0], 1, is_mirrored, options, vertex_array, None);
+		self.draw_with_count(gl, mesh, &Matrix4::create_identity(), count as i32, line_ids[0], 1, is_mirrored, options, vertex_array, None, None);
 	}
 
 	//==============================================================================
@@ -1538,7 +1564,7 @@ impl ScreenOutline {
 			#[cfg(test)]
 			crate::graphics3d::toon::toonrenderer::count_instance_upload();
 			let (body_vertex_array, _) = mesh.get_body();
-			self.draw_with_count(gl, mesh, &Matrix4::create_identity(), instance_count as i32, line_id, 1, options.is_mirrored == Some(true), options, body_vertex_array, None);
+			self.draw_with_count(gl, mesh, &Matrix4::create_identity(), instance_count as i32, line_id, 1, options.is_mirrored == Some(true), options, body_vertex_array, None, None);
 		}
 		self.instance_data = instance_data;
 	}
@@ -1592,7 +1618,8 @@ impl ScreenOutline {
 			return;
 		}
 		let instance_layout = instance_buffer.get_layout();
-		if !instance_layout.has_matrix() {
+		let is_matrix_composed = !instance_layout.get_matrix_chunk().is_empty();
+		if !instance_layout.has_matrix() && !is_matrix_composed {
 			return;
 		}
 		let count = instance_count.min(instance_buffer.get_instance_count());
@@ -1637,15 +1664,20 @@ impl ScreenOutline {
 		let Some((body_vertex_array, _)) = instance_buffer.read_vertex_arrays(gl, mesh) else {
 			return;
 		};
+		if is_matrix_composed {
+			// 행렬을 조각이 짓는 꼴은 옮김을 모형 행렬로 준다.
+			self.draw_with_count(gl, mesh, &shift_matrix, count as i32, line_id, 0, options.is_mirrored == Some(true), options, body_vertex_array, None, Some(instance_buffer));
+			return;
+		}
 		let instance_origin = if has_shift { Some(shift) } else { None };
-		self.draw_with_count(gl, mesh, &Matrix4::create_identity(), count as i32, line_id, if instance_layout.has_line_id() { 2 } else { 0 }, options.is_mirrored == Some(true), options, body_vertex_array, instance_origin);
+		self.draw_with_count(gl, mesh, &Matrix4::create_identity(), count as i32, line_id, if instance_layout.has_line_id() { 2 } else { 0 }, options.is_mirrored == Some(true), options, body_vertex_array, instance_origin, None);
 	}
 
 	//==============================================================================
-	/// 번호 그리기 본체. (instance_count 가 0 이면 보통 그리기)
+	/// 번호 그리기 본체. (instance_count 가 0 이면 보통 그리기, composed_buffer 는 꼴에 행렬 조각이 있는 인스턴스 버퍼, 그 꼴의 선의 판 프로그램으로 그린다)
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
-	fn draw_with_count(&mut self, gl: &GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, line_id: u32, line_id_source: u32, is_mirrored: bool, options: LineDrawOptions, vertex_array: GlVertexArray, instance_origin: Option<[f64; 3]>) {
+	fn draw_with_count(&mut self, gl: &GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, line_id: u32, line_id_source: u32, is_mirrored: bool, options: LineDrawOptions, vertex_array: GlVertexArray, instance_origin: Option<[f64; 3]>, composed_buffer: Option<&ToonInstanceBuffer>) {
 		// 모프 가중치, 디졸브, 양면, 알파 시험을 쓰는 그리기는 그 갈래를 넣은 선의 판 프로그램으로 그리고 끝에 기본 선의 판 프로그램으로 돌린다. (몸과 같은 가림, read_active_morph_weights, ToonDissolve::read_amount, read_line_surface_variant)
 		let morph = read_active_morph_weights(mesh, options.morph_weights).and_then(|morph_weights| mesh.get_morph().map(|morph| (morph, morph_weights)));
 		let dissolve = ToonDissolve::from_line_options(&options);
@@ -1654,14 +1686,30 @@ impl ScreenOutline {
 		let is_alpha_tested = surface_variant & LINE_VARIANT_ALPHA_TEST != 0;
 		let is_material_textured = surface_variant & LINE_VARIANT_MATERIAL != 0;
 		let variant_index = (if morph.is_some() { LINE_VARIANT_MORPH } else { 0 }) | (if is_dissolved { LINE_VARIANT_DISSOLVE } else { 0 }) | surface_variant;
-		let is_variant = variant_index != 0 && self.ensure_line_variant(gl, variant_index);
+		let layout_key = composed_buffer.map(|instance_buffer| (instance_buffer.get_layout().get_id(), variant_index));
+		if let Some(instance_buffer) = composed_buffer {
+			if !self.ensure_layout_line_variant(gl, variant_index, instance_buffer.get_layout()) {
+				return;
+			}
+		}
+		let is_variant = layout_key.is_some() || (variant_index != 0 && self.ensure_line_variant(gl, variant_index));
 		if is_variant && (is_alpha_tested || is_material_textured || is_dissolved && dissolve.read_mask_texture().is_none()) {
 			self.ensure_white_texture(gl);
 		}
 		let white_texture = self.white_texture;
 		let color_space = self.color_space;
 		let view_projection_matrix = self.line_view_projection_matrix;
-		let mut line_variant = if is_variant { self.line_variants[variant_index].as_mut().and_then(|line_variant| line_variant.as_mut().ok()) } else { None };
+		let mut line_variant = match layout_key {
+			Some(layout_key) => {
+				self.layout_line_variants.get_mut(&layout_key).and_then(|line_variant| line_variant.as_mut().ok())
+			}
+			None if is_variant => {
+				self.line_variants[variant_index].as_mut().and_then(|line_variant| line_variant.as_mut().ok())
+			}
+			None => {
+				None
+			}
+		};
 		if let Some(line_variant) = line_variant.as_mut() {
 			line_variant.program.use_program(gl);
 			if line_variant.is_frame_dirty {
@@ -1669,6 +1717,9 @@ impl ScreenOutline {
 					gl.uniform_matrix_4_f32_slice(line_variant.program.get_uniform_location(gl, "viewProjectionMatrix").as_ref(), false, &view_projection_matrix.elements);
 				}
 				line_variant.is_frame_dirty = false;
+			}
+			if let Some(instance_buffer) = composed_buffer {
+				upload_instance_values(gl, &line_variant.program, &instance_buffer.uniform_values);
 			}
 			if let Some((morph, morph_weights)) = morph {
 				ScreenOutline::upload_line_morph_uniforms(gl, &line_variant.program, morph, morph_weights);
@@ -1794,17 +1845,7 @@ impl ScreenOutline {
 			};
 			self.line_variants[variant_index] = Some(match built {
 				Ok(program) => {
-					unsafe {
-						let previous_program = crate::graphics3d::read_program_binding(gl);
-						program.use_program(gl);
-						for (name, unit) in LINE_SAMPLER_UNIT_LIST {
-							if let Some(location) = program.get_uniform_location(gl, name) {
-								gl.uniform_1_i32(Some(&location), unit as i32);
-							}
-						}
-						crate::core::glstatecache::use_program(gl, previous_program);
-					}
-					Ok(LineVariant { program, uniform_values: [f32::NAN; 4], is_frame_dirty: true, instance_origin: [0.0; 3] })
+					Ok(ScreenOutline::create_line_variant(gl, program))
 				}
 				Err(error) => {
 					eprintln!("[ScreenOutline] 선의 판 변형 {} (1 모프, 2 디졸브, 4 양면, 8 알파 시험, 16 재질 판, 32 재질 텍스처, 64 텍스처 좌표 움직임의 합) 셰이더를 짓지 못해 그 갈래 없이 그린다. {}", variant_index, error);
@@ -1813,6 +1854,51 @@ impl ScreenOutline {
 			});
 		}
 		matches!(self.line_variants[variant_index], Some(Ok(_)))
+	}
+
+	//==============================================================================
+	/// 선의 판 프로그램의 칸 짓기. (원본 createLineVariant, 샘플러 유닛을 걸고 값을 모르는 상태로 둔다)
+	//==============================================================================
+	fn create_line_variant(gl: &GlContext, program: ShaderProgram) -> LineVariant {
+		unsafe {
+			let previous_program = crate::graphics3d::read_program_binding(gl);
+			program.use_program(gl);
+			for (name, unit) in LINE_SAMPLER_UNIT_LIST {
+				if let Some(location) = program.get_uniform_location(gl, name) {
+					gl.uniform_1_i32(Some(&location), unit as i32);
+				}
+			}
+			crate::core::glstatecache::use_program(gl, previous_program);
+		}
+		LineVariant { program, uniform_values: [f32::NAN; 4], is_frame_dirty: true, instance_origin: [0.0; 3] }
+	}
+
+	//==============================================================================
+	/// 행렬 조각이 있는 인스턴스 꼴의 선의 판 프로그램 짓기. (원본 readLayoutLineVariant, 꼴과 변형 번호마다 하나, 없으면 짓는다)
+	/// - 짓지 못하면 한 번 알리고 그 뒤로는 선의 판에 그리지 않는다. (원본은 던진다)
+	///
+	/// # 돌려줌
+	/// 지어 둔 프로그램이 있으면 true.
+	//==============================================================================
+	fn ensure_layout_line_variant(&mut self, gl: &GlContext, variant_index: usize, instance_layout: &InstanceLayout3D) -> bool {
+		let key = (instance_layout.get_id(), variant_index);
+		if !self.layout_line_variants.contains_key(&key) {
+			let (vertex_shader, fragment_shader) = insert_line_instance_matrix(read_line_variant_sources(variant_index), instance_layout, variant_index & LINE_VARIANT_MORPH != 0);
+			let mut attribute_locations = read_line_attribute_locations();
+			attribute_locations.extend(instance_layout.get_attributes().iter().filter_map(|attribute| attribute.location.map(|location| (attribute.name.as_str(), location))));
+			let built = ShaderProgram::create_named(gl, &format!("ScreenOutline/line {:b} instance", variant_index), &vertex_shader, &fragment_shader, &attribute_locations, false);
+			let line_variant = match built {
+				Ok(program) => {
+					Ok(ScreenOutline::create_line_variant(gl, program))
+				}
+				Err(error) => {
+					eprintln!("[ScreenOutline] 인스턴스 꼴의 선의 판 변형 {} 셰이더를 짓지 못해 선의 판에 그리지 않는다. {}", variant_index, error);
+					Err(error)
+				}
+			};
+			self.layout_line_variants.insert(key, line_variant);
+		}
+		matches!(self.layout_line_variants.get(&key), Some(Ok(_)))
 	}
 
 	//==============================================================================
@@ -2819,7 +2905,7 @@ impl ScreenOutline {
 		}
 		gl.delete_device_vertex_input(self.empty_vertex_array);
 		self.line_program.destroy(gl);
-		for line_variant in self.line_variants.iter_mut().filter_map(|line_variant| line_variant.take()).flatten() {
+		for line_variant in self.line_variants.iter_mut().filter_map(|line_variant| line_variant.take()).chain(self.layout_line_variants.drain().map(|(_, line_variant)| line_variant)).flatten() {
 			line_variant.program.destroy(gl);
 		}
 		for pending_program in self.pending_line_programs.iter_mut().filter_map(|pending_program| pending_program.take()) {
@@ -2910,8 +2996,8 @@ mod tests {
 }
 
 // 번호 셰이더의 어트리뷰트 자리. (툰 몸 어트리뷰트 자리에 인스턴스 버퍼의 선 번호 자리를 더한 것)
-fn read_line_attribute_locations() -> Vec<(&'static str, u32)> {
-	let mut locations: Vec<(&'static str, u32)> = TOON_ATTRIBUTE_LOCATIONS.to_vec();
+fn read_line_attribute_locations<'a>() -> Vec<(&'a str, u32)> {
+	let mut locations: Vec<(&'a str, u32)> = TOON_ATTRIBUTE_LOCATIONS.to_vec();
 	locations.push(("instanceLineId", TOON_INSTANCE_LINE_ID_LOCATION));
 	locations
 }
@@ -3049,6 +3135,17 @@ pub(crate) fn read_line_variant_sources(variant_index: usize) -> (Cow<'static, s
 }
 
 //==============================================================================
+/// 선의 판 소스에 인스턴스 행렬 조각과 디더 넣기. (원본 insertLineInstanceMatrix, 몸과 같은 조각이라 바람과 사라짐이 몸과 맞는다)
+//==============================================================================
+fn insert_line_instance_matrix(sources: (Cow<'static, str>, Cow<'static, str>), instance_layout: &InstanceLayout3D, is_morphed: bool) -> (String, String) {
+	let (vertex_shader, fragment_shader) = sources;
+	let position_text = if is_morphed { "morphedPosition" } else { "vertexPosition" };
+	let vertex_shader = insert_instance_matrix(vertex_shader.into_owned(), Some(instance_layout), "mat4 readSkinMatrix() {", LINE_MATRIX_TEXT, position_text);
+	let head_text = format!("{}in vec3 vertexPosition;\n", instance_layout.read_declaration_source());
+	(vertex_shader.replacen("in vec3 vertexPosition;\n", &head_text, 1), insert_instance_fade(fragment_shader.into_owned(), Some(instance_layout)))
+}
+
+//==============================================================================
 /// DepthNormals 패스의 소스 읽기. (원본 readDepthNormalsProgramSources, 선의 판에 노멀, 선 번호, 깊이를 그리는 프로그램, 셰이더가 ShaderPass::DepthNormals 로 낸다)
 /// - 재질의 셰이더가 이 패스를 내면 그리기 줄이 그 그리기를 선의 판에 그린다. (화면 공간 바깥선과 모서리 어둠이 읽는 판, 유니티 URP 의 DepthNormals 패스)
 /// - 엔진 셰이더 셋(vanilla/toon, vanilla/litMesh, vanilla/unlit)이 이 소스를 그 패스로 낸다. ScreenOutline 이 짓는 선의 판 프로그램(모프, 디졸브, 알파 시험을 켠 것도)과 글이 바이트까지 같다.
@@ -3160,6 +3257,8 @@ void main() {
 ")
 	};
 }
+/// 위 정점 셰이더가 모형 행렬을 짓는 셈. (인스턴스 행렬 조각이 이것을 바꾼다)
+const LINE_MATRIX_TEXT: &str = "instanced > 0.5 ? mat4(vec4(instanceMatrix0.xyz, 0.0), vec4(instanceMatrix1.xyz, 0.0), vec4(instanceMatrix2.xyz, 0.0), vec4(instanceMatrix3.xyz + instanceOrigin, 1.0)) : modelMatrix";
 const LINE_VERTEX_SHADER: &str = line_vertex_shader_source!("", "", "", "", "vertexNormal", "vertexPosition");
 /// 디졸브가 읽는 모형의 처음 자리와 텍스처 좌표를 넘기는 선의 판 정점 셰이더. (처음 디졸브 그리기 때 짓는다, toondissolve.rs)
 const LINE_DISSOLVE_VERTEX_SHADER: &str = line_vertex_shader_source!(concat!("in vec4 vertexUv;\n", dissolve_vertex_head_glsl_source!()), dissolve_vertex_body_glsl_source!(), "", "", "vertexNormal", "vertexPosition");

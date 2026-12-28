@@ -340,6 +340,8 @@ struct World {
 	skin_renderer: HumanSkinRenderer,
 	mesh: ToonMesh,
 	instance_buffer: ToonInstanceBuffer,
+	/// 행렬을 정점 조각이 짓는 꼴. (뿌리기)
+	composed_instance_buffer: ToonInstanceBuffer,
 	texture: GlTexture,
 	fox: SkinnedModel,
 	shadow_map: ShadowMap,
@@ -403,6 +405,8 @@ impl World {
 		let instance_layout = renderer.create_instance_layout(&[("instanceMatrix", 16), ("instanceTint", 4)]).expect("인스턴스 꼴");
 		let instance_data: Vec<f32> = Matrix4::create_identity().elements.into_iter().chain([1.0; 4]).collect();
 		let instance_buffer = renderer.create_instance_buffer(gl, &instance_layout, &instance_data, ToonBufferUsage::Static).expect("인스턴스 버퍼");
+		let composed_layout = InstanceLayout3D::new_with_matrix_chunk(&[("instancePlacement", 4)], String::from("mat4 readInstanceMatrix(mat4 objectMatrix, vec3 localPosition) {\n\tinstanceFade = 1.0;\n\treturn mat4(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(objectMatrix[3].xyz + instancePlacement.xyz, 1.0));\n}\n")).expect("행렬 조각이 있는 꼴");
+		let composed_instance_buffer = renderer.create_instance_buffer(gl, &composed_layout, &[0.0; 4], ToonBufferUsage::Static).expect("인스턴스 버퍼");
 		let texture = renderer.create_texture(gl, 1, 1, &[255; 4], ToonTextureOptions::default()).expect("텍스처");
 		let environment_map = content.has_environment.then(|| EnvironmentMap::create_from_sky(gl, ProceduralSky::new(), EnvironmentMapOptions { resolution: 16, ..EnvironmentMapOptions::default() }).expect("환경맵"));
 		let reflection_probes = content.has_reflection_probes.then(|| {
@@ -456,6 +460,7 @@ impl World {
 			frame_index: 0,
 			mesh,
 			instance_buffer,
+			composed_instance_buffer,
 			texture,
 			fox,
 			shadow_map,
@@ -482,7 +487,7 @@ impl World {
 	/// 한 프레임. (줄로 그림자와 몸과 후처리를, 줄 밖에서 툰 렌더러와 스킨 모형 렌더러를 바로, 그리고 미리 짓기)
 	//==============================================================================
 	fn draw(&mut self, gl: &GlContext) {
-		let World { content, frame_index, renderer, skinned_model_renderer, skin_renderer, mesh, instance_buffer, texture, fox, shadow_map, shadow_atlas, post_process, screen_outline, environment_map, reflection_probes, custom_light_set, toon_material, lit_material, textured_material, cutout_material, skin_material, unlit_material, legacy_material } = self;
+		let World { content, frame_index, renderer, skinned_model_renderer, skin_renderer, mesh, instance_buffer, composed_instance_buffer, texture, fox, shadow_map, shadow_atlas, post_process, screen_outline, environment_map, reflection_probes, custom_light_set, toon_material, lit_material, textured_material, cutout_material, skin_material, unlit_material, legacy_material } = self;
 		let texture = Some(*texture);
 		let lightmap_index = content.has_lightmap.then_some(0);
 		// 품질이 바뀌면 단계가 바뀌는 거리와 창의 크기가 달라진다.
@@ -520,6 +525,10 @@ impl World {
 		}
 		queue.add_mesh_instance_buffer(mesh, instance_buffer, 1, options_list[1]);
 		queue.add_mesh_instance_buffer(mesh, instance_buffer, 1, options_list[8]);
+		for options in [options_list[2], options_list[8], options_list[9]] {
+			queue.add_mesh_instance_buffer(mesh, composed_instance_buffer, 1, ToonDrawOptions { casts_shadow: false, ..options });
+			queue.add_mesh_instance_buffer(mesh, composed_instance_buffer, 1, ToonDrawOptions { is_shadow_only: true, ..options });
+		}
 		queue.add_skinned_model(fox, &Matrix4::create_scale(0.01, 0.01, 0.01), base, &[]);
 		if let Some(reflection_probes) = reflection_probes.as_ref() {
 			reflection_probes.update(gl, renderer, |renderer, view| queue.draw_probe_view(gl, renderer, view), usize::MAX);
@@ -628,7 +637,7 @@ const PROGRAM_SITE_LIST: [(&str, usize, &str); 28] = [
 	("graphics3d/humanskinrenderer.rs", 1, "가"),
 	("graphics3d/multilevelbloomeffect.rs", 3, "가. 다단 블룸은 게임이 켠다"),
 	("graphics3d/postprocessstack.rs", 14, "기본 합성은 가, 합성의 갈래는 나, 나머지는 다. PostProcessStack::note_reachable_programs"),
-	("graphics3d/screenoutline.rs", 11, "아홉은 가, 선의 판 변형은 다. ScreenOutline::note_reachable_programs"),
+	("graphics3d/screenoutline.rs", 12, "아홉은 가, 선의 판 변형은 다. ScreenOutline::note_reachable_programs 와 note_reachable_instance_programs"),
 	("graphics3d/screenreflection.rs", 2, "다. ScreenReflectionEffect::note_reachable_programs"),
 	("graphics3d/shaderprogramcache.rs", 1, "부르는 쪽의 몫"),
 	("graphics3d/skinnedmodelrenderer.rs", 4, "셋은 가, 본 패스 변형은 다. SkinnedModelRenderer::note_reachable_variants"),
