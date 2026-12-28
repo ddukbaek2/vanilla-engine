@@ -19,14 +19,17 @@ use crate::base::vector3::Vector3;
 use crate::core::engine::Engine;
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlBuffer, GlTexture};
+use crate::core::shaderprogram::ShaderProgram;
 use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, IndexFormat, MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, TextureShape, TextureUsage, VertexFormat, VertexInputBuilder, WrapMode};
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::drawqueue3d::DrawQueue3D;
-use crate::graphics3d::renderer3d::{float_slice_to_bytes, ToonMesh, NEXT_MESH_ID};
+use crate::graphics3d::litmaterial::LitMaterial;
+use crate::graphics3d::renderer3d::{create_on_unit, float_slice_to_bytes, ToonMesh, NEXT_MESH_ID};
 use crate::graphics3d::skinnedmodelmesh::{add_constant_attributes, create_constant_attribute_buffer};
 use crate::graphics3d::terraindata::{TerrainData, TerrainRaycastHit, TerrainRegion};
 use crate::graphics3d::texturequality::read_texture_level_count;
-use crate::graphics3d::toon::toonrenderer::ToonDrawOptions;
+use crate::graphics3d::terrainmaterial::TerrainSurfaceMaterial;
+use crate::graphics3d::toon::toonrenderer::{ToonDrawOptions, ToonProgramKind};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -258,15 +261,15 @@ impl Default for Terrain3DOptions {
 //==============================================================================
 pub(crate) struct TerrainMaps {
 	/// 레이어 무게 그림. (레이어 넷이 한 장인 배열 텍스처)
-	weight_texture: Cell<GlTexture>,
+	pub(crate) weight_texture: Cell<GlTexture>,
 	/// 노멀 그림. (가장 고운 단계의 노멀 x, z)
-	normal_texture: GlTexture,
+	pub(crate) normal_texture: GlTexture,
 	/// 지형 좌표를 그림의 좌표로 바꿀 값. ([1 / 가로, 1 / 세로, 노멀 그림의 배율, 노멀 그림의 옮김], 노멀 그림은 점이 화소 가운데라 (비율 x 배율 + 옮김))
-	map_transform: [f32; 4],
+	pub(crate) map_transform: [f32; 4],
 	/// 레이어 수.
-	layer_count: Cell<usize>,
+	pub(crate) layer_count: Cell<usize>,
 	/// 바뀐 차례. (NEXT_MAP_SERIAL)
-	serial: Cell<u64>,
+	pub(crate) serial: Cell<u64>,
 }
 
 impl TerrainMaps {
@@ -277,6 +280,11 @@ impl TerrainMaps {
 		self.serial.set(NEXT_MAP_SERIAL.fetch_add(1, Ordering::Relaxed));
 	}
 }
+
+//==============================================================================
+/// 몸을 그리기 앞에 지형의 그림과 값을 거는 콜백. (ToonDrawOptions 의 on_before_draw)
+//==============================================================================
+type TerrainBeforeDraw = Box<dyn Fn(&ShaderProgram, &GlContext, ToonProgramKind)>;
 
 //==============================================================================
 /// 조각 하나.
@@ -356,6 +364,9 @@ pub struct Terrain3D {
 	vertex_data: Vec<f32>,
 	/// 재질이 읽는 그림.
 	maps: Rc<TerrainMaps>,
+	material: Option<TerrainSurfaceMaterial>,
+	/// 재질을 걸 때 지어 둔 콜백. (재질이 없으면 None)
+	before_draw: Option<TerrainBeforeDraw>,
 	/// 노멀 그림의 화소 하나가 드는 점 수. (격자가 텍스처 한도보다 크면 2 이상)
 	normal_step: usize,
 	is_normal_mipmapped: bool,
@@ -393,11 +404,12 @@ impl Terrain3D {
 		// 밉맵은 반정밀 실수 텍스처에 그릴 수 있는 기기에서만 지을 수 있다.
 		let is_normal_mipmapped = gl.read_format_support(TextureFormat::Rgba16Float).is_render_target;
 		let normal_size = cell_count / normal_step + 1;
-		let normal_texture = gl.create_device_texture(&TextureDescriptor {
+		let normal_descriptor = TextureDescriptor {
 			level_count: if is_normal_mipmapped { read_texture_level_count(normal_size as u32, normal_size as u32) } else { 1 },
 			usage: TextureUsage { is_sampled: true, is_mipmap_generated: is_normal_mipmapped, ..TextureUsage::default() },
 			..TextureDescriptor::new_plane("TerrainNormal", TextureFormat::Rgba16Float, [normal_size as u32; 2], SamplerDescriptor::new(true, if is_normal_mipmapped { MipmapFilter::Linear } else { MipmapFilter::None }, WrapMode::ClampToEdge))
-		})?;
+		};
+		let normal_texture = create_on_unit(gl, 0, || gl.create_device_texture(&normal_descriptor))?;
 		let maps = Rc::new(TerrainMaps {
 			weight_texture: Cell::new(weight_texture),
 			normal_texture,
@@ -426,6 +438,8 @@ impl Terrain3D {
 			levels: RefCell::new(vec![0; patch_count * patch_count]),
 			vertex_data: vec![0.0; (patch_size + 1) * (patch_size + 1) * VERTEX_FLOAT_COUNT],
 			maps,
+			material: None,
+			before_draw: None,
 			normal_step,
 			is_normal_mipmapped,
 			is_level_colored: false,
@@ -637,11 +651,13 @@ impl Terrain3D {
 			return Ok(());
 		}
 		let texture = self.maps.weight_texture.get();
-		for (slice, texels) in weights.chunks_exact(slice_byte_count).enumerate() {
-			let texture_region = TextureRegion { level: 0, layer: slice as u32, origin: [region.column as u32, region.row as u32], size: [region.column_count as u32, region.row_count as u32] };
-			gl.write_device_texture(texture, &texture_region, TextureFormat::Rgba8Unorm, texels, region.column_count * 4);
-		}
-		gl.generate_device_texture_mipmap(texture);
+		create_on_unit(gl, 0, || {
+			for (slice, texels) in weights.chunks_exact(slice_byte_count).enumerate() {
+				let texture_region = TextureRegion { level: 0, layer: slice as u32, origin: [region.column as u32, region.row as u32], size: [region.column_count as u32, region.row_count as u32] };
+				gl.write_device_texture(texture, &texture_region, TextureFormat::Rgba8Unorm, texels, region.column_count * 4);
+			}
+			gl.generate_device_texture_mipmap(texture);
+		});
 		self.maps.renew();
 		Ok(())
 	}
@@ -666,10 +682,54 @@ impl Terrain3D {
 			}
 		}
 		let texture_region = TextureRegion { level: 0, layer: 0, origin: [column as u32, row as u32], size: [(end_column - column) as u32, (end_row - row) as u32] };
-		gl.write_device_texture(self.maps.normal_texture, &texture_region, TextureFormat::Rgba32Float, float_slice_to_bytes(&values), (end_column - column) * 16);
-		if self.is_normal_mipmapped {
-			gl.generate_device_texture_mipmap(self.maps.normal_texture);
-		}
+		create_on_unit(gl, 0, || {
+			gl.write_device_texture(self.maps.normal_texture, &texture_region, TextureFormat::Rgba32Float, float_slice_to_bytes(&values), (end_column - column) * 16);
+			if self.is_normal_mipmapped {
+				gl.generate_device_texture_mipmap(self.maps.normal_texture);
+			}
+		});
+	}
+
+	//==============================================================================
+	/// 재질 바꾸기.
+	///
+	/// # 인자
+	/// - `material`: 지형 재질. (None 이면 그리기 꼴의 재질, 그것도 없으면 툰 기본 재질)
+	///
+	/// # 예제
+	/// 한 재질을 두 지형이 나눠 쓰기
+	/// ```rust,no_run
+	/// use std::rc::Rc;
+	/// use vanilla::{Terrain3D, TerrainMaterial};
+	///
+	/// fn share_material(first: &mut Terrain3D, second: &mut Terrain3D, material: Rc<TerrainMaterial>) {
+	/// 	first.set_material(Some(Rc::clone(&material).into()));
+	/// 	second.set_material(Some(material.into()));
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_material(&mut self, material: Option<TerrainSurfaceMaterial>) {
+		// 지형 재질은 몸을 그릴 때마다 이 지형의 무게와 노멀 그림을 건다. (그림자 깊이는 텍스처를 읽지 않는다)
+		self.before_draw = material.clone().map(|material| {
+			let maps = Rc::clone(&self.maps);
+			let before_draw: TerrainBeforeDraw = Box::new(move |shader_program, gl, program_kind| {
+				if program_kind == ToonProgramKind::Solid {
+					material.get_shading().bind(&maps, gl, shader_program);
+				}
+			});
+			before_draw
+		});
+		self.material = material;
+	}
+
+	//==============================================================================
+	/// 재질 반환.
+	///
+	/// # 돌려줌
+	/// 지형 재질. (걸지 않았으면 None)
+	//==============================================================================
+	pub fn get_material(&self) -> Option<&TerrainSurfaceMaterial> {
+		self.material.as_ref()
 	}
 
 	//==============================================================================
@@ -845,12 +905,27 @@ impl Terrain3D {
 	/// - `camera`: 주 카메라.
 	/// - `viewport_height`: 그리는 화면의 세로 화소 수.
 	/// - `options`: 모든 조각의 그리기 꼴. (DrawQueue3D::add_mesh 의 꼴, casts_shadow, receives_shadow, line_id, stencil 같은 것)
-	///   index_start 와 index_count 는 지형이 단계마다 정하니 읽지 않는다. 단계 색 보기를 켜면 tint_color 도 지형이 정한다.
+	///   index_start 와 index_count 는 지형이 단계마다 정하니 읽지 않는다. 단계 색 보기를 켜면 tint_color 도, 지형 재질을 걸면 material 과 mesh_material 과 on_before_draw 도 지형이 정한다.
 	//==============================================================================
 	pub fn add_to_draw_queue<'a>(&'a self, draw_queue: &mut DrawQueue3D<'a>, camera: &Camera3D, viewport_height: f64, options: ToonDrawOptions<'a>) {
 		self.select_levels(camera, viewport_height);
 		self.maps.renew();
 		let mut patch_options = options;
+		match &self.material {
+			Some(TerrainSurfaceMaterial::Lit(material)) => {
+				let lit_material: &LitMaterial = material;
+				patch_options.material = None;
+				patch_options.mesh_material = Some(lit_material);
+			}
+			Some(TerrainSurfaceMaterial::Toon(material)) => {
+				patch_options.material = Some(material);
+				patch_options.mesh_material = None;
+			}
+			None => {}
+		}
+		if let Some(before_draw) = &self.before_draw {
+			patch_options.on_before_draw = Some(before_draw);
+		}
 		let model_matrix = Matrix4::create_translation(self.position.x, self.position.y, self.position.z);
 		for patch in &self.patch_list {
 			let level = patch.level.get();
@@ -932,15 +1007,17 @@ impl Terrain3D {
 //==============================================================================
 fn create_weight_texture(gl: &GlContext, terrain_data: &TerrainData) -> Result<GlTexture, String> {
 	let weight_resolution = terrain_data.get_weight_resolution() as u32;
-	let texture = gl.create_device_texture(&TextureDescriptor {
-		shape: TextureShape::Array(terrain_data.get_weight_slice_count() as u32),
-		level_count: read_texture_level_count(weight_resolution, weight_resolution),
-		usage: TextureUsage { is_sampled: true, is_mipmap_generated: true, ..TextureUsage::default() },
-		initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[terrain_data.get_weights()] }),
-		..TextureDescriptor::new_plane("TerrainWeight", TextureFormat::Rgba8Unorm, [weight_resolution; 2], SamplerDescriptor::new(true, MipmapFilter::Linear, WrapMode::ClampToEdge))
-	})?;
-	gl.generate_device_texture_mipmap(texture);
-	Ok(texture)
+	create_on_unit(gl, 0, || {
+		let texture = gl.create_device_texture(&TextureDescriptor {
+			shape: TextureShape::Array(terrain_data.get_weight_slice_count() as u32),
+			level_count: read_texture_level_count(weight_resolution, weight_resolution),
+			usage: TextureUsage { is_sampled: true, is_mipmap_generated: true, ..TextureUsage::default() },
+			initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[terrain_data.get_weights()] }),
+			..TextureDescriptor::new_plane("TerrainWeight", TextureFormat::Rgba8Unorm, [weight_resolution; 2], SamplerDescriptor::new(true, MipmapFilter::Linear, WrapMode::ClampToEdge))
+		})?;
+		gl.generate_device_texture_mipmap(texture);
+		Ok(texture)
+	})
 }
 
 #[cfg(test)]
