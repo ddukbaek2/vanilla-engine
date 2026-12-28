@@ -767,7 +767,7 @@ pub(crate) fn is_same_scene_value(value: Option<&Value>, other: Option<&Value>) 
 //==============================================================================
 /// 주소틀이 있거나 / 로 시작하는 경로인지. (씬 파일의 폴더에 잇지 않는다)
 //==============================================================================
-fn is_absolute_path(path: &str) -> bool {
+pub(crate) fn is_absolute_path(path: &str) -> bool {
 	path.starts_with('/') || read_url_scheme(path).is_some()
 }
 

@@ -12,6 +12,7 @@
 //! - 적지 않은 구역은 쓰지 않는다. (postProcess, screenOutline, shadow, fog, 환경의 sky 와 file) 빈 객체를 적으면 엔진의 처음 값으로 켠다.
 //! - 빈 자리(isSlot): 모형을 갈아 끼우라고 비워 둔 물체다. fit 을 적으면 모형의 기본 자세를 그 크기로 맞춰 바닥 가운데를 물체의 자리에 놓으므로, 센티미터로 만든 모형도 미터로 만든 모형도 같은 크기로 선다.
 //! - 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.
+//! - 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.
 //! - 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다.
 //! - 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.
 //!   재질을 적지 않은 모형은 파일의 재질(LitMaterial), 기본 도형은 흰 Lit 이다.
@@ -96,13 +97,14 @@ use crate::graphics3d::environmentmap::{EnvironmentMap, EnvironmentMapOptions};
 use crate::graphics3d::hdrimage::HdrImage;
 use crate::graphics3d::lightmap::LightmapBake;
 use crate::graphics3d::lightprobegroup::{LightProbeGroup, LightProbeGroupOptions};
-use crate::graphics3d::litmaterial::LitMaterial;
+use crate::graphics3d::litmaterial::{decode_image_bytes, flip_pixel_rows, LitMaterial};
 use crate::graphics3d::postprocessstack::{read_cube_color_lookup, read_strip_color_lookup, ColorLookup, ColorLookupStripPixels, PostProcessStack};
 use crate::graphics3d::proceduralsky::ProceduralSky;
 use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeOptions, ReflectionProbeRefresh};
 use crate::graphics3d::renderer3d::{ToonMesh, ToonTextureOptions};
 use crate::graphics3d::scene3dbounds::{read_fit_shadow, read_fit_transform, read_fit_view, read_skinned_bounds, unite_bounds, FitViewSource, SceneBounds3D};
 use crate::graphics3d::scene3ddocument::{check_scene_camera, check_scene_material, check_scene_object, check_scene_parents, check_scene_section, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
+use crate::graphics3d::scene3dfbx::{create_fbx_material_json, read_scene_fbx, read_scene_model_format, write_scene_fbx_texture, MissingTexture, SceneFbx, SceneModelFormat};
 use crate::graphics3d::scene3dsettings::{apply_draw_options, apply_environment_settings, apply_light_settings, apply_post_process_settings, apply_screen_outline_settings, apply_sky_settings, apply_toon_settings, create_material_options, create_post_process, create_scene_geometry, encode_display_color, has_removed_setting, read_boolean, read_group, read_hair_shadow, read_integer, read_material_texture_entries, read_number, read_reflection_probe_options, read_scene_color_space, read_shadow_filter, read_shadow_update_mode, read_text, read_vector, FollowedMaterial, SceneDrawOptions, SceneTextureTable};
 use crate::graphics3d::screenoutline::{ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::shadowmap::{CharacterShadowBounds, ShadowAtlas, ShadowMap};
@@ -184,9 +186,41 @@ pub(super) struct SceneFileFetcher {
 	pub(super) request: Rc<RefCell<dyn FnMut(&str) -> AssetLoadHandle>>,
 	/// 받기 시작한 파일. (경로 → 손잡이)
 	pub(super) table: HashMap<String, AssetLoadHandle>,
+	/// 받은 FBX 가 가리키는 바깥 텍스처. (경로 → 읽은 바이트와 그 텍스처들, 프레임마다 다시 풀지 않는다)
+	pub(super) fbx_texture_table: SceneFbxTextureTable,
 }
 
+/// 받은 FBX 의 바깥 텍스처 표.
+pub(super) type SceneFbxTextureTable = HashMap<String, (Rc<Vec<u8>>, Vec<MissingTexture>)>;
+
 impl SceneFileFetcher {
+	//==============================================================================
+	/// 파일들과, 그 가운데 FBX 가 가리키는 바깥 텍스처까지 받기 시작하기. (모두 끝났으면 true, given_file_table 의 것은 받지 않는다)
+	/// - 텍스처는 찾을 자리를 차례대로 하나씩 받아 본다. (앞자리에 없으면 다음 자리, 부른 쪽이 새로 받을 것이 없을 때까지 다시 부른다)
+	//==============================================================================
+	fn request_files_with_textures(&mut self, key_list: &[String], given_file_table: &HashMap<String, Rc<Vec<u8>>>) -> bool {
+		let request_list: Vec<String> = key_list.iter().filter(|key| !given_file_table.contains_key(*key)).cloned().collect();
+		let is_finished = self.request_files(&request_list);
+		let mut texture_file_list: Vec<String> = Vec::new();
+		for key in key_list {
+			let bytes = given_file_table.get(key).cloned().or_else(|| self.table.get(key).and_then(AssetLoadHandle::get_bytes));
+			let Some(bytes) = bytes.filter(|bytes| read_scene_model_format(bytes) == Ok(SceneModelFormat::Fbx)) else {
+				continue;
+			};
+			if !self.fbx_texture_table.get(key).is_some_and(|(read_bytes, _)| Rc::ptr_eq(read_bytes, &bytes)) {
+				// 읽지 못한 까닭은 모형을 거는 일이 알린다.
+				let missing_texture_list = read_scene_fbx(&bytes, key).map_or(Vec::new(), |fbx| fbx.missing_texture_list);
+				self.fbx_texture_table.insert(key.clone(), (bytes, missing_texture_list));
+			}
+			for missing_texture in &self.fbx_texture_table[key].1 {
+				let is_failed = |path: &str| self.table.get(path).is_some_and(|load_handle| load_handle.is_finished() && load_handle.get_bytes().is_none());
+				let next_path = missing_texture.path_list.iter().map(|path| join_scene_path("", path)).find(|path| given_file_table.contains_key(path) || !is_failed(path));
+				texture_file_list.extend(next_path.filter(|path| !given_file_table.contains_key(path)));
+			}
+		}
+		self.request_files(&texture_file_list) && is_finished
+	}
+
 	//==============================================================================
 	/// 파일들을 받기 시작하기. (모두 끝났으면 true, 실패도 끝난 것이고 까닭은 그 파일을 쓰는 일이 알린다)
 	//==============================================================================
@@ -245,6 +279,10 @@ struct SceneModel {
 	json: Value,
 	/// GLB 의 바이너리 덩어리. (그림을 다 풀면 놓는다, 다시 쓸 때 다시 읽는다)
 	binary_buffer: Option<Vec<u8>>,
+	/// FBX 의 그림. (json 의 textures 가 가리킨다, GLB 면 None)
+	image_bytes_list: Option<Vec<Rc<Vec<u8>>>>,
+	/// 다 읽지 못한 것을 알릴 글.
+	warning_list: Vec<String>,
 	/// 쓰는 물체의 수.
 	count: usize,
 	/// 기본 자세의 상자. (모형 좌표)
@@ -1010,13 +1048,12 @@ impl SceneState {
 					self.find_record(*record_id).map_or(Vec::new(), |record| list_object_files(&self.data, &record.data, bake_data.as_ref()))
 				}
 			};
-			let given_file_table = &self.given_file_table;
-			let key_list: Vec<String> = file_list.iter().map(|file| join_scene_path("", file)).filter(|key| !given_file_table.contains_key(key)).collect();
+			let key_list: Vec<String> = file_list.iter().map(|file| join_scene_path("", file)).collect();
 			let SceneFileSource::Fetch(fetcher) = &mut self.file_source else {
 				return true;
 			};
 			let previous_count = fetcher.table.len();
-			let is_finished = fetcher.request_files(&key_list);
+			let is_finished = fetcher.request_files_with_textures(&key_list, &self.given_file_table);
 			if !is_finished {
 				return false;
 			}
@@ -1063,6 +1100,7 @@ impl SceneState {
 			}
 			if let SceneFileSource::Fetch(fetcher) = &mut self.file_source {
 				fetcher.table.clear();
+				fetcher.fbx_texture_table.clear();
 			}
 			if let Err(error_message) = &result {
 				self.revert_task(gl, renderer, task.kind);
@@ -1755,6 +1793,16 @@ impl SceneState {
 		if let Some(texture) = model_entry.image_texture_table.get(&(image_index, is_color_data)) {
 			return Ok(Some(*texture));
 		}
+		if let Some(image_bytes_list) = &model_entry.image_bytes_list {
+			// FBX 의 그림은 아래 줄이 V 0 이라 뒤집어 올린다.
+			let (width, height, mut pixels) = decode_image_bytes(&image_bytes_list[image_index])?;
+			flip_pixel_rows(&mut pixels, width as usize, height as usize);
+			let texture = renderer.create_texture(gl, width, height, &pixels, ToonTextureOptions { is_color_data, ..ToonTextureOptions::default() })?;
+			if let Some(model_entry) = self.model_table.get_mut(model_key) {
+				model_entry.image_texture_table.insert((image_index, is_color_data), texture);
+			}
+			return Ok(Some(texture));
+		}
 		let image = &model_entry.json["images"][image_index];
 		let Some(buffer_view_index) = read_number(image, "bufferView") else {
 			return Ok(None);
@@ -1782,6 +1830,21 @@ impl SceneState {
 	}
 
 	//==============================================================================
+	/// FBX 의 중간 표현 읽기. (바깥 텍스처까지, 찾지 못한 것은 알릴 글로)
+	//==============================================================================
+	fn read_fbx_content(&mut self, bytes: &[u8], file: &str) -> Result<SceneFbx, String> {
+		let mut fbx = read_scene_fbx(bytes, file)?;
+		for missing_texture in std::mem::take(&mut fbx.missing_texture_list) {
+			let image_bytes = missing_texture.path_list.iter().find_map(|path| self.read_bytes(path).ok());
+			fbx.warning_list.extend(write_scene_fbx_texture(&mut fbx.scene_data, &missing_texture, image_bytes));
+		}
+		for warning in &fbx.warning_list {
+			eprintln!("Scene3D: 모형 {}: {}", file, warning);
+		}
+		Ok(fbx)
+	}
+
+	//==============================================================================
 	/// 모형 꺼내기. (같은 파일은 한 번만 올려 나눠 쓴다, 다 쓰면 release_model)
 	//==============================================================================
 	fn acquire_model(&mut self, gl: &GlContext, key: &str, file: &str) -> Result<(), String> {
@@ -1791,11 +1854,23 @@ impl SceneState {
 		}
 		let bytes = self.read_bytes(file)?;
 		let create_error = |error_message: String| format!("Scene3D: 모형 {} 을(를) 읽지 못했다. ({})", file, error_message);
-		let (json, binary_buffer) = SkinnedModel::read_glb_chunks(&bytes).map_err(create_error)?;
-		let mut source = SkinnedModel::load_from_content_with_color_space(gl, &json, &binary_buffer, None, self.color_space).map_err(create_error)?;
+		let (json, binary_buffer, image_bytes_list, warning_list, mut source) = match read_scene_model_format(&bytes).map_err(create_error)? {
+			SceneModelFormat::Fbx => {
+				let fbx = self.read_fbx_content(&bytes, file).map_err(create_error)?;
+				let mut source = SkinnedModel::create_without_shader_program();
+				source.parse_fbx_content(gl, &fbx.scene_data).map_err(create_error)?;
+				let (json, image_bytes_list) = create_fbx_material_json(&fbx.scene_data);
+				(json, None, Some(image_bytes_list), fbx.warning_list, source)
+			}
+			SceneModelFormat::Glb => {
+				let (json, binary_buffer) = SkinnedModel::read_glb_chunks(&bytes).map_err(create_error)?;
+				let source = SkinnedModel::load_from_content_with_color_space(gl, &json, &binary_buffer, None, self.color_space).map_err(create_error)?;
+				(json, Some(binary_buffer), None, Vec::new(), source)
+			}
+		};
 		source.apply_pose(&[]);
 		let rest_bounds = read_skinned_bounds(&source);
-		self.model_table.insert(String::from(key), SceneModel { file: String::from(file), source, json, binary_buffer: Some(binary_buffer), count: 1, rest_bounds, motion_bounds_table: HashMap::new(), image_texture_table: HashMap::new() });
+		self.model_table.insert(String::from(key), SceneModel { file: String::from(file), source, json, binary_buffer, image_bytes_list, warning_list, count: 1, rest_bounds, motion_bounds_table: HashMap::new(), image_texture_table: HashMap::new() });
 		Ok(())
 	}
 
@@ -2663,11 +2738,12 @@ struct SceneLoad {
 	document: Option<Result<Map<String, Value>, String>>,
 	request: Rc<RefCell<dyn FnMut(&str) -> AssetLoadHandle>>,
 	table: HashMap<String, AssetLoadHandle>,
+	fbx_texture_table: SceneFbxTextureTable,
 }
 
 impl SceneLoad {
 	//==============================================================================
-	/// 받기 이어 가기. (씬 글 → 딸린 파일 → 라이트맵 자료의 파일, 다 끝났으면 true)
+	/// 받기 이어 가기. (씬 글 → 딸린 파일 → 라이트맵 자료의 파일과 FBX 의 텍스처, 다 끝났으면 true)
 	//==============================================================================
 	fn advance(&mut self) -> bool {
 		if !self.text_handle.is_finished() {
@@ -2681,16 +2757,17 @@ impl SceneLoad {
 			return true;
 		};
 		let object_list: Vec<&Value> = read_scene_list(data, "objects").iter().collect();
-		let mut fetcher = SceneFileFetcher { request: self.request.clone(), table: std::mem::take(&mut self.table) };
+		let mut fetcher = SceneFileFetcher { request: self.request.clone(), table: std::mem::take(&mut self.table), fbx_texture_table: std::mem::take(&mut self.fbx_texture_table) };
 		let is_finished = loop {
 			let bake_data = data.get("lightmap").and_then(Value::as_str).and_then(|file| fetcher.table.get(&join_scene_path("", file))).and_then(AssetLoadHandle::get_bytes).and_then(|bytes| serde_json::from_slice(&bytes).ok());
 			let previous_count = fetcher.table.len();
-			let is_finished = fetcher.request_files(&list_document_files(data, &object_list, bake_data.as_ref()));
+			let is_finished = fetcher.request_files_with_textures(&list_document_files(data, &object_list, bake_data.as_ref()), &HashMap::new());
 			if !is_finished || fetcher.table.len() == previous_count {
 				break is_finished;
 			}
 		};
 		self.table = fetcher.table;
+		self.fbx_texture_table = fetcher.fbx_texture_table;
 		is_finished
 	}
 }
@@ -2732,7 +2809,7 @@ impl Scene3DLoadHandle {
 		let load = self.load.borrow();
 		match load.document.clone()? {
 			Ok(data) => {
-				Some(Scene3D::create_from_document(gl, data, SceneFileSource::Fetch(SceneFileFetcher { request: load.request.clone(), table: load.table.clone() })))
+				Some(Scene3D::create_from_document(gl, data, SceneFileSource::Fetch(SceneFileFetcher { request: load.request.clone(), table: load.table.clone(), fbx_texture_table: load.fbx_texture_table.clone() })))
 			}
 			Err(error_message) => {
 				Some(Err(error_message))
@@ -2903,7 +2980,7 @@ impl SceneObject3D {
 	///
 	/// # 인자
 	/// - `gl`: 씬을 지은 GL 컨텍스트.
-	/// - `file`: 모형 파일의 경로. (.glb, .vrm 같은 GLB, 씬 파일에서 본 자리, None 이면 비운다)
+	/// - `file`: 모형 파일의 경로. (.glb, .vrm 같은 GLB 나 이진 .fbx, 확장자가 아니라 파일의 첫머리로 가른다, 씬 파일에서 본 자리, None 이면 비운다)
 	/// - `bytes`: 이미 받은 파일. (주면 그 경로를 읽지 않고 이것을 쓴다, 끌어다 놓은 파일, 같은 경로로 다시 주면 새 파일로 갈아 끼운다)
 	///
 	/// # 돌려줌
@@ -2922,6 +2999,33 @@ impl SceneObject3D {
 	//==============================================================================
 	pub fn get_model(&self) -> Option<Ref<'_, SkinnedModel>> {
 		Ref::filter_map(self.state.borrow(), |state| state.find_record(self.record_id).and_then(|record| record.source.model.as_ref())).ok()
+	}
+
+	//==============================================================================
+	/// 모형 파일에서 다 읽지 못한 것 반환. (FBX 가 가리키는 텍스처 파일이 없거나 풀 수 없는 꼴인 것, 메시가 없는 것, 그것 없이 그린다)
+	///
+	/// # 돌려줌
+	/// 알릴 글. (모두 읽었거나 모형이 없으면 빈 목록, 콘솔에도 모형을 읽을 때 한 번 알린다)
+	///
+	/// # 예제
+	/// 모형을 끼운 뒤 없는 텍스처를 알리기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, Scene3D};
+	///
+	/// fn show_model(gl: &GlContext, scene: &Scene3D, fbx_bytes: &[u8]) -> Result<(), String> {
+	/// 	let object = scene.find_slot().ok_or("no slot")?;
+	/// 	object.set_model(gl, Some("mannequin.fbx"), Some(fbx_bytes))?;
+	/// 	for warning in object.get_model_warning_list() {
+	/// 		println!("{}", warning);
+	/// 	}
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_model_warning_list(&self) -> Vec<String> {
+		let state = self.state.borrow();
+		let model_key = state.find_record(self.record_id).and_then(|record| record.source.model_key.as_ref());
+		model_key.and_then(|model_key| state.model_table.get(model_key)).map_or(Vec::new(), |model_entry| model_entry.warning_list.clone())
 	}
 
 	//==============================================================================
@@ -3088,7 +3192,7 @@ impl Scene3D {
 				}
 			}
 		};
-		Scene3DLoadHandle { load: Rc::new(RefCell::new(SceneLoad { text_handle, document: None, request: Rc::new(RefCell::new(request)), table: HashMap::new() })) }
+		Scene3DLoadHandle { load: Rc::new(RefCell::new(SceneLoad { text_handle, document: None, request: Rc::new(RefCell::new(request)), table: HashMap::new(), fbx_texture_table: HashMap::new() })) }
 	}
 
 	//==============================================================================
