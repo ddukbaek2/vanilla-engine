@@ -211,10 +211,24 @@ impl WindowSurface {
 
 	//==============================================================================
 	/// 잃은 표면을 버리고 새로 짓기. (스왑체인을 먼저 버린 뒤에)
+	/// - 짓지 못하면 표면은 널이다. 그동안에는 표면에 묻지 않고, 이것부터 다시 부른다.
+	///
+	/// # 인자
+	/// - `entry`: 로더.
+	/// - `instance`: 이 창의 확장을 켠 인스턴스.
+	/// - `physical_device`: 쓰고 있는 GPU.
+	/// - `queue_family`: 넘기는 큐의 번호.
+	///
+	/// # 돌려줌
+	/// 지었으면 Ok. 짓지 못했거나 그 큐가 새 표면에 넘길 수 없으면 오류.
 	//==============================================================================
-	pub(crate) fn renew(&mut self, entry: &ash::Entry, instance: &ash::Instance) -> Result<(), vk::Result> {
+	pub(crate) fn renew(&mut self, entry: &ash::Entry, instance: &ash::Instance, physical_device: vk::PhysicalDevice, queue_family: u32) -> Result<(), vk::Result> {
 		self.destroy();
 		self.surface = self.target.create_surface(entry, instance)?;
+		if !self.supports_queue(physical_device, queue_family) {
+			self.destroy();
+			return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+		}
 		Ok(())
 	}
 

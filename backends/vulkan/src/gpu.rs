@@ -79,7 +79,7 @@ pub(crate) struct Gpu {
 	pub(crate) entry: ash::Entry,
 }
 
-/// 고른 GPU 하나.
+/// 쓸 수 있는 GPU 하나.
 struct Candidate {
 	physical_device: vk::PhysicalDevice,
 	properties: vk::PhysicalDeviceProperties,
@@ -235,11 +235,11 @@ fn read_kind_order(kind: vk::PhysicalDeviceType) -> u32 {
 }
 
 //==============================================================================
-/// 쓸 GPU 고르기. (따로 단 GPU 가 먼저이고, 환경 변수 VANILLA_VULKAN_ADAPTER 를 주면 이름에 그 글이 든 것만 본다)
+/// 쓸 GPU 고르기. (먼저 써 볼 것부터. 따로 단 GPU 가 먼저이고, 환경 변수 VANILLA_VULKAN_ADAPTER 를 주면 이름에 그 글이 든 것만 본다)
 /// - CPU 로 흉내 내는 것(lavapipe)은 창에 붙일 때는 이름으로 고른 때만 쓴다. Vulkan 의 드라이버가 그것뿐인 기계에서 진짜 GPU 의 OpenGL 을 버리지 않고, 드라이버를 까는 동안 그것으로 되살아나지 않는다. 창 없이 지을 때는 그것 하나뿐이면 쓴다.
 /// - 표면을 주면 그 창에 넘길 수 있는 것만 본다. 그리는 큐가 넘기기도 하는 것이라야 한다. (데스크탑의 드라이버는 모두 그렇다)
 //==============================================================================
-fn select_physical_device(instance: &ash::Instance, surface: Option<&WindowSurface>) -> Result<Candidate, String> {
+fn list_candidates(instance: &ash::Instance, surface: Option<&WindowSurface>) -> Result<Vec<Candidate>, String> {
 	let wanted_name = std::env::var("VANILLA_VULKAN_ADAPTER").ok().filter(|name| !name.is_empty()).map(|name| name.to_lowercase());
 	// SAFETY: 이 인스턴스의 물음들이다.
 	unsafe {
@@ -279,13 +279,44 @@ fn select_physical_device(instance: &ash::Instance, surface: Option<&WindowSurfa
 		}
 		// 같은 갈래면 드라이버가 준 차례를 지킨다.
 		candidate_list.sort_by_key(|candidate| read_kind_order(candidate.properties.device_type));
-		candidate_list.into_iter().next().ok_or_else(|| format!("Vulkan 장치: 이 기계에는 Vulkan 1.1 을 쓸 수 있는 GPU 가 없습니다. {}", reason_list.join(", ")))
+		if candidate_list.is_empty() {
+			return Err(format!("Vulkan 장치: 이 기계에는 Vulkan 1.1 을 쓸 수 있는 GPU 가 없습니다. {}", reason_list.join(", ")));
+		}
+		Ok(candidate_list)
 	}
+}
+
+//==============================================================================
+/// 앞의 것부터 열어 처음 열린 것. (열지 못한 것은 까닭을 표준 오류에 적고 다음으로 넘어간다)
+///
+/// # 인자
+/// - `candidate_list`: 써 볼 것들.
+/// - `open`: 여는 함수.
+///
+/// # 돌려줌
+/// 처음 열린 것. 하나도 열지 못했으면 마지막 것의 까닭.
+//==============================================================================
+fn open_first<C, T>(candidate_list: Vec<C>, mut open: impl FnMut(C) -> Result<T, String>) -> Result<T, String> {
+	let mut last_error = String::new();
+	for candidate in candidate_list {
+		if !last_error.is_empty() {
+			eprintln!("{} 다음 GPU 를 써 봅니다.", last_error);
+		}
+		match open(candidate) {
+			Ok(opened) => {
+				return Ok(opened);
+			}
+			Err(error) => {
+				last_error = error;
+			}
+		}
+	}
+	Err(last_error)
 }
 
 impl Gpu {
 	//==============================================================================
-	/// 로더를 열고 GPU 를 골라 장치 짓기.
+	/// 로더를 열고 GPU 를 골라 장치 짓기. (고른 GPU 에서 짓지 못하면 다음 것으로 짓는다)
 	///
 	/// # 인자
 	/// - `window_target`: 붙일 창. (창 없이 지으면 None)
@@ -298,7 +329,7 @@ impl Gpu {
 		let entry = open_loader()?;
 		let (instance, has_reporter) = create_instance(&entry, debug_level, window_target.as_ref())?;
 		let surface = window_target.map(|window_target| WindowSurface::new(&entry, &instance, window_target)).transpose();
-		let result = surface.and_then(|surface| Gpu::create(&entry, &instance, has_reporter, surface.as_ref()).map(|gpu| (gpu, surface)));
+		let result = surface.and_then(|surface| open_first(list_candidates(&instance, surface.as_ref())?, |candidate| Gpu::create(&entry, &instance, has_reporter, surface.as_ref(), candidate)).map(|gpu| (gpu, surface)));
 		match result {
 			Ok((gpu, surface)) => {
 				Ok((Arc::new(gpu), surface))
@@ -314,10 +345,9 @@ impl Gpu {
 	}
 
 	//==============================================================================
-	/// 인스턴스에서 장치까지 짓기. (짓지 못하면 인스턴스는 부르는 쪽이 버린다)
+	/// 고른 GPU 로 장치 짓기. (짓지 못하면 인스턴스는 부르는 쪽이 버린다)
 	//==============================================================================
-	fn create(entry: &ash::Entry, instance: &ash::Instance, has_reporter: bool, surface: Option<&WindowSurface>) -> Result<Gpu, String> {
-		let candidate = select_physical_device(instance, surface)?;
+	fn create(entry: &ash::Entry, instance: &ash::Instance, has_reporter: bool, surface: Option<&WindowSurface>, candidate: Candidate) -> Result<Gpu, String> {
 		let Candidate { physical_device, properties, name, queue_family, timestamp_bit_count } = candidate;
 		let debug_reporter = if has_reporter { Some(open_debug_reporter(entry, instance)?) } else { None };
 		// 있으면 나은 것을 모두 없다고 치는 시험. (이것으로도 같은 그림이 나와야 한다)
@@ -363,7 +393,7 @@ impl Gpu {
 				if has_bresenham_lines {
 					information = information.push_next(&mut line_features);
 				}
-				let device = explain("장치 짓기", instance.create_device(physical_device, &information, None))?;
+				let device = explain(&format!("{} 로 장치 짓기", name), instance.create_device(physical_device, &information, None))?;
 				Ok((device, supported, is_portable, portability.image_view2_d_on3_d_image == vk::TRUE, has_bresenham_lines))
 			})
 		};
@@ -448,5 +478,39 @@ impl Drop for Gpu {
 			}
 			self.instance.destroy_instance(None);
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	//==============================================================================
+	/// 앞의 것을 열지 못하면 다음 것을 차례로 열어 보고, 열린 뒤의 것은 건드리지 않는다.
+	//==============================================================================
+	#[test]
+	fn opens_the_next_gpu_after_a_failure() {
+		let run = |usable_list: &[u32]| {
+			let mut tried_list = Vec::new();
+			let result = open_first(vec![0, 1, 2], |candidate| {
+				tried_list.push(candidate);
+				if usable_list.contains(&candidate) { Ok(candidate) } else { Err(format!("{} 번은 열지 못했습니다.", candidate)) }
+			});
+			(result, tried_list)
+		};
+		assert_eq!(run(&[0, 1, 2]), (Ok(0), vec![0]));
+		assert_eq!(run(&[2]), (Ok(2), vec![0, 1, 2]));
+		assert_eq!(run(&[]), (Err(String::from("2 번은 열지 못했습니다.")), vec![0, 1, 2]));
+	}
+
+	//==============================================================================
+	/// 따로 단 GPU 가 먼저이고 소프트웨어 GPU 가 맨 뒤다.
+	//==============================================================================
+	#[test]
+	fn discrete_gpus_come_first() {
+		use vk::PhysicalDeviceType as Kind;
+		let mut kind_list = vec![Kind::CPU, Kind::OTHER, Kind::VIRTUAL_GPU, Kind::INTEGRATED_GPU, Kind::DISCRETE_GPU];
+		kind_list.sort_by_key(|kind| read_kind_order(*kind));
+		assert!(kind_list == [Kind::DISCRETE_GPU, Kind::INTEGRATED_GPU, Kind::VIRTUAL_GPU, Kind::OTHER, Kind::CPU]);
 	}
 }

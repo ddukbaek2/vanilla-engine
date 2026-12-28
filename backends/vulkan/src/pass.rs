@@ -820,7 +820,7 @@ impl DeviceState {
 							}
 							Some((record, slice, byte_offset)) => {
 								assert!(!slice.chunk.is_static(), "GraphicsDevice::set_uniform_buffer: 유니폼 블록 {} 바이트보다 짧은 버퍼를 걸었습니다. (버퍼 {} 바이트, 자리 {})", block.byte_count, record.byte_count, byte_offset);
-								let mut bytes = slice.read(record.byte_count).get(byte_offset..).unwrap_or_default().to_vec();
+								let mut bytes = record.read_content().get(byte_offset..).unwrap_or_default().to_vec();
 								bytes.resize(block.byte_count as usize, 0);
 								choose_slice(&self.buffers.transient.upload(&bytes, serials)?, 0)
 							}

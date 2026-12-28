@@ -595,6 +595,59 @@ fn memory_stays_flat_over_a_thousand_frames() {
 }
 
 //==============================================================================
+/// 그리기가 읽는 중인 버퍼를 일부만, 통째로, 다른 크기로 섞어 고쳐도 내용은 쓴 대로다.
+//==============================================================================
+#[test]
+fn partial_writes_keep_the_rest() {
+	let _turn = take_turn();
+	if open_reference().is_none() {
+		return;
+	}
+	let own_device = create_device();
+	let device: &dyn GraphicsDevice = &own_device;
+	let painter = Painter::new(device);
+	let program = painter.open_program(VERTEX_SOURCE, COLOR_SOURCE);
+	let quad_bytes = to_bytes(&create_quad(0.0, [1.0; 4]));
+	let quad_byte_count = quad_bytes.len();
+	device.begin_frame([SIZE, SIZE]).expect("프레임");
+	let (target, _) = painter.create_target([SIZE, SIZE], &[TextureFormat::Rgba8Unorm], None);
+	for update in [BufferUpdate::EveryFrame, BufferUpdate::Rarely] {
+		let mut expected_bytes = quad_bytes.clone();
+		let buffer = device.create_buffer(&BufferDescriptor { initial_bytes: Some(&quad_bytes), ..BufferDescriptor::new_empty("정점", BufferKind::Vertex, update, quad_byte_count) }).expect("버퍼");
+		let mut builder = VertexInputBuilder::new();
+		builder.add_buffer(buffer, 28, false, [(0, VertexFormat::Float3, 0), (1, VertexFormat::Float4, 12)]);
+		let vertex_input = device.create_vertex_input(&builder.get_descriptor()).expect("정점 묶음");
+		for step in 0..60usize {
+			painter.begin_pass(Some(target), LoadAction::Clear, [0.0; 4]);
+			device.set_viewport(FULL_RECT);
+			select_pipeline(device, program, vertex_input, create_state(), Some(target));
+			device.set_vertex_input(Some(vertex_input));
+			device.draw(&DrawCall { is_indexed: false, first: 0, count: 6, instance_count: 1 });
+			if step % 7 == 6 {
+				// 통째로 바꾸며 크기도 바꾼다.
+				let vertex_count = [6, 12, 9][step % 3];
+				expected_bytes = (0..vertex_count * 28).map(|index| (index * 3 + step) as u8 & 0x3F).collect();
+				device.write_buffer(buffer, 0, &expected_bytes, true);
+			}
+			else {
+				let byte_offset = step * 20 % (quad_byte_count - 16) / 4 * 4;
+				let bytes = [step as u8 & 0x3F; 16];
+				expected_bytes[byte_offset..byte_offset + 16].copy_from_slice(&bytes);
+				device.write_buffer(buffer, byte_offset, &bytes, false);
+			}
+			device.end_pass();
+			// 읽으면 기다리게 되므로 몇 걸음에 한 번만 본다.
+			if step % 5 == 4 {
+				assert!(device.read_buffer(buffer) == expected_bytes, "{:?} 의 {} 번째 걸음", update, step);
+			}
+		}
+	}
+	device.end_frame().expect("프레임");
+	device.wait_idle();
+	assert_eq!(own_device.get_monitor().read_error_count(), 0);
+}
+
+//==============================================================================
 /// 한도와 형식의 답. (엔진이 갈래를 나누는 것은 맥의 GL 이 되는 것을 모두 덮어야 한다)
 //==============================================================================
 #[test]
