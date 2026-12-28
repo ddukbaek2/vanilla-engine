@@ -1458,3 +1458,43 @@ impl GraphicsDevice for DirectX12Device {
 		self.state.borrow().shader_builder.get_workers().stop();
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use windows::core::{IUnknown, Interface};
+
+	//==============================================================================
+	/// COM 의 것을 쥔 참조의 수. (받은 것까지)
+	//==============================================================================
+	fn count_references(object: &IUnknown) -> u32 {
+		// SAFETY: 하나 늘렸다가 바로 되돌리며 그때의 수만 읽는다.
+		unsafe {
+			(object.vtable().AddRef)(object.as_raw());
+			(object.vtable().Release)(object.as_raw())
+		}
+	}
+
+	//==============================================================================
+	/// 자원을 지우지 않은 채 장치를 버려도 GPU 의 것이 하나도 남지 않는다. (남은 자원 하나가 잃은 장치를 붙들면 새 장치를 짓지 못한다)
+	//==============================================================================
+	#[test]
+	fn dropped_devices_release_every_resource() {
+		let device = DirectX12Device::new(Vec::new()).expect("장치");
+		let bytes = [7u8; 1024];
+		// 고정 버퍼의 큰 덩어리에서 자른 것, 통째로 쓰는 것, 고치는 버퍼, 텍스처.
+		let buffer_list = [(BufferKind::Vertex, BufferUpdate::Rarely, 1024), (BufferKind::Index, BufferUpdate::Rarely, 1024), (BufferKind::Vertex, BufferUpdate::Rarely, 2 * 1024 * 1024), (BufferKind::Vertex, BufferUpdate::EveryFrame, 1024)].map(|(kind, update, byte_count)| device.create_buffer(&BufferDescriptor { label: "Drop test", kind, update, byte_count, initial_bytes: (byte_count == bytes.len()).then_some(&bytes[..]) }).expect("버퍼"));
+		device.create_texture(&TextureDescriptor::new_target_plane("Drop test", TextureFormat::Rgba8Unorm, [8, 8], SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge))).expect("텍스처");
+		let (graveyard, resource_list) = {
+			let state = device.state.borrow();
+			let mut resource_list: Vec<IUnknown> = buffer_list.iter().map(|buffer| state.buffer_table.get(buffer.read_index()).and_then(|record| record.slice.as_ref()).expect("자리").chunk.get_resource().cast().expect("자원")).collect();
+			resource_list.push(state.zero_slice.chunk.get_resource().cast().expect("자원"));
+			(Rc::downgrade(&state.commands.graveyard), resource_list)
+		};
+		// 정점과 색인은 한 덩어리를 나눠 쓰므로 시험도 그것을 둘 쥔다.
+		assert_eq!(resource_list[0], resource_list[1], "작은 고정 버퍼는 한 덩어리를 나눠 쓴다");
+		drop(device);
+		assert_eq!(graveyard.strong_count(), 0, "무덤이 남았다");
+		assert_eq!(resource_list.iter().map(count_references).collect::<Vec<_>>(), [2, 2, 1, 1, 1], "장치를 버린 뒤에도 자원을 쥔 것이 있다");
+	}
+}

@@ -312,6 +312,10 @@ mod checks {
 		for is_inside_frame in [false, true] {
 			let device = create_window_device(request).expect("앞서 지었다");
 			device.keep_presented_screen();
+			// 지우지 않은 채 장치를 버리는 고정 버퍼. (하나라도 남으면 잃은 장치를 붙들어 새 장치를 짓지 못한다)
+			for kind in [BufferKind::Vertex, BufferKind::Index] {
+				device.create_buffer(&BufferDescriptor { label: "Window test", kind, update: BufferUpdate::Rarely, byte_count: 1024, initial_bytes: Some(&[7; 1024]) }).expect("고정 버퍼");
+			}
 			draw_pattern_frame(&device, request.screen_size, 1);
 			if is_inside_frame {
 				device.begin_frame(request.screen_size).unwrap();
