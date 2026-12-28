@@ -11,12 +11,15 @@ use crate::graphics3d::foliagegeometry::{create_cross_plane_arrays, create_grass
 use crate::graphics3d::scene3dbounds::SceneBounds3D;
 use crate::graphics3d::scene3ddocument::{read_foliage_levels, read_foliage_types, read_given};
 use crate::graphics3d::scene3dsettings::{read_group, read_number, read_text, SceneDrawOptions};
+use crate::graphics3d::scene3draycast::SceneRayPart;
 use crate::graphics3d::skinnedmodel::SkinnedModel;
 use crate::graphics3d::terraindata::TerrainData;
+use crate::graphics3d::toon::meshbuilder::ToonMeshArrays;
 use crate::graphics3d::toon::toonrenderer::ToonRenderer;
 use crate::GlContext;
 use serde_json::Value;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// 면을 나누는 격자 한 변의 가장 많은 칸 수.
@@ -201,6 +204,8 @@ pub(crate) struct SceneFoliage {
 	foliage: Foliage3D,
 	/// 종류마다 걸린 단계.
 	type_list: SceneFoliagePlan,
+	/// 단계의 열쇠 → 광선이 맞히는 모양. (처음 맞혀 볼 때 짓는다)
+	ray_part_table: HashMap<String, Rc<Vec<SceneRayPart>>>,
 }
 
 impl SceneFoliage {
@@ -212,7 +217,7 @@ impl SceneFoliage {
 	/// - `data`: 뿌리기 자료.
 	//==============================================================================
 	pub(crate) fn new(data_key: String, data: Rc<RefCell<FoliageData>>) -> SceneFoliage {
-		SceneFoliage { data_key, data, foliage: Foliage3D::new(), type_list: Vec::new() }
+		SceneFoliage { data_key, data, foliage: Foliage3D::new(), type_list: Vec::new(), ray_part_table: HashMap::new() }
 	}
 
 	//==============================================================================
@@ -268,6 +273,7 @@ impl SceneFoliage {
 	//==============================================================================
 	pub(crate) fn apply(&mut self, gl: &GlContext, renderer: &ToonRenderer, settings: &Value, plan: SceneFoliagePlan) {
 		let mut previous_type_list = std::mem::replace(&mut self.type_list, plan);
+		self.ray_part_table.clear();
 		for (type_index, level_list) in self.type_list.iter_mut().enumerate() {
 			for (level_index, level) in level_list.iter_mut().enumerate() {
 				let previous_level = previous_type_list.get_mut(type_index).and_then(|previous_level_list| previous_level_list.get_mut(level_index)).filter(|previous_level| previous_level.key == level.key);
@@ -297,6 +303,20 @@ impl SceneFoliage {
 			wind.speed = read_number(wind_settings, "speed").unwrap_or(wind.speed);
 			wind
 		}));
+	}
+
+	//==============================================================================
+	/// 종류의 가장 가까운 단계의 열쇠와 모형의 열쇠. (그릴 것이 없으면 None)
+	//==============================================================================
+	pub(crate) fn read_ray_level(&self, type_index: usize) -> Option<(&str, Option<&str>)> {
+		self.type_list.get(type_index).and_then(|level_list| level_list.first()).map(|level| (level.key.as_str(), level.model_key.as_deref()))
+	}
+
+	//==============================================================================
+	/// 광선이 맞히는 모양의 표.
+	//==============================================================================
+	pub(crate) fn get_ray_part_table_mut(&mut self) -> &mut HashMap<String, Rc<Vec<SceneRayPart>>> {
+		&mut self.ray_part_table
 	}
 
 	//==============================================================================
@@ -365,10 +385,19 @@ pub(crate) fn delete_plan_meshes(gl: &GlContext, renderer: &ToonRenderer, plan: 
 /// 부분 하나. (올리지 못하면 Err)
 //==============================================================================
 pub(crate) fn create_foliage_mesh_part(gl: &GlContext, renderer: &ToonRenderer, settings: &Value) -> Result<FoliagePart, String> {
+	let arrays = create_foliage_mesh_arrays(settings);
+	let mesh = renderer.create_mesh(gl, &arrays).ok_or("Scene3D: 뿌리는 메시를 올리지 못했다.")?;
+	Ok(FoliagePart::new(Rc::new(mesh)))
+}
+
+//==============================================================================
+/// 풀 다발이나 엇갈린 판의 꼭짓점 짓기. (settings 는 단계의 mesh 칸)
+//==============================================================================
+pub(crate) fn create_foliage_mesh_arrays(settings: &Value) -> ToonMeshArrays {
 	let read_size = |name: &str, default_value: f64| read_number(settings, name).unwrap_or(default_value);
 	let read_count = |name: &str, default_value: usize| read_number(settings, name).map_or(default_value, |value| value as usize);
 	let read_color = |name: &str, default_value: String| read_text(settings, name).map_or(default_value, String::from);
-	let arrays = if read_text(settings, "type") == Some("grassTuft") {
+	if read_text(settings, "type") == Some("grassTuft") {
 		let defaults = GrassTuftOptions::default();
 		create_grass_tuft_arrays(&GrassTuftOptions {
 			blade_count: read_count("bladeCount", defaults.blade_count),
@@ -393,9 +422,7 @@ pub(crate) fn create_foliage_mesh_part(gl: &GlContext, renderer: &ToonRenderer, 
 			color: read_color("color", defaults.color),
 			ground_normal: read_size("groundNormal", defaults.ground_normal),
 		})
-	};
-	let mesh = renderer.create_mesh(gl, &arrays).ok_or("Scene3D: 뿌리는 메시를 올리지 못했다.")?;
-	Ok(FoliagePart::new(Rc::new(mesh)))
+	}
 }
 
 //==============================================================================

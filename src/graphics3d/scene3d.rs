@@ -94,6 +94,7 @@
 //==============================================================================
 use crate::base::matrix4::Matrix4;
 use crate::base::quaternion::Quaternion;
+use crate::base::trigonometry::hypot_list;
 use crate::base::vector3::Vector3;
 use crate::core::asset::AssetLoadHandle;
 use crate::core::colorspace::{read_engine_color_space, ColorSpace};
@@ -122,7 +123,8 @@ use crate::graphics3d::renderer3d::{ToonMesh, ToonTextureOptions};
 use crate::graphics3d::scene3dbounds::{read_fit_shadow, read_fit_transform, read_fit_view, read_skinned_bounds, transform_direction, transform_position, unite_bounds, FitViewSource, SceneBounds3D};
 use crate::graphics3d::scene3ddocument::{check_scene_attachments, check_scene_camera, check_scene_material, check_scene_object, check_scene_parents, check_scene_section, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_foliage_levels, read_foliage_types, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, read_scene_prefab, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
 use crate::graphics3d::scene3dfbx::{create_fbx_material_json, read_scene_fbx, read_scene_model_format, write_scene_fbx_texture, MissingTexture, SceneFbx, SceneModelFormat};
-use crate::graphics3d::scene3dfoliage::{create_foliage_mesh_part, delete_plan_meshes, list_foliage_files, list_plan_model_keys, read_foliage_surface_name, read_model_triangles, transform_triangles, SceneFoliage, SceneFoliageLevelPlan, SceneFoliagePlan, SceneTerrainSurface, SceneTriangleSurface};
+use crate::graphics3d::scene3dfoliage::{create_foliage_mesh_arrays, create_foliage_mesh_part, delete_plan_meshes, list_foliage_files, list_plan_model_keys, read_foliage_surface_name, read_model_triangles, transform_triangles, SceneFoliage, SceneFoliageLevelPlan, SceneFoliagePlan, SceneTerrainSurface, SceneTriangleSurface};
+use crate::graphics3d::scene3draycast::{intersect_ray_bounds, intersect_ray_sphere, raycast_parts, read_array_part, read_model_parts, ScenePosedParts, SceneRay, SceneRayHit, SceneRayPart};
 use crate::graphics3d::scene3dsettings::{apply_draw_options, apply_environment_settings, apply_light_settings, apply_point_lights, apply_post_process_settings, apply_screen_outline_settings, apply_sky_settings, apply_toon_settings, create_material_options, create_object_light, create_post_process, create_scene_geometry, encode_display_color, has_removed_setting, read_boolean, read_group, read_hair_shadow, read_integer, read_material_texture_entries, read_number, read_reflection_probe_options, read_scene_color_space, read_shadow_filter, read_shadow_update_mode, read_text, read_vector, FollowedMaterial, SceneDrawOptions, SceneTextureTable};
 use crate::graphics3d::scene3dterrain::{list_terrain_files, SceneTerrain, SceneTerrainPlan};
 use crate::graphics3d::screenoutline::{ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
@@ -201,6 +203,66 @@ pub struct Scene3DOptions {
 	pub color_space: Option<ColorSpace>,
 	/// 모형과 텍스처를 읽을 함수. (None 이면 set_file_bytes 로 준 파일만 쓴다)
 	pub read_file: Option<SceneReadFile3D>,
+}
+
+//==============================================================================
+/// Scene3D::raycast 의 거르기.
+///
+/// # 예제
+/// 숨긴 물체까지 보되 제 몸은 빼기
+/// ```rust
+/// use vanilla::{SceneObject3D, SceneRaycastOptions3D};
+///
+/// let is_target = |object: &SceneObject3D, _prefab_object: Option<&SceneObject3D>| object.get_name() != "player";
+/// let mut options = SceneRaycastOptions3D::default();
+/// options.includes_hidden = true;
+/// options.filter = Some(&is_target);
+/// assert!(options.filter.is_some());
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct SceneRaycastOptions3D<'a> {
+	/// 숨긴 물체도 맞힐지. (기본 false)
+	pub includes_hidden: bool,
+	/// 맞힐 물체면 true 를 주는 함수. (SceneRaycastHit3D 의 object 와 prefab_object 를 받는다, None 이면 모두)
+	pub filter: Option<&'a SceneRaycastFilter3D<'a>>,
+}
+
+/// SceneRaycastOptions3D 의 거르는 함수. (씬 문서의 물체와, 프리팹 안의 물체면 그것)
+pub type SceneRaycastFilter3D<'a> = dyn Fn(&SceneObject3D, Option<&SceneObject3D>) -> bool + 'a;
+
+//==============================================================================
+/// Scene3D::raycast 에 맞은 것.
+///
+/// # 예제
+/// 맞은 심은 것 지우기
+/// ```rust,no_run
+/// use vanilla::SceneRaycastHit3D;
+///
+/// fn remove_tree(hit: &SceneRaycastHit3D) {
+/// 	if let Some((foliage_data, id)) = hit.object.get_foliage_data().zip(hit.foliage_instance_id) {
+/// 		foliage_data.borrow_mut().remove_instances(&[id]);
+/// 		hit.object.update_foliage();
+/// 	}
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct SceneRaycastHit3D {
+	/// 씬 문서의 물체. (프리팹 안의 것을 맞혔으면 프리팹을 놓은 물체)
+	pub object: SceneObject3D,
+	/// 맞은 프리팹 안의 물체. (프리팹이 아니면 None)
+	pub prefab_object: Option<SceneObject3D>,
+	/// 시작 자리에서의 거리. (미터)
+	pub distance: f64,
+	/// 맞은 월드의 자리.
+	pub position: Vector3,
+	/// 맞은 면의 노멀. (길이 1, 광선이 온 쪽을 본다)
+	pub normal: Vector3,
+	/// 맞은 심은 것의 번호. (FoliageData::get_instance, 뿌리기가 아니면 None)
+	pub foliage_instance_id: Option<u32>,
 }
 
 //==============================================================================
@@ -376,6 +438,8 @@ struct SceneModel {
 	rest_bounds: Option<SceneBounds3D>,
 	/// 기본 자세로 서 있는 물체가 같이 쓰는 인스턴스. (처음 그릴 때 짓는다)
 	rest_model: Option<SkinnedModel>,
+	/// 기본 자세의, 광선이 맞히는 모양.
+	rest_ray_parts: Option<ScenePosedParts>,
 	/// 클립 이름 → 클립이 지나는 자리의 상자.
 	motion_bounds_table: HashMap<String, Option<SceneBounds3D>>,
 	/// 툰과 Unlit 의 색 공간으로 따로 올린 그림. ((그림 번호, 색인지) → 텍스처)
@@ -402,6 +466,8 @@ struct SceneFieldData<T> {
 struct SceneMesh {
 	mesh: Rc<ToonMesh>,
 	rest_bounds: Option<SceneBounds3D>,
+	/// 광선이 맞히는 모양. (처음 맞혀 볼 때 짓는다)
+	ray_part_list: Option<Rc<Vec<SceneRayPart>>>,
 }
 
 //==============================================================================
@@ -427,6 +493,8 @@ struct SceneObjectSource {
 	mesh: Option<Rc<ToonMesh>>,
 	terrain: Option<SceneTerrain>,
 	foliage: Option<SceneFoliage>,
+	/// 지금 자세의, 광선이 맞히는 모양. (클립을 돌리는 모형만)
+	ray_parts: Option<ScenePosedParts>,
 	/// 기본 자세의 상자. (모형 좌표)
 	rest_bounds: Option<SceneBounds3D>,
 }
@@ -2491,7 +2559,7 @@ impl SceneState {
 		};
 		source.apply_pose(&[]);
 		let rest_bounds = read_skinned_bounds(&source);
-		self.model_table.insert(String::from(key), SceneModel { file: String::from(file), source, json, binary_buffer, image_bytes_list, warning_list, count: 1, rest_bounds, rest_model: None, motion_bounds_table: HashMap::new(), image_texture_table: HashMap::new(), mtoon_set });
+		self.model_table.insert(String::from(key), SceneModel { file: String::from(file), source, json, binary_buffer, image_bytes_list, warning_list, count: 1, rest_bounds, rest_model: None, rest_ray_parts: None, motion_bounds_table: HashMap::new(), image_texture_table: HashMap::new(), mtoon_set });
 		Ok(())
 	}
 
@@ -2805,6 +2873,137 @@ impl SceneState {
 			}
 		}
 		if triangles_list.is_empty() { None } else { Some(Box::new(SceneTriangleSurface::new(&triangles_list))) }
+	}
+
+	//==============================================================================
+	/// 광선이 두르는 것에 닿는 물체들. (가까운 차례로 물체의 번호와 거리)
+	//==============================================================================
+	fn list_ray_candidates(&mut self, gl: &GlContext, ray: &SceneRay, maximum_distance: f64, includes_hidden: bool) -> Vec<(u64, f64)> {
+		self.refresh_layout();
+		let mut candidate_list: Vec<(u64, f64)> = Vec::new();
+		for record in &mut self.record_list {
+			let Some(world_bounds) = record.world_bounds.filter(|_| (record.is_shown || includes_hidden) && record.part_count == 0) else {
+				continue;
+			};
+			let is_posed = record.source.model.is_some() && (record.clip_name.is_some() || read_given(&record.data, "morphWeights").is_some());
+			let distance = if is_posed {
+				// 자세가 바뀌는 모형은 지금 자세의 경계 구로 본다.
+				record.refresh_pose(gl, &self.model_table);
+				let (center, radius) = record.source.model.as_ref().map_or(([0.0; 3], 0.0), SkinnedModel::get_bounding_sphere);
+				let elements = record.model_matrix.get_elements().map(f64::from);
+				let scale = [0, 4, 8].into_iter().map(|column| hypot_list(&elements[column..column + 3])).fold(0.0, f64::max);
+				intersect_ray_sphere(ray, transform_position(&record.model_matrix, center), radius * scale)
+			}
+			else {
+				intersect_ray_bounds(ray, &world_bounds)
+			};
+			candidate_list.extend(distance.filter(|distance| *distance <= maximum_distance).map(|distance| (record.id, distance)));
+		}
+		candidate_list.sort_by(|first, second| first.1.total_cmp(&second.1));
+		candidate_list
+	}
+
+	//==============================================================================
+	/// 물체 하나의 세모에 광선 쏘기.
+	//==============================================================================
+	fn raycast_record(&mut self, gl: &GlContext, record_id: u64, ray: &SceneRay, maximum_distance: f64) -> Option<SceneRayHit> {
+		let record_index = self.record_list.iter().position(|record| record.id == record_id)?;
+		let record = &self.record_list[record_index];
+		if let Some(terrain) = &record.source.terrain {
+			let hit = terrain.get_terrain()?.raycast(&terrain.get_data().borrow(), Vector3::from(ray.origin), Vector3::from(ray.direction), maximum_distance)?;
+			return Some(SceneRayHit { distance: hit.distance, normal: [hit.normal.x, hit.normal.y, hit.normal.z], foliage_instance_id: None });
+		}
+		if record.source.foliage.is_some() {
+			return self.raycast_foliage(record_index, ray, maximum_distance);
+		}
+		let part_list = if record.source.mesh.is_some() {
+			let mesh_entry = self.mesh_table.get_mut(&record.source.source_key)?;
+			let mesh_settings = read_group(&record.data, "mesh");
+			Rc::clone(mesh_entry.ray_part_list.get_or_insert_with(|| {
+				let geometry = create_scene_geometry(mesh_settings);
+				Rc::new(vec![SceneRayPart { positions: geometry.positions, indices: geometry.indices }])
+			}))
+		}
+		else if record.is_rest_model_drawn() {
+			let model_key = record.source.model_key.clone()?;
+			self.read_rest_ray_parts(&model_key)?
+		}
+		else {
+			let record = &mut self.record_list[record_index];
+			record.refresh_pose(gl, &self.model_table);
+			let ray_parts = read_model_parts(record.source.model.as_ref()?, record.source.ray_parts.take());
+			let part_list = Rc::clone(&ray_parts.part_list);
+			record.source.ray_parts = Some(ray_parts);
+			part_list
+		};
+		let record = &self.record_list[record_index];
+		let is_part_shown = |drawable_index: usize| !record.drawing.has_hidden_drawable || record.drawing.drawable_options_list.iter().any(|(shown_index, _)| *shown_index == drawable_index);
+		let parts = part_list.iter().enumerate().filter(|(drawable_index, _)| is_part_shown(*drawable_index)).map(|(_, part)| part);
+		raycast_parts(ray, parts, &record.model_matrix.get_elements().map(f64::from), maximum_distance)
+	}
+
+	//==============================================================================
+	/// 기본 자세의 모형의 모양. (모형마다 하나)
+	//==============================================================================
+	fn read_rest_ray_parts(&mut self, model_key: &str) -> Option<Rc<Vec<SceneRayPart>>> {
+		self.refresh_rest_model(model_key);
+		let model_entry = self.model_table.get_mut(model_key)?;
+		let ray_parts = read_model_parts(model_entry.rest_model.as_ref()?, model_entry.rest_ray_parts.take());
+		let part_list = Rc::clone(&ray_parts.part_list);
+		model_entry.rest_ray_parts = Some(ray_parts);
+		Some(part_list)
+	}
+
+	//==============================================================================
+	/// 심은 것에 광선 쏘기. (경계 구에 닿는 것만 가까운 것부터 세모를 본다)
+	//==============================================================================
+	fn raycast_foliage(&mut self, record_index: usize, ray: &SceneRay, maximum_distance: f64) -> Option<SceneRayHit> {
+		let record = &self.record_list[record_index];
+		let offset = read_matrix_position(&record.world_matrix);
+		let foliage = record.source.foliage.as_ref()?;
+		let mut instance_list = foliage.get_foliage().read_ray_instances(&foliage.get_data().borrow(), Vector3::from(ray.origin), Vector3::from(ray.direction), maximum_distance);
+		instance_list.sort_by(|first, second| first.distance.total_cmp(&second.distance).then(first.id.cmp(&second.id)));
+		let mut nearest: Option<SceneRayHit> = None;
+		for instance in instance_list {
+			if nearest.is_some_and(|nearest| instance.distance > nearest.distance) {
+				break;
+			}
+			let Some(part_list) = self.read_foliage_ray_parts(record_index, instance.type_index) else {
+				continue;
+			};
+			let mut elements = instance.elements;
+			for axis in 0..3 {
+				elements[12 + axis] += offset[axis];
+			}
+			if let Some(mut hit) = raycast_parts(ray, part_list.iter(), &elements, nearest.map_or(maximum_distance, |nearest| nearest.distance)).filter(|hit| nearest.is_none_or(|nearest| hit.distance < nearest.distance)) {
+				hit.foliage_instance_id = Some(instance.id);
+				nearest = Some(hit);
+			}
+		}
+		nearest
+	}
+
+	//==============================================================================
+	/// 뿌리기의 종류의 가장 가까운 단계의 모양.
+	//==============================================================================
+	fn read_foliage_ray_parts(&mut self, record_index: usize, type_index: usize) -> Option<Rc<Vec<SceneRayPart>>> {
+		let foliage = self.record_list[record_index].source.foliage.as_mut()?;
+		let (key, model_key) = foliage.read_ray_level(type_index).map(|(key, model_key)| (String::from(key), model_key.map(String::from)))?;
+		if let Some(part_list) = foliage.get_ray_part_table_mut().get(&key) {
+			return Some(Rc::clone(part_list));
+		}
+		let part_list = match model_key {
+			Some(model_key) => {
+				self.read_rest_ray_parts(&model_key)?
+			}
+			None => {
+				let settings = read_group(&self.record_list[record_index].data, "foliage");
+				let level = read_foliage_types(settings).get(type_index).and_then(|type_settings| read_foliage_levels(type_settings).first().cloned())?;
+				Rc::new(vec![read_array_part(&create_foliage_mesh_arrays(read_group(&level, "mesh")))])
+			}
+		};
+		self.record_list[record_index].source.foliage.as_mut()?.get_ray_part_table_mut().insert(key, Rc::clone(&part_list));
+		Some(part_list)
 	}
 
 	//==============================================================================
@@ -3322,7 +3521,7 @@ impl SceneState {
 		}
 		let (mesh, rest_bounds) = self.create_mesh(gl, renderer, data)?;
 		let mesh = Rc::new(mesh);
-		self.mesh_table.insert(String::from(key), SceneMesh { mesh: Rc::clone(&mesh), rest_bounds });
+		self.mesh_table.insert(String::from(key), SceneMesh { mesh: Rc::clone(&mesh), rest_bounds, ray_part_list: None });
 		Ok((mesh, rest_bounds))
 	}
 
@@ -5840,6 +6039,77 @@ impl Scene3D {
 		let mut state = self.state.borrow_mut();
 		state.refresh_layout();
 		state.scene_bounds
+	}
+
+	//==============================================================================
+	/// 광선에 맞는 가장 가까운 물체. (클릭과 터치로 고르기, 시야가 가렸는지 보기, 유니티의 Physics.Raycast, 언리얼의 LineTrace 자리)
+	/// - 충돌체가 아니라 그려지는 세모를 맞힌다. 도형, 모형(건 클립의 지금 자세, 모프는 보지 않는다), 지형, 뿌리기(심은 것 하나까지, 가장 가까운 단계의 모양)다.
+	/// - 세모는 앞뒤를 가리지 않고, 재질의 투명한 자리도 맞는다. 숨긴 드로어블은 맞지 않는다.
+	/// - 경계 상자로 먼저 거르고 가까운 것부터 세모를 본다. 아직 읽는 중인 물체는 맞지 않는다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트. (모형의 자세를 셈할 때 쓴다)
+	/// - `origin`: 월드의 시작 자리.
+	/// - `direction`: 방향. (길이는 상관없다, 0 이면 None 을 돌려준다)
+	/// - `maximum_distance`: 볼 거리. (미터, 끝없이 보려면 f64::INFINITY)
+	/// - `options`: 숨긴 물체도 맞힐지와 거르는 함수. (보통 SceneRaycastOptions3D::default())
+	///
+	/// # 돌려줌
+	/// 맞은 물체와 자리. (없으면 None)
+	///
+	/// # 예제
+	/// 화면에서 누른 자리의 물체 고르기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, Rect, Scene3D, SceneObject3D, SceneRaycastOptions3D, Vector2};
+	///
+	/// fn pick_item(gl: &GlContext, scene: &Scene3D, touch_position: Vector2, view_rect: Rect) -> Option<SceneObject3D> {
+	/// 	let ray = scene.get_camera().unproject_to_ray(touch_position, view_rect)?;
+	/// 	let is_item = |object: &SceneObject3D, _: Option<&SceneObject3D>| object.get_tag() == "item";
+	/// 	let mut options = SceneRaycastOptions3D::default();
+	/// 	options.filter = Some(&is_item);
+	/// 	scene.raycast(gl, ray.origin, ray.direction, 100.0, &options).map(|hit| hit.object)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn raycast(&self, gl: &GlContext, origin: Vector3, direction: Vector3, maximum_distance: f64, options: &SceneRaycastOptions3D<'_>) -> Option<SceneRaycastHit3D> {
+		let length = hypot_list(&[direction.x, direction.y, direction.z]);
+		if !(length > 0.0 && length < f64::INFINITY) {
+			return None;
+		}
+		let ray = SceneRay { origin: [origin.x, origin.y, origin.z], direction: [direction.x / length, direction.y / length, direction.z / length] };
+		let candidate_list = self.state.borrow_mut().list_ray_candidates(gl, &ray, maximum_distance, options.includes_hidden);
+		let mut nearest: Option<(SceneRayHit, SceneObject3D, Option<SceneObject3D>)> = None;
+		for (record_id, distance) in candidate_list {
+			let nearest_distance = nearest.as_ref().map(|(hit, _, _)| hit.distance);
+			if nearest_distance.is_some_and(|nearest_distance| distance > nearest_distance) {
+				break;
+			}
+			let Some((object, prefab_object)) = self.create_ray_objects(record_id) else {
+				continue;
+			};
+			if options.filter.is_some_and(|filter| !filter(&object, prefab_object.as_ref())) {
+				continue;
+			}
+			let hit = self.state.borrow_mut().raycast_record(gl, record_id, &ray, nearest_distance.unwrap_or(maximum_distance));
+			if let Some(hit) = hit.filter(|hit| nearest_distance.is_none_or(|nearest_distance| hit.distance < nearest_distance)) {
+				nearest = Some((hit, object, prefab_object));
+			}
+		}
+		let (hit, object, prefab_object) = nearest?;
+		let position = Vector3::from(ray.origin) + Vector3::from(ray.direction) * hit.distance;
+		Some(SceneRaycastHit3D { object, prefab_object, distance: hit.distance, position, normal: Vector3::from(hit.normal), foliage_instance_id: hit.foliage_instance_id })
+	}
+
+	//==============================================================================
+	/// 맞은 물체의 손잡이. (씬 문서의 물체와, 프리팹 안의 물체면 그것)
+	//==============================================================================
+	fn create_ray_objects(&self, record_id: u64) -> Option<(SceneObject3D, Option<SceneObject3D>)> {
+		let state = self.state.borrow();
+		let record = state.find_record(record_id)?;
+		match record.root_id {
+			Some(root_id) => state.find_record(root_id).map(|root| (self.create_object(root), Some(self.create_object(record)))),
+			None => Some((self.create_object(record), None)),
+		}
 	}
 
 	//==============================================================================

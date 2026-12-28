@@ -370,6 +370,16 @@ pub struct FoliageRaycastHit {
 }
 
 //==============================================================================
+/// 광선이 경계 구에 닿은 심은 것. (elements 는 심은 좌표의 모형 행렬)
+//==============================================================================
+pub(crate) struct FoliageRayInstance {
+	pub(crate) id: u32,
+	pub(crate) type_index: usize,
+	pub(crate) distance: f64,
+	pub(crate) elements: [f64; 16],
+}
+
+//==============================================================================
 /// 단계 하나의 인스턴스 자리. (버퍼는 처음 보일 때 짓는다)
 //==============================================================================
 #[derive(Default)]
@@ -879,9 +889,23 @@ impl Foliage3D {
 	/// ```
 	//==============================================================================
 	pub fn raycast(&self, foliage_data: &FoliageData, origin: Vector3, direction: Vector3, maximum_distance: f64) -> Option<FoliageRaycastHit> {
+		let mut nearest: Option<FoliageRayInstance> = None;
+		for instance in self.read_ray_instances(foliage_data, origin, direction, maximum_distance) {
+			if nearest.as_ref().is_none_or(|nearest| instance.distance < nearest.distance) {
+				nearest = Some(instance);
+			}
+		}
+		nearest.map(|instance| FoliageRaycastHit { id: instance.id, type_index: instance.type_index, distance: instance.distance })
+	}
+
+	//==============================================================================
+	/// 월드의 광선이 경계 구에 닿는 심은 것 모두. (raycast 와 Scene3D 의 광선이 함께 쓴다, 차례는 정하지 않는다)
+	//==============================================================================
+	pub(crate) fn read_ray_instances(&self, foliage_data: &FoliageData, origin: Vector3, direction: Vector3, maximum_distance: f64) -> Vec<FoliageRayInstance> {
+		let mut instance_list = Vec::new();
 		let length = hypot_list(&[direction.x, direction.y, direction.z]);
 		if !(length > 0.0) {
-			return None;
+			return instance_list;
 		}
 		let ray = [direction.x / length, direction.y / length, direction.z / length];
 		let start = [origin.x - self.position[0], origin.y - self.position[1], origin.z - self.position[2]];
@@ -896,8 +920,6 @@ impl Foliage3D {
 			}
 			if along > 0.0 || discriminant < 0.0 { f64::INFINITY } else { -along - discriminant.sqrt() }
 		};
-		let mut nearest = None;
-		let mut nearest_distance = maximum_distance;
 		for (type_index, foliage_type) in self.type_list.iter().enumerate() {
 			let Some((foliage_type, level)) = foliage_type.as_ref().and_then(|foliage_type| foliage_type.levels.first().map(|level| (foliage_type, level))) else {
 				continue;
@@ -907,26 +929,26 @@ impl Foliage3D {
 			}
 			for cell in foliage_data.read_type_cells(type_index).values() {
 				let cell_bounds = read_cell_bounds(std::iter::once(cell));
-				if read_sphere_distance(cell_bounds.center, cell_bounds.radius + cell_bounds.scale * foliage_type.reach) > nearest_distance {
+				if read_sphere_distance(cell_bounds.center, cell_bounds.radius + cell_bounds.scale * foliage_type.reach) > maximum_distance {
 					continue;
 				}
 				for (index, id) in cell.ids.iter().enumerate() {
 					let values = cell.read_values(index);
 					let elements = create_instance_matrix(values).elements.map(f64::from);
 					let scale = f64::from(values[3].max(values[7]));
+					let mut nearest_distance = f64::INFINITY;
 					for part in &level.parts {
 						let (mesh_center, mesh_radius) = part.mesh.get_bounding_sphere();
 						let center = std::array::from_fn(|axis| elements[axis] * mesh_center[0] + elements[4 + axis] * mesh_center[1] + elements[8 + axis] * mesh_center[2] + elements[12 + axis]);
-						let distance = read_sphere_distance(center, mesh_radius * scale);
-						if distance < nearest_distance {
-							nearest_distance = distance;
-							nearest = Some(FoliageRaycastHit { id: *id, type_index, distance });
-						}
+						nearest_distance = nearest_distance.min(read_sphere_distance(center, mesh_radius * scale));
+					}
+					if nearest_distance < maximum_distance {
+						instance_list.push(FoliageRayInstance { id: *id, type_index, distance: nearest_distance, elements });
 					}
 				}
 			}
 		}
-		nearest
+		instance_list
 	}
 
 	//==============================================================================

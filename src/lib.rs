@@ -268,7 +268,7 @@ pub use crate::core::component::text::TextWrapMode;
 pub use crate::core::inputmanager::{InputDevice, TouchPhase};
 pub use crate::core::inputactions::{InputActionSource, InputActions};
 pub use crate::core::gamepadmanager::{read_gamepad_kind, GamepadKind};
-pub use crate::graphics3d::camera3d::{Camera3D, ProjectedPoint};
+pub use crate::graphics3d::camera3d::{Camera3D, ProjectedPoint, ViewRay};
 pub use crate::graphics3d::camerashake::{create_offset_view_matrix, CameraShake, CameraShakeOffset, CameraShakeOptions};
 pub use crate::graphics3d::lodgroup::{LodFadeMode, LodGroup, LodLevel};
 pub use crate::graphics3d::foliagedata::{FoliageArea, FoliageBrush, FoliageChange, FoliageData, FoliageEntries, FoliageInstance, FoliageLevel, FoliagePlacement, FoliageSurface, FoliageSurfacePoint, FoliageType, FOLIAGE_MAXIMUM_LEVELS, FOLIAGE_MAXIMUM_TYPES};
@@ -281,7 +281,7 @@ pub use crate::graphics3d::terrainmaterial::{TerrainMaterial, TerrainMaterialOpt
 pub use crate::graphics3d::drawqueue3d::{DrawPassCallback3D, DrawQueue3D, DrawStage3D, ShadowCasterCallback3D, ShadowCasterOptions};
 pub use crate::graphics3d::toon::toondrawqueue::ToonDrawQueue;
 pub use crate::graphics3d::toon::toonview3d::{ToonView3D, ToonViewDrawCallback, ToonViewFallbackDrawCallback, ToonViewOutput};
-pub use crate::graphics3d::scene3d::{Scene3D, Scene3DLoadHandle, Scene3DOptions, SceneObject3D, SceneReadFile3D, SceneTask3D};
+pub use crate::graphics3d::scene3d::{Scene3D, Scene3DLoadHandle, Scene3DOptions, SceneObject3D, SceneRaycastFilter3D, SceneRaycastHit3D, SceneRaycastOptions3D, SceneReadFile3D, SceneTask3D};
 pub use crate::graphics3d::scene3dbounds::SceneBounds3D;
 pub use crate::graphics3d::scene3ddocument::SceneSection3D;
 pub use crate::graphics3d::toon::meshbuilder::{blend_sphere_normals, create_faceted_chunk_geometry, ToonMeshPiece, ToonOutlineVertexData};

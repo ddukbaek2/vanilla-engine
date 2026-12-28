@@ -20,6 +20,7 @@
 //! - 18. 뿌리기: 씬 파일의 풀과 모형이 Foliage3D 로 손수 지은 것과 바이트까지 같다. 고친 화면이 처음부터 그렇게 적은 것과 같다. 게임 중에 심고 지운 것, 지형을 고친 뒤 붙이기, 모형과 도형 위에 심기, 이름 바꾸기, 프리팹, 저장, 틀린 파일.
 //! - 17. VRM 의 툰 재질: isMtoonFollowed 를 켠 화면이 MtoonMaterialSet 으로 손수 그린 것과 같다. 끈 화면은 적지 않은 것과 같고, 적은 재질이 먼저다.
 //! - 19. 물체에 단 빛과 달린 카메라와 반사 프로브: 부모를 따라간 화면이 월드 값으로 적은 것과 바이트까지 같다. 숨기기, 프리팹마다 하나씩, 이름 바꾸기, 빼기, 카메라 맞추기, 저장, 틀린 값.
+//! - 20. 광선 고르기: 원본과 함께 읽는 자료(tests/assets/sceneraycast.json, 원본 tests/graphics3d/sceneraycastchrome.test.mjs 가 짓는다)의 광선이 적힌 물체와 자리와 노멀을 맞힌다. 클립의 자세, 지형, 심은 것, 프리팹, 숨긴 것, 거르기.
 //! - 받는 동안의 일과 9. 컨텍스트 잃음은 크레이트 안의 것을 써야 해서 src/graphics3d/scene3dtests.rs 다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test scene3d
@@ -32,7 +33,7 @@ use vanilla::core::graphic::GlFramebuffer;
 use vanilla::graphics3d::litmaterial::decode_image_bytes;
 use vanilla::{
 	create_box_geometry, create_cross_plane_arrays, create_grass_tuft_arrays, create_sphere_geometry, Camera3D, ColorSpace, CrossPlaneOptions, DrawQueue3D, Engine, EngineConfiguration, EnvironmentMap, EnvironmentMapOptions, Foliage3D, FoliageBrush, FoliageData, FoliageLevel, FoliagePart, FoliageType, FoliageWind, GlContext, Graphic, GpuMemoryKind, GrassTuftOptions, LightmapBake, LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, MtoonMaterialSet, NodeId, OutlineWidthUnit, Pivot, PostProcessStack, PostProcessStackOptions,
-	ProceduralSky, Quaternion, QualityItem, Rect, Scene, Scene3D, Scene3DOptions, SceneBase, SceneObject3D, SceneSection3D, ScreenOutline, ScreenOutlineOptions, ShadowAtlas, ShadowFilter, ShadowMap, SkinnedModel, Terrain3D, Terrain3DOptions, TerrainBrush, TerrainData, TerrainDataOptions, TerrainLayer, TerrainLayerImage, TerrainLayerSet, TerrainLayerSetOptions, TerrainMaterial, TerrainMaterialOptions, TerrainToonMaterial, TerrainToonMaterialOptions, ToneMapping, ToonDrawOptions, ToonGeometry, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer,
+	ProceduralSky, Quaternion, QualityItem, Rect, Scene, Scene3D, Scene3DOptions, SceneBase, SceneObject3D, SceneRaycastOptions3D, SceneSection3D, ScreenOutline, ScreenOutlineOptions, ShadowAtlas, ShadowFilter, ShadowMap, SkinnedModel, Terrain3D, Terrain3DOptions, TerrainBrush, TerrainData, TerrainDataOptions, TerrainLayer, TerrainLayerImage, TerrainLayerSet, TerrainLayerSetOptions, TerrainMaterial, TerrainMaterialOptions, TerrainToonMaterial, TerrainToonMaterialOptions, ToneMapping, ToonDrawOptions, ToonGeometry, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer,
 	ToonMeshArrays, ToonRendererOptions, ToonShade, ToonView3D, Vector2, Vector3,
 };
 
@@ -1893,6 +1894,60 @@ fn check_lamped(target: &Target) {
 }
 
 //==============================================================================
+/// 20. 광선 고르기. (두 엔진 공통 자료)
+//==============================================================================
+fn check_raycast(target: &Target) {
+	let gl = target.gl;
+	let fixture: Value = serde_json::from_str(&read_text("tests/assets/sceneraycast.json")).expect("자료");
+	let mut scene_data = fixture["scene"].clone();
+	(scene_data["kind"], scene_data["version"]) = (json!("scene3d"), json!(1));
+	let prefab_text = fixture["prefab"].to_string();
+	let scene = Scene3D::create_from_files(gl, &scene_data.to_string(), move |path| match path {
+		"post.scene3d.json" => Ok(prefab_text.clone().into_bytes()),
+		"field.terrain" => read_file("tests/assets/terraindata.bin"),
+		"field.foliage" => read_file("tests/assets/foliagedata.bin"),
+		_ => read_file(FOX_PATH),
+	}).expect("씬");
+	let read_point = |value: &Value| -> [f64; 3] { std::array::from_fn(|axis| value[axis].as_f64().expect("수")) };
+	let rays = fixture["rays"].as_array().expect("광선");
+	let hits = fixture["hits"].as_array().expect("맞은 것");
+	check(rays.len() == hits.len() && hits.iter().filter(|hit| !hit.is_null()).count() > 150, "공통 자료의 수");
+	for (index, (ray, expected)) in rays.iter().zip(hits).enumerate() {
+		let ignored_name = ray["ignoredObject"].as_str().unwrap_or("").to_string();
+		let is_target = |object: &SceneObject3D, _: Option<&SceneObject3D>| object.get_name() != ignored_name;
+		let mut options = SceneRaycastOptions3D::default();
+		options.includes_hidden = ray["includesHidden"] == true;
+		options.filter = Some(&is_target);
+		let hit = scene.raycast(gl, Vector3::from(read_point(&ray["origin"])), Vector3::from(read_point(&ray["direction"])), ray["maximumDistance"].as_f64().unwrap_or(f64::INFINITY), &options);
+		let Some(hit) = hit else {
+			check(expected.is_null(), &format!("공통 자료 {} 가 맞지 않았다: {}", index, expected));
+			continue;
+		};
+		check(!expected.is_null(), &format!("공통 자료 {} 가 맞았다: {:?}", index, hit));
+		assert_eq!(json!([hit.object.get_name(), hit.prefab_object.as_ref().map(|object| object.get_name().to_string()), hit.foliage_instance_id]), json!([expected[0], expected[1], expected[5]]), "공통 자료 {}", index);
+		let values = [hit.distance, hit.position.x, hit.position.y, hit.position.z, hit.normal.x, hit.normal.y, hit.normal.z];
+		let expected_values = std::iter::once(expected[2].as_f64().expect("거리")).chain(read_point(&expected[3])).chain(read_point(&expected[4]));
+		for (value, expected_value) in values.into_iter().zip(expected_values) {
+			check((value - expected_value).abs() < 0.002, &format!("공통 자료 {}: {:?} (기대 {})", index, hit, expected));
+		}
+	}
+	check(scene.raycast(gl, Vector3::create(0.0, 50.0, 0.0), Vector3::default(), f64::INFINITY, &SceneRaycastOptions3D::default()).is_none(), "0 인 방향");
+	scene.destroy(gl);
+	// 물체 수천 개.
+	let mesh_list = [json!({ "type": "box" }), json!({ "type": "sphere", "radius": 0.5, "widthSegments": 48, "heightSegments": 32 }), json!({ "type": "torus" })];
+	let objects: Vec<Value> = (0..5000).map(|index| json!({ "name": format!("object{}", index), "mesh": mesh_list[index % 3], "position": [index % 71 * 2, index / 71 % 7 * 2, index / 497 * 2] })).collect();
+	let crowded_scene = create_scene(gl, &json!({ "kind": "scene3d", "version": 1, "objects": objects }));
+	let options = SceneRaycastOptions3D::default();
+	let cast = |index: usize| crowded_scene.raycast(gl, Vector3::create(-5.0, (index % 20) as f64, -5.0), Vector3::create(1.0, 0.0, index as f64 / 400.0), f64::INFINITY, &options).is_some();
+	cast(0);
+	let start = std::time::Instant::now();
+	let hit_count = (0..400).filter(|index| cast(*index)).count();
+	println!("물체 5000 개에 광선 하나: {:.3} ms (맞은 것 {} / 400)", start.elapsed().as_secs_f64() * 1000.0 / 400.0, hit_count);
+	assert_eq!(hit_count, 133, "원본과 같은 수");
+	crowded_scene.destroy(gl);
+}
+
+//==============================================================================
 /// 시험 돌리기. (숨긴 창의 GL 컨텍스트는 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다)
 //==============================================================================
 fn main() {
@@ -1927,6 +1982,7 @@ fn main() {
 		check_planted(&target);
 		check_mtoon(&target);
 		check_lamped(&target);
+		check_raycast(&target);
 	}
 	check_attached(engine);
 	println!("3D 씬 시험 통과");
