@@ -235,6 +235,23 @@ fn planted_trees_collide() {
 }
 
 //==============================================================================
+/// 예제 scenewalk 의 맵. (원본 엔진이 구운 파일이 낡지 않았고, 여기서 다시 구운 것과 바이트까지 같다)
+//==============================================================================
+#[test]
+fn example_map_matches_baked_file() {
+	let gl = create_context();
+	let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/assets/scenewalk");
+	let json_text = std::fs::read_to_string(directory.join("ruins.scene3d.json")).expect("씬 파일");
+	let baked_bytes = std::fs::read(directory.join("walk.navigation")).expect("구운 파일");
+	let scene = Scene3D::create_from_files(&gl, &json_text, move |path| std::fs::read(directory.join(path)).map_err(|_| format!("no file: {}", path))).expect("씬");
+	let mut navigation = SceneNavigation3D::new(&scene);
+	assert_eq!(navigation.is_stale(), Ok(false));
+	assert!(navigation.load_baked().expect("구운 메시").is_some());
+	assert!(navigation.build().expect("메시").to_bytes() == baked_bytes);
+	scene.destroy(&gl);
+}
+
+//==============================================================================
 /// 원본의 덤프와 비트까지 같다.
 //==============================================================================
 #[test]
