@@ -11,6 +11,7 @@
 //! - 7. 구운 것: 라이트맵 폴더와 라이트 프로브를 적은 방이 손으로 건 것과 같다. .hdr 환경 그림이 빛이 된다.
 //! - 8. 지우기: 엔진이 지은 텍스처, 버퍼, 렌더버퍼, 프레임버퍼, 프로그램이 하나도 남지 않는다. 지어지지 않은 씬도 남기지 않는다.
 //! - 10. 노드 뷰: 엔진 씬의 ToonView3D 에 붙인 것이 판에 바로 그린 것과 같고, 뷰의 카메라가 씬의 카메라를 따른다. (Engine::run 이 도는 숨긴 창, 찍기 모드 환경 변수)
+//! - 11. 여럿 고치기: 한꺼번에 더하고 고친 화면이 하나씩 한 것과 같고, 하나라도 틀리거나 읽지 못하면 아무것도 바뀌지 않는다.
 //! - 받는 동안의 일과 9. 컨텍스트 잃음은 크레이트 안의 것을 써야 해서 src/graphics3d/scene3dtests.rs 다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test scene3d
@@ -917,6 +918,78 @@ fn check_attached(engine: &'static Engine) {
 }
 
 //==============================================================================
+/// 11. 여럿 고치기.
+//==============================================================================
+fn check_object_list(target: &Target) {
+	let gl = target.gl;
+	let data = json!({
+		"kind": "scene3d", "version": 1, "cameras": [{ "name": "main", "eyePosition": [0, 4, 8], "targetPosition": [0, 0, 0] }], "shadow": { "resolution": 512 },
+		"materials": [{ "name": "red", "baseColorFactor": [0.8, 0.2, 0.2] }], "objects": [{ "name": "ground", "mesh": { "type": "plane", "width": 12, "depth": 12 } }],
+	});
+	let mut settings_list = vec![json!({ "name": "leaf", "parent": "row", "mesh": { "type": "sphere", "radius": 0.3 }, "position": [0, 1, 0] }), json!({ "name": "row", "position": [0, 0, -1] })];
+	let mut change_list: Vec<Value> = Vec::new();
+	for index in 0..8 {
+		let mut settings = json!({ "name": format!("box {}", index), "parent": "row", "mesh": { "type": "box", "width": 0.6, "height": 0.6, "depth": 0.6 }, "position": [index as f64 - 3.5, 0.3, 0] });
+		if index % 2 == 0 {
+			settings["material"] = json!("red");
+		}
+		settings_list.push(settings);
+		change_list.push(json!({ "name": format!("box {}", index), "position": [index as f64 - 3.5, 0.3, index as f64 * 0.3], "drawOptions": { "castsShadow": index % 3 != 0 } }));
+	}
+	// 하나씩.
+	let single_scene = create_scene(gl, &data);
+	for index in [1, 0, 2, 3, 4, 5, 6, 7, 8, 9] {
+		single_scene.add_object(gl, settings_list[index].clone()).expect("물체");
+	}
+	let single_pixels = target.draw_scene(&single_scene);
+	for change in &change_list {
+		single_scene.find_object(change["name"].as_str().expect("이름")).expect("물체").set_settings(gl, change.clone()).expect("고침");
+	}
+	let single_changed_pixels = target.draw_scene(&single_scene);
+	single_scene.destroy(gl);
+	// 한꺼번에.
+	let scene = create_scene(gl, &data);
+	let object_list = scene.add_object_list(gl, settings_list).expect("물체");
+	assert_eq!(count_differences(&single_pixels, &target.draw_scene(&scene)), 0, "여럿 더한 화면과 하나씩 더한 화면의 다른 화소");
+	assert_eq!(object_list.iter().take(3).map(|object| object.get_name()).collect::<Vec<&str>>(), ["leaf", "row", "box 0"], "준 차례의 손잡이");
+	scene.set_object_settings_list(gl, change_list).expect("고침");
+	let changed_pixels = target.draw_scene(&scene);
+	assert_eq!(count_differences(&single_changed_pixels, &changed_pixels), 0, "여럿 고친 화면과 하나씩 고친 화면의 다른 화소");
+	let text = scene.to_json_text();
+	for (settings, message) in [
+		(json!([{ "name": "new" }, { "name": "new" }]), "\"new\" 이(가) 겹친다"),
+		(json!([{ "name": "new" }, { "name": "row" }]), "\"row\" 이(가) 겹친다"),
+		(json!([{ "name": "new", "parent": "newer" }, { "name": "newer", "parent": "new" }]), "돌고 돈다"),
+		(json!([{ "name": "new" }, { "name": "newer", "parent": "nothing" }]), "\"nothing\" 이(가) 없다"),
+		(json!([{ "name": "new" }, { "name": "newer", "material": "nothing" }]), "재질 \"nothing\""),
+		(json!([{ "name": "new", "mesh": { "type": "box" } }, { "name": "newer", "model": "nothing.glb" }]), "nothing.glb"),
+	] {
+		let error_message = scene.add_object_list(gl, settings.as_array().expect("목록").clone()).expect_err(message);
+		check(error_message.contains(message), &error_message);
+	}
+	for (settings, message) in [
+		(json!([{ "name": "row", "position": [1, 2, 3] }, { "name": "leaf", "position": "here" }]), "position"),
+		(json!([{ "name": "row", "position": [1, 2, 3] }, { "name": "nothing" }]), "\"nothing\" 이(가) 없다"),
+		(json!([{ "name": "leaf", "position": [1, 2, 3] }, { "name": "row", "parent": "leaf" }]), "돌고 돈다"),
+		(json!([{ "name": "row", "position": [5, 0, 0] }, { "name": "box 0", "mesh": null, "model": FOX_PATH }, { "name": "box 1", "mesh": null, "model": "nothing.glb" }]), "nothing.glb"),
+	] {
+		let error_message = scene.set_object_settings_list(gl, settings.as_array().expect("목록").clone()).expect_err(message);
+		check(error_message.contains(message), &error_message);
+	}
+	assert_eq!(scene.to_json_text(), text, "하나라도 틀리거나 읽지 못하면 아무것도 바뀌지 않는다");
+	assert_eq!(count_differences(&changed_pixels, &target.draw_scene(&scene)), 0, "되돌린 화면의 다른 화소");
+	// 부모 바꿔치기. (한 번에 하나씩이면 돌고 도는 부모가 되는 고침)
+	scene.set_object_settings_list(gl, vec![json!({ "name": "row", "parent": "leaf" }), json!({ "name": "leaf", "parent": null })]).expect("부모");
+	check((object_list[2].get_world_matrix().get_elements()[13] - 1.3).abs() < 1e-6, "부모를 바꾼 뒤의 자리");
+	scene.remove_object_list(gl, &["row", "nothing", "box 3"]);
+	assert_eq!(scene.get_object_name_list(), ["ground", "leaf"], "여럿 빼기 (딸린 것까지)");
+	check(object_list[1].set_settings(gl, json!({ "position": [0, 0, 0] })).expect_err("뺀 물체").contains("뺀 물체"), "뺀 물체의 손잡이");
+	check(scene.find_object("leaf").is_some() && scene.find_object("row").is_none(), "뺀 뒤의 찾기");
+	scene.destroy(gl);
+	assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR, "GL 오류");
+}
+
+//==============================================================================
 /// 시험 돌리기. (숨긴 창의 GL 컨텍스트는 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다)
 //==============================================================================
 fn main() {
@@ -942,6 +1015,7 @@ fn main() {
 		check_stated_effects(&target);
 		check_baked(&target);
 		check_camera_and_names(&target);
+		check_object_list(&target);
 	}
 	check_attached(engine);
 	println!("3D 씬 시험 통과");

@@ -25,7 +25,7 @@
 //==============================================================================
 use crate::misc::storagetext::{self, read_array_index_key, JsonSurrogateTable};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 //==============================================================================
 // 전역 상수 목록.
@@ -554,23 +554,28 @@ pub(crate) fn read_scene_name(record: &Value) -> &str {
 /// 물체의 부모 살피기. (없는 부모, 돌고 도는 부모)
 ///
 /// # 인자
-/// - `object_list`: 물체 목록.
+/// - `object_list`: 살필 물체 목록.
+/// - `find_object`: 이름 → 물체. (부모가 바뀐 물체만 살필 때도 모든 물체에서 찾는다)
 //==============================================================================
-pub(crate) fn check_scene_parents(object_list: &[&Value]) -> Result<(), String> {
+pub(crate) fn check_scene_parents<'v>(object_list: &[&'v Value], find_object: impl Fn(&str) -> Option<&'v Value>) -> Result<(), String> {
+	// 맨 위까지 이어지는 것을 본 물체. (위는 다시 보지 않는다)
+	let mut checked_set: HashSet<&str> = HashSet::new();
 	for object in object_list {
-		let mut visited_list = vec![read_scene_name(object)];
+		let mut visited_set: HashSet<&str> = HashSet::from([read_scene_name(object)]);
 		let mut current: &Value = object;
 		while let Some(parent_name) = current.get("parent").and_then(Value::as_str) {
-			// 이름이 겹친 목록은 앞에서 걸렀다. (원본의 Map 은 뒤의 것을 쓴다)
-			let Some(parent) = object_list.iter().rev().find(|candidate| read_scene_name(candidate) == parent_name) else {
+			if checked_set.contains(read_scene_name(current)) {
+				break;
+			}
+			let Some(parent) = find_object(parent_name) else {
 				return Err(format!("Scene3D: 물체 \"{}\" 의 부모 \"{}\" 이(가) 없다.", read_scene_name(current), parent_name));
 			};
-			if visited_list.contains(&parent_name) {
+			if !visited_set.insert(parent_name) {
 				return Err(format!("Scene3D: 물체 \"{}\" 의 부모가 돌고 돈다.", read_scene_name(object)));
 			}
-			visited_list.push(parent_name);
 			current = parent;
 		}
+		checked_set.extend(visited_set);
 	}
 	Ok(())
 }
@@ -620,15 +625,17 @@ pub(crate) fn parse_scene_text(json_text: &str) -> Result<Map<String, Value>, St
 	check_names(material_list, "materials")?;
 	let object_list = read_scene_list(&data, "objects");
 	check_names(object_list, "objects")?;
+	let material_name_set: HashSet<&str> = material_list.iter().map(read_scene_name).collect();
 	for (index, object) in object_list.iter().enumerate() {
 		check_scene_object(object, &format!("objects[{}]", index))?;
 		for material_name in read_object_material_names(object) {
-			if !material_list.iter().any(|material| read_scene_name(material) == material_name) {
+			if !material_name_set.contains(material_name) {
 				return Err(format!("Scene3D: 물체 \"{}\" 의 재질 \"{}\" 이(가) materials 에 없다.", read_scene_name(object), material_name));
 			}
 		}
 	}
-	check_scene_parents(&object_list.iter().collect::<Vec<&Value>>())?;
+	let object_table: HashMap<&str, &Value> = object_list.iter().map(|object| (read_scene_name(object), object)).collect();
+	check_scene_parents(&object_list.iter().collect::<Vec<&Value>>(), |name| object_table.get(name).copied())?;
 	Ok(data)
 }
 

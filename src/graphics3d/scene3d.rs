@@ -119,7 +119,7 @@ use crate::misc::storagetext::{self, JsonSurrogateTable};
 use crate::GlContext;
 use serde_json::{Map, Value};
 use std::cell::{Ref, RefCell, RefMut};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
@@ -143,6 +143,8 @@ const DEFAULT_MAXIMUM_DEPTH_RATIO: f64 = 100000.0;
 const DEFAULT_PROBE_EXTENT: f64 = 5.0;
 /// 클립이 지나는 자리를 재는 자세의 수.
 const MOTION_SAMPLE_COUNT: usize = 12;
+/// 바뀌면 모형과 그리기 꼴을 다시 짓는 물체의 칸.
+const SOURCE_VALUE_NAME_LIST: [&str; 6] = ["model", "mesh", "material", "drawableMaterials", "drawOptions", "lightmapName"];
 
 /// 적지 않은 구역.
 static EMPTY_VALUE: Value = Value::Null;
@@ -355,6 +357,29 @@ struct SceneRecord {
 	/// 기본 자세와 건 클립이 도는 동안의 자리를 합친 월드의 상자.
 	world_motion_bounds: Option<SceneBounds3D>,
 	is_shown: bool,
+	/// 월드 행렬과 경계를 다시 셈할지.
+	is_layout_dirty: bool,
+	/// 마지막 셈에서 바뀌었는지. (딸린 물체도 다시 셈한다)
+	is_layout_changed: bool,
+	layout_serial: u64,
+}
+
+//==============================================================================
+/// 물체 하나의 고침. (되돌릴 앞의 값, 새로 더한 물체면 None)
+//==============================================================================
+struct SceneObjectChange {
+	record_id: u64,
+	previous: Option<(Value, u64)>,
+	serial: u64,
+}
+
+//==============================================================================
+/// 지었지만 아직 걸지 않은 물체. (원본이 그대로면 source 는 None)
+//==============================================================================
+struct SceneLoadedObject {
+	record_id: u64,
+	source: Option<SceneObjectSource>,
+	drawing: SceneObjectDrawing,
 }
 
 //==============================================================================
@@ -367,8 +392,8 @@ enum SceneTaskKind {
 	Section { section: SceneSection3D, previous: Option<Value>, next: Option<Value> },
 	/// 재질을 문서에 맞추기.
 	Material { name: String, previous: Option<(Value, u64)>, serial: u64 },
-	/// 물체를 문서에 맞추기.
-	Object { record_id: u64, previous: Option<(Value, u64)>, serial: u64, previous_file: Option<(String, Option<Rc<Vec<u8>>>)> },
+	/// 물체들을 문서에 맞추기. (하나라도 읽지 못하면 모두 되돌린다)
+	Objects { change_list: Vec<SceneObjectChange>, source_id_list: Vec<u64>, previous_file: Option<(String, Option<Rc<Vec<u8>>>)> },
 }
 
 /// 일의 결과. (끝나기 전에는 None)
@@ -436,8 +461,14 @@ struct SceneState {
 	default_mesh_options: Option<SceneDrawOptions>,
 	/// 물체의 지금 상태. (문서의 objects 와 같은 차례)
 	record_list: Vec<SceneRecord>,
-	/// 월드 행렬과 경계를 다시 셈할지.
+	/// 이름 → record_list 의 자리.
+	record_name_table: HashMap<String, usize>,
+	/// 번호 → record_list 의 자리.
+	record_id_table: HashMap<u64, usize>,
+	/// 월드 행렬과 경계를 다시 셈할지. (바뀐 물체는 상태의 is_layout_dirty 가 켜진다)
 	is_layout_dirty: bool,
+	/// 월드 행렬을 다시 셈할 때마다 오르는 번호.
+	layout_serial: u64,
 	caster_bounds: Option<SceneBounds3D>,
 	scene_bounds: Option<SceneBounds3D>,
 	/// 셰이더 시간 애니메이션의 시각.
@@ -595,6 +626,9 @@ impl SceneRecord {
 			world_bounds: None,
 			world_motion_bounds: None,
 			is_shown: true,
+			is_layout_dirty: true,
+			is_layout_changed: false,
+			layout_serial: 0,
 		}
 	}
 
@@ -755,7 +789,10 @@ impl SceneState {
 			model_table: HashMap::new(),
 			default_mesh_options: None,
 			record_list: Vec::new(),
+			record_name_table: HashMap::new(),
+			record_id_table: HashMap::new(),
 			is_layout_dirty: true,
+			layout_serial: 0,
 			caster_bounds: None,
 			scene_bounds: None,
 			elapsed_time: 0.0,
@@ -840,56 +877,141 @@ impl SceneState {
 				self.record_list.push(SceneRecord::new(self.next_serial, data, self.next_serial));
 			}
 		}
+		self.refresh_record_tables();
+	}
+
+	//==============================================================================
+	/// 이름과 번호의 찾기 표 다시 짓기. (물체의 자리가 바뀐 뒤에)
+	//==============================================================================
+	fn refresh_record_tables(&mut self) {
+		self.record_name_table = self.record_list.iter().enumerate().map(|(index, record)| (String::from(record.get_name()), index)).collect();
+		self.record_id_table = self.record_list.iter().enumerate().map(|(index, record)| (record.id, index)).collect();
 	}
 
 	//==============================================================================
 	/// 이름으로 물체의 자리 찾기.
 	//==============================================================================
 	fn find_record_index(&self, name: &str) -> Option<usize> {
-		self.record_list.iter().position(|record| record.get_name() == name)
+		self.record_name_table.get(name).copied()
 	}
 
 	//==============================================================================
 	/// 번호로 물체 찾기.
 	//==============================================================================
 	fn find_record(&self, record_id: u64) -> Option<&SceneRecord> {
-		self.record_list.iter().find(|record| record.id == record_id)
+		self.record_id_table.get(&record_id).map(|record_index| &self.record_list[*record_index])
 	}
 
 	//==============================================================================
-	/// 물체의 값 살피기. (꼴, 재질의 이름, 부모)
+	/// 번호로 물체 찾기. (변경용)
+	//==============================================================================
+	fn find_record_mut(&mut self, record_id: u64) -> Option<&mut SceneRecord> {
+		self.record_id_table.get(&record_id).map(|record_index| &mut self.record_list[*record_index])
+	}
+
+	//==============================================================================
+	/// 물체들의 값 살피기. (꼴, 재질의 이름, 부모, 재질과 부모는 바뀐 것만 살핀다)
 	///
 	/// # 인자
-	/// - `data`: 살필 값.
-	/// - `replaced_id`: 이 값으로 갈아 끼울 물체. (더하는 것이면 None)
+	/// - `change_list`: 새 값과 앞의 값. (새 물체면 None)
 	//==============================================================================
-	fn check_object(&self, data: &Value, replaced_id: Option<u64>) -> Result<(), String> {
-		check_scene_object(data, &format!("물체 \"{}\"", read_scene_name(data)))?;
-		let material_list = read_scene_list(&self.data, "materials");
-		for material_name in read_object_material_names(data) {
-			if !material_list.iter().any(|material| read_scene_name(material) == material_name) {
-				return Err(format!("Scene3D: 물체 \"{}\" 의 재질 \"{}\" 이(가) 없다. 재질을 먼저 짓는다.", read_scene_name(data), material_name));
+	fn check_objects(&self, change_list: &[(&Value, Option<&Value>)]) -> Result<(), String> {
+		let mut material_name_set: Option<HashSet<&str>> = None;
+		let mut parent_changed_list: Vec<&Value> = Vec::new();
+		for (data, previous_data) in change_list {
+			check_scene_object(data, &format!("물체 \"{}\"", read_scene_name(data)))?;
+			let is_changed = |name: &str| previous_data.is_none_or(|previous_data| previous_data.get(name) != data.get(name));
+			if is_changed("material") || is_changed("drawableMaterials") {
+				let material_name_set = material_name_set.get_or_insert_with(|| read_scene_list(&self.data, "materials").iter().map(read_scene_name).collect());
+				for material_name in read_object_material_names(data) {
+					if !material_name_set.contains(material_name) {
+						return Err(format!("Scene3D: 물체 \"{}\" 의 재질 \"{}\" 이(가) 없다. 재질을 먼저 짓는다.", read_scene_name(data), material_name));
+					}
+				}
+			}
+			if is_changed("parent") {
+				parent_changed_list.push(data);
 			}
 		}
-		let object_list: Vec<&Value> = self.record_list.iter().filter(|record| Some(record.id) != replaced_id).map(|record| &record.data).chain([data]).collect();
-		check_scene_parents(&object_list)
+		let next_table: HashMap<&str, &Value> = change_list.iter().map(|(data, _)| (read_scene_name(data), *data)).collect();
+		check_scene_parents(&parent_changed_list, |name| next_table.get(name).copied().or_else(|| self.find_record_index(name).map(|record_index| &self.record_list[record_index].data)))
 	}
 
 	//==============================================================================
 	/// 물체의 문서 바꾸기. (자세와 배치를 다시 셈하게 한다)
+	///
+	/// # 돌려줌
+	/// 앞의 값과 그 번호. (뺀 물체면 None)
 	//==============================================================================
-	fn replace_object_data(&mut self, record_id: u64, data: Value, data_serial: u64) {
-		if let Some(record) = self.record_list.iter_mut().find(|record| record.id == record_id) {
-			if !is_same_scene_value(record.data.get("animation"), data.get("animation")) {
-				record.time = read_number(read_group(&data, "animation"), "time").unwrap_or(0.0);
-			}
-			record.data = data;
-			record.data_serial = data_serial;
+	fn replace_object_data(&mut self, record_id: u64, data: Value, data_serial: u64) -> Option<(Value, u64)> {
+		self.is_layout_dirty = true;
+		self.is_probe_dirty = true;
+		let record = self.find_record_mut(record_id)?;
+		let previous_data = std::mem::replace(&mut record.data, data);
+		let previous_serial = std::mem::replace(&mut record.data_serial, data_serial);
+		if !is_same_scene_value(previous_data.get("animation"), record.data.get("animation")) {
+			record.time = read_number(read_group(&record.data, "animation"), "time").unwrap_or(0.0);
 			record.refresh_clip();
 			record.is_pose_dirty = true;
 		}
-		self.is_layout_dirty = true;
-		self.is_probe_dirty = true;
+		if previous_data.get("morphWeights") != record.data.get("morphWeights") {
+			record.is_pose_dirty = true;
+		}
+		record.is_layout_dirty = true;
+		Some((previous_data, previous_serial))
+	}
+
+	//==============================================================================
+	/// 물체 여럿의 값 고치기. (모두 살핀 뒤에 바꾼다, 파일을 읽지 못하면 모두 앞의 값으로)
+	///
+	/// # 인자
+	/// - `entry_list`: 물체의 번호와 고칠 칸. (같은 물체를 거듭 주면 이어 고친다)
+	/// - `file`: 받은 파일. (경로, 바이트, 경로는 같아도 파일이 바뀐 것으로 본다)
+	//==============================================================================
+	fn change_objects(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, entry_list: Vec<(u64, &Map<String, Value>)>, file: Option<(&str, &[u8])>) -> Result<SceneTaskResult, String> {
+		let mut next_list: Vec<(u64, Value)> = Vec::with_capacity(entry_list.len());
+		let mut next_index_table: HashMap<u64, usize> = HashMap::with_capacity(entry_list.len());
+		for (record_id, changes) in entry_list {
+			let Some(record) = self.find_record_mut(record_id) else {
+				return Err(String::from("Scene3D: 뺀 물체는 고치지 못한다."));
+			};
+			if changes.get("name").is_some_and(|name| name.as_str() != Some(record.get_name())) {
+				return Err(String::from("Scene3D: 물체의 이름은 바꾸지 못한다."));
+			}
+			record.write_animation_time();
+			match next_index_table.get(&record_id) {
+				Some(next_index) => {
+					let next_data = merge_scene_record(Some(&next_list[*next_index].1), changes);
+					next_list[*next_index].1 = next_data;
+				}
+				None => {
+					next_index_table.insert(record_id, next_list.len());
+					next_list.push((record_id, merge_scene_record(Some(&record.data), changes)));
+				}
+			}
+		}
+		self.check_objects(&next_list.iter().map(|(record_id, data)| (data, self.find_record(*record_id).map(|record| &record.data))).collect::<Vec<(&Value, Option<&Value>)>>())?;
+		let previous_file = file.map(|(path, bytes)| {
+			let previous_bytes = self.given_file_table.get(&join_scene_path("", path)).cloned();
+			self.write_given_file(path, Some(Rc::new(bytes.to_vec())));
+			(String::from(path), previous_bytes)
+		});
+		let serial = self.create_serial();
+		let mut change_list: Vec<SceneObjectChange> = Vec::with_capacity(next_list.len());
+		let mut source_id_list: Vec<u64> = Vec::new();
+		for (record_id, data) in next_list {
+			let previous = self.replace_object_data(record_id, data, serial);
+			if let (Some((previous_data, _)), Some(record)) = (&previous, self.find_record(record_id)) {
+				if previous_file.is_some() || SOURCE_VALUE_NAME_LIST.into_iter().any(|name| !is_same_scene_value(previous_data.get(name), record.data.get(name))) {
+					source_id_list.push(record_id);
+				}
+			}
+			change_list.push(SceneObjectChange { record_id, previous, serial });
+		}
+		if source_id_list.is_empty() {
+			return Ok(create_finished_result());
+		}
+		self.submit_task(gl, renderer, SceneTaskKind::Objects { change_list, source_id_list, previous_file })
 	}
 
 	//==============================================================================
@@ -1044,8 +1166,8 @@ impl SceneState {
 				SceneTaskKind::Material { name, .. } => {
 					self.record_list.iter().filter(|record| read_object_material_names(&record.data).contains(&name.as_str())).flat_map(|record| list_object_files(&self.data, &record.data, bake_data.as_ref())).collect()
 				}
-				SceneTaskKind::Object { record_id, .. } => {
-					self.find_record(*record_id).map_or(Vec::new(), |record| list_object_files(&self.data, &record.data, bake_data.as_ref()))
+				SceneTaskKind::Objects { source_id_list, .. } => {
+					source_id_list.iter().filter_map(|record_id| self.find_record(*record_id)).flat_map(|record| list_object_files(&self.data, &record.data, bake_data.as_ref())).collect()
 				}
 			};
 			let key_list: Vec<String> = file_list.iter().map(|file| join_scene_path("", file)).collect();
@@ -1137,8 +1259,8 @@ impl SceneState {
 				}
 				self.sync_objects(gl, renderer, |record| read_object_material_names(&record.data).contains(&name.as_str()))
 			}
-			SceneTaskKind::Object { record_id, .. } => {
-				self.sync_object(gl, renderer, *record_id)
+			SceneTaskKind::Objects { source_id_list, .. } => {
+				self.sync_records(gl, renderer, source_id_list)
 			}
 		}
 	}
@@ -1162,19 +1284,21 @@ impl SceneState {
 					self.replace_material_data(&name, previous);
 				}
 			}
-			SceneTaskKind::Object { record_id, previous, serial, previous_file } => {
-				match previous {
-					Some((previous_data, previous_serial)) => {
-						if self.find_record(record_id).is_some_and(|record| record.data_serial == serial) {
-							self.replace_object_data(record_id, previous_data, previous_serial);
+			SceneTaskKind::Objects { change_list, previous_file, .. } => {
+				let mut added_name_list: Vec<String> = Vec::new();
+				for SceneObjectChange { record_id, previous, serial } in change_list {
+					match previous {
+						Some((previous_data, previous_serial)) => {
+							if self.find_record(record_id).is_some_and(|record| record.data_serial == serial) {
+								self.replace_object_data(record_id, previous_data, previous_serial);
+							}
 						}
-					}
-					None => {
-						if let Some(name) = self.find_record(record_id).map(|record| String::from(record.get_name())) {
-							self.delete_object(gl, renderer, &name);
+						None => {
+							added_name_list.extend(self.find_record(record_id).map(|record| String::from(record.get_name())));
 						}
 					}
 				}
+				self.delete_objects(gl, renderer, added_name_list.iter().map(String::as_str));
 				if let Some((file, previous_bytes)) = previous_file {
 					self.write_given_file(&file, previous_bytes);
 				}
@@ -1235,6 +1359,7 @@ impl SceneState {
 			record.drawing = SceneObjectDrawing::default();
 			record.clip_name = None;
 			record.applied_clip_name = None;
+			record.is_layout_dirty = true;
 			self.release_source(gl, renderer, source);
 		}
 		for name in self.material_table.keys().cloned().collect::<Vec<String>>() {
@@ -1934,21 +2059,60 @@ impl SceneState {
 	fn sync_objects(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, is_target: impl Fn(&SceneRecord) -> bool) -> Result<(), String> {
 		let record_id_list: Vec<u64> = self.record_list.iter().filter(|record| is_target(record)).map(|record| record.id).collect();
 		for record_id in record_id_list {
-			self.sync_object(gl, renderer, record_id)?;
+			self.sync_records(gl, renderer, &[record_id])?;
 		}
 		Ok(())
 	}
 
 	//==============================================================================
-	/// 물체를 문서에 맞추기. (모형이나 도형을 읽어 바꾸고, 그리기 꼴을 짓는다)
+	/// 물체들을 문서에 맞추기. (모형과 도형과 그리기 꼴을 모두 지은 뒤에 한꺼번에 건다, 하나라도 읽지 못하면 모두 앞의 모습 그대로)
 	//==============================================================================
-	fn sync_object(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, record_id: u64) -> Result<(), String> {
+	fn sync_records(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, record_id_list: &[u64]) -> Result<(), String> {
+		let mut loaded_list: Vec<SceneLoadedObject> = Vec::with_capacity(record_id_list.len());
+		for record_id in record_id_list {
+			match self.load_object(gl, renderer, *record_id) {
+				Ok(loaded) => {
+					loaded_list.extend(loaded);
+				}
+				Err(error_message) => {
+					for source in loaded_list.into_iter().filter_map(|loaded| loaded.source) {
+						self.release_source(gl, renderer, source);
+					}
+					return Err(error_message);
+				}
+			}
+		}
+		for SceneLoadedObject { record_id, source, drawing } in loaded_list {
+			let mut previous_source = None;
+			if let Some(record) = self.find_record_mut(record_id) {
+				if let Some(source) = source {
+					previous_source = Some(std::mem::replace(&mut record.source, source));
+					record.applied_clip_name = None;
+					record.refresh_clip();
+				}
+				record.drawing = drawing;
+				record.is_pose_dirty = true;
+				record.is_layout_dirty = true;
+			}
+			if let Some(previous_source) = previous_source {
+				self.release_source(gl, renderer, previous_source);
+			}
+		}
+		self.is_layout_dirty = true;
+		self.is_probe_dirty = true;
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 물체 하나의 모형이나 도형과 그리기 꼴 짓기. (아직 걸지 않는다, 뺀 물체면 None)
+	//==============================================================================
+	fn load_object(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, record_id: u64) -> Result<Option<SceneLoadedObject>, String> {
 		let Some(record) = self.find_record(record_id) else {
-			return Ok(());
+			return Ok(None);
 		};
 		let data = record.data.clone();
 		let (source_key, model_file) = self.read_source_key(&data);
-		let next_source = if source_key == record.source.source_key {
+		let source = if source_key == record.source.source_key {
 			None
 		}
 		else {
@@ -1967,46 +2131,21 @@ impl SceneState {
 				}
 			})
 		};
-		let result = match (&next_source, self.find_record(record_id)) {
-			(Some(next_source), _) => {
-				let (has_mesh, model_key) = (next_source.mesh.is_some(), next_source.model_key.clone());
-				self.create_drawing(gl, renderer, &data, has_mesh, model_key.as_deref())
-			}
-			(None, Some(record)) => {
-				let (has_mesh, model_key) = (record.source.mesh.is_some(), record.source.model_key.clone());
-				self.create_drawing(gl, renderer, &data, has_mesh, model_key.as_deref())
-			}
-			(None, None) => {
-				return Ok(());
-			}
+		let Some(drawn_source) = source.as_ref().or_else(|| self.find_record(record_id).map(|record| &record.source)) else {
+			return Ok(None);
 		};
-		let drawing = match result {
+		let (has_mesh, model_key) = (drawn_source.mesh.is_some(), drawn_source.model_key.clone());
+		match self.create_drawing(gl, renderer, &data, has_mesh, model_key.as_deref()) {
 			Ok(drawing) => {
-				drawing
+				Ok(Some(SceneLoadedObject { record_id, source, drawing }))
 			}
 			Err(error_message) => {
-				if let Some(next_source) = next_source {
-					self.release_source(gl, renderer, next_source);
+				if let Some(source) = source {
+					self.release_source(gl, renderer, source);
 				}
-				return Err(error_message);
+				Err(error_message)
 			}
-		};
-		let mut previous_source = None;
-		if let Some(record) = self.record_list.iter_mut().find(|record| record.id == record_id) {
-			if let Some(next_source) = next_source {
-				previous_source = Some(std::mem::replace(&mut record.source, next_source));
-				record.applied_clip_name = None;
-				record.refresh_clip();
-			}
-			record.drawing = drawing;
-			record.is_pose_dirty = true;
 		}
-		if let Some(previous_source) = previous_source {
-			self.release_source(gl, renderer, previous_source);
-		}
-		self.is_layout_dirty = true;
-		self.is_probe_dirty = true;
-		Ok(())
 	}
 
 	//==============================================================================
@@ -2113,20 +2252,34 @@ impl SceneState {
 	}
 
 	//==============================================================================
-	/// 물체 빼기. (딸린 물체도 같이 뺀다)
+	/// 물체들 빼기. (딸린 물체도 같이 뺀다, 없는 이름은 건너뛴다)
 	//==============================================================================
-	fn delete_object(&mut self, gl: &GlContext, renderer: &ToonRenderer, name: &str) {
-		if self.find_record_index(name).is_none() {
+	fn delete_objects<'n>(&mut self, gl: &GlContext, renderer: &ToonRenderer, name_list: impl Iterator<Item = &'n str>) {
+		let mut removed_index_list: Vec<usize> = name_list.filter_map(|name| self.find_record_index(name)).collect();
+		if removed_index_list.is_empty() {
 			return;
 		}
-		let child_name_list: Vec<String> = self.record_list.iter().filter(|record| read_text(&record.data, "parent") == Some(name)).map(|record| String::from(record.get_name())).collect();
-		for child_name in child_name_list {
-			self.delete_object(gl, renderer, &child_name);
+		let mut child_table: HashMap<&str, Vec<usize>> = HashMap::new();
+		for (record_index, record) in self.record_list.iter().enumerate() {
+			if let Some(parent_name) = read_text(&record.data, "parent") {
+				child_table.entry(parent_name).or_default().push(record_index);
+			}
 		}
-		if let Some(record_index) = self.find_record_index(name) {
-			let record = self.record_list.remove(record_index);
-			self.release_source(gl, renderer, record.source);
+		let mut is_removed_list = vec![false; self.record_list.len()];
+		while let Some(record_index) = removed_index_list.pop() {
+			if !std::mem::replace(&mut is_removed_list[record_index], true) {
+				removed_index_list.extend(child_table.get(self.record_list[record_index].get_name()).into_iter().flatten());
+			}
 		}
+		for (record, is_removed) in std::mem::take(&mut self.record_list).into_iter().zip(is_removed_list) {
+			if is_removed {
+				self.release_source(gl, renderer, record.source);
+			}
+			else {
+				self.record_list.push(record);
+			}
+		}
+		self.refresh_record_tables();
 		self.is_layout_dirty = true;
 		self.is_probe_dirty = true;
 	}
@@ -2139,11 +2292,11 @@ impl SceneState {
 			return;
 		}
 		self.is_layout_dirty = false;
-		let mut is_done_list = vec![false; self.record_list.len()];
+		self.layout_serial += 1;
 		self.caster_bounds = None;
 		self.scene_bounds = None;
 		for record_index in 0..self.record_list.len() {
-			self.refresh_record_layout(record_index, &mut is_done_list);
+			self.refresh_record_layout(record_index);
 			let record = &self.record_list[record_index];
 			if !record.is_shown {
 				continue;
@@ -2156,23 +2309,25 @@ impl SceneState {
 	}
 
 	//==============================================================================
-	/// 물체 하나의 월드 행렬과 경계. (부모부터)
+	/// 물체 하나의 월드 행렬과 경계. (부모부터, 자신도 부모도 바뀌지 않았으면 앞의 값 그대로)
 	//==============================================================================
-	fn refresh_record_layout(&mut self, record_index: usize, is_done_list: &mut [bool]) {
-		if is_done_list[record_index] {
+	fn refresh_record_layout(&mut self, record_index: usize) {
+		if self.record_list[record_index].layout_serial == self.layout_serial {
 			return;
 		}
-		is_done_list[record_index] = true;
+		self.record_list[record_index].layout_serial = self.layout_serial;
 		let parent_index = read_text(&self.record_list[record_index].data, "parent").and_then(|parent_name| self.find_record_index(parent_name));
-		let (mut world_matrix, is_parent_shown) = match parent_index {
-			Some(parent_index) => {
-				self.refresh_record_layout(parent_index, is_done_list);
-				(self.record_list[parent_index].world_matrix, self.record_list[parent_index].is_shown)
-			}
-			None => {
-				(Matrix4::create_identity(), true)
-			}
-		};
+		if let Some(parent_index) = parent_index {
+			self.refresh_record_layout(parent_index);
+		}
+		let parent_record = parent_index.map(|parent_index| &self.record_list[parent_index]);
+		let is_changed = self.record_list[record_index].is_layout_dirty || parent_record.is_some_and(|parent_record| parent_record.is_layout_changed);
+		let (mut world_matrix, is_parent_shown) = parent_record.map_or((Matrix4::create_identity(), true), |parent_record| (parent_record.world_matrix, parent_record.is_shown));
+		self.record_list[record_index].is_layout_changed = is_changed;
+		if !is_changed {
+			return;
+		}
+		self.record_list[record_index].is_layout_dirty = false;
 		let motion_bounds = self.read_motion_bounds(record_index);
 		let record = &mut self.record_list[record_index];
 		if let Some([x, y, z]) = read_vector(&record.data, "position") {
@@ -2893,7 +3048,7 @@ impl SceneObject3D {
 	//==============================================================================
 	pub fn get_settings(&self) -> Value {
 		let mut state = self.state.borrow_mut();
-		match state.record_list.iter_mut().find(|record| record.id == self.record_id) {
+		match state.find_record_mut(self.record_id) {
 			Some(record) => {
 				record.write_animation_time();
 				record.data.clone()
@@ -2949,28 +3104,10 @@ impl SceneObject3D {
 			return Err(String::from("Scene3D: 물체의 값은 객체여야 한다."));
 		};
 		edit_scene(&self.state, gl, |state, renderer| {
-			let Some(record) = state.record_list.iter_mut().find(|record| record.id == self.record_id) else {
+			if state.find_record(self.record_id).is_none() {
 				return Err(format!("Scene3D: 뺀 물체는 고치지 못한다. (\"{}\")", self.name));
-			};
-			if changes.get("name").is_some_and(|name| name.as_str() != Some(&self.name)) {
-				return Err(String::from("Scene3D: 물체의 이름은 바꾸지 못한다."));
 			}
-			record.write_animation_time();
-			let previous = (record.data.clone(), record.data_serial);
-			let next_data = merge_scene_record(Some(&previous.0), changes);
-			state.check_object(&next_data, Some(self.record_id))?;
-			let previous_file = file.map(|(path, bytes)| {
-				let previous_bytes = state.given_file_table.get(&join_scene_path("", path)).cloned();
-				state.write_given_file(path, Some(Rc::new(bytes.to_vec())));
-				(String::from(path), previous_bytes)
-			});
-			let is_source_changed = previous_file.is_some() || ["model", "mesh", "material", "drawableMaterials", "drawOptions", "lightmapName"].into_iter().any(|name| !is_same_scene_value(previous.0.get(name), next_data.get(name)));
-			let serial = state.create_serial();
-			state.replace_object_data(self.record_id, next_data, serial);
-			if !is_source_changed {
-				return Ok(create_finished_result());
-			}
-			state.submit_task(gl, renderer, SceneTaskKind::Object { record_id: self.record_id, previous: Some(previous), serial, previous_file })
+			state.change_objects(gl, renderer, vec![(self.record_id, changes)], file)
 		})
 	}
 
@@ -3307,6 +3444,7 @@ impl Scene3D {
 		state.release_resources(gl, &mut renderer.borrow_mut());
 		state.is_destroyed = true;
 		state.record_list.clear();
+		state.refresh_record_tables();
 		state.given_file_table.clear();
 	}
 
@@ -3690,7 +3828,8 @@ impl Scene3D {
 	/// 물체. (없으면 None)
 	//==============================================================================
 	pub fn find_object(&self, name: &str) -> Option<SceneObject3D> {
-		self.find_record_object(|record| record.get_name() == name)
+		let state = self.state.borrow();
+		state.find_record_index(name).map(|record_index| SceneObject3D { state: self.state.clone(), record_id: state.record_list[record_index].id, name: String::from(name) })
 	}
 
 	//==============================================================================
@@ -3715,25 +3854,114 @@ impl Scene3D {
 	/// 더한 물체. (이름이 겹치거나 꼴이 틀리거나 그 자리에서 파일을 읽지 못하면 빼고 Err)
 	//==============================================================================
 	pub fn add_object(&self, gl: &GlContext, settings: Value) -> Result<SceneObject3D, String> {
-		let data = merge_scene_record(None, settings.as_object().ok_or("Scene3D: 물체의 값은 객체여야 한다.")?);
-		let name = String::from(read_scene_name(&data));
-		if name.is_empty() {
-			return Err(String::from("Scene3D: 물체의 name 이(가) 없다."));
-		}
-		edit_scene(&self.state, gl, |state, renderer| {
-			if state.find_record_index(&name).is_some() {
-				return Err(format!("Scene3D: 물체의 이름 \"{}\" 이(가) 겹친다.", name));
+		self.add_object_list(gl, vec![settings])?.pop().ok_or_else(|| String::from("Scene3D: 물체를 더하지 못했다."))
+	}
+
+	//==============================================================================
+	/// 물체 여럿 더하기. (한 번에 살피고 한 번에 건다, 맵처럼 물체가 많을 때)
+	/// - 부모는 이미 있는 물체이거나 같은 목록의 물체다. (목록 안의 차례는 상관없다)
+	/// - 하나라도 틀리면 아무것도 더하지 않는다. 파일을 하나라도 읽지 못하면 모두 뺀다.
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `settings_list`: 물체마다의 값의 객체. (씬 파일의 칸 이름, name 은 꼭 준다)
+	///
+	/// # 돌려줌
+	/// 더한 물체. (준 차례, 이름이 겹치거나 꼴이 틀리거나 그 자리에서 파일을 읽지 못하면 Err)
+	///
+	/// # 예제
+	/// 울타리 말뚝을 한 줄로 놓기
+	/// ```rust,no_run
+	/// use serde_json::json;
+	/// use vanilla::{GlContext, Scene3D, Scene3DOptions};
+	///
+	/// fn create_fence(gl: &GlContext) -> Result<(), String> {
+	/// 	let scene = Scene3D::new(gl, Scene3DOptions::default())?;
+	/// 	let mut settings_list = vec![json!({ "name": "fence" })];
+	/// 	for index in 0..20 {
+	/// 		settings_list.push(json!({ "name": format!("post {}", index), "parent": "fence", "mesh": { "type": "box", "width": 0.1, "height": 1, "depth": 0.1 }, "position": [index, 0.5, 0] }));
+	/// 	}
+	/// 	let object_list = scene.add_object_list(gl, settings_list)?;
+	/// 	object_list[0].set_settings(gl, json!({ "position": [0, 0, 3] }))?;
+	/// 	assert_eq!(object_list[20].get_world_matrix().get_elements()[14], 3.0);
+	/// 	scene.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn add_object_list(&self, gl: &GlContext, settings_list: Vec<Value>) -> Result<Vec<SceneObject3D>, String> {
+		let mut data_list: Vec<Value> = Vec::with_capacity(settings_list.len());
+		for settings in &settings_list {
+			let data = merge_scene_record(None, settings.as_object().ok_or("Scene3D: 물체의 값은 객체여야 한다.")?);
+			if read_scene_name(&data).is_empty() {
+				return Err(String::from("Scene3D: 물체의 name 이(가) 없다."));
 			}
-			state.check_object(&data, None)?;
+			data_list.push(data);
+		}
+		let mut handle_list: Vec<(u64, String)> = Vec::with_capacity(data_list.len());
+		edit_scene(&self.state, gl, |state, renderer| {
+			let mut name_set: HashSet<&str> = HashSet::with_capacity(data_list.len());
+			for name in data_list.iter().map(read_scene_name) {
+				if state.find_record_index(name).is_some() || !name_set.insert(name) {
+					return Err(format!("Scene3D: 물체의 이름 \"{}\" 이(가) 겹친다.", name));
+				}
+			}
+			state.check_objects(&data_list.iter().map(|data| (data, None)).collect::<Vec<(&Value, Option<&Value>)>>())?;
 			if !state.data.get("objects").is_some_and(Value::is_array) {
 				state.write_list("objects", Vec::new());
 			}
-			let serial = state.create_serial();
-			state.record_list.push(SceneRecord::new(serial, data, serial));
+			for data in std::mem::take(&mut data_list) {
+				let serial = state.create_serial();
+				handle_list.push((serial, String::from(read_scene_name(&data))));
+				state.record_list.push(SceneRecord::new(serial, data, serial));
+			}
+			state.refresh_record_tables();
 			state.is_layout_dirty = true;
-			state.submit_task(gl, renderer, SceneTaskKind::Object { record_id: serial, previous: None, serial, previous_file: None })
+			state.submit_task(gl, renderer, SceneTaskKind::Objects { change_list: handle_list.iter().map(|(record_id, _)| SceneObjectChange { record_id: *record_id, previous: None, serial: *record_id }).collect(), source_id_list: handle_list.iter().map(|(record_id, _)| *record_id).collect(), previous_file: None })
 		})?;
-		self.find_object(&name).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 을(를) 더하지 못했다.", name))
+		Ok(handle_list.into_iter().map(|(record_id, name)| SceneObject3D { state: self.state.clone(), record_id, name }).collect())
+	}
+
+	//==============================================================================
+	/// 물체 여럿의 값 고치기. (한 번에 살피고 한 번에 건다, 여럿을 함께 끌거나 게임이 많은 물체를 옮길 때)
+	/// - 물체마다 준 칸만 고친다. (SceneObject3D::set_settings 와 같다) 부모를 서로 바꾸는 고침도 끝난 모습만 살피므로 한 번에 된다.
+	/// - 하나라도 틀리면 아무것도 바뀌지 않는다. 파일을 하나라도 읽지 못하면 모두 앞의 값으로 돌아간다.
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `settings_list`: 물체마다 이름(name)과 고칠 칸의 객체. (씬 파일의 칸 이름, null 은 그 칸을 지운다)
+	///
+	/// # 돌려줌
+	/// 고침의 손잡이. (없는 물체이거나 꼴이 틀리거나 그 자리에서 읽지 못하면 Err)
+	///
+	/// # 예제
+	/// 물체 셋을 한 번에 들어 올리기
+	/// ```rust,no_run
+	/// use serde_json::json;
+	/// use vanilla::{GlContext, Scene3D, Scene3DOptions};
+	///
+	/// fn lift_boxes(gl: &GlContext) -> Result<(), String> {
+	/// 	let scene = Scene3D::new(gl, Scene3DOptions::default())?;
+	/// 	let name_list = ["a", "b", "c"];
+	/// 	scene.add_object_list(gl, name_list.iter().enumerate().map(|(index, name)| json!({ "name": name, "mesh": { "type": "box" }, "position": [index * 2, 0, 0] })).collect())?;
+	/// 	scene.set_object_settings_list(gl, name_list.iter().enumerate().map(|(index, name)| json!({ "name": name, "position": [index * 2, 1, 0] })).collect())?;
+	/// 	assert_eq!(scene.find_object("c").ok_or("no object")?.get_world_matrix().get_elements()[13], 1.0);
+	/// 	scene.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_object_settings_list(&self, gl: &GlContext, settings_list: Vec<Value>) -> Result<SceneTask3D, String> {
+		edit_scene(&self.state, gl, |state, renderer| {
+			let mut entry_list: Vec<(u64, &Map<String, Value>)> = Vec::with_capacity(settings_list.len());
+			for settings in &settings_list {
+				let changes = settings.as_object().ok_or("Scene3D: 물체의 값은 객체여야 한다.")?;
+				let name = read_scene_name(settings);
+				let record_index = state.find_record_index(name).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 이(가) 없다.", name))?;
+				entry_list.push((state.record_list[record_index].id, changes));
+			}
+			state.change_objects(gl, renderer, entry_list, None)
+		})
 	}
 
 	//==============================================================================
@@ -3744,8 +3972,19 @@ impl Scene3D {
 	/// - `name`: 물체의 이름. (없으면 아무것도 하지 않는다)
 	//==============================================================================
 	pub fn remove_object(&self, gl: &GlContext, name: &str) {
+		self.remove_object_list(gl, &[name]);
+	}
+
+	//==============================================================================
+	/// 물체 여럿 빼기. (딸린 물체도 같이 뺀다)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `name_list`: 물체의 이름. (없는 이름은 건너뛴다)
+	//==============================================================================
+	pub fn remove_object_list(&self, gl: &GlContext, name_list: &[&str]) {
 		let renderer = self.state.borrow().renderer.clone();
-		self.state.borrow_mut().delete_object(gl, &renderer.borrow(), name);
+		self.state.borrow_mut().delete_objects(gl, &renderer.borrow(), name_list.iter().copied());
 	}
 
 	//==============================================================================
