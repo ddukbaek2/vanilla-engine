@@ -1822,7 +1822,7 @@ impl SceneState {
 		let Some(model_entry) = self.model_table.get_mut(model_key) else {
 			return Ok(None);
 		};
-		let data = model_entry.binary_buffer.as_ref().and_then(|binary_buffer| binary_buffer.get(byte_offset..byte_offset + byte_length)).map_or(Vec::new(), <[u8]>::to_vec);
+		let data = model_entry.binary_buffer.as_ref().and_then(|binary_buffer| binary_buffer.get(byte_offset..byte_offset.saturating_add(byte_length))).map_or(Vec::new(), <[u8]>::to_vec);
 		let (width, height, pixels) = decode_glb_image(&ToonGlbImage { name, mime_type, data })?;
 		let texture = renderer.create_texture(gl, width, height, &pixels, ToonTextureOptions { is_color_data, ..ToonTextureOptions::default() })?;
 		model_entry.image_texture_table.insert((image_index, is_color_data), texture);

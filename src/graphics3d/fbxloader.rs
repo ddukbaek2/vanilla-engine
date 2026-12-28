@@ -60,6 +60,8 @@ pub const FBX_TIME_UNIT: f64 = 46186158000.0;
 
 /// 파일 끝 꼬리 크기. (최상위 노드 파싱을 멈추는 여유, 원본 byteLength - 160)
 const FBX_FOOTER_MARGIN: i64 = 160;
+/// 노드가 겹치는 깊이의 한도. (보통 파일은 열을 넘지 않는다, 깨진 파일이 스택을 넘기지 않게)
+const FBX_MAXIMUM_DEPTH: usize = 64;
 
 //==============================================================================
 /// 프로퍼티 값. (원본 { type, value }, 타입 코드 Y C I F D L f d l i b S R)
@@ -1568,7 +1570,7 @@ impl FbxLoader {
 
 		let mut top_node_list = Vec::new();
 		while (self.read_cursor as i64) < file_bytes.len() as i64 - FBX_FOOTER_MARGIN {
-			match self.read_node_record(file_bytes)? {
+			match self.read_node_record(file_bytes, file_bytes.len(), 0)? {
 				Some(top_node) => {
 					top_node_list.push(top_node);
 				}
@@ -1609,8 +1611,9 @@ impl FbxLoader {
 
 	//==============================================================================
 	/// 노드 레코드 읽기. (재귀, 프로퍼티 + 자식, 끝 표시 레코드면 None)
+	/// - 노드의 끝은 프로퍼티의 뒤이고 부모의 끝 안이다. 깨진 파일의 끝이 앞을 가리키면 같은 자리를 끝없이 읽으므로 Err 로 멈춘다.
 	//==============================================================================
-	fn read_node_record(&mut self, file_bytes: &[u8]) -> Result<Option<FbxNodeRecord>, String> {
+	fn read_node_record(&mut self, file_bytes: &[u8], limit_offset: usize, depth: usize) -> Result<Option<FbxNodeRecord>, String> {
 		let end_offset = self.read_offset_value(file_bytes)?;
 		let property_count = self.read_offset_value(file_bytes)?;
 		self.read_offset_value(file_bytes)?;
@@ -1627,10 +1630,16 @@ impl FbxLoader {
 			let property = self.read_property(file_bytes)?;
 			property_list.push(property);
 		}
+		if end_offset < self.read_cursor || end_offset > limit_offset {
+			return Err(format!("FbxLoader: node end is out of range: {}", node_name));
+		}
+		if depth >= FBX_MAXIMUM_DEPTH {
+			return Err(String::from("FbxLoader: nodes are nested too deeply."));
+		}
 
 		let mut child_node_list = Vec::new();
 		while self.read_cursor < end_offset {
-			match self.read_node_record(file_bytes)? {
+			match self.read_node_record(file_bytes, end_offset, depth + 1)? {
 				Some(child_node) => {
 					child_node_list.push(child_node);
 				}
@@ -1656,7 +1665,7 @@ impl FbxLoader {
 		let compressed_length = read_uint32(file_bytes, self.read_cursor + 8)? as usize;
 		self.read_cursor += 12;
 
-		let raw_byte_length = array_length * element_byte_size;
+		let raw_byte_length = array_length.checked_mul(element_byte_size).ok_or_else(|| String::from("FbxLoader: array property is too long."))?;
 		let source_bytes = if encoding == 1 {
 			let compressed_bytes = read_slice(file_bytes, self.read_cursor, compressed_length)?;
 			let inflated_bytes = FbxLoader::inflate(compressed_bytes, raw_byte_length)?;
@@ -1699,7 +1708,8 @@ impl FbxLoader {
 	/// ```
 	//==============================================================================
 	pub fn inflate(compressed_bytes: &[u8], expected_byte_length: usize) -> Result<Vec<u8>, String> {
-		let mut decompressed_bytes = Vec::with_capacity(expected_byte_length);
+		// deflate 는 1032 배보다 크게 풀리지 않는다. (깨진 파일의 길이만큼 메모리를 잡지 않게)
+		let mut decompressed_bytes = Vec::with_capacity(expected_byte_length.min(compressed_bytes.len().saturating_mul(1032)));
 		let mut zlib_decoder = flate2::read::ZlibDecoder::new(compressed_bytes);
 		zlib_decoder.read_to_end(&mut decompressed_bytes).map_err(|error| format!("FbxLoader: inflate failed: {}", error))?;
 		Ok(decompressed_bytes)
@@ -2650,9 +2660,9 @@ impl FbxLoader {
 		while key_index < key_times.len() - 1 && key_times[key_index + 1] < key_time {
 			key_index += 1;
 		}
-		let span_duration = (key_times[key_index + 1] - key_times[key_index]) as f64;
+		let span_duration = key_times[key_index + 1].saturating_sub(key_times[key_index]) as f64;
 		let factor = if span_duration > 0.0 {
-			(key_time - key_times[key_index]) as f64 / span_duration
+			key_time.saturating_sub(key_times[key_index]) as f64 / span_duration
 		}
 		else {
 			0.0
@@ -2739,6 +2749,29 @@ pub(crate) mod tests {
 	use super::*;
 	use crate::graphics3d::skinnedmodel::SkinnedModel;
 	use std::io::Write;
+
+	//==============================================================================
+	/// 노드의 끝이 앞이나 부모 밖을 가리키는 깨진 파일은 끝없이 읽지 않고 Err 다. (원본 tests/graphics3d/modelfilecheck.test.mjs 와 같은 파일)
+	//==============================================================================
+	#[test]
+	fn broken_node_ends_are_errors() {
+		let create_file = |child_end: u32, depth: usize| {
+			let mut file_bytes = b"Kaydara FBX Binary  \x00\x1a\x00".to_vec();
+			file_bytes.extend_from_slice(&7400u32.to_le_bytes());
+			let end_offset = 27 + 14 * depth as u32;
+			for level in 0..depth {
+				let node_end = if level + 1 == depth && child_end != 0 { child_end } else { end_offset };
+				file_bytes.extend_from_slice(&node_end.to_le_bytes());
+				file_bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1, b'N']);
+			}
+			file_bytes.extend_from_slice(&[0u8; 200]);
+			file_bytes
+		};
+		assert!(FbxLoader::new().parse_node_records(&create_file(0, 3)).is_ok());
+		assert!(FbxLoader::new().parse_node_records(&create_file(27, 3)).is_err());
+		assert!(FbxLoader::new().parse_node_records(&create_file(200, 3)).is_err());
+		assert!(FbxLoader::new().parse_node_records(&create_file(0, 5000)).is_err());
+	}
 
 	//==============================================================================
 	/// 예제 애셋 폴더. (이 저장소의 examples/assets/ancientmountain, 읽기만 한다. 없으면 그 시험은 건너뛴다)

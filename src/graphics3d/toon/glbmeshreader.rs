@@ -25,6 +25,7 @@
 //!     이름 없는 메시 노드는 이름 있는 부모 노드의 부품에 든다. (양자화 도구가 되풀이 변환을 맡기는 잎 노드) extensionsRequired 에 읽지 못하는 확장(meshopt 압축 등)이 있거나 바이너리 덩어리 밖의 버퍼를 가리키면 Err.
 //! - 엔진의 SkinnedModel(텍스처 PBR)과는 따로다. 툰 그리기에 쓸 꼭짓점 배열만 뽑는다.
 //==============================================================================
+use crate::graphics3d::modelfilecheck::{check_accessor_byte_size, check_gltf_model, check_index_range};
 use crate::core::colorspace::{read_engine_color_space, ColorSpace};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -711,7 +712,7 @@ fn read_glb_chunks(bytes: &[u8]) -> Result<GlbChunks, String> {
 		let chunk_length = read_u32(bytes, chunk_offset).unwrap_or(0) as usize;
 		let chunk_type = read_u32(bytes, chunk_offset + 4).unwrap_or(0);
 		let chunk_start = chunk_offset + 8;
-		let chunk_bytes = bytes.get(chunk_start..chunk_start + chunk_length).ok_or_else(|| String::from("GLB 의 덩어리가 잘렸다."))?;
+		let chunk_bytes = bytes.get(chunk_start..chunk_start.saturating_add(chunk_length)).ok_or_else(|| String::from("GLB 의 덩어리가 잘렸다."))?;
 		if chunk_type == CHUNK_TYPE_JSON {
 			json = Some(serde_json::from_slice(chunk_bytes).map_err(|error| format!("GLB 의 JSON 을 읽지 못했다: {}", error))?);
 		}
@@ -723,6 +724,7 @@ fn read_glb_chunks(bytes: &[u8]) -> Result<GlbChunks, String> {
 	match (json, binary) {
 		(Some(json), Some(binary)) => {
 			check_required_extensions(&json)?;
+			check_gltf_model(&json)?;
 			Ok(GlbChunks { json, binary })
 		}
 		_ => {
@@ -792,6 +794,7 @@ fn read_accessor(chunks: &GlbChunks, accessor_index: usize) -> Result<Vec<f64>, 
 		}
 	};
 	let count = accessor["count"].as_u64().unwrap_or(0) as usize;
+	check_accessor_byte_size(count, component_count * component_size, chunks.binary.len())?;
 	let buffer_view_index = match accessor["bufferView"].as_u64() {
 		Some(buffer_view_index) => {
 			buffer_view_index as usize
@@ -805,12 +808,12 @@ fn read_accessor(chunks: &GlbChunks, accessor_index: usize) -> Result<Vec<f64>, 
 	if buffer_index != 0 {
 		return Err(format!("GLB 의 바깥 버퍼(buffers[{}])는 읽지 못합니다. (바이너리 덩어리 buffers[0] 만 읽는다, EXT_meshopt_compression 의 fallback 버퍼도 여기 든다)", buffer_index));
 	}
-	let element_offset = buffer_view["byteOffset"].as_u64().unwrap_or(0) as usize + accessor["byteOffset"].as_u64().unwrap_or(0) as usize;
+	let element_offset = (buffer_view["byteOffset"].as_u64().unwrap_or(0) as usize).saturating_add(accessor["byteOffset"].as_u64().unwrap_or(0) as usize);
 	let tight_byte_size = component_count * component_size;
 	let byte_stride = buffer_view["byteStride"].as_u64().unwrap_or(0) as usize;
 	let stride = if byte_stride == 0 { tight_byte_size } else { byte_stride };
 	if count > 0 {
-		let end_offset = element_offset + (count - 1) * stride + tight_byte_size;
+		let end_offset = element_offset.saturating_add((count - 1).saturating_mul(stride)).saturating_add(tight_byte_size);
 		if end_offset > chunks.binary.len() {
 			return Err(format!("GLB 접근자 {} 가 바이너리 덩어리 밖을 읽습니다. (바이트 {} ~ {}, 바이너리 덩어리 {} 바이트)", accessor_index, element_offset, end_offset, chunks.binary.len()));
 		}
@@ -907,14 +910,14 @@ fn apply_sparse_accessor(chunks: &GlbChunks, accessor: &Value, mut values: Vec<f
 		if buffer_index != 0 {
 			return Err(format!("GLB 의 바깥 버퍼(buffers[{}])는 읽지 못합니다. (희소 접근자)", buffer_index));
 		}
-		let start = buffer_view["byteOffset"].as_u64().unwrap_or(0) as usize + view["byteOffset"].as_u64().unwrap_or(0) as usize;
-		if start + byte_length > chunks.binary.len() {
-			return Err(format!("GLB 희소 접근자가 바이너리 덩어리 밖을 읽습니다. (바이트 {} ~ {}, 바이너리 덩어리 {} 바이트)", start, start + byte_length, chunks.binary.len()));
+		let start = (buffer_view["byteOffset"].as_u64().unwrap_or(0) as usize).saturating_add(view["byteOffset"].as_u64().unwrap_or(0) as usize);
+		if start.saturating_add(byte_length) > chunks.binary.len() {
+			return Err(format!("GLB 희소 접근자가 바이너리 덩어리 밖을 읽습니다. (바이트 {} ~ {}, 바이너리 덩어리 {} 바이트)", start, start.saturating_add(byte_length), chunks.binary.len()));
 		}
 		Ok(&chunks.binary[start..start + byte_length])
 	};
-	let index_bytes = read_view(&sparse["indices"], sparse_count * index_component_size)?;
-	let value_bytes = read_view(&sparse["values"], sparse_count * component_count * value_component_size)?;
+	let index_bytes = read_view(&sparse["indices"], sparse_count.saturating_mul(index_component_size))?;
+	let value_bytes = read_view(&sparse["values"], sparse_count.saturating_mul(component_count * value_component_size))?;
 	for sparse_index in 0..sparse_count {
 		let element_index = read_component_value(&index_bytes[sparse_index * index_component_size..(sparse_index + 1) * index_component_size], index_component_type) as usize;
 		if element_index >= count {
@@ -1125,7 +1128,9 @@ fn read_morph_default_weights(chunks: &GlbChunks, node: &Value) -> Option<Vec<f6
 fn read_indices(chunks: &GlbChunks, primitive: &Value, point_count: usize) -> Result<Vec<u32>, String> {
 	match primitive["indices"].as_u64() {
 		Some(indices_accessor) => {
-			Ok(read_accessor(chunks, indices_accessor as usize)?.iter().map(|value| *value as u32).collect())
+			let indices: Vec<u32> = read_accessor(chunks, indices_accessor as usize)?.iter().map(|value| *value as u32).collect();
+			check_index_range(indices.iter().copied(), point_count)?;
+			Ok(indices)
 		}
 		None => {
 			Ok((0..point_count as u32).collect())
@@ -1529,7 +1534,7 @@ pub fn read_glb_images(bytes: &[u8]) -> Result<Vec<ToonGlbImage>, String> {
 				let buffer_view = &chunks.json["bufferViews"][buffer_view_index as usize];
 				let byte_offset = buffer_view["byteOffset"].as_u64().unwrap_or(0) as usize;
 				let byte_length = buffer_view["byteLength"].as_u64().unwrap_or(0) as usize;
-				chunks.binary.get(byte_offset..byte_offset + byte_length).map(|slice| slice.to_vec()).unwrap_or_default()
+				chunks.binary.get(byte_offset..byte_offset.saturating_add(byte_length)).map(|slice| slice.to_vec()).unwrap_or_default()
 			}
 			None => {
 				Vec::new()

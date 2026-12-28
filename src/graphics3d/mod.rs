@@ -44,6 +44,7 @@ pub mod litmaterial;
 pub mod material;
 pub mod materialbase;
 pub(crate) mod meshshaders;
+pub(crate) mod modelfilecheck;
 pub mod postprocessstack;
 pub mod lightprobegroup;
 pub mod probecapture;

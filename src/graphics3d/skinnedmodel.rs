@@ -63,6 +63,7 @@ use crate::core::graphic::{GlBuffer, GlTexture, GlVertexArray};
 use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, IndexFormat, MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, VertexFormat, VertexInputBuilder, WrapMode};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::task;
+use crate::graphics3d::modelfilecheck::{check_accessor_byte_size, check_gltf_model, check_index_range, check_node_hierarchy};
 use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COUNT};
 use crate::graphics3d::fbxblendshape::{retarget_fbx_morph_channel, split_fbx_morph_targets};
 use crate::graphics3d::fbxloader::{FbxAnimationChannel, FbxLoadHandle, FbxLoader, FbxSceneData};
@@ -2315,6 +2316,7 @@ impl SkinnedModel {
 				world_matrix: Matrix4::create_identity(),
 			});
 		}
+		check_gltf_model(json)?;
 		self.node_list = node_list;
 		let scene_index = read_index(&json["scene"]).unwrap_or(0);
 		let scene = json["scenes"].get(scene_index).ok_or_else(|| String::from("SkinnedModel: glTF scene not found."))?;
@@ -2500,7 +2502,16 @@ impl SkinnedModel {
 				}
 				let indices = match read_index(&primitive_value["indices"]) {
 					Some(accessor_index) => {
-						Some(read_accessor_array(json, binary_buffer, accessor_index)?.to_index_array())
+						let index_array = read_accessor_array(json, binary_buffer, accessor_index)?.to_index_array();
+						match &index_array {
+							IndexArray::UnsignedShort(indices) => {
+								check_index_range(indices.iter().map(|index| u32::from(*index)), positions.len() / 3)?;
+							}
+							IndexArray::UnsignedInt(indices) => {
+								check_index_range(indices.iter().copied(), positions.len() / 3)?;
+							}
+						}
+						Some(index_array)
 					}
 					None => {
 						None
@@ -2660,6 +2671,7 @@ impl SkinnedModel {
 	//==============================================================================
 	pub fn interpret_fbx_content(&mut self, scene_data: &FbxSceneData) -> Result<(Vec<MeshDescription>, Vec<MaterialDescription>), String> {
 		// 노드 구성. (오일러 도 → 쿼터니언, 사전회전 우측 누적)
+		check_node_hierarchy(&scene_data.node_list.iter().map(|fbx_node| fbx_node.child_indices.as_slice()).collect::<Vec<_>>())?;
 		self.node_list = scene_data.node_list.iter().map(|fbx_node| {
 			let rotation_quaternion = create_quaternion_from_fbx_euler(fbx_node.rotation_euler_degrees[0], fbx_node.rotation_euler_degrees[1], fbx_node.rotation_euler_degrees[2]);
 			let pre_rotation_quaternion = create_quaternion_from_fbx_euler(fbx_node.pre_rotation_degrees[0], fbx_node.pre_rotation_degrees[1], fbx_node.pre_rotation_degrees[2]);
@@ -4716,6 +4728,7 @@ pub fn read_accessor_array(json: &Value, binary_buffer: &[u8], accessor_index: u
 	let component_byte_size = component_type_byte_size(component_type).ok_or_else(|| format!("SkinnedModel: unsupported accessor component type {}.", component_type))?;
 	let count = read_index(&accessor["count"]).unwrap_or(0);
 	let tight_byte_size = component_count * component_byte_size;
+	check_accessor_byte_size(count, tight_byte_size, binary_buffer.len())?;
 	let mut element_bytes = vec![0u8; count * tight_byte_size];
 
 	if let Some(buffer_view_index) = read_index(&accessor["bufferView"]) {
@@ -4724,16 +4737,16 @@ pub fn read_accessor_array(json: &Value, binary_buffer: &[u8], accessor_index: u
 		if buffer_index != 0 {
 			return Err(format!("SkinnedModel: external buffer buffers[{}] is not supported. (only the GLB binary chunk buffers[0] is read, this includes the EXT_meshopt_compression fallback buffer)", buffer_index));
 		}
-		let element_offset = read_index(&buffer_view["byteOffset"]).unwrap_or(0) + read_index(&accessor["byteOffset"]).unwrap_or(0);
+		let element_offset = read_index(&buffer_view["byteOffset"]).unwrap_or(0).saturating_add(read_index(&accessor["byteOffset"]).unwrap_or(0));
 		let byte_stride = read_index(&buffer_view["byteStride"]).unwrap_or(0);
 		if byte_stride == 0 || byte_stride == tight_byte_size {
-			let source_bytes = binary_buffer.get(element_offset..element_offset + count * tight_byte_size).ok_or_else(|| String::from("SkinnedModel: accessor out of buffer range."))?;
+			let source_bytes = binary_buffer.get(element_offset..element_offset.saturating_add(count * tight_byte_size)).ok_or_else(|| String::from("SkinnedModel: accessor out of buffer range."))?;
 			element_bytes.copy_from_slice(source_bytes);
 		}
 		else {
 			for element_index in 0..count {
-				let source_start = element_offset + element_index * byte_stride;
-				let source_bytes = binary_buffer.get(source_start..source_start + tight_byte_size).ok_or_else(|| String::from("SkinnedModel: accessor out of buffer range."))?;
+				let source_start = element_offset.saturating_add(element_index.saturating_mul(byte_stride));
+				let source_bytes = binary_buffer.get(source_start..source_start.saturating_add(tight_byte_size)).ok_or_else(|| String::from("SkinnedModel: accessor out of buffer range."))?;
 				element_bytes[element_index * tight_byte_size..(element_index + 1) * tight_byte_size].copy_from_slice(source_bytes);
 			}
 		}
@@ -4748,14 +4761,14 @@ pub fn read_accessor_array(json: &Value, binary_buffer: &[u8], accessor_index: u
 		let index_buffer_view = &json["bufferViews"][index_buffer_view_index];
 		let index_component_type = sparse_indices["componentType"].as_u64().unwrap_or(0) as u32;
 		let index_byte_size = component_type_byte_size(index_component_type).ok_or_else(|| format!("SkinnedModel: unsupported sparse index type {}.", index_component_type))?;
-		let index_offset = read_index(&index_buffer_view["byteOffset"]).unwrap_or(0) + read_index(&sparse_indices["byteOffset"]).unwrap_or(0);
+		let index_offset = read_index(&index_buffer_view["byteOffset"]).unwrap_or(0).saturating_add(read_index(&sparse_indices["byteOffset"]).unwrap_or(0));
 		let sparse_values = &sparse["values"];
 		let value_buffer_view_index = read_index(&sparse_values["bufferView"]).ok_or_else(|| String::from("SkinnedModel: sparse values have no bufferView."))?;
 		let value_buffer_view = &json["bufferViews"][value_buffer_view_index];
-		let value_offset = read_index(&value_buffer_view["byteOffset"]).unwrap_or(0) + read_index(&sparse_values["byteOffset"]).unwrap_or(0);
+		let value_offset = read_index(&value_buffer_view["byteOffset"]).unwrap_or(0).saturating_add(read_index(&sparse_values["byteOffset"]).unwrap_or(0));
 		for sparse_index in 0..sparse_count {
-			let index_start = index_offset + sparse_index * index_byte_size;
-			let index_bytes = binary_buffer.get(index_start..index_start + index_byte_size).ok_or_else(|| String::from("SkinnedModel: sparse indices out of buffer range."))?;
+			let index_start = index_offset.saturating_add(sparse_index * index_byte_size);
+			let index_bytes = binary_buffer.get(index_start..index_start.saturating_add(index_byte_size)).ok_or_else(|| String::from("SkinnedModel: sparse indices out of buffer range."))?;
 			let target_element = match index_byte_size {
 				1 => {
 					index_bytes[0] as usize
@@ -4767,8 +4780,8 @@ pub fn read_accessor_array(json: &Value, binary_buffer: &[u8], accessor_index: u
 					u32::from_le_bytes([index_bytes[0], index_bytes[1], index_bytes[2], index_bytes[3]]) as usize
 				}
 			};
-			let value_start = value_offset + sparse_index * tight_byte_size;
-			let value_bytes = binary_buffer.get(value_start..value_start + tight_byte_size).ok_or_else(|| String::from("SkinnedModel: sparse values out of buffer range."))?;
+			let value_start = value_offset.saturating_add(sparse_index * tight_byte_size);
+			let value_bytes = binary_buffer.get(value_start..value_start.saturating_add(tight_byte_size)).ok_or_else(|| String::from("SkinnedModel: sparse values out of buffer range."))?;
 			if let Some(target_bytes) = element_bytes.get_mut(target_element * tight_byte_size..(target_element + 1) * tight_byte_size) {
 				target_bytes.copy_from_slice(value_bytes);
 			}
@@ -5035,7 +5048,7 @@ fn create_gltf_image_description(json: &Value, binary_buffer: &[u8], texture_inf
 	let buffer_view = json["bufferViews"].get(buffer_view_index)?;
 	let byte_offset = read_index(&buffer_view["byteOffset"]).unwrap_or(0);
 	let byte_length = read_index(&buffer_view["byteLength"]).unwrap_or(0);
-	let image_bytes = binary_buffer.get(byte_offset..byte_offset + byte_length)?;
+	let image_bytes = binary_buffer.get(byte_offset..byte_offset.saturating_add(byte_length))?;
 	Some(ImageDescription {
 		bytes: Rc::new(image_bytes.to_vec()),
 		mime_type: image["mimeType"].as_str().map(|mime_type| mime_type.to_string()),
