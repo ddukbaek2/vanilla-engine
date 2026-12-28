@@ -11911,7 +11911,7 @@ impl ToonRenderer {
 	/// fn reduce_features(gl: &vanilla::GlContext) -> Result<(), String> {
 	/// 	let mut renderer = ToonRenderer::new(gl)?;
 	/// 	renderer.set_feature_quality_mask(ToonRenderer::read_feature_quality_mask(&["matcap", "rim"])?);
-	/// 	assert_eq!(renderer.get_feature_quality_mask(), (8 + 1048576 + 2097152) * 4194304 + 4);
+	/// 	assert_eq!(renderer.get_feature_quality_mask(), ToonRenderer::read_feature_quality_mask(&["matcap", "matcapTransform", "matcapNormalTexture", "rim", "rimLift"]).unwrap());
 	/// 	Ok(())
 	/// }
 	/// ```
