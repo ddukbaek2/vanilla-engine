@@ -8,9 +8,9 @@
 //! - 되돌리기: 편집 함수는 모두 바뀐 것(FoliageChange)을 돌려준다. (바뀐 것이 없으면 None) revert_change 로 되돌리고 apply_change 로 다시 한다. 붓질 하나로 모을 때는 FoliageData::unite_changes.
 //! - 지형의 높이를 고친 뒤에는 snap_to_surface 로 그 네모 안의 것을 땅에 다시 붙인다. (네모는 FoliageData::read_terrain_area)
 //! - 파일: write_bytes 와 create_from_bytes. 두 엔진이 같은 꼴을 읽고 쓴다. 모두 리틀 엔디언이다.
-//!   0 "VFOL", 4 판 번호(u32, 지금 1), 8 칸 크기(f64), 16 종류 수(u32), 20 비움(u32, 0). 그 뒤 종류마다
+//!   0 "VFOL", 4 판 번호(u32, 1 이나 2, 밀도 배율을 받는 종류가 있을 때만 2), 8 칸 크기(f64), 16 종류 수(u32), 20 비움(u32, 0). 그 뒤 종류마다
 //!   이름(u32 바이트 수와 UTF-8), 단계 수(u32), 단계마다 source(u32 바이트 수와 UTF-8)와 endDistance(f64), 수 칸 18 개(f64, fadeRatio, shadowDistance, density, minimumSpacing, minimumScale, maximumScale, heightVariation, minimumYaw, maximumYaw, surfaceAlign, minimumSlope, maximumSlope, minimumHeight, maximumHeight, layerIndex, minimumLayerWeight, verticalOffset, windInfluence),
-//!   minimumTint 와 maximumTint(f64 x 6), 심은 수(u32), 심은 것마다 36 바이트(f32 x 8 자리 셋, 너비 배율, 돌림 x, y, z, 높이 배율, u8 x 4 틴트).
+//!   minimumTint 와 maximumTint(f64 x 6), 판 2 면 밀도 배율을 받는지(u32, 0 이나 1), 심은 수(u32), 심은 것마다 36 바이트(f32 x 8 자리 셋, 너비 배율, 돌림 x, y, z, 높이 배율, u8 x 4 틴트).
 //! - 뿌리기의 셈은 정수와 사칙과 제곱근만 써서, 씨앗이 같으면 두 엔진이 같은 자리에 심는다.
 //! - 원본과 다른 것: 종류, 붓, 심은 것, 놓기 값, 네모, 바뀐 것이 구조체이고, 원본의 null 과 레이어 번호 -1 은 None 이다. update_instance 는 심은 것의 값을 통째로 받는다. (get_instance 로 얻어 고칠 칸만 바꾼다)
 //==============================================================================
@@ -46,8 +46,8 @@ const DISK_RETRY_COUNT: usize = 16;
 const SPACING_GRID_LIMIT: usize = 256;
 /// 바이트 꼴의 머리말. (VFOL)
 const BYTES_MAGIC: [u8; 4] = *b"VFOL";
-/// 바이트 꼴의 판 번호.
-const BYTES_VERSION: u32 = 1;
+/// 읽을 줄 아는 바이트 꼴의 가장 높은 판 번호.
+const BYTES_VERSION: u32 = 2;
 /// 바이트 꼴의 머리 길이.
 const BYTES_HEADER_LENGTH: usize = 24;
 /// 심은 것 하나의 바이트 수.
@@ -81,6 +81,7 @@ const RANDOM_SCALE: u32 = 2;
 const RANDOM_HEIGHT: u32 = 3;
 const RANDOM_TINT: u32 = 4;
 const RANDOM_MASK: u32 = 5;
+const RANDOM_DENSITY: u32 = 6;
 const RANDOM_POSITION: u32 = 16;
 /// 자료의 고유 번호. (그리는 쪽이 다른 자료가 넘어온 것을 안다)
 static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(1);
@@ -94,6 +95,13 @@ pub(crate) fn read_random(seed: u32, index: u32, counter: u32) -> f64 {
 	hash = (hash ^ (hash >> 13)).wrapping_mul(0xC2B2AE35);
 	hash = (hash ^ (hash >> 16)).wrapping_mul(0x9E3779B1);
 	f64::from(hash ^ (hash >> 15)) / 4294967296.0
+}
+
+//==============================================================================
+/// 심은 것이 밀도 배율에 남는 몫. (배율이 이보다 크면 그린다, 심은 자리의 가로 두 수로 정해져 저장했다 읽어도 두 엔진에서 같다)
+//==============================================================================
+pub(crate) fn read_density_threshold(values: &[f32]) -> f64 {
+	read_random(values[0].to_bits(), values[2].to_bits(), RANDOM_DENSITY)
 }
 
 //==============================================================================
@@ -308,6 +316,8 @@ pub struct FoliageType {
 	pub minimum_tint: [f64; 3],
 	/// 심을 때 고르는 틴트의 다른 쪽 끝. (기본 흰색)
 	pub maximum_tint: [f64; 3],
+	/// 엔진 전역 밀도 배율(Engine::set_foliage_density_scale)을 받을지. (기본 false, 풀과 꽃처럼 솎아도 되는 것만 켠다)
+	pub is_density_scaled: bool,
 }
 
 impl Default for FoliageType {
@@ -338,6 +348,7 @@ impl Default for FoliageType {
 			wind_influence: 0.0,
 			minimum_tint: [1.0; 3],
 			maximum_tint: [1.0; 3],
+			is_density_scaled: false,
 		}
 	}
 }
@@ -974,6 +985,7 @@ impl SpacingGrid {
 struct ByteCursor<'a> {
 	bytes: &'a [u8],
 	offset: usize,
+	version: u32,
 }
 
 impl<'a> ByteCursor<'a> {
@@ -1037,6 +1049,19 @@ impl<'a> ByteCursor<'a> {
 			else {
 				settings.maximum_tint[component - 3] = value;
 			}
+		}
+		if self.version >= 2 {
+			settings.is_density_scaled = match self.read_u32()? {
+				0 => {
+					false
+				}
+				1 => {
+					true
+				}
+				_ => {
+					return None;
+				}
+			};
 		}
 		settings.with_numbers(numbers)
 	}
@@ -1139,8 +1164,9 @@ impl FoliageData {
 		if bytes.len() < BYTES_HEADER_LENGTH || bytes[..4] != BYTES_MAGIC {
 			return None;
 		}
-		let mut cursor = ByteCursor { bytes, offset: 4 };
-		if cursor.read_u32()? != BYTES_VERSION {
+		let mut cursor = ByteCursor { bytes, offset: 4, version: 0 };
+		cursor.version = cursor.read_u32()?;
+		if !(1..=BYTES_VERSION).contains(&cursor.version) {
 			return None;
 		}
 		let mut foliage_data = Self::create(cursor.read_f64()?)?;
@@ -1194,7 +1220,8 @@ impl FoliageData {
 	pub fn write_bytes(&self) -> Vec<u8> {
 		let mut bytes = Vec::with_capacity(BYTES_HEADER_LENGTH + self.types.len() * 256 + self.cell_table.len() * BYTES_INSTANCE_LENGTH);
 		bytes.extend_from_slice(&BYTES_MAGIC);
-		bytes.extend_from_slice(&BYTES_VERSION.to_le_bytes());
+		let version: u32 = if self.types.iter().any(|store| store.settings.is_density_scaled) { 2 } else { 1 }; // 쓰는 칸이 없으면 앞 판으로 적는다. (앞의 엔진도 읽는다)
+		bytes.extend_from_slice(&version.to_le_bytes());
 		bytes.extend_from_slice(&self.cell_size.to_le_bytes());
 		bytes.extend_from_slice(&(self.types.len() as u32).to_le_bytes());
 		bytes.extend_from_slice(&0u32.to_le_bytes());
@@ -1212,6 +1239,9 @@ impl FoliageData {
 			}
 			for number in settings.read_numbers().iter().chain(&settings.minimum_tint).chain(&settings.maximum_tint) {
 				bytes.extend_from_slice(&number.to_le_bytes());
+			}
+			if version >= 2 {
+				bytes.extend_from_slice(&u32::from(settings.is_density_scaled).to_le_bytes());
 			}
 			bytes.extend_from_slice(&(store.count as u32).to_le_bytes());
 			for entry in store.cells.values().flat_map(|cell| cell.values.chunks_exact(FOLIAGE_VALUE_COUNT)) {
@@ -2069,6 +2099,43 @@ pub(crate) mod tests {
 		let loaded = FoliageData::create_from_bytes(fixture_bytes).unwrap();
 		assert!(loaded.write_bytes() == fixture_bytes);
 		assert_eq!(loaded.get_type(1).unwrap().name, "풀");
+	}
+
+	/// 밀도 배율을 받는 종류가 든 자료. (원본 tests/graphics3d/foliagedatafixture.mjs 의 createDensityFoliage)
+	pub(crate) fn create_density_foliage() -> FoliageData {
+		let mut foliage_data = FoliageData::create(16.0).unwrap();
+		let read_slope = |x: f64, z: f64| Some(FoliageSurfacePoint::new(x * 0.1 - z * 0.05, Vector3::create(-0.1, 1.0, 0.05)));
+		foliage_data.add_type(&FoliageType { density: 1.5, is_density_scaled: true, ..FoliageType::new("grass") });
+		foliage_data.add_type(&FoliageType { density: 0.05, minimum_spacing: 2.0, ..FoliageType::new("tree") });
+		foliage_data.scatter(0, &create_foliage_brush(3.0, -4.0, 20.0, 1.0, 0.0, 3), &read_slope).unwrap();
+		foliage_data.scatter(1, &create_foliage_brush(3.0, -4.0, 20.0, 1.0, 0.0, 4), &read_slope).unwrap();
+		foliage_data
+	}
+
+	/// 판 2 의 바이트와 배율마다 남는 것. (tests/assets/foliagedensity.bin, foliagedensity.json 은 원본이 낸 것)
+	#[test]
+	fn density_scale_keeps_the_shared_instances() {
+		let fixture_bytes: &[u8] = include_bytes!("../../tests/assets/foliagedensity.bin");
+		let foliage_data = create_density_foliage();
+		assert!(foliage_data.write_bytes() == fixture_bytes, "두 엔진 공통의 판 2 바이트");
+		let mut loaded = FoliageData::create_from_bytes(fixture_bytes).unwrap();
+		assert!(loaded.write_bytes() == fixture_bytes);
+		assert!(loaded.get_type(0).unwrap().is_density_scaled && !loaded.get_type(1).unwrap().is_density_scaled);
+		let kept_table: serde_json::Value = serde_json::from_str(include_str!("../../tests/assets/foliagedensity.json")).unwrap();
+		assert_eq!(kept_table.as_object().unwrap().len(), 4);
+		for (scale, expected) in kept_table.as_object().unwrap() {
+			let scale: f64 = scale.parse().unwrap();
+			let kept: Vec<u32> = loaded.read_type_cells(0).values().flat_map(|cell| (0..cell.ids.len()).filter(|index| read_density_threshold(cell.read_values(*index)) < scale).map(|index| cell.ids[index])).collect();
+			assert_eq!(serde_json::json!(kept), *expected, "배율 {scale}");
+		}
+		loaded.set_type(0, &FoliageType::new("grass"));
+		assert_eq!(loaded.write_bytes()[4], 1, "받는 종류가 없으면 앞 판");
+		for length in (0..700).chain((700..fixture_bytes.len()).step_by(997)) {
+			assert!(FoliageData::create_from_bytes(&fixture_bytes[..length]).is_none(), "잘린 바이트 {length}");
+		}
+		let mut newer = fixture_bytes.to_vec();
+		newer[4] = 3;
+		assert!(FoliageData::create_from_bytes(&newer).is_none(), "모르는 판");
 	}
 
 	#[test]

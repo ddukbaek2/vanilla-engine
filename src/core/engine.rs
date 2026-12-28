@@ -506,6 +506,8 @@ pub struct Engine {
 	dev_tools_inspect_request: std::cell::Cell<Option<crate::core::node::nodetree::NodeId>>,
 	/// 전역 LOD 배율. (LodGroup 의 화면 높이 비율에 곱한다, 기본 1)
 	lod_bias: Cell<f64>,
+	/// 전역 뿌리기 밀도 배율. (Foliage3D 가 읽는다, 기본 1)
+	foliage_density_scale: Cell<f64>,
 	/// 전역 LOD 배율이 품질 항목 LodBias 를 따르는지. (처음 따름, set_lod_bias 를 부르면 끈다)
 	is_lod_bias_quality_following: Cell<bool>,
 	/// LOD 배율을 마지막으로 따른 품질 설정 바뀜 차례 번호. (None 이면 다음 프레임 머리에 다시 건다)
@@ -591,6 +593,7 @@ impl Engine {
 			modal_dialog_list: RefCell::new(std::collections::VecDeque::new()),
 			dev_tools_inspect_request: std::cell::Cell::new(None),
 			lod_bias: Cell::new(1.0),
+			foliage_density_scale: Cell::new(1.0),
 			is_lod_bias_quality_following: Cell::new(true),
 			applied_lod_bias_quality_change_serial: Cell::new(None),
 			task_executor: TaskExecutor::new(),
@@ -2647,6 +2650,41 @@ impl Engine {
 	//==============================================================================
 	pub fn get_lod_bias(&self) -> f64 {
 		self.lod_bias.get()
+	}
+
+	//==============================================================================
+	/// 전역 뿌리기 밀도 배율 설정. (원본 setFoliageDensityScale, 언리얼 foliage.DensityScale, 유니티 Terrain.detailObjectDensity, 실행 중에 바꿀 수 있다)
+	/// - Foliage3D 가 밀도 배율을 받는 종류(FoliageType::is_density_scaled)에서 심은 것의 이만큼만 그린다. 받지 않는 종류는 그대로다. 심은 자료는 바뀌지 않는다.
+	/// - 빠지는 것은 심은 자리로 정해져 카메라가 움직여도 바뀌지 않고, 배율을 올리면 그리던 것에 더해지기만 한다. 그림자와 광선에서도 함께 빠진다.
+	/// - 0 과 1 사이로 자르고, 유한한 수가 아니면 1 로 둔다.
+	///
+	/// # 인자
+	/// - `foliage_density_scale`: 그리는 몫. (0 ~ 1, 기본 1)
+	///
+	/// # 예제
+	/// 낮은 품질에서 풀을 반만 그리기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// engine.set_foliage_density_scale(0.5);
+	/// assert_eq!(engine.get_foliage_density_scale(), 0.5);
+	/// engine.set_foliage_density_scale(3.0);
+	/// assert_eq!(engine.get_foliage_density_scale(), 1.0);
+	/// ```
+	//==============================================================================
+	pub fn set_foliage_density_scale(&self, foliage_density_scale: f64) {
+		self.foliage_density_scale.set(if foliage_density_scale.is_finite() { foliage_density_scale.clamp(0.0, 1.0) } else { 1.0 });
+	}
+
+	//==============================================================================
+	/// 전역 뿌리기 밀도 배율 반환. (원본 getFoliageDensityScale)
+	///
+	/// # 돌려줌
+	/// 그리는 몫. (0 ~ 1, 기본 1)
+	//==============================================================================
+	pub fn get_foliage_density_scale(&self) -> f64 {
+		self.foliage_density_scale.get()
 	}
 
 	//==============================================================================
