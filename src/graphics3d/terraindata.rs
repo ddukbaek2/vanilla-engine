@@ -408,6 +408,9 @@ impl TerrainData {
 		let weight_offset = BYTES_HEADER_LENGTH + terrain_data.heights.len() * 4;
 		for (height, height_bytes) in terrain_data.heights.iter_mut().zip(bytes[BYTES_HEADER_LENGTH..weight_offset].chunks_exact(4)) {
 			*height = f32::from_le_bytes([height_bytes[0], height_bytes[1], height_bytes[2], height_bytes[3]]);
+			if !height.is_finite() {
+				return None;
+			}
 		}
 		terrain_data.weights.copy_from_slice(&bytes[weight_offset..]);
 		Some(terrain_data)
@@ -1657,6 +1660,9 @@ pub(crate) mod tests {
 		broken[4] = 2;
 		assert!(TerrainData::create_from_bytes(&broken).is_none());
 		assert!(TerrainData::create_from_bytes(&bytes[..bytes.len() - 1]).is_none());
+		let mut not_finite = bytes.clone();
+		not_finite[40..44].copy_from_slice(&f32::NAN.to_le_bytes());
+		assert!(TerrainData::create_from_bytes(&not_finite).is_none());
 		broken[4] = 1;
 		broken[0] = 0;
 		assert!(TerrainData::create_from_bytes(&broken).is_none());
