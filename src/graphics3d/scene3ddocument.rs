@@ -133,6 +133,8 @@ pub(crate) enum SceneValueType {
 	Numbers,
 	/// 이름마다 수인 객체.
 	Weights,
+	/// 게임의 값인 객체. (안은 살피지 않는다, glTF 의 extras 와 같은 뜻)
+	Record,
 	/// 그림 파일의 경로나 { file, isRepeated, ... }.
 	Texture,
 	/// 재질 하나. (type 마다 표가 다르다)
@@ -150,7 +152,7 @@ pub(crate) enum SceneValueType {
 /// 칸 이름 → 꼴.
 pub(crate) type SceneTable = &'static [(&'static str, SceneValueType)];
 
-use SceneValueType::{Amount, Boolean, Choice, Drawable, File, List, Material, Number, Numbers, Table, Text, Texture, Vector, Weights};
+use SceneValueType::{Amount, Boolean, Choice, Drawable, File, List, Material, Number, Numbers, Record, Table, Text, Texture, Vector, Weights};
 
 /// 고르는 글의 목록. (엔진의 열거 값과 같은 글)
 const COLOR_SPACE_LIST: &[&str] = &["gamma", "linear"];
@@ -314,7 +316,7 @@ const MESH_TABLE: SceneTable = &[
 ];
 /// 물체.
 const OBJECT_TABLE: SceneTable = &[
-	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("model", File), ("mesh", Table(MESH_TABLE)),
+	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("model", File), ("mesh", Table(MESH_TABLE)),
 	("fit", Table(&[("size", Number), ("axis", Choice(&["largest", "height"]))])), ("material", Text), ("drawableMaterials", List(&Table(&[("drawable", Drawable), ("material", Text), ("isVisible", Boolean)]))),
 	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
 ];
@@ -429,6 +431,7 @@ pub(crate) fn check_scene_value(value: &Value, value_type: SceneValueType, path:
 		Drawable => (value.is_string() || value.as_f64().is_some_and(|number| number >= 0.0 && number.fract() == 0.0), "드로어블의 이름이나 번호"),
 		Numbers => (is_number_list(value), "수의 배열"),
 		Weights => (value.as_object().is_some_and(|record| record.values().all(Value::is_number)), "이름마다 수인 객체"),
+		Record => (value.is_object(), "객체"),
 		Texture => {
 			let is_valid = match value {
 				Value::Object(record) => {

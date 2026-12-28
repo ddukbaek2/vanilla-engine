@@ -118,7 +118,7 @@ use crate::graphics3d::toon::toonview3d::ToonView3D;
 use crate::misc::storagetext::{self, JsonSurrogateTable};
 use crate::GlContext;
 use serde_json::{Map, Value};
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{OnceCell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -347,10 +347,20 @@ struct SceneObjectDrawing {
 }
 
 //==============================================================================
+/// 물체의 이름과, 바꾼 다음 이름. (손잡이가 이름을 빌려 줄 수 있게 앞의 이름을 지우지 않고 잇는다)
+//==============================================================================
+struct SceneObjectName {
+	name: String,
+	next: OnceCell<Rc<SceneObjectName>>,
+}
+
+//==============================================================================
 /// 물체의 지금 상태.
 //==============================================================================
 struct SceneRecord {
 	id: u64,
+	/// 지금 이름. (손잡이와 나눠 든다)
+	object_name: Rc<SceneObjectName>,
 	/// 문서의 값. (문서의 objects 는 이것을 모은 것이다)
 	data: Value,
 	/// 문서의 값의 번호. (갈아 끼울 때마다 새 번호)
@@ -514,6 +524,15 @@ fn read_lightmap_name(data: &Value) -> &str {
 }
 
 //==============================================================================
+/// 칸의 글이 앞의 것이면 새 것으로. (이름을 바꿀 때 가리키던 자리)
+//==============================================================================
+fn replace_scene_text(record: &mut Value, name: &str, text: &str, new_text: &str) {
+	if let Some(value) = record.get_mut(name).filter(|value| value.as_str() == Some(text)) {
+		*value = Value::from(new_text);
+	}
+}
+
+//==============================================================================
 /// 래디언스 .hdr 파일인지. (첫머리의 "#?")
 //==============================================================================
 fn is_hdr_file(bytes: &[u8]) -> bool {
@@ -634,6 +653,7 @@ impl SceneRecord {
 		let time = read_number(read_group(&data, "animation"), "time").unwrap_or(0.0);
 		SceneRecord {
 			id,
+			object_name: Rc::new(SceneObjectName { name: String::from(read_scene_name(&data)), next: OnceCell::new() }),
 			data,
 			data_serial,
 			source: SceneObjectSource::default(),
@@ -1007,7 +1027,7 @@ impl SceneState {
 				return Err(String::from("Scene3D: 뺀 물체는 고치지 못한다."));
 			};
 			if changes.get("name").is_some_and(|name| name.as_str() != Some(record.get_name())) {
-				return Err(String::from("Scene3D: 물체의 이름은 바꾸지 못한다."));
+				return Err(String::from("Scene3D: 물체의 이름은 바꾸지 못한다. (rename_object 로 바꾼다)"));
 			}
 			record.write_animation_time();
 			match next_index_table.get(&record_id) {
@@ -1070,6 +1090,134 @@ impl SceneState {
 			(None, None) => {}
 		}
 		self.write_list("materials", material_list);
+	}
+
+	//==============================================================================
+	/// 줄에 선 일이 되돌릴 물체의 앞 값과 재질의 앞 값. (그 사이 바꾼 이름이 따라 바뀌게)
+	//==============================================================================
+	fn list_held_values(&mut self) -> (Vec<&mut Value>, Vec<&mut Value>) {
+		let (mut object_list, mut material_list) = (Vec::new(), Vec::new());
+		for task in &mut self.task_list {
+			match &mut task.kind {
+				SceneTaskKind::Objects { change_list, .. } => {
+					object_list.extend(change_list.iter_mut().filter_map(|change| change.previous.as_mut()).map(|(data, _)| data));
+				}
+				SceneTaskKind::Material { previous, .. } => {
+					material_list.extend(previous.as_mut().map(|(material, _)| material));
+				}
+				_ => {}
+			}
+		}
+		(object_list, material_list)
+	}
+
+	//==============================================================================
+	/// 재질의 이름 바꾸기. (Scene3D::rename_material)
+	//==============================================================================
+	fn rename_material(&mut self, name: &str, new_name: &str) -> Result<(), String> {
+		let is_named = |material: &Value, material_name: &str| read_scene_name(material) == material_name;
+		if !read_scene_list(&self.data, "materials").iter().any(|material| is_named(material, name)) {
+			return Err(format!("Scene3D: 재질 \"{}\" 이(가) 없다.", name));
+		}
+		if new_name.is_empty() {
+			return Err(String::from("Scene3D: 재질의 name 이(가) 없다."));
+		}
+		if new_name == name {
+			return Ok(());
+		}
+		if read_scene_list(&self.data, "materials").iter().any(|material| is_named(material, new_name)) {
+			return Err(format!("Scene3D: 재질의 이름 \"{}\" 이(가) 겹친다.", new_name));
+		}
+		let rename_material = |data: &mut Value| {
+			replace_scene_text(data, "material", name, new_name);
+			for entry in data.get_mut("drawableMaterials").and_then(Value::as_array_mut).into_iter().flatten() {
+				replace_scene_text(entry, "material", name, new_name);
+			}
+		};
+		self.record_list.iter_mut().for_each(|record| rename_material(&mut record.data));
+		let (object_list, material_list) = self.list_held_values();
+		object_list.into_iter().for_each(rename_material);
+		material_list.into_iter().for_each(|material| replace_scene_text(material, "name", name, new_name));
+		for task in &mut self.task_list {
+			if let SceneTaskKind::Material { name: task_name, .. } = &mut task.kind {
+				if task_name == name {
+					*task_name = String::from(new_name);
+				}
+			}
+		}
+		for material in self.data.get_mut("materials").and_then(Value::as_array_mut).into_iter().flatten() {
+			replace_scene_text(material, "name", name, new_name);
+		}
+		if let Some(serial) = self.material_serial_table.remove(name) {
+			self.material_serial_table.insert(String::from(new_name), serial);
+		}
+		if let Some(material_entry) = self.material_table.remove(name) {
+			self.material_table.insert(String::from(new_name), material_entry);
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 물체의 이름 바꾸기. (Scene3D::rename_object)
+	//==============================================================================
+	fn rename_object(&mut self, name: &str, new_name: &str) -> Result<(), String> {
+		let record_index = self.find_record_index(name).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 이(가) 없다.", name))?;
+		if new_name.is_empty() {
+			return Err(String::from("Scene3D: 물체의 name 이(가) 없다."));
+		}
+		if new_name == name {
+			return Ok(());
+		}
+		if self.find_record_index(new_name).is_some() {
+			return Err(format!("Scene3D: 물체의 이름 \"{}\" 이(가) 겹친다.", new_name));
+		}
+		let has_lightmap = self.read_section(SceneSection3D::Lightmap).is_string();
+		let rename_object = |data: &mut Value| {
+			if read_scene_name(data) == name {
+				if has_lightmap && read_given(data, "lightmapName").is_none() && (read_given(data, "mesh").is_some() || read_given(data, "model").is_some()) {
+					data["lightmapName"] = Value::from(name);
+				}
+				replace_scene_text(data, "name", name, new_name);
+			}
+			replace_scene_text(data, "parent", name, new_name);
+		};
+		self.record_list.iter_mut().for_each(|record| rename_object(&mut record.data));
+		self.list_held_values().0.into_iter().for_each(rename_object);
+		for camera in self.data.get_mut("cameras").and_then(Value::as_array_mut).into_iter().flatten() {
+			if let Some(fit_settings) = camera.get_mut("fit") {
+				replace_scene_text(fit_settings, "object", name, new_name);
+			}
+		}
+		let record = &mut self.record_list[record_index];
+		let object_name = Rc::new(SceneObjectName { name: String::from(new_name), next: OnceCell::new() });
+		let previous_name = std::mem::replace(&mut record.object_name, object_name.clone());
+		let _ = previous_name.next.set(object_name);
+		self.refresh_record_tables();
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 물체의 차례 바꾸기. (Scene3D::reorder_object_list)
+	//==============================================================================
+	fn reorder_objects(&mut self, name_list: &[&str], next_name: Option<&str>) -> Result<(), String> {
+		let mut moved_index_list: Vec<usize> = Vec::with_capacity(name_list.len());
+		let mut is_moved_list = vec![false; self.record_list.len()];
+		for name in name_list {
+			let record_index = self.find_record_index(name).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 이(가) 없다.", name))?;
+			if !std::mem::replace(&mut is_moved_list[record_index], true) {
+				moved_index_list.push(record_index);
+			}
+		}
+		let next_index = match next_name {
+			Some(next_name) => self.find_record_index(next_name).filter(|next_index| !is_moved_list[*next_index]).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 앞에 놓지 못한다. (없거나 옮기는 물체다)", next_name))?,
+			None => self.record_list.len(),
+		};
+		let mut slot_list: Vec<Option<SceneRecord>> = std::mem::take(&mut self.record_list).into_iter().map(Some).collect();
+		let index_list = (0..next_index).filter(|record_index| !is_moved_list[*record_index]).chain(moved_index_list).chain((next_index..is_moved_list.len()).filter(|record_index| !is_moved_list[*record_index]));
+		self.record_list = index_list.filter_map(|record_index| slot_list[record_index].take()).collect();
+		self.refresh_record_tables();
+		self.is_probe_dirty = true;
+		Ok(())
 	}
 
 	//==============================================================================
@@ -3077,7 +3225,7 @@ impl std::fmt::Debug for Scene3DLoadHandle {
 pub struct SceneObject3D {
 	state: Rc<RefCell<SceneState>>,
 	record_id: u64,
-	name: String,
+	name: Rc<SceneObjectName>,
 }
 
 impl SceneObject3D {
@@ -3088,7 +3236,47 @@ impl SceneObject3D {
 	/// 이름. (씬 안에서 하나뿐이다)
 	//==============================================================================
 	pub fn get_name(&self) -> &str {
-		&self.name
+		let mut object_name: &SceneObjectName = &self.name;
+		while let Some(next_name) = object_name.next.get() {
+			object_name = next_name;
+		}
+		&object_name.name
+	}
+
+	//==============================================================================
+	/// 태그 반환. (게임이 물체를 고르는 표시, 씬 파일의 tag, Scene3D::find_objects_by_tag 로 찾는다)
+	///
+	/// # 돌려줌
+	/// 태그. (적지 않았거나 뺀 물체면 빈 글)
+	//==============================================================================
+	pub fn get_tag(&self) -> String {
+		self.read_record(|record| String::from(read_text(&record.data, "tag").unwrap_or(""))).unwrap_or_default()
+	}
+
+	//==============================================================================
+	/// 사용자 데이터 반환. (게임이 읽는 자유로운 값, 씬 파일의 userData, 엔진은 읽지 않는다)
+	///
+	/// # 돌려줌
+	/// 이름마다의 값의 객체. (사본, 적지 않았거나 뺀 물체면 빈 객체, 고치려면 set_settings 의 userData)
+	///
+	/// # 예제
+	/// 문이 이끄는 곳을 읽기
+	/// ```rust,no_run
+	/// use serde_json::json;
+	/// use vanilla::{GlContext, Scene3D, Scene3DOptions};
+	///
+	/// fn read_door(gl: &GlContext) -> Result<(), String> {
+	/// 	let scene = Scene3D::new(gl, Scene3DOptions::default())?;
+	/// 	let door = scene.add_object(gl, json!({ "name": "door", "tag": "portal", "userData": { "target": "cave", "level": 3 } }))?;
+	/// 	assert_eq!(door.get_tag(), "portal");
+	/// 	assert_eq!(door.get_user_data()["target"], "cave");
+	/// 	scene.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_user_data(&self) -> Value {
+		self.read_record(|record| read_given(&record.data, "userData").cloned()).flatten().unwrap_or_else(|| Value::Object(Map::new()))
 	}
 
 	//==============================================================================
@@ -3173,7 +3361,7 @@ impl SceneObject3D {
 		};
 		edit_scene(&self.state, gl, |state, renderer| {
 			if state.find_record(self.record_id).is_none() {
-				return Err(format!("Scene3D: 뺀 물체는 고치지 못한다. (\"{}\")", self.name));
+				return Err(format!("Scene3D: 뺀 물체는 고치지 못한다. (\"{}\")", self.get_name()));
 			}
 			state.change_objects(gl, renderer, vec![(self.record_id, changes)], file)
 		})
@@ -3291,7 +3479,7 @@ impl std::fmt::Debug for SceneObject3D {
 	/// 디버그 출력. (이름)
 	//==============================================================================
 	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		formatter.debug_struct("SceneObject3D").field("name", &self.name).finish()
+		formatter.debug_struct("SceneObject3D").field("name", &self.get_name()).finish()
 	}
 }
 
@@ -3849,6 +4037,20 @@ impl Scene3D {
 	}
 
 	//==============================================================================
+	/// 재질의 이름 바꾸기. (그 재질을 쓰는 물체의 material 과 drawableMaterials 가 따라 바뀐다, 화면은 그대로)
+	///
+	/// # 인자
+	/// - `name`: 지금 이름.
+	/// - `new_name`: 새 이름.
+	///
+	/// # 돌려줌
+	/// 없는 재질이거나 새 이름이 비었거나 겹치면 Err.
+	//==============================================================================
+	pub fn rename_material(&self, name: &str, new_name: &str) -> Result<(), String> {
+		self.state.borrow_mut().rename_material(name, new_name)
+	}
+
+	//==============================================================================
 	/// 재질 빼기.
 	///
 	/// # 인자
@@ -3883,7 +4085,14 @@ impl Scene3D {
 	/// 조건에 맞는 첫 물체의 손잡이.
 	//==============================================================================
 	fn find_record_object(&self, is_target: impl Fn(&SceneRecord) -> bool) -> Option<SceneObject3D> {
-		self.state.borrow().record_list.iter().find(|record| is_target(record)).map(|record| SceneObject3D { state: self.state.clone(), record_id: record.id, name: String::from(record.get_name()) })
+		self.state.borrow().record_list.iter().find(|record| is_target(record)).map(|record| self.create_object(record))
+	}
+
+	//==============================================================================
+	/// 물체의 손잡이 짓기.
+	//==============================================================================
+	fn create_object(&self, record: &SceneRecord) -> SceneObject3D {
+		SceneObject3D { state: self.state.clone(), record_id: record.id, name: record.object_name.clone() }
 	}
 
 	//==============================================================================
@@ -3897,7 +4106,51 @@ impl Scene3D {
 	//==============================================================================
 	pub fn find_object(&self, name: &str) -> Option<SceneObject3D> {
 		let state = self.state.borrow();
-		state.find_record_index(name).map(|record_index| SceneObject3D { state: self.state.clone(), record_id: state.record_list[record_index].id, name: String::from(name) })
+		state.find_record_index(name).map(|record_index| self.create_object(&state.record_list[record_index]))
+	}
+
+	//==============================================================================
+	/// 태그로 물체 찾기.
+	///
+	/// # 인자
+	/// - `tag`: 태그. (씬 파일의 tag, 글자까지 같은 것)
+	///
+	/// # 돌려줌
+	/// 그 태그를 단 물체. (그리는 차례, 없으면 빈 목록)
+	///
+	/// # 예제
+	/// 맵에 놓인 동전을 모두 찾기
+	/// ```rust,no_run
+	/// use serde_json::json;
+	/// use vanilla::{GlContext, Scene3D, Scene3DOptions};
+	///
+	/// fn count_coins(gl: &GlContext) -> Result<(), String> {
+	/// 	let scene = Scene3D::new(gl, Scene3DOptions::default())?;
+	/// 	scene.add_object_list(gl, [1, 5, 10].iter().enumerate().map(|(index, value)| json!({ "name": format!("coin {}", index), "tag": "coin", "userData": { "value": value }, "mesh": { "type": "cylinder", "height": 0.1 }, "position": [index, 0.5, 0] })).collect())?;
+	/// 	let total: i64 = scene.find_objects_by_tag("coin").iter().filter_map(|coin| coin.get_user_data()["value"].as_i64()).sum();
+	/// 	assert_eq!(total, 16);
+	/// 	scene.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn find_objects_by_tag(&self, tag: &str) -> Vec<SceneObject3D> {
+		self.state.borrow().record_list.iter().filter(|record| read_text(&record.data, "tag") == Some(tag)).map(|record| self.create_object(record)).collect()
+	}
+
+	//==============================================================================
+	/// 사용자 데이터로 물체 찾기.
+	///
+	/// # 인자
+	/// - `name`: userData 안의 이름. (맨 위 칸)
+	/// - `value`: 바라는 값. (객체와 배열은 안까지 같은지 본다, None 이면 그 이름을 적은 물체 모두)
+	///
+	/// # 돌려줌
+	/// 물체. (그리는 차례, 없으면 빈 목록)
+	//==============================================================================
+	pub fn find_objects_by_user_data(&self, name: &str, value: Option<&Value>) -> Vec<SceneObject3D> {
+		let is_target = |record: &SceneRecord| read_group(&record.data, "userData").get(name).is_some_and(|user_value| value.is_none_or(|value| is_same_scene_value(Some(user_value), Some(value))));
+		self.state.borrow().record_list.iter().filter(|record| is_target(record)).map(|record| self.create_object(record)).collect()
 	}
 
 	//==============================================================================
@@ -3966,7 +4219,7 @@ impl Scene3D {
 			}
 			data_list.push(data);
 		}
-		let mut handle_list: Vec<(u64, String)> = Vec::with_capacity(data_list.len());
+		let mut handle_list: Vec<(u64, Rc<SceneObjectName>)> = Vec::with_capacity(data_list.len());
 		edit_scene(&self.state, gl, |state, renderer| {
 			let mut name_set: HashSet<&str> = HashSet::with_capacity(data_list.len());
 			for name in data_list.iter().map(read_scene_name) {
@@ -3980,8 +4233,9 @@ impl Scene3D {
 			}
 			for data in std::mem::take(&mut data_list) {
 				let serial = state.create_serial();
-				handle_list.push((serial, String::from(read_scene_name(&data))));
-				state.record_list.push(SceneRecord::new(serial, data, serial));
+				let record = SceneRecord::new(serial, data, serial);
+				handle_list.push((serial, record.object_name.clone()));
+				state.record_list.push(record);
 			}
 			state.refresh_record_tables();
 			state.is_layout_dirty = true;
@@ -4030,6 +4284,68 @@ impl Scene3D {
 			}
 			state.change_objects(gl, renderer, entry_list, None)
 		})
+	}
+
+	//==============================================================================
+	/// 물체의 이름 바꾸기. (딸린 물체의 parent 와 카메라의 fit.object 가 따라 바뀐다, 화면은 그대로, 앞서 받은 손잡이의 get_name 도 새 이름이다)
+	/// - 구운 라이트맵은 구울 때의 이름으로 찾으므로, 라이트맵이 걸린 씬이면 앞의 이름을 lightmapName 에 적어 둔다.
+	///
+	/// # 인자
+	/// - `name`: 지금 이름.
+	/// - `new_name`: 새 이름.
+	///
+	/// # 돌려줌
+	/// 없는 물체이거나 새 이름이 비었거나 겹치면 Err.
+	///
+	/// # 예제
+	/// 딸린 물체가 있는 물체의 이름 바꾸기
+	/// ```rust,no_run
+	/// use serde_json::json;
+	/// use vanilla::{GlContext, Scene3D, Scene3DOptions};
+	///
+	/// fn rename_table(gl: &GlContext) -> Result<(), String> {
+	/// 	let scene = Scene3D::new(gl, Scene3DOptions::default())?;
+	/// 	let object_list = scene.add_object_list(gl, vec![json!({ "name": "table" }), json!({ "name": "cup", "parent": "table", "mesh": { "type": "cylinder" } })])?;
+	/// 	scene.rename_object("table", "desk")?;
+	/// 	assert_eq!(object_list[0].get_name(), "desk");
+	/// 	assert_eq!(object_list[1].get_settings()["parent"], "desk");
+	/// 	scene.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn rename_object(&self, name: &str, new_name: &str) -> Result<(), String> {
+		self.state.borrow_mut().rename_object(name, new_name)
+	}
+
+	//==============================================================================
+	/// 물체의 차례 바꾸기. (문서의 차례가 곧 그리는 차례다, 딸린 물체는 따라 옮기지 않는다)
+	///
+	/// # 인자
+	/// - `name_list`: 옮길 물체의 이름. (준 차례로 놓인다, 모든 이름을 주면 그 차례가 된다)
+	/// - `next_name`: 이 물체 바로 앞에 놓는다. (None 이면 맨 뒤)
+	///
+	/// # 돌려줌
+	/// 없는 이름이거나 옮기는 물체 앞이면 Err.
+	///
+	/// # 예제
+	/// 바닥을 맨 앞으로 옮기기
+	/// ```rust,no_run
+	/// use serde_json::json;
+	/// use vanilla::{GlContext, Scene3D, Scene3DOptions};
+	///
+	/// fn move_ground(gl: &GlContext) -> Result<(), String> {
+	/// 	let scene = Scene3D::new(gl, Scene3DOptions::default())?;
+	/// 	scene.add_object_list(gl, vec![json!({ "name": "box" }), json!({ "name": "ball" }), json!({ "name": "ground" })])?;
+	/// 	scene.reorder_object_list(&["ground"], Some("box"))?;
+	/// 	assert_eq!(scene.get_object_name_list(), ["ground", "box", "ball"]);
+	/// 	scene.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn reorder_object_list(&self, name_list: &[&str], next_name: Option<&str>) -> Result<(), String> {
+		self.state.borrow_mut().reorder_objects(name_list, next_name)
 	}
 
 	//==============================================================================

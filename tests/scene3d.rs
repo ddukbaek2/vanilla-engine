@@ -13,6 +13,8 @@
 //! - 10. 노드 뷰: 엔진 씬의 ToonView3D 에 붙인 것이 판에 바로 그린 것과 같고, 뷰의 카메라가 씬의 카메라를 따른다. (Engine::run 이 도는 숨긴 창, 찍기 모드 환경 변수)
 //! - 11. 여럿 고치기: 한꺼번에 더하고 고친 화면이 하나씩 한 것과 같고, 하나라도 틀리거나 읽지 못하면 아무것도 바뀌지 않는다.
 //! - 12. 묶어 그리기: 같은 도형과 같은 모형이 하나씩 그린 것과 바이트까지 같은 화면을 몇 번 안 되는 그리기로 낸다. 클립을 돌리는 물체는 따로 그린다.
+//! - 13. 이름과 차례: 이름을 바꾸면 부모와 카메라와 재질이 따라 바뀌고 화면은 그대로다. 읽지 못해 되돌린 값도 새 이름이다. 차례를 바꾸면 문서의 차례가 바뀐다.
+//! - 14. 표시: 태그와 사용자 데이터를 적고 고치고 찾고 저장한다.
 //! - 받는 동안의 일과 9. 컨텍스트 잃음은 크레이트 안의 것을 써야 해서 src/graphics3d/scene3dtests.rs 다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test scene3d
@@ -23,7 +25,7 @@ use std::rc::Rc;
 use vanilla::core::graphic::GlFramebuffer;
 use vanilla::{
 	create_box_geometry, create_sphere_geometry, Camera3D, ColorSpace, DrawQueue3D, Engine, EngineConfiguration, EnvironmentMap, EnvironmentMapOptions, GlContext, Graphic, GpuMemoryKind, LightmapBake, LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, NodeId, OutlineWidthUnit, Pivot, PostProcessStack, PostProcessStackOptions,
-	ProceduralSky, Quaternion, QualityItem, Rect, Scene, Scene3D, Scene3DOptions, SceneBase, SceneSection3D, ScreenOutline, ScreenOutlineOptions, ShadowAtlas, ShadowFilter, ShadowMap, SkinnedModel, ToneMapping, ToonDrawOptions, ToonGeometry, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer,
+	ProceduralSky, Quaternion, QualityItem, Rect, Scene, Scene3D, Scene3DOptions, SceneBase, SceneObject3D, SceneSection3D, ScreenOutline, ScreenOutlineOptions, ShadowAtlas, ShadowFilter, ShadowMap, SkinnedModel, ToneMapping, ToonDrawOptions, ToonGeometry, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer,
 	ToonRendererOptions, ToonShade, ToonView3D, Vector2, Vector3,
 };
 
@@ -1035,6 +1037,78 @@ fn check_batched(target: &Target) {
 }
 
 //==============================================================================
+/// 13. 이름과 차례. (읽는 사이 이름을 바꾸는 것은 src/graphics3d/scene3dtests.rs)
+//==============================================================================
+fn check_renamed(target: &Target) {
+	let gl = target.gl;
+	let scene = create_scene(gl, &json!({
+		"kind": "scene3d", "version": 1, "cameras": [{ "name": "main", "eyePosition": [0, 2, 6], "targetPosition": [0, 0, 0], "fit": { "object": "table" } }],
+		"materials": [{ "name": "red", "baseColorFactor": [0.8, 0.2, 0.2] }, { "name": "blue", "baseColorFactor": [0.2, 0.3, 0.9] }],
+		"objects": [
+			{ "name": "table", "mesh": { "type": "box", "width": 2, "height": 0.2 }, "material": "blue" }, { "name": "cup", "parent": "table", "position": [0, 0.5, 0], "mesh": { "type": "cylinder" }, "material": "red" },
+			{ "name": "fox", "model": FOX_PATH, "scale": [0.01, 0.01, 0.01], "position": [1.5, 0, 0], "drawableMaterials": [{ "drawable": 0, "material": "red" }] },
+		],
+	}));
+	let pixels = target.draw_scene(&scene);
+	let table = scene.find_object("table").expect("물체");
+	let first_name = table.get_name();
+	scene.rename_object("table", "desk").expect("이름");
+	scene.rename_material("red", "scarlet").expect("이름");
+	assert_eq!([first_name, table.get_name()], ["table", "desk"], "손잡이의 이름");
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&scene)), 0, "이름을 바꾼 화면의 다른 화소");
+	let saved_scene = open_scene(gl, &scene.to_json_text());
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&saved_scene)), 0, "이름을 바꿔 저장한 화면의 다른 화소");
+	saved_scene.destroy(gl);
+	let cup = scene.find_object("cup").expect("물체").get_settings();
+	let fox = scene.find_object("fox").expect("물체").get_settings();
+	assert_eq!(json!([cup["parent"], cup["material"], fox["drawableMaterials"][0]["material"], scene.get_camera_settings("main").expect("카메라")["fit"]["object"]]), json!(["desk", "scarlet", "scarlet", "desk"]), "따라 바뀐 이름");
+	check(scene.find_object("table").is_none() && scene.get_material_name_list() == ["scarlet", "blue"], "앞의 이름");
+	for (result, message) in [
+		(scene.rename_object("nothing", "a"), "\"nothing\" 이(가) 없다"), (scene.rename_object("cup", ""), "name 이(가) 없다"), (scene.rename_object("cup", "fox"), "\"fox\" 이(가) 겹친다"),
+		(scene.rename_material("nothing", "a"), "\"nothing\" 이(가) 없다"), (scene.rename_material("blue", "scarlet"), "\"scarlet\" 이(가) 겹친다"),
+		(scene.reorder_object_list(&["nothing"], None), "\"nothing\" 이(가) 없다"), (scene.reorder_object_list(&["cup"], Some("cup")), "\"cup\" 앞에 놓지 못한다"),
+	] {
+		let error_message = result.expect_err(message);
+		check(error_message.contains(message), &error_message);
+	}
+	// 차례.
+	scene.reorder_object_list(&["fox", "desk"], None).expect("차례");
+	assert_eq!(scene.get_object_name_list(), ["cup", "fox", "desk"], "맨 뒤로");
+	scene.reorder_object_list(&["desk"], Some("cup")).expect("차례");
+	assert_eq!(scene.get_object_name_list(), ["desk", "cup", "fox"], "앞으로");
+	scene.reorder_object_list(&["fox", "cup", "desk"], None).expect("차례");
+	let document: Value = serde_json::from_str(&scene.to_json_text()).expect("글");
+	assert_eq!(document["objects"].as_array().expect("목록").iter().map(|object| object["name"].as_str().expect("이름")).collect::<Vec<&str>>(), ["fox", "cup", "desk"], "저장한 차례");
+	scene.destroy(gl);
+}
+
+//==============================================================================
+/// 14. 표시.
+//==============================================================================
+fn check_tagged(target: &Target) {
+	let gl = target.gl;
+	let read_names = |object_list: Vec<SceneObject3D>| object_list.iter().map(|object| String::from(object.get_name())).collect::<Vec<String>>().join("+");
+	let scene = create_scene(gl, &json!({ "kind": "scene3d", "version": 1, "objects": [
+		{ "name": "a", "tag": "coin", "userData": { "value": 5, "rule": { "kind": "gold", "list": [1, { "deep": true }] } } }, { "name": "b", "tag": "coin", "userData": { "value": 1 } }, { "name": "c", "tag": "Coin" }, { "name": "d" },
+	] }));
+	assert_eq!([read_names(scene.find_objects_by_tag("coin")), read_names(scene.find_objects_by_tag("none"))], ["a+b", ""], "태그");
+	assert_eq!([read_names(scene.find_objects_by_user_data("value", None)), read_names(scene.find_objects_by_user_data("value", Some(&json!(1.0)))), read_names(scene.find_objects_by_user_data("rule", Some(&json!({ "list": [1, { "deep": true }], "kind": "gold" }))))], ["a+b", "b", "a"], "사용자 데이터");
+	let [a, d] = ["a", "d"].map(|name| scene.find_object(name).expect("물체"));
+	scene.set_object_settings_list(gl, vec![json!({ "name": "a", "tag": null, "userData": { "value": null, "owner": "me" } }), json!({ "name": "d", "tag": "coin" })]).expect("고침");
+	assert_eq!([read_names(scene.find_objects_by_tag("coin")), a.get_tag(), d.get_tag()], ["b+d", "", "coin"], "고친 태그");
+	assert_eq!([a.get_user_data(), d.get_user_data()], [json!({ "rule": { "kind": "gold", "list": [1, { "deep": true }] }, "owner": "me" }), json!({})], "고친 사용자 데이터");
+	let text = scene.to_json_text();
+	let copy = open_scene(gl, &text);
+	assert_eq!(copy.to_json_text(), text, "표시의 왕복");
+	copy.destroy(gl);
+	for (settings, message) in [(json!({ "tag": 3 }), "tag 은(는) 글"), (json!({ "userData": [1] }), "userData 은(는) 객체"), (json!({ "userData": "gold" }), "userData 은(는) 객체")] {
+		let error_message = d.set_settings(gl, settings).expect_err(message);
+		check(error_message.contains(message), &error_message);
+	}
+	scene.destroy(gl);
+}
+
+//==============================================================================
 /// 시험 돌리기. (숨긴 창의 GL 컨텍스트는 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다)
 //==============================================================================
 fn main() {
@@ -1062,6 +1136,8 @@ fn main() {
 		check_camera_and_names(&target);
 		check_object_list(&target);
 		check_batched(&target);
+		check_renamed(&target);
+		check_tagged(&target);
 	}
 	check_attached(engine);
 	println!("3D 씬 시험 통과");

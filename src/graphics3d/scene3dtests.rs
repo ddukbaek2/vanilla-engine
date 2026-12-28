@@ -161,6 +161,39 @@ fn fetched_scene_matches_immediate_scene() {
 }
 
 //==============================================================================
+/// 받는 사이 이름을 바꾼 고침이 실패하면 앞의 값에 새 이름이다. (라이트맵이 걸린 씬은 구울 때의 이름을 남긴다)
+//==============================================================================
+#[test]
+fn renamed_objects_keep_their_new_names_after_a_failed_change() {
+	let glow_context = create_context();
+	let gl: &GlContext = &glow_context;
+	let framebuffer = create_target(gl, SIZE);
+	let json_text = json!({
+		"kind": "scene3d", "version": 1, "materials": [{ "name": "blue", "baseColorFactor": [0.2, 0.3, 0.9] }],
+		"objects": [{ "name": "table", "mesh": { "type": "box" }, "material": "blue" }, { "name": "cup", "parent": "table", "mesh": { "type": "sphere" }, "position": [0, 1, 0] }, { "name": "group" }],
+	}).to_string();
+	let (scene, request_table) = create_fetched_scene(gl, &json_text);
+	let pixels = draw_scene(gl, framebuffer, &scene);
+	let object_task = scene.set_object_settings_list(gl, vec![json!({ "name": "table", "mesh": null, "model": "missing.glb" }), json!({ "name": "cup", "position": [0, 2, 0] })]).expect("받기 시작");
+	let material_task = scene.set_material_settings(gl, "blue", json!({ "baseColorTexture": "missing.png" })).expect("받기 시작");
+	scene.rename_object("table", "bench").expect("이름");
+	scene.rename_material("blue", "navy").expect("이름");
+	while !scene.is_ready() {
+		finish_requests(&request_table);
+		draw_scene(gl, framebuffer, &scene);
+	}
+	assert!(matches!(object_task.get_result(), Some(Err(_))) && matches!(material_task.get_result(), Some(Err(_))));
+	assert_eq!(scene.to_json_text().replace("bench", "table").replace("navy", "blue"), Scene3D::create_from_files(gl, &json_text, read_file).expect("씬").to_json_text(), "앞의 값에 새 이름");
+	assert_eq!(draw_scene(gl, framebuffer, &scene), pixels, "앞의 화면");
+	let _lightmap_task = scene.set_settings(gl, SceneSection3D::Lightmap, json!("missing.json")).expect("받기 시작");
+	scene.rename_object("bench", "tower").expect("이름");
+	scene.rename_object("group", "room").expect("이름");
+	assert_eq!(scene.find_object("tower").expect("물체").get_settings()["lightmapName"], "bench");
+	assert!(scene.find_object("room").expect("물체").get_settings().get("lightmapName").is_none(), "빈 물체는 적지 않는다");
+	scene.destroy(gl);
+}
+
+//==============================================================================
 /// 라이트맵 자료를 받은 뒤 딸린 파일을 부탁한다. (라이트맵의 그림, 방향, 프로브)
 //==============================================================================
 #[test]
