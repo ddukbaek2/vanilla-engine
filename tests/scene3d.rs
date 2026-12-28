@@ -12,6 +12,7 @@
 //! - 8. 지우기: 엔진이 지은 텍스처, 버퍼, 렌더버퍼, 프레임버퍼, 프로그램이 하나도 남지 않는다. 지어지지 않은 씬도 남기지 않는다.
 //! - 10. 노드 뷰: 엔진 씬의 ToonView3D 에 붙인 것이 판에 바로 그린 것과 같고, 뷰의 카메라가 씬의 카메라를 따른다. (Engine::run 이 도는 숨긴 창, 찍기 모드 환경 변수)
 //! - 11. 여럿 고치기: 한꺼번에 더하고 고친 화면이 하나씩 한 것과 같고, 하나라도 틀리거나 읽지 못하면 아무것도 바뀌지 않는다.
+//! - 12. 묶어 그리기: 같은 도형과 같은 모형이 하나씩 그린 것과 바이트까지 같은 화면을 몇 번 안 되는 그리기로 낸다. 클립을 돌리는 물체는 따로 그린다.
 //! - 받는 동안의 일과 9. 컨텍스트 잃음은 크레이트 안의 것을 써야 해서 src/graphics3d/scene3dtests.rs 다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test scene3d
@@ -991,6 +992,49 @@ fn check_object_list(target: &Target) {
 }
 
 //==============================================================================
+/// 묶어 그리기의 씬. (도형의 outlineWidth 가 0 아래면 껍데기가 없는 같은 도형이고, 빈 morphWeights 는 저만의 인스턴스로 그린다, is_separate 면 하나씩 그리는 견줄 씬)
+//==============================================================================
+fn create_batch_data(is_separate: bool) -> Value {
+	let mut object_list = vec![json!({ "name": "ground", "mesh": { "type": "plane", "width": 30, "depth": 30 } })];
+	for index in 0..24 {
+		let position = [(index % 6) as f64 * 2.0 - 5.0, 0.5, (index / 6) as f64 * -2.0];
+		let mut mesh_object = json!({ "name": format!("box {}", index), "mesh": { "type": "box" }, "position": position, "scale": [if index % 5 == 0 { -1 } else { 1 }, 1, 1], "material": if index % 2 == 0 { "red" } else { "toon" } });
+		let mut model_object = json!({ "name": format!("fox {}", index), "model": FOX_PATH, "position": [position[0] + 1.0, 0.0, position[2] + 1.0], "scale": [0.01, 0.01, 0.01] });
+		if is_separate {
+			mesh_object["mesh"]["outlineWidth"] = json!(-index);
+			model_object["morphWeights"] = json!({});
+		}
+		object_list.extend([mesh_object, model_object]);
+	}
+	json!({
+		"kind": "scene3d", "version": 1, "cameras": [{ "name": "main", "eyePosition": [0, 6, 9], "targetPosition": [0, 0, -2] }], "shadow": { "resolution": 512 }, "screenOutline": { "width": 1 },
+		"materials": [{ "name": "red", "baseColorFactor": [0.8, 0.2, 0.2] }, { "name": "toon", "type": "toon", "tintColor": [0.3, 0.6, 0.9, 1] }, { "name": "late", "type": "unlit", "depthWrite": false }], "objects": object_list,
+	})
+}
+
+//==============================================================================
+/// 12. 묶어 그리기.
+//==============================================================================
+fn check_batched(target: &Target) {
+	let gl = target.gl;
+	let scenes = [create_scene(gl, &create_batch_data(false)), create_scene(gl, &create_batch_data(true))];
+	let draw_both = || count_differences(&target.draw_scene(&scenes[0]), &target.draw_scene(&scenes[1]));
+	assert_eq!(draw_both(), 0, "묶어 그린 화면과 하나씩 그린 화면의 다른 화소");
+	let [batched_count, separate_count] = [&scenes[0], &scenes[1]].map(|scene| scene.get_renderer().expect("렌더러").borrow().get_frame_statistics().draw_call_count);
+	check(batched_count <= 14 && separate_count >= 40, &format!("그리기 수 {} {}", batched_count, separate_count));
+	// 클립을 돌리는 것, 깊이를 쓰지 않는 것, 숨긴 것, 뺀 것.
+	for scene in &scenes {
+		scene.set_object_settings_list(gl, vec![json!({ "name": "fox 3", "animation": { "clip": "Run", "time": 0.3 } }), json!({ "name": "box 4", "material": "late" }), json!({ "name": "box 5", "isVisible": false })]).expect("고침");
+		scene.remove_object_list(gl, &["box 0", "fox 0"]);
+	}
+	assert_eq!(draw_both(), 0, "고친 뒤 묶어 그린 화면과 하나씩 그린 화면의 다른 화소");
+	for scene in &scenes {
+		scene.destroy(gl);
+	}
+	assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR, "GL 오류");
+}
+
+//==============================================================================
 /// 시험 돌리기. (숨긴 창의 GL 컨텍스트는 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다)
 //==============================================================================
 fn main() {
@@ -1017,6 +1061,7 @@ fn main() {
 		check_baked(&target);
 		check_camera_and_names(&target);
 		check_object_list(&target);
+		check_batched(&target);
 	}
 	check_attached(engine);
 	println!("3D 씬 시험 통과");

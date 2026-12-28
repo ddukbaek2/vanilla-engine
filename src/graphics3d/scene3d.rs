@@ -103,7 +103,7 @@ use crate::graphics3d::proceduralsky::ProceduralSky;
 use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeOptions, ReflectionProbeRefresh};
 use crate::graphics3d::renderer3d::{ToonMesh, ToonTextureOptions};
 use crate::graphics3d::scene3dbounds::{read_fit_shadow, read_fit_transform, read_fit_view, read_skinned_bounds, unite_bounds, FitViewSource, SceneBounds3D};
-use crate::graphics3d::scene3ddocument::{check_scene_camera, check_scene_material, check_scene_object, check_scene_parents, check_scene_section, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
+use crate::graphics3d::scene3ddocument::{check_scene_camera, check_scene_material, check_scene_object, check_scene_parents, check_scene_section, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
 use crate::graphics3d::scene3dfbx::{create_fbx_material_json, read_scene_fbx, read_scene_model_format, write_scene_fbx_texture, MissingTexture, SceneFbx, SceneModelFormat};
 use crate::graphics3d::scene3dsettings::{apply_draw_options, apply_environment_settings, apply_light_settings, apply_post_process_settings, apply_screen_outline_settings, apply_sky_settings, apply_toon_settings, create_material_options, create_post_process, create_scene_geometry, encode_display_color, has_removed_setting, read_boolean, read_group, read_hair_shadow, read_integer, read_material_texture_entries, read_number, read_reflection_probe_options, read_scene_color_space, read_shadow_filter, read_shadow_update_mode, read_text, read_vector, FollowedMaterial, SceneDrawOptions, SceneTextureTable};
 use crate::graphics3d::screenoutline::{ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
@@ -289,10 +289,20 @@ struct SceneModel {
 	count: usize,
 	/// 기본 자세의 상자. (모형 좌표)
 	rest_bounds: Option<SceneBounds3D>,
+	/// 기본 자세로 서 있는 물체가 같이 쓰는 인스턴스. (처음 그릴 때 짓는다)
+	rest_model: Option<SkinnedModel>,
 	/// 클립 이름 → 클립이 지나는 자리의 상자.
 	motion_bounds_table: HashMap<String, Option<SceneBounds3D>>,
 	/// 툰과 Unlit 의 색 공간으로 따로 올린 그림. ((그림 번호, 색인지) → 텍스처)
 	image_texture_table: HashMap<(usize, bool), GlTexture>,
+}
+
+//==============================================================================
+/// 도형 표의 칸. (같은 값의 기본 도형은 하나만 올려 나눠 쓴다, 쓰는 물체가 없으면 지운다)
+//==============================================================================
+struct SceneMesh {
+	mesh: Rc<ToonMesh>,
+	rest_bounds: Option<SceneBounds3D>,
 }
 
 //==============================================================================
@@ -315,7 +325,7 @@ struct SceneObjectSource {
 	/// 모형 표의 열쇠.
 	model_key: Option<String>,
 	model: Option<SkinnedModel>,
-	mesh: Option<ToonMesh>,
+	mesh: Option<Rc<ToonMesh>>,
 	/// 기본 자세의 상자. (모형 좌표)
 	rest_bounds: Option<SceneBounds3D>,
 }
@@ -332,6 +342,8 @@ struct SceneObjectDrawing {
 	/// 숨긴 드로어블이 있는지.
 	has_hidden_drawable: bool,
 	is_shadow_caster: bool,
+	/// 그리는 차례를 지켜야 하는지. (다른 물체와 메시를 나눠 쓰지 않는다)
+	is_order_fixed: bool,
 }
 
 //==============================================================================
@@ -457,6 +469,8 @@ struct SceneState {
 	/// 나눠 쓰는 툰 재질.
 	toon_material_table: HashMap<String, Rc<ToonMaterial>>,
 	model_table: HashMap<String, SceneModel>,
+	/// 원본 열쇠 → 도형.
+	mesh_table: HashMap<String, SceneMesh>,
 	/// 재질을 적지 않은 기본 도형의 흰 Lit.
 	default_mesh_options: Option<SceneDrawOptions>,
 	/// 물체의 지금 상태. (문서의 objects 와 같은 차례)
@@ -490,6 +504,13 @@ struct SceneState {
 //==============================================================================
 fn create_vector(values: [f64; 3]) -> Vector3 {
 	Vector3::create(values[0], values[1], values[2])
+}
+
+//==============================================================================
+/// 물체를 구웠을 때의 이름. (lightmapName, 없으면 물체의 이름)
+//==============================================================================
+fn read_lightmap_name(data: &Value) -> &str {
+	read_text(data, "lightmapName").unwrap_or(read_scene_name(data))
 }
 
 //==============================================================================
@@ -719,14 +740,23 @@ impl SceneRecord {
 	}
 
 	//==============================================================================
+	/// 모형마다 하나인 기본 자세의 인스턴스로 그리는지. (클립도 모프 가중치도 없고 그리는 차례를 지키지 않아도 되는 모형)
+	//==============================================================================
+	fn is_rest_model_drawn(&self) -> bool {
+		self.source.model_key.is_some() && self.clip_name.is_none() && !self.drawing.is_order_fixed && read_given(&self.data, "morphWeights").is_none()
+	}
+
+	//==============================================================================
 	/// 그리기 줄에 담기. (모형은 드로어블마다의 꼴로, 숨긴 드로어블은 그림자와 선에도 들지 않게 담지 않는다)
 	//==============================================================================
-	fn add_to_queue<'a>(&'a self, queue: &mut DrawQueue3D<'a>) {
+	fn add_to_queue<'a>(&'a self, queue: &mut DrawQueue3D<'a>, model_table: &'a HashMap<String, SceneModel>) {
 		if let Some(mesh) = &self.source.mesh {
 			queue.add_mesh(mesh, &self.model_matrix, self.drawing.options.read_draw_options());
 			return;
 		}
-		let Some(model) = &self.source.model else {
+		// 클립도 모프 가중치도 없는 물체는 모형마다 하나인 기본 자세의 것을 같이 쓴다. (그래서 한 번에 묶여 그려진다)
+		let rest_model = if self.is_rest_model_drawn() { self.source.model_key.as_ref().and_then(|model_key| model_table.get(model_key)).and_then(|model_entry| model_entry.rest_model.as_ref()) } else { None };
+		let Some(model) = rest_model.or(self.source.model.as_ref()) else {
 			return;
 		};
 		if !self.drawing.has_hidden_drawable {
@@ -787,6 +817,7 @@ impl SceneState {
 			material_table: HashMap::new(),
 			toon_material_table: HashMap::new(),
 			model_table: HashMap::new(),
+			mesh_table: HashMap::new(),
 			default_mesh_options: None,
 			record_list: Vec::new(),
 			record_name_table: HashMap::new(),
@@ -1995,7 +2026,7 @@ impl SceneState {
 		};
 		source.apply_pose(&[]);
 		let rest_bounds = read_skinned_bounds(&source);
-		self.model_table.insert(String::from(key), SceneModel { file: String::from(file), source, json, binary_buffer, image_bytes_list, warning_list, count: 1, rest_bounds, motion_bounds_table: HashMap::new(), image_texture_table: HashMap::new() });
+		self.model_table.insert(String::from(key), SceneModel { file: String::from(file), source, json, binary_buffer, image_bytes_list, warning_list, count: 1, rest_bounds, rest_model: None, motion_bounds_table: HashMap::new(), image_texture_table: HashMap::new() });
 		Ok(())
 	}
 
@@ -2025,6 +2056,9 @@ impl SceneState {
 		for texture in model_entry.image_texture_table.values() {
 			renderer.delete_texture(gl, *texture);
 		}
+		if let Some(mut rest_model) = model_entry.rest_model.take() {
+			rest_model.destroy(gl);
+		}
 		model_entry.source.destroy(gl);
 	}
 
@@ -2041,14 +2075,16 @@ impl SceneState {
 	//==============================================================================
 	/// 물체의 원본 열쇠와 모형 파일. (모형 파일과 그 번호, 기본 도형의 값, 비었으면 빈 글)
 	//==============================================================================
-	fn read_source_key(&self, data: &Value) -> (String, Option<String>) {
+	fn read_source_key(&self, record_id: u64, data: &Value) -> (String, Option<String>) {
 		if let Some(model_file) = read_text(data, "model") {
 			let file = self.read_model_path(model_file);
 			return (format!("model:{}:{}", self.read_file_revision(&file), file), Some(file));
 		}
 		if let Some(mesh_settings) = read_given(data, "mesh") {
-			let lightmap_file = if self.lightmap_bake.is_some() { self.read_section(SceneSection3D::Lightmap).as_str().unwrap_or("") } else { "" };
-			return (format!("mesh:{}:{}", lightmap_file, storagetext::stringify_json(mesh_settings, &JsonSurrogateTable::new())), None);
+			// 저만의 도형을 쓰는 것. (구운 두 번째 UV 는 구울 때의 이름마다 다르고, 그리는 차례를 지키는 것은 나눠 쓰지 않는다)
+			let owner_key = if self.is_order_fixed(data) { record_id.to_string() } else { String::new() };
+			let lightmap_key = if self.lightmap_bake.is_some() { format!("{}:{}", self.read_section(SceneSection3D::Lightmap).as_str().unwrap_or(""), read_lightmap_name(data)) } else { String::new() };
+			return (format!("mesh:{}:{}:{}", owner_key, lightmap_key, storagetext::stringify_json(mesh_settings, &JsonSurrogateTable::new())), None);
 		}
 		(String::new(), None)
 	}
@@ -2111,7 +2147,7 @@ impl SceneState {
 			return Ok(None);
 		};
 		let data = record.data.clone();
-		let (source_key, model_file) = self.read_source_key(&data);
+		let (source_key, model_file) = self.read_source_key(record_id, &data);
 		let source = if source_key == record.source.source_key {
 			None
 		}
@@ -2126,7 +2162,7 @@ impl SceneState {
 					SceneObjectSource::default()
 				}
 				None => {
-					let (mesh, rest_bounds) = self.create_mesh(gl, renderer, &data)?;
+					let (mesh, rest_bounds) = self.acquire_mesh(gl, renderer, &source_key, &data)?;
 					SceneObjectSource { mesh: Some(mesh), rest_bounds, source_key, ..SceneObjectSource::default() }
 				}
 			})
@@ -2149,6 +2185,30 @@ impl SceneState {
 	}
 
 	//==============================================================================
+	/// 그리는 차례가 화면을 바꾸는 물체인지. (그 재질이나 drawOptions 가 스텐실이나 깊이 쓰기를 바꾼 것, 메시를 나눠 쓰지 않아 전과 같은 차례로 그린다)
+	//==============================================================================
+	fn is_order_fixed(&self, data: &Value) -> bool {
+		if is_draw_order_fixed(read_group(data, "drawOptions")) {
+			return true;
+		}
+		let material_name_list = read_object_material_names(data);
+		!material_name_list.is_empty() && read_scene_list(&self.data, "materials").iter().any(|material| is_draw_order_fixed(material) && material_name_list.contains(&read_scene_name(material)))
+	}
+
+	//==============================================================================
+	/// 기본 도형 얻기. (같은 값으로 올린 것이 있으면 나눠 쓴다, 라이트맵을 구운 물체처럼 따로여야 하는 것은 열쇠가 다르다)
+	//==============================================================================
+	fn acquire_mesh(&mut self, gl: &GlContext, renderer: &ToonRenderer, key: &str, data: &Value) -> Result<(Rc<ToonMesh>, Option<SceneBounds3D>), String> {
+		if let Some(mesh_entry) = self.mesh_table.get(key) {
+			return Ok((Rc::clone(&mesh_entry.mesh), mesh_entry.rest_bounds));
+		}
+		let (mesh, rest_bounds) = self.create_mesh(gl, renderer, data)?;
+		let mesh = Rc::new(mesh);
+		self.mesh_table.insert(String::from(key), SceneMesh { mesh: Rc::clone(&mesh), rest_bounds });
+		Ok((mesh, rest_bounds))
+	}
+
+	//==============================================================================
 	/// 기본 도형 올리기.
 	//==============================================================================
 	fn create_mesh(&self, gl: &GlContext, renderer: &ToonRenderer, data: &Value) -> Result<(ToonMesh, Option<SceneBounds3D>), String> {
@@ -2160,7 +2220,7 @@ impl SceneState {
 		builder.add_part(&geometry, &Matrix4::create_identity(), "#ffffff", part_options);
 		let arrays = builder.read_arrays();
 		let arrays = match &self.lightmap_bake {
-			Some(lightmap_bake) => lightmap_bake.read_mesh_arrays(read_scene_name(data), &arrays)?,
+			Some(lightmap_bake) => lightmap_bake.read_mesh_arrays(read_lightmap_name(data), &arrays)?,
 			None => arrays,
 		};
 		let mesh = renderer.create_mesh(gl, &arrays).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 의 도형을 올리지 못했다.", read_scene_name(data)))?;
@@ -2173,8 +2233,8 @@ impl SceneState {
 	fn create_drawing(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, data: &Value, has_mesh: bool, model_key: Option<&str>) -> Result<SceneObjectDrawing, String> {
 		let object_settings = read_group(data, "drawOptions");
 		let empty_textures = SceneTextureTable::new();
-		let lightmap_name = read_text(data, "lightmapName").unwrap_or(read_scene_name(data));
-		let lightmap_options = self.lightmap_bake.as_ref().map(|lightmap_bake| lightmap_bake.read_draw_options(lightmap_name)).filter(|options| options.is_lightmap_static);
+		let is_order_fixed = self.is_order_fixed(data);
+		let lightmap_options = self.lightmap_bake.as_ref().map(|lightmap_bake| lightmap_bake.read_draw_options(read_lightmap_name(data))).filter(|options| options.is_lightmap_static);
 		let complete_options = |mut options: SceneDrawOptions| {
 			if let Some(lightmap_options) = &lightmap_options {
 				options.values.is_lightmap_static = true;
@@ -2204,7 +2264,7 @@ impl SceneState {
 			material: drawable.material.clone(),
 		}).collect();
 		let override_list = read_group(data, "drawableMaterials").as_array().map_or(&[][..], Vec::as_slice);
-		let mut drawing = SceneObjectDrawing::default();
+		let mut drawing = SceneObjectDrawing { is_order_fixed, ..SceneObjectDrawing::default() };
 		for (drawable_index, drawable) in drawable_list.iter().enumerate() {
 			// 번호나 재질 이름이나 메시 노드의 이름, 여럿이 맞으면 뒤 것. (find_drawable_options 와 같은 규칙)
 			let drawable_override = override_list.iter().rev().find(|entry| match read_group(entry, "drawable") {
@@ -2239,15 +2299,17 @@ impl SceneState {
 	//==============================================================================
 	/// 모형과 도형 놓기.
 	//==============================================================================
-	fn release_source(&mut self, gl: &GlContext, renderer: &ToonRenderer, source: SceneObjectSource) {
-		if let Some(mut model) = source.model {
+	fn release_source(&mut self, gl: &GlContext, renderer: &ToonRenderer, mut source: SceneObjectSource) {
+		if let Some(mut model) = source.model.take() {
 			model.destroy(gl);
 		}
 		if let Some(model_key) = &source.model_key {
 			self.release_model(gl, renderer, model_key);
 		}
-		if let Some(mesh) = source.mesh {
-			renderer.delete_mesh(gl, mesh);
+		if source.mesh.take().is_some() && self.mesh_table.get(&source.source_key).is_some_and(|mesh_entry| Rc::strong_count(&mesh_entry.mesh) == 1) {
+			if let Some(mesh) = self.mesh_table.remove(&source.source_key).and_then(|mesh_entry| Rc::try_unwrap(mesh_entry.mesh).ok()) {
+				renderer.delete_mesh(gl, mesh);
+			}
 		}
 	}
 
@@ -2651,6 +2713,12 @@ impl SceneState {
 			Ok(()) => {
 				for record in self.record_list.iter_mut().filter(|record| record.is_shown) {
 					record.refresh_pose(gl, &self.model_table);
+					if let Some(model_entry) = record.source.model_key.as_ref().filter(|_| record.is_rest_model_drawn()).and_then(|model_key| self.model_table.get_mut(model_key)).filter(|model_entry| model_entry.rest_model.is_none()) {
+						model_entry.rest_model = model_entry.source.create_instance().ok().map(|mut rest_model| {
+							rest_model.apply_pose(&[]);
+							rest_model
+						});
+					}
 				}
 				renderer.clear_screen_rect();
 				renderer.set_frame_time(self.elapsed_time);
@@ -2680,7 +2748,7 @@ impl SceneState {
 		let mut queue = DrawQueue3D::new();
 		queue.set_hair_shadow(&hair_shadow);
 		for record in self.record_list.iter().filter(|record| record.is_shown) {
-			record.add_to_queue(&mut queue);
+			record.add_to_queue(&mut queue, &self.model_table);
 		}
 		if let Some(shadow_map) = &self.shadow_map {
 			queue.draw_shadows(gl, renderer, shadow_map);

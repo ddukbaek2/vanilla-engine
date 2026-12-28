@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::core::colorspace::{read_engine_color_space, ColorSpace};
 use crate::graphics3d::jointblock::{JointBlockBuffer, JointBlockBufferPool};
 use crate::graphics3d::skinnedmodel::{read_index_format, MorphTarget, SkinnedModel, MORPH_TARGET_MAXIMUM};
+use crate::graphics3d::skinnedmodelmesh::DrawableInput;
 use crate::graphics3d::drawrenderstate::{AppliedDrawRenderState, DrawRenderState};
 use crate::graphics3d::stencilstate::{CompareFunction, StencilState};
 use crate::graphics3d::texturequality::{create_quality_sampler, read_texture_level_count, read_texture_quality, TextureQualityTracker};
@@ -2406,6 +2407,7 @@ impl Renderer3D {
 			body_index_component_type: glow::UNSIGNED_INT,
 			probe_bounds: None,
 			is_skinned_drawable: false,
+			drawable_input: None,
 			has_vertex_color: false,
 			is_pose_mirrored: false,
 		};
@@ -2520,6 +2522,10 @@ impl Renderer3D {
 	/// 모형의 몸 꼭짓점, 뼈대, UV 어트리뷰트와 번호 버퍼를 지을 버텍스 어레이에 더하기.
 	//==============================================================================
 	pub(crate) fn add_mesh_body_attributes(vertex_input: &mut VertexInputBuilder, mesh: &ToonMesh) {
+		if let Some(drawable_input) = &mesh.drawable_input {
+			drawable_input.add_body(vertex_input);
+			return;
+		}
 		Renderer3D::add_body_attributes(vertex_input, mesh.vertex_buffer, mesh.skin_buffer, mesh.uv_buffer, mesh.has_second_uv, (mesh.body_index_buffer, read_index_format(mesh.body_index_component_type)));
 	}
 
@@ -2542,6 +2548,10 @@ impl Renderer3D {
 	/// - 껍데기의 꼭짓점 색(vertexColor), 깊이 밀기(vertexMaterial 의 x), 텍스처 좌표(vertexUv 의 x, y)는 그 버퍼가 있는 모형만 붙인다. (없으면 어트리뷰트 기본값 0, 꼭짓점 색 버퍼는 apply_outline_color 가 올린 뒤에만 있다, 원본 attachOutlineAttributes)
 	//==============================================================================
 	pub(crate) fn add_outline_attributes(vertex_input: &mut VertexInputBuilder, mesh: &ToonMesh) {
+		if let Some(drawable_input) = &mesh.drawable_input {
+			drawable_input.add_outline(vertex_input);
+			return;
+		}
 		if let Some(outline_buffer) = mesh.outline_buffer {
 			vertex_input.add_buffer(outline_buffer, 24, false, [(0, VertexFormat::Float3, 0), (1, VertexFormat::Float3, 12)]);
 		}
@@ -3008,8 +3018,10 @@ pub struct ToonMesh {
 	pub(crate) body_index_component_type: u32,
 	/// 프로브를 고를 경계. (모형 좌표의 가운데와 반지름, 스킨 모형의 드로어블은 모형 전체의 것, None 이면 이 모형의 경계 구)
 	pub(crate) probe_bounds: Option<([f64; 3], f64)>,
-	/// 스킨 모형의 드로어블인지. (섞어 담은 몸 꼭짓점 버퍼가 없어 인스턴스 여럿으로 묶지 않는다, 원본의 vertexBuffer 가 null)
+	/// 스킨 모형의 드로어블인지. (섞어 담은 몸 꼭짓점 버퍼가 없고 꼭짓점은 drawable_input 이 붙인다, 원본의 vertexBuffer 가 null)
 	pub(crate) is_skinned_drawable: bool,
+	/// 드로어블의 꼭짓점 입력. (자동 인스턴싱의 묶음 자리, 보통 모형이면 None)
+	pub(crate) drawable_input: Option<DrawableInput>,
 	/// 모형 파일의 꼭짓점 색을 가졌는지. (Lit 과 Unlit 이 재질 키워드 vertexColor 로 받는다)
 	pub(crate) has_vertex_color: bool,
 	/// 스킨 모형의 지금 자세의 관절 행렬이 거울인지. (is_mirrored_mesh)

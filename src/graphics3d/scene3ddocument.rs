@@ -651,6 +651,16 @@ pub(crate) fn read_object_material_names(object: &Value) -> Vec<&str> {
 }
 
 //==============================================================================
+/// 그리는 차례가 화면을 바꾸는 꼴인지. (재질이나 물체의 drawOptions, 스텐실, 깊이를 쓰지 않거나 견주는 법을 바꾼 것, 이런 물체는 같은 모형끼리 묶어 차례를 바꾸지 않는다)
+//==============================================================================
+pub(crate) fn is_draw_order_fixed(settings: &Value) -> bool {
+	settings.get("stencilState").is_some_and(Value::is_object)
+		|| settings.get("depthWrite") == Some(&Value::Bool(false))
+		|| settings.get("depthTest") == Some(&Value::Bool(false))
+		|| settings.get("depthCompare").and_then(Value::as_str).is_some_and(|depth_compare| depth_compare != "lessEqual")
+}
+
+//==============================================================================
 /// 객체의 칸을 JS 객체의 차례로. (배열 번호 꼴 이름이 수 차례로 먼저, 나머지는 넣은 차례)
 //==============================================================================
 fn read_ordered_entries(record: &Map<String, Value>) -> Vec<(&String, &Value)> {

@@ -1477,6 +1477,9 @@ impl ScreenOutline {
 			crate::graphics3d::toon::toonrenderer::count_upload(3);
 			gl.write_device_buffer(slot.buffer, 0, float_slice_to_bytes(&instance_data), true);
 		}
+		if let Some(drawable_input) = &mesh.drawable_input {
+			drawable_input.reserve_instances(gl, count);
+		}
 		let mesh_id = mesh.get_mesh_id();
 		let found = slot.vertex_arrays.iter().find(|entry| entry.0 == mesh_id).map(|entry| entry.1);
 		let vertex_array = match found {
