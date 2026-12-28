@@ -14,6 +14,7 @@ use crate::quads::QuadRenderer;
 use crate::texture::{allocate_texture, describe_plane, read_layer_count, read_level_size, read_texture_type, MetalSampler, MetalTexture, SamplerCache, SurfaceRecord, TargetAttachment, TextureRecord};
 use crate::vertexinput::BufferRecord;
 use crate::window::WindowOutput;
+use objc2::available;
 use objc2::rc::autoreleasepool;
 use objc2_metal::{MTLBlitCommandEncoder, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLOrigin, MTLPixelFormat, MTLSize, MTLStorageMode, MTLTextureUsage};
 use std::cell::RefCell;
@@ -234,8 +235,9 @@ impl DeviceState {
 		}
 		let binding_list: Vec<SamplerBinding> = record.find_ready().map(|program| program.sampler_list.clone()).unwrap_or_default();
 		let pipeline_list = std::mem::take(&mut record.waiting_pipeline_list);
-		for binding in &binding_list {
-			self.prepare_empty_texture(binding)?;
+		if let Err(error) = binding_list.iter().try_for_each(|binding| self.prepare_empty_texture(binding)) {
+			self.program_table.remove(index);
+			return Err(error);
 		}
 		for descriptor in &pipeline_list {
 			self.prepare_program_pipeline(descriptor);
@@ -472,8 +474,15 @@ impl MetalDevice {
 	/// # 인자
 	/// - `library`: 셰이더를 찾을 곳.
 	/// - `sample_count`: 바라는 화면의 표본 수. (넘지 않는 가장 큰 받는 수로 짓는다)
+	///
+	/// # 돌려줌
+	/// 장치. 맥 11 미만이거나 Metal 을 쓸 수 있는 GPU 가 없으면 까닭.
 	//==============================================================================
 	fn create(library: ShaderPackLibrary, sample_count: u32) -> Result<MetalDevice, String> {
+		// MSL 2.3 과 형식의 한도를 묻는 함수들이 맥 11 부터 있다. 그 앞의 맥에서 부르면 프로세스가 죽으므로 무엇보다 먼저 본다.
+		if !available!(macos = 11.0) {
+			return Err(String::from("Metal 장치: 맥 11 부터 씁니다. 이 맥의 판이 그보다 낮습니다."));
+		}
 		autoreleasepool(|_| {
 			let metal_device = MTLCreateSystemDefaultDevice().ok_or_else(|| String::from("Metal 장치: 이 기계에는 Metal 을 쓸 수 있는 GPU 가 없습니다."))?;
 			let sample_count_list: Vec<u32> = [8, 4, 2].into_iter().filter(|sample_count| metal_device.supportsTextureSampleCount(*sample_count)).map(|sample_count| sample_count as u32).collect();
@@ -529,7 +538,7 @@ impl MetalDevice {
 	/// - `request`: 엔진이 준 창과 바라는 것.
 	///
 	/// # 돌려줌
-	/// 장치. 맥의 창이 아니거나, Metal 을 쓸 수 없거나, 셰이더의 꾸러미도 굽는 도구도 없으면 까닭. (엔진은 까닭을 적고 OpenGL 로 그린다)
+	/// 장치. 맥의 창이 아니거나, 맥 11 미만이거나, Metal 을 쓸 수 없거나, 셰이더의 꾸러미도 굽는 도구도 없으면 까닭. (엔진은 까닭을 적고 OpenGL 로 그린다)
 	///
 	/// # 예제
 	/// 장치를 스스로 지어 끼우기
@@ -556,7 +565,7 @@ impl MetalDevice {
 	/// - `library`: 셰이더를 찾을 곳. (표적은 MSL)
 	///
 	/// # 돌려줌
-	/// 장치. 맥의 창이 아니거나 Metal 을 쓸 수 없으면 까닭.
+	/// 장치. 맥의 창이 아니거나, 맥 11 미만이거나, Metal 을 쓸 수 없으면 까닭.
 	//==============================================================================
 	#[cfg(not(vanilla_external_platform))]
 	pub fn new_for_window_with_library(request: &vanilla::GraphicsDeviceRequest, library: ShaderPackLibrary) -> Result<MetalDevice, String> {
@@ -566,8 +575,11 @@ impl MetalDevice {
 		let mut device = MetalDevice::create(library, request.sample_count)?;
 		let state = device.state.get_mut();
 		let window = autoreleasepool(|_| WindowOutput::new(&device.metal_device, state.own_library.clone(), view, request.scale_factor, request.use_vertical_sync))?;
+		let present_pipeline = window.get_pipeline_slot().clone();
 		state.window = Some(window);
 		state.build_ahead();
+		// 화면을 넘기지 못할 기계면 여기서 안다. (엔진이 OpenGL 로 물러설 수 있는 것은 지금뿐이다)
+		autoreleasepool(|_| present_pipeline.wait())?;
 		Ok(device)
 	}
 
@@ -1136,6 +1148,10 @@ impl GraphicsDevice for MetalDevice {
 		let serial = state.submit_commands();
 		state.frame_serial_list.push_back(serial);
 		let (serial, completed_serial) = (state.commands.get_serial(), state.commands.get_completed_serial());
+		// 쉬는 프로그램이 앞 프레임에 올린 자리를 쥐고 있으면 그 덩어리를 다시 쓰지 못한다.
+		for program in state.program_table.iter_mut().filter_map(ProgramRecord::find_ready_mut) {
+			program.release_uploads(serial);
+		}
 		state.transient.trim(serial, completed_serial);
 		state.versioned.trim(serial, completed_serial);
 		if state.commands.is_device_lost() {

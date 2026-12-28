@@ -12,6 +12,7 @@ use testscenes::{create_state, to_bytes};
 use vanilla::graphicsdevice::shaderpack::ShaderPackLibrary;
 use vanilla::graphicsdevice::shaderpack::{read_sha256, write_shader_pack, ShaderCode, ShaderPack, ShaderPackPair, ShaderReflection, ShaderTarget};
 use vanilla::graphicsdevice::*;
+use vanilla::graphics3d::stencilstate::CompareFunction;
 use vanilla_metal::MetalDevice;
 
 /// 판의 한 변.
@@ -83,6 +84,35 @@ fn deferred_programs_build_in_the_background() {
 	drop(painter);
 	drop(metal);
 	let _ = std::fs::remove_dir_all(cache_folder);
+}
+
+//==============================================================================
+/// 깊이를 쓰는 셰이더를 깊이 없는 판에 그릴 파이프라인도 미리 지은 것을 그대로 쓴다.
+//==============================================================================
+#[test]
+fn prepared_pipelines_fit_targets_without_depth() {
+	if !has_shader_tools() {
+		return;
+	}
+	let metal = create_metal();
+	let device: &dyn GraphicsDevice = &metal;
+	let painter = Painter::new(device);
+	let depth_source = COLOR_SOURCE.replace("void main() {", "void main() {\n\tgl_FragDepth = 0.5;");
+	let (target, _) = painter.create_target([SIZE; 2], &[TextureFormat::Rgba8Unorm], None);
+	let vertex_input = painter.create_vertex_input(&create_quad(0.0, [1.0; 4]));
+	let state = RenderState { depth: Some((CompareFunction::Less, true)), ..create_state() };
+	device.begin_frame([SIZE; 2]).expect("프레임");
+	for source in [COLOR_SOURCE, &depth_source] {
+		let program = painter.open_program(VERTEX_SOURCE, source);
+		let descriptor = PipelineDescriptor { program, vertex_layout: device.read_vertex_layout(vertex_input), state, target: device.read_target_signature(Some(target)) };
+		device.prepare_pipeline(&descriptor);
+		metal.wait_for_builds();
+		painter.begin_pass(Some(target), LoadAction::Clear, [0.0; 4]);
+		device.set_pipeline(&descriptor).expect("파이프라인");
+		device.end_pass();
+	}
+	assert_eq!(metal.read_stall_count(), 0, "미리 지은 것과 그릴 때 고른 것의 꼴이 다르다");
+	device.end_frame().expect("프레임");
 }
 
 //==============================================================================
