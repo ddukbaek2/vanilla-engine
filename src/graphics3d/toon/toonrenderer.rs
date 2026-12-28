@@ -5434,6 +5434,8 @@ pub struct ToonRenderer {
 	batch_slot_index: usize,
 	/// 물체마다의 점광 번호 목록. (점광이 많은 장면에서만 쓴다)
 	point_light_list: RefCell<PointLightList>,
+	/// 다음 프레임을 시작할 때 프로그램을 지울 재질의 번호. (release_material)
+	released_material_id_list: RefCell<Vec<u32>>,
 	/// 번호 목록을 넣어 짓지 못한 재질 프로그램. (보통 몸으로 그린다, 원본 #unlistedProgramKeys)
 	unlisted_program_keys: std::collections::HashSet<ShaderProgramKey>,
 	/// 자동 인스턴싱 행렬을 담는 칸. (다시 쓴다)
@@ -5921,6 +5923,7 @@ impl ToonRenderer {
 			shadow_batch_slots: RefCell::new(Vec::new()),
 			batch_slot_index: 0,
 			point_light_list: RefCell::new(PointLightList::default()),
+			released_material_id_list: RefCell::new(Vec::new()),
 			unlisted_program_keys: std::collections::HashSet::new(),
 			batch_data: RefCell::new(Vec::new()),
 			instance_data: Vec::new(),
@@ -7633,7 +7636,31 @@ impl ToonRenderer {
 	/// - `material`: 프로그램을 지울 머티리얼.
 	//==============================================================================
 	pub fn delete_material(&mut self, gl: &crate::GlContext, material: &ToonMaterial) {
-		let material_id = material.get_id();
+		self.delete_material_programs(gl, material.get_id());
+	}
+
+	//==============================================================================
+	/// 머티리얼의 프로그램 지우기를 다음 프레임의 시작에 맡기기. (렌더러를 빌려만 쓰는 자리에서 부른다)
+	//==============================================================================
+	pub(crate) fn release_material(&self, material: &ToonMaterial) {
+		self.released_material_id_list.borrow_mut().push(material.get_id());
+	}
+
+	//==============================================================================
+	/// 번호가 이것인 머티리얼로 지은 프로그램 칸의 수. (시험이 본다)
+	//==============================================================================
+	#[cfg(test)]
+	pub(crate) fn count_material_programs(&self, material_id: u32) -> usize {
+		let mut count = self.program_set_table.keys().filter(|key| key.0 == material_id).count();
+		count += self.solid_variant_table.keys().filter(|key| key.0 == material_id).count();
+		count += self.depth_variant_table.keys().filter(|key| key.0 == material_id).count();
+		count + self.outline_variant_table.keys().filter(|key| key.0 == material_id).count()
+	}
+
+	//==============================================================================
+	/// 번호가 이것인 머티리얼의 프로그램 지우기.
+	//==============================================================================
+	fn delete_material_programs(&mut self, gl: &crate::GlContext, material_id: u32) {
 		// 미리 짓기가 맡겨 둔 것도 지운다.
 		self.program_cache.delete_material_pending_builds(gl, material_id);
 		self.delete_fake_shadow_programs(gl, material_id);
@@ -9472,6 +9499,9 @@ impl ToonRenderer {
 	/// - `render_origin`: 렌더 원점. (f64, None 이면 월드 원점이고 카메라 상대가 아니다)
 	//==============================================================================
 	pub fn begin_frame_with_render_origin(&mut self, gl: &crate::GlContext, view_projection_matrix: &Matrix4, render_origin: Option<[f64; 3]>) {
+		for material_id in std::mem::take(self.released_material_id_list.get_mut()) {
+			self.delete_material_programs(gl, material_id);
+		}
 		self.renderer.apply_texture_quality(gl);
 		self.follow_quality_settings();
 		self.refresh_shadow_inputs();

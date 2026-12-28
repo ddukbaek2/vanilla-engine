@@ -522,8 +522,12 @@ fn skinned_model_draws_same_plates() {
 		drop(skinned_queue);
 		drop(mesh_queue);
 		drop(drawable_options_list);
+		let material_id = drawable_set.get_drawable_options_list()[0].options.material.expect("툰 재질").get_id();
+		assert!(renderer.count_material_programs(material_id) > 0, "묶음의 재질로 지은 프로그램");
 		drawable_set.destroy(gl, &renderer);
 		assert!(drawable_set.get_drawable_options_list().is_empty());
+		renderer.begin_frame(gl, &Matrix4::create_identity());
+		assert_eq!(renderer.count_material_programs(material_id), 0, "묶음을 지우면 프로그램도 남지 않음");
 		material_set.destroy(gl, &renderer);
 		skinned_model.destroy(gl);
 	}
