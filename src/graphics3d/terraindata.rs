@@ -740,6 +740,54 @@ impl TerrainData {
 	}
 
 	//==============================================================================
+	/// 레이어 하나 빼기. (뒤의 레이어가 한 칸씩 당겨지고, 빠진 몫은 남은 레이어가 나눠 갖는다)
+	/// - 빠진 레이어만 덮던 칸은 레이어 0 이 덮는다.
+	///
+	/// # 인자
+	/// - `layer_index`: 뺄 레이어 번호.
+	///
+	/// # 돌려줌
+	/// 뺐으면 true. (없는 번호이거나 레이어가 하나뿐이면 false, 지형에는 Terrain3D::update_weights 로 올린다)
+	///
+	/// # 예제
+	/// 가운데 레이어를 빼기
+	/// ```rust
+	/// use vanilla::{TerrainBrush, TerrainData, TerrainDataOptions};
+	///
+	/// let mut options = TerrainDataOptions::default();
+	/// options.layer_count = 3;
+	/// let mut terrain_data = TerrainData::create(&options).expect("valid size");
+	/// terrain_data.paint_layer(&TerrainBrush::new(64.0, 64.0, 20.0), 2);
+	/// assert!(terrain_data.remove_layer(1));
+	/// assert_eq!((terrain_data.get_layer_count(), terrain_data.read_dominant_layer(64.0, 64.0)), (2, 1));
+	/// ```
+	//==============================================================================
+	pub fn remove_layer(&mut self, layer_index: usize) -> bool {
+		if layer_index >= self.layer_count || self.layer_count == 1 {
+			return false;
+		}
+		let texel_count = self.weight_resolution * self.weight_resolution;
+		let layer_count = self.layer_count - 1;
+		let previous_weights = std::mem::replace(&mut self.weights, vec![0; texel_count * 4 * layer_count.div_ceil(4)]);
+		self.layer_count = layer_count;
+		let mut values = [0.0; TERRAIN_MAXIMUM_LAYERS];
+		for texel in 0..texel_count {
+			let mut sum = 0.0;
+			for (layer, value) in values.iter_mut().enumerate().take(layer_count) {
+				let previous_layer = if layer < layer_index { layer } else { layer + 1 };
+				*value = f64::from(previous_weights[((previous_layer >> 2) * texel_count + texel) * 4 + (previous_layer & 3)]);
+				sum += *value;
+			}
+			if sum == 0.0 {
+				self.weights[texel * 4] = 255;
+				continue;
+			}
+			self.write_shared_weights(texel, &values[..layer_count], None, sum, WEIGHT_TOTAL);
+		}
+		true
+	}
+
+	//==============================================================================
 	/// 지형 안의 자리인지.
 	///
 	/// # 인자
@@ -1636,6 +1684,13 @@ pub(crate) mod tests {
 		assert!(terrain_data.paint_layer(&TerrainBrush::new(16.0, 16.0, 5.0), 6).is_none());
 		assert!(terrain_data.set_layer_count(2) && is_weight_total_kept(&terrain_data));
 		assert_eq!(terrain_data.get_layer_weight(0, 16, 16), 255);
+		// 가운데 레이어 빼기. (뒤의 레이어가 당겨지고, 뺀 레이어만 덮던 자리는 레이어 0 이 덮는다)
+		let mut layered = create_square(33, 3);
+		layered.paint_layer(&create_brush(8.0, 8.0, 4.0, 1.0, 0.5), 1);
+		layered.paint_layer(&create_brush(24.0, 24.0, 4.0, 1.0, 0.5), 2);
+		assert!(layered.remove_layer(1) && layered.get_layer_count() == 2 && is_weight_total_kept(&layered));
+		assert_eq!([(8.0, 8.0), (24.0, 24.0), (16.0, 8.0)].map(|(x, z)| layered.read_dominant_layer(x, z)), [0, 1, 0]);
+		assert!(!layered.remove_layer(2) && layered.remove_layer(0) && !layered.remove_layer(0) && is_weight_total_kept(&layered));
 		assert!(terrain_data.set_layer_count(16) && terrain_data.get_weights().len() == 32 * 32 * 16 && !terrain_data.set_layer_count(17));
 		let mut blended = create_square(3, 2);
 		blended.paint_layer(&create_brush(0.5, 0.5, 0.1, 1.0, 0.0), 1);
@@ -1656,6 +1711,10 @@ pub(crate) mod tests {
 		let loaded = TerrainData::create_from_bytes(fixture_bytes).unwrap();
 		assert_eq!(loaded, terrain_data);
 		assert_eq!((loaded.get_depth(), loaded.get_layer_count()), (24.0, 5));
+		// 레이어를 뺀 바이트도 원본과 같다. (원본 시험과 같은 FNV-1a 값)
+		let mut removed = loaded.clone();
+		assert!(removed.remove_layer(1));
+		assert_eq!(removed.write_bytes().iter().fold(0x811c9dc5u32, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(0x01000193)), 0x8fc6dcd6);
 		let mut broken = bytes.clone();
 		broken[4] = 2;
 		assert!(TerrainData::create_from_bytes(&broken).is_none());

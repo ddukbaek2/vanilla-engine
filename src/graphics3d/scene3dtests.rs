@@ -10,6 +10,7 @@ use crate::core::graphic::GlFramebuffer;
 use crate::graphics3d::scene3d::{Scene3D, SceneFileFetcher, SceneFileSource};
 use crate::graphics3d::scene3dfbx::tests::{create_pattern_png, create_test_fbx, TestFbxOptions};
 use crate::graphics3d::scene3ddocument::{parse_scene_text, SceneSection3D};
+use crate::graphics3d::terraindata::TerrainBrush;
 use crate::GlContext;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -426,6 +427,11 @@ fn restored_context_rebuilds_the_same_screen() {
 	let write_prefab = |object_list: Value| json!({ "kind": "scene3d", "version": 1, "materials": [{ "name": "skin", "baseColorTexture": "examples/assets/atlas/icons.png" }], "objects": object_list }).to_string().into_bytes();
 	scene.set_file_bytes("crate.scene3d.json", Some(write_prefab(json!([{ "name": "box", "mesh": { "type": "box", "width": 0.4 }, "material": "skin" }]))));
 	scene.add_object(gl, json!({ "name": "crate", "prefab": "crate.scene3d.json", "position": [-1, 0, 0] })).expect("프리팹");
+	// 붓으로 고친 지형. (고친 것은 파일에 없어도 되살아난다)
+	let ground = scene.add_object(gl, json!({ "name": "field", "position": [-16, -1.5, -12], "terrain": { "file": "tests/assets/terraindata.bin", "layers": [{ "baseColorTexture": "examples/assets/atlas/icons.png" }], "textureSize": 32 } })).expect("지형");
+	let height_region = ground.get_terrain_data().expect("지형 자료").borrow_mut().raise_heights(&TerrainBrush::new(16.0, 12.0, 6.0)).expect("네모");
+	ground.update_terrain_heights_in(gl, height_region);
+	scene.add_object(gl, json!({ "name": "actor", "model": "examples/assets/toonshading/VRM1_Constraint_Twist_Sample.vrm", "isMtoonFollowed": true, "position": [0.6, 0, 0] })).expect("모형");
 	let pixels = draw_scene(gl, framebuffer, &scene);
 	let text = scene.to_json_text();
 	GlContext::set_context_lost(true);

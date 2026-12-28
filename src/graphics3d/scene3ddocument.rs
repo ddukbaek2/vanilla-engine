@@ -23,6 +23,7 @@
 //! }
 //! ```
 //==============================================================================
+use crate::graphics3d::terraindata::TERRAIN_MAXIMUM_LAYERS;
 use crate::misc::storagetext::{self, read_array_index_key, JsonSurrogateTable};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -314,14 +315,27 @@ const MESH_TABLE: SceneTable = &[
 	("heightSegments", Number), ("radiusTop", Number), ("radiusBottom", Number), ("radialSegments", Number), ("length", Number), ("capSegments", Number), ("tube", Number), ("tubularSegments", Number),
 	("outlineWidth", Number),
 ];
+/// 지형. (Terrain3D, 높이와 레이어 무게는 file 의 TerrainData 이고 레이어의 값과 그림은 여기 적는다)
+const TERRAIN_LAYER_TABLE: SceneTable = &[
+	("name", Text), ("tileSize", Number), ("color", Vector(3)), ("roughness", Number), ("metallic", Number), ("normalScale", Number), ("baseColorTexture", File), ("heightTexture", File), ("normalTexture", File),
+	("occlusionRoughnessTexture", File),
+];
+const TERRAIN_TABLE: SceneTable = &[
+	("file", File), ("layers", List(&Table(TERRAIN_LAYER_TABLE))), ("materialType", Choice(&["lit", "toon"])), ("isTriplanar", Boolean), ("triplanarSharpness", Number), ("isHeightBlended", Boolean),
+	("heightTransition", Number), ("textureSize", Number), ("anisotropy", Number), ("pixelError", Number), ("patchSize", Number),
+];
+/// 지형 레이어의 그림 칸. (파일 경로)
+pub(crate) const TERRAIN_LAYER_TEXTURE_NAME_LIST: [&str; 4] = ["baseColorTexture", "heightTexture", "normalTexture", "occlusionRoughnessTexture"];
 /// 물체.
 const OBJECT_TABLE: SceneTable = &[
-	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("model", File), ("mesh", Table(MESH_TABLE)),
+	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("terrain", Table(TERRAIN_TABLE)), ("model", File), ("isMtoonFollowed", Boolean), ("mesh", Table(MESH_TABLE)),
 	("fit", Table(&[("size", Number), ("axis", Choice(&["largest", "height"]))])), ("material", Text), ("drawableMaterials", List(&Table(&[("drawable", Drawable), ("material", Text), ("isVisible", Boolean)]))),
 	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
 ];
 /// 프리팹을 놓은 물체가 함께 적지 못하는 칸. (안의 물체는 원본 파일이 정한다)
-const PREFAB_EXCLUDED_NAME_LIST: [&str; 9] = ["model", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "drawOptions", "isSlot"];
+const PREFAB_EXCLUDED_NAME_LIST: [&str; 11] = ["terrain", "model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "drawOptions", "isSlot"];
+/// 지형인 물체가 함께 적지 못하는 칸. (모양과 재질은 terrain 이 정한다)
+const TERRAIN_EXCLUDED_NAME_LIST: [&str; 9] = ["model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "isSlot"];
 /// 맨 위. (materials 는 type 마다 표가 달라 따로 살핀다)
 pub(crate) const SCENE_TABLE: SceneTable = &[
 	("kind", Text), ("version", Number), ("name", Text), ("colorSpace", Choice(COLOR_SPACE_LIST)), ("activeCamera", Text), ("cameras", List(&Table(CAMERA_TABLE))), ("light", Table(LIGHT_TABLE)),
@@ -505,7 +519,62 @@ pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), Strin
 			return Err(format!("Scene3D: {} 에 prefab 과 {} 이(가) 같이 있다. 프리팹을 놓은 물체에는 자리와 보임, tag, userData 만 적는다.", path, excluded_name));
 		}
 	}
+	match object.get("terrain").filter(|terrain| terrain.is_object()) {
+		Some(terrain) => check_scene_terrain(object, terrain, path),
+		None => Ok(()),
+	}
+}
+
+//==============================================================================
+/// 지형인 물체 살피기. (파일, 레이어 수, 값의 범위, 돌리거나 늘리지 않는 것)
+//==============================================================================
+fn check_scene_terrain(object: &Value, terrain: &Value, path: &str) -> Result<(), String> {
+	let terrain_path = format!("{}.terrain", path);
+	if let Some(excluded_name) = TERRAIN_EXCLUDED_NAME_LIST.into_iter().find(|name| read_given(object, name).is_some()) {
+		return Err(format!("Scene3D: {} 에 terrain 과 {} 이(가) 같이 있다. 지형의 모양과 재질은 terrain 에만 적는다.", path, excluded_name));
+	}
+	if !terrain.get("file").is_some_and(Value::is_string) {
+		return Err(create_invalid_error(&format!("{}.file", terrain_path), "지형 자료 파일의 경로"));
+	}
+	let is_every_number = |name: &str, count: usize, expected: f64| object.get(name).and_then(Value::as_array).is_none_or(|values| values.iter().take(count).all(|value| value.as_f64() == Some(expected)));
+	if !is_every_number("rotation", 3, 0.0) {
+		return Err(format!("Scene3D: {}.rotation 이 돌아 있다. 지형은 옮기기만 하고 돌리지 못한다.", path));
+	}
+	if !is_every_number("scale", 3, 1.0) {
+		return Err(format!("Scene3D: {}.scale 이 1 이 아니다. 지형은 늘리지 못한다. (크기는 지형 자료의 가로와 세로로 정한다)", path));
+	}
+	let check_range = |record: &Value, name: &str, record_path: &str, is_valid: &dyn Fn(f64) -> bool, expectation: &str| match record.get(name).and_then(Value::as_f64) {
+		Some(value) if !is_valid(value) => Err(create_invalid_error(&format!("{}.{}", record_path, name), expectation)),
+		_ => Ok(()),
+	};
+	let is_unit = |value: f64| (0.0..=1.0).contains(&value);
+	let layers = read_terrain_layers(terrain);
+	if layers.len() > TERRAIN_MAXIMUM_LAYERS {
+		return Err(create_invalid_error(&format!("{}.layers", terrain_path), &format!("레이어 {} 개까지의 배열", TERRAIN_MAXIMUM_LAYERS)));
+	}
+	check_range(terrain, "textureSize", &terrain_path, &|value| value.fract() == 0.0 && (1.0..=4096.0).contains(&value), "1 ~ 4096 의 정수")?;
+	check_range(terrain, "patchSize", &terrain_path, &|value| value >= 1.0, "1 이상의 수")?;
+	check_range(terrain, "anisotropy", &terrain_path, &|value| value >= 1.0, "1 이상의 수")?;
+	check_range(terrain, "pixelError", &terrain_path, &|value| value >= 0.0, "0 이상의 수")?;
+	check_range(terrain, "heightTransition", &terrain_path, &is_unit, "0 ~ 1 의 수")?;
+	check_range(terrain, "triplanarSharpness", &terrain_path, &|value| (1.0..=16.0).contains(&value), "1 ~ 16 의 수")?;
+	for (index, layer) in layers.iter().enumerate() {
+		let layer_path = format!("{}.layers[{}]", terrain_path, index);
+		if !layer.is_object() {
+			return Err(create_invalid_error(&layer_path, "객체"));
+		}
+		check_range(layer, "tileSize", &layer_path, &|value| value > 0.0, "0 보다 큰 수")?;
+		check_range(layer, "roughness", &layer_path, &is_unit, "0 ~ 1 의 수")?;
+		check_range(layer, "metallic", &layer_path, &is_unit, "0 ~ 1 의 수")?;
+	}
 	Ok(())
+}
+
+//==============================================================================
+/// 지형의 레이어 목록. (적지 않았으면 빈 목록)
+//==============================================================================
+pub(crate) fn read_terrain_layers(terrain: &Value) -> &[Value] {
+	terrain.get("layers").and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
 //==============================================================================
@@ -691,6 +760,12 @@ pub(crate) fn read_scene_prefab(data: &Map<String, Value>, file: &str) -> (Vec<V
 		}
 		join_file(object, "model");
 		join_file(object, "prefab");
+		if let Some(terrain) = object.get_mut("terrain").filter(|terrain| terrain.is_object()) {
+			join_file(terrain, "file");
+			for layer in terrain.get_mut("layers").and_then(Value::as_array_mut).into_iter().flatten() {
+				TERRAIN_LAYER_TEXTURE_NAME_LIST.into_iter().for_each(|name| join_file(layer, name));
+			}
+		}
 		join_material_name(object, "material");
 		for entry in object.get_mut("drawableMaterials").and_then(Value::as_array_mut).into_iter().flatten() {
 			join_material_name(entry, "material");
