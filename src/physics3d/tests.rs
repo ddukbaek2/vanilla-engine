@@ -1468,6 +1468,30 @@ fn physics3d_distance() {
 }
 
 //==============================================================================
+/// 겉면에서 안으로 쏜 광선은 어느 모양이든 몫 0 으로 맞고, 밖으로 쏜 것은 맞지 않는다.
+//==============================================================================
+#[test]
+fn physics3d_ray_surface() {
+	let pyramid = ConvexHull3D::make_hull(&[vector(-1.0, 1.0, -1.0), vector(1.0, 1.0, -1.0), vector(1.0, 1.0, 1.0), vector(-1.0, 1.0, 1.0), vector(0.0, -1.0, 0.0)], 32).expect("다면체");
+	let geometry_list: Vec<ShapeGeometry3D> = vec![
+		Box3D::make_box(1.0, 1.0, 1.0).into(),
+		pyramid.into(),
+		Sphere3D::create(Vector3::zero(), 1.0).into(),
+		Capsule3D::create(vector(-1.0, 0.0, 0.0), vector(1.0, 0.0, 0.0), 1.0).into(),
+	];
+	let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	let filter = QueryFilter3D::new();
+	for (index, geometry) in geometry_list.into_iter().enumerate() {
+		let x = index as f64 * 10.0;
+		let shape_id = create_body(&mut world, BodyType3D::Static, vector(x, 0.0, 0.0), geometry, &Options::default()).1;
+		let hit = world.cast_ray_closest(vector(x, 1.0, 0.0), vector(0.0, -5.0, 0.0), &filter).expect("안으로");
+		assert_eq!((hit.shape_id, hit.fraction), (shape_id, 0.0), "안으로 {index}");
+		check_near(&to_array(hit.normal), &[0.0, 1.0, 0.0], 1e-12, "법선");
+		assert!(world.cast_ray_closest(vector(x, 1.0, 0.0), vector(0.0, 5.0, 0.0), &filter).is_none(), "밖으로 {index}");
+	}
+}
+
+//==============================================================================
 /// 축 잠금, 중력 배율, 감쇠, 힘과 돌림힘, 운동학 몸, 거르기.
 //==============================================================================
 #[test]
