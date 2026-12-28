@@ -1173,6 +1173,10 @@ pub struct SkinnedModel {
 	fade_duration: f64,
 	fade_elapsed: f64,
 	time_scale: f64,
+	/// 지금 클립의 되풀이.
+	is_looped: bool,
+	/// 넘어가며 섞는 앞 클립의 되풀이.
+	is_previous_looped: bool,
 	joint_rotation_offsets: Vec<(usize, Quaternion)>,
 	/// 받는 중인 애니메이션 FBX. (add_animations_from_fbx_url)
 	pending_animation_load_list: Vec<AnimationLoadHandle>,
@@ -1736,6 +1740,8 @@ impl SkinnedModel {
 			fade_duration: 0.0,
 			fade_elapsed: 0.0,
 			time_scale: 1.0,
+			is_looped: true,
+			is_previous_looped: true,
 			joint_rotation_offsets: Vec::new(),
 			pending_animation_load_list: Vec::new(),
 			asset: None,
@@ -4008,8 +4014,10 @@ impl SkinnedModel {
 		};
 		self.previous_animation_index = self.current_animation_index;
 		self.previous_time = self.current_time;
+		self.is_previous_looped = self.is_looped;
 		self.current_animation_index = Some(found_animation_index);
 		self.current_time = 0.0;
+		self.is_looped = true;
 		self.fade_duration = fade_duration;
 		self.fade_elapsed = 0.0;
 	}
@@ -4019,7 +4027,7 @@ impl SkinnedModel {
 	/// - 자세는 update 가 셈한다. 멈춘 자세 하나를 보려면 이것을 부른 뒤 update(0.0) 을 부른다. 크로스페이드 중이면 앞 클립을 놓고 이 클립의 자세만 남긴다.
 	///
 	/// # 인자
-	/// - `time`: 클립 시각. (초, 클립 길이를 넘으면 되감아 읽는다)
+	/// - `time`: 클립 시각. (초, 클립 길이를 넘으면 되감아 읽는다, 되풀이를 껐으면 끝 자세다)
 	///
 	/// # 예제
 	/// 걷는 클립의 0.4 초 자세로 멈추기
@@ -4042,6 +4050,41 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
+	/// 돌리는 클립의 되풀이 설정. (원본 setAnimationLoop, 처음 true. 끄면 클립의 끝에서 그 자세로 멈춘다, 문 열기나 쓰러지기처럼 한 번만 도는 것)
+	/// - play_animation 으로 다른 클립을 걸면 다시 되풀이한다. 끄려면 걸고 나서 부른다. 앞 클립은 제 되풀이대로 넘어가며 섞인다.
+	/// - 끝났는지는 get_animation_time 이 클립의 길이에 닿았는지로 안다.
+	///
+	/// # 인자
+	/// - `is_loop`: 되풀이할지.
+	///
+	/// # 예제
+	/// 한 번만 돌고 끝 자세로 멈추기
+	/// ```rust
+	/// use vanilla::SkinnedModel;
+	///
+	/// let glb_bytes = std::fs::read("examples/assets/ancientmountain/fox.glb").unwrap();
+	/// let (json, binary_buffer) = SkinnedModel::read_glb_chunks(&glb_bytes).unwrap();
+	/// let mut skinned_model = SkinnedModel::create_without_shader_program();
+	/// skinned_model.interpret_content(&json, &binary_buffer).unwrap();
+	/// skinned_model.play_animation("Survey", 0.0);
+	/// skinned_model.set_animation_loop(false);
+	/// skinned_model.update(60.0);
+	/// let duration = skinned_model.get_animation_list().iter().find(|animation| animation.name == "Survey").unwrap().duration;
+	/// assert_eq!(skinned_model.get_animation_time(), duration);
+	/// ```
+	//==============================================================================
+	pub fn set_animation_loop(&mut self, is_loop: bool) {
+		self.is_looped = is_loop;
+	}
+
+	//==============================================================================
+	/// 돌리는 클립이 되풀이하는지. (원본 isAnimationLoop)
+	//==============================================================================
+	pub fn is_animation_loop(&self) -> bool {
+		self.is_looped
+	}
+
+	//==============================================================================
 	/// 돌리는 클립의 시각 반환. (원본 getAnimationTime)
 	///
 	/// # 돌려줌
@@ -4061,6 +4104,19 @@ impl SkinnedModel {
 	/// - `blend_weight`: 섞는 비율. (0 ~ 1, 0 이면 지금 포즈 그대로, 1 이면 클립 값)
 	//==============================================================================
 	pub fn sample_animation(&mut self, animation_index: usize, time: f64, blend_weight: f64) {
+		self.sample_animation_with(animation_index, time, blend_weight, true);
+	}
+
+	//==============================================================================
+	/// 애니메이션 샘플링. (sample_animation 에 되감아 읽을지를 더한 것, 원본 sampleAnimation 의 isLoop)
+	///
+	/// # 인자
+	/// - `animation_index`: 클립 인덱스. (밖이면 무시)
+	/// - `time`: 클립 시간. (초)
+	/// - `blend_weight`: 섞는 비율. (0 ~ 1)
+	/// - `is_loop`: 되감아 읽을지. (false 면 클립의 처음과 끝에서 멈춘다)
+	//==============================================================================
+	pub fn sample_animation_with(&mut self, animation_index: usize, time: f64, blend_weight: f64, is_loop: bool) {
 		let mut animation_list = self.animation_list.borrow_mut();
 		let animation = match animation_list.get_mut(animation_index) {
 			Some(animation) => {
@@ -4070,7 +4126,7 @@ impl SkinnedModel {
 				return;
 			}
 		};
-		sample_animation_clip(animation, &mut self.node_list, &mut self.drawable_list, time, blend_weight);
+		sample_animation_clip(animation, &mut self.node_list, &mut self.drawable_list, time, blend_weight, is_loop);
 	}
 
 	//==============================================================================
@@ -4085,6 +4141,10 @@ impl SkinnedModel {
 		let current_animation_index = self.current_animation_index;
 		if current_animation_index.is_some() {
 			self.current_time += delta_time * self.time_scale;
+			if let (false, Some(animation_index)) = (self.is_looped, current_animation_index) {
+				let duration = self.animation_list.borrow()[animation_index].duration;
+				self.current_time = self.current_time.min(duration).max(0.0);
+			}
 			if self.previous_animation_index.is_some() {
 				self.previous_time += delta_time * self.time_scale;
 				self.fade_elapsed += delta_time;
@@ -4106,14 +4166,14 @@ impl SkinnedModel {
 			match self.previous_animation_index {
 				Some(previous_animation_index) => {
 					let previous_time = self.previous_time;
-					self.sample_animation(previous_animation_index, previous_time, 1.0);
+					self.sample_animation_with(previous_animation_index, previous_time, 1.0, self.is_previous_looped);
 					let blend_weight = (self.fade_elapsed / self.fade_duration.max(0.0001)).min(1.0);
 					let current_time = self.current_time;
-					self.sample_animation(current_animation_index, current_time, blend_weight);
+					self.sample_animation_with(current_animation_index, current_time, blend_weight, self.is_looped);
 				}
 				None => {
 					let current_time = self.current_time;
-					self.sample_animation(current_animation_index, current_time, 1.0);
+					self.sample_animation_with(current_animation_index, current_time, 1.0, self.is_looped);
 				}
 			}
 		}
@@ -4478,9 +4538,12 @@ impl SkinnedModel {
 //==============================================================================
 /// 애니메이션 클립 샘플링. (현재 노드 포즈에 가중 블렌딩, 원본 sampleAnimation 본문)
 //==============================================================================
-fn sample_animation_clip(animation: &mut AnimationClip, node_list: &mut [SkinnedModelNode], drawable_list: &mut [Drawable], time: f64, blend_weight: f64) {
-	let looped_time = if animation.duration > 0.0 {
+fn sample_animation_clip(animation: &mut AnimationClip, node_list: &mut [SkinnedModelNode], drawable_list: &mut [Drawable], time: f64, blend_weight: f64, is_loop: bool) {
+	let looped_time = if animation.duration > 0.0 && is_loop {
 		time % animation.duration
+	}
+	else if animation.duration > 0.0 {
+		time.min(animation.duration).max(0.0)
 	}
 	else {
 		0.0

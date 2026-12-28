@@ -21,6 +21,7 @@
 //! - 17. VRM 의 툰 재질: isMtoonFollowed 를 켠 화면이 MtoonMaterialSet 으로 손수 그린 것과 같다. 끈 화면은 적지 않은 것과 같고, 적은 재질이 먼저다.
 //! - 19. 물체에 단 빛과 달린 카메라와 반사 프로브: 부모를 따라간 화면이 월드 값으로 적은 것과 바이트까지 같다. 숨기기, 프리팹마다 하나씩, 이름 바꾸기, 빼기, 카메라 맞추기, 저장, 틀린 값.
 //! - 20. 광선 고르기: 원본과 함께 읽는 자료(tests/assets/sceneraycast.json, 원본 tests/graphics3d/sceneraycastchrome.test.mjs 가 짓는다)의 광선이 적힌 물체와 자리와 노멀을 맞힌다. 클립의 자세, 지형, 심은 것, 프리팹, 숨긴 것, 거르기.
+//! - 21. 클립의 되풀이 끄기: 끝 자세로 멈추고, 시각을 비우면 다시 돌고, 적지 않은 것은 되감아 돈다.
 //! - 받는 동안의 일과 9. 컨텍스트 잃음은 크레이트 안의 것을 써야 해서 src/graphics3d/scene3dtests.rs 다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test scene3d
@@ -1948,6 +1949,39 @@ fn check_raycast(target: &Target) {
 }
 
 //==============================================================================
+/// 21. 클립의 되풀이 끄기.
+//==============================================================================
+fn check_animation_loop(target: &Target) {
+	let gl = target.gl;
+	let create_object = |name: &str, x: f64, animation: Value| json!({ "name": name, "model": FOX_PATH, "position": [x, 0, 0], "animation": animation });
+	let scene = create_scene(gl, &json!({ "kind": "scene3d", "version": 1, "objects": [
+		create_object("once", 0.0, json!({ "clip": "Run", "isLoop": false })),
+		create_object("looped", 200.0, json!({ "clip": "Run" })),
+		create_object("backward", 400.0, json!({ "clip": "Run", "isLoop": false, "timeScale": -1, "time": 0.3 })),
+	] }));
+	let [once, looped, backward] = ["once", "looped", "backward"].map(|name| scene.find_object(name).expect("물체"));
+	let duration = {
+		let bytes = read_file(FOX_PATH).expect("모형");
+		let (json, binary_buffer) = SkinnedModel::read_glb_chunks(&bytes).expect("GLB");
+		let mut model = SkinnedModel::create_without_shader_program();
+		model.interpret_content(&json, &binary_buffer).expect("모형");
+		let duration = model.get_animation_list().iter().find(|animation| animation.name == "Run").expect("클립").duration;
+		duration
+	};
+	scene.update(duration + 0.2);
+	check(once.get_animation_time() == duration, "되풀이를 끈 클립은 끝에서 멈춘다");
+	check((looped.get_animation_time() - duration - 0.2).abs() < 1e-9 && backward.get_animation_time() == 0.0, "적지 않으면 되감아 돌고, 거꾸로 도는 것은 처음에서 멈춘다");
+	once.set_settings(gl, json!({ "animation": { "time": null } })).expect("고치기");
+	check(once.get_animation_time() == 0.0, "시각을 비우면 처음부터");
+	scene.update(0.1);
+	check((once.get_animation_time() - 0.1).abs() < 1e-9, "다시 돈다");
+	once.set_settings(gl, json!({ "animation": { "isLoop": null } })).expect("고치기");
+	scene.update(duration);
+	check(once.get_animation_time() > duration, "다시 되풀이한다");
+	scene.destroy(gl);
+}
+
+//==============================================================================
 /// 시험 돌리기. (숨긴 창의 GL 컨텍스트는 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다)
 //==============================================================================
 fn main() {
@@ -1983,6 +2017,7 @@ fn main() {
 		check_mtoon(&target);
 		check_lamped(&target);
 		check_raycast(&target);
+		check_animation_loop(&target);
 	}
 	check_attached(engine);
 	println!("3D 씬 시험 통과");

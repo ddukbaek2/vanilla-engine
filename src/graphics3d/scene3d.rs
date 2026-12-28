@@ -27,7 +27,7 @@
 //! - 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.
 //! - 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.
 //! - VRM 의 툰 재질: isMtoonFollowed 를 켜면 모형 파일의 MToon 재질(1.0 과 0.x)로 그린다. 바깥선과 텍스처의 흐름까지 나온다. 물체나 드로어블에 재질을 적은 것은 그 재질이 먼저다. MToon 이 없는 파일이면 켜도 그대로다.
-//! - 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다.
+//! - 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다. isLoop 를 false 로 적으면 끝에서 그 자세로 멈춘다. (다시 돌리려면 time 을 0 으로 고친다)
 //! - 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.
 //!   재질을 적지 않은 모형은 파일의 재질(LitMaterial), 기본 도형은 흰 Lit 이다.
 //! - 반사 프로브: faceFiles 를 적지 않은 것은 그릴 때 장면을 찍고, 씬을 고치면 다시 찍는다. (클립이 움직인 것만으로는 다시 찍지 않는다, 움직이는 것까지 비추려면 refresh 를 continuous 로)
@@ -441,7 +441,7 @@ struct SceneModel {
 	/// 기본 자세의, 광선이 맞히는 모양.
 	rest_ray_parts: Option<ScenePosedParts>,
 	/// 클립 이름 → 클립이 지나는 자리의 상자.
-	motion_bounds_table: HashMap<String, Option<SceneBounds3D>>,
+	motion_bounds_table: HashMap<(String, bool), Option<SceneBounds3D>>,
 	/// 툰과 Unlit 의 색 공간으로 따로 올린 그림. ((그림 번호, 색인지) → 텍스처)
 	image_texture_table: HashMap<(usize, bool), GlTexture>,
 	/// 모형 파일의 툰 재질. (MToon 을 따라 읽은 VRM 만)
@@ -547,6 +547,8 @@ struct SceneRecord {
 	time: f64,
 	/// 돌릴 클립. (없으면 기본 자세)
 	clip_name: Option<String>,
+	/// 돌릴 클립의 길이.
+	clip_duration: f64,
 	/// 모형에 건 클립.
 	applied_clip_name: Option<String>,
 	is_pose_dirty: bool,
@@ -908,6 +910,7 @@ impl SceneRecord {
 			drawing: SceneObjectDrawing::default(),
 			time,
 			clip_name: None,
+			clip_duration: 0.0,
 			applied_clip_name: None,
 			is_pose_dirty: true,
 			world_matrix: Matrix4::create_identity(),
@@ -963,23 +966,22 @@ impl SceneRecord {
 	/// 돌릴 클립 고르기. (이름을 적지 않으면 첫 클립, 모형에 없는 이름이면 알리고 기본 자세)
 	//==============================================================================
 	fn refresh_clip(&mut self) {
-		self.clip_name = None;
+		(self.clip_name, self.clip_duration) = (None, 0.0);
 		let (Some(animation), Some(model)) = (read_given(&self.data, "animation"), self.source.model.as_ref()) else {
 			return;
 		};
-		let mut name_list = model.get_animation_name_list();
-		match read_text(animation, "clip") {
-			None => {
-				self.clip_name = if name_list.is_empty() { None } else { Some(name_list.remove(0)) };
-			}
-			Some(clip) if name_list.iter().any(|name| name == clip) => {
-				self.clip_name = Some(String::from(clip));
-			}
-			Some(clip) => {
-				eprintln!("Scene3D: 물체 \"{}\" 의 모형에 클립 \"{}\" 이(가) 없습니다. (있는 것: {})", self.get_name(), clip, name_list.join(", "));
-			}
-		}
+		let name_list = model.get_animation_name_list();
+		let Some(clip_name) = read_text(animation, "clip").or(name_list.first().map(String::as_str)) else {
+			return;
+		};
+		let Some(clip_index) = name_list.iter().rposition(|name| name == clip_name) else {
+			eprintln!("Scene3D: 물체 \"{}\" 의 모형에 클립 \"{}\" 이(가) 없습니다. (있는 것: {})", self.get_name(), clip_name, name_list.join(", "));
+			return;
+		};
+		self.clip_duration = model.get_animation_list()[clip_index].duration;
+		self.clip_name = Some(String::from(clip_name));
 	}
+
 
 	//==============================================================================
 	/// 캐릭터 그림자 칸에 드리우는 물체인지.
@@ -1012,6 +1014,7 @@ impl SceneRecord {
 					model.play_animation(clip_name, 0.0);
 					self.applied_clip_name = Some(clip_name.clone());
 				}
+				model.set_animation_loop(read_boolean(read_group(&self.data, "animation"), "isLoop") != Some(false));
 				model.set_animation_time(self.time);
 				model.update(0.0);
 			}
@@ -3861,20 +3864,24 @@ impl SceneState {
 	fn read_motion_bounds(&mut self, record_index: usize) -> Option<SceneBounds3D> {
 		let record = &self.record_list[record_index];
 		let clip_name = record.clip_name.as_ref()?;
+		// 되풀이하지 않는 클립은 끝 자세로 멈추므로 끝까지 잰다.
+		let is_loop = read_boolean(read_group(&record.data, "animation"), "isLoop") != Some(false);
+		let bounds_key = (clip_name.clone(), is_loop);
 		let model_entry = self.model_table.get_mut(record.source.model_key.as_ref()?)?;
-		if let Some(motion_bounds) = model_entry.motion_bounds_table.get(clip_name) {
+		if let Some(motion_bounds) = model_entry.motion_bounds_table.get(&bounds_key) {
 			return *motion_bounds;
 		}
 		let source = &mut model_entry.source;
 		let duration = source.get_animation_list().iter().find(|animation| animation.name == *clip_name).map_or(0.0, |animation| animation.duration);
 		source.play_animation(clip_name, 0.0);
+		source.set_animation_loop(is_loop);
 		let mut motion_bounds = None;
-		for sample_index in 0..MOTION_SAMPLE_COUNT {
+		for sample_index in 0..MOTION_SAMPLE_COUNT + usize::from(!is_loop) {
 			source.set_animation_time(duration * sample_index as f64 / MOTION_SAMPLE_COUNT as f64);
 			source.update(0.0);
 			motion_bounds = unite_bounds(motion_bounds, read_skinned_bounds(source));
 		}
-		model_entry.motion_bounds_table.insert(clip_name.clone(), motion_bounds);
+		model_entry.motion_bounds_table.insert(bounds_key, motion_bounds);
 		motion_bounds
 	}
 
@@ -6210,7 +6217,13 @@ impl Scene3D {
 			if record.clip_name.is_none() || read_boolean(animation, "isPlaying") == Some(false) {
 				continue;
 			}
-			record.time += delta_time * read_number(animation, "timeScale").unwrap_or(1.0);
+			let time = record.time + delta_time * read_number(animation, "timeScale").unwrap_or(1.0);
+			let is_loop = read_boolean(animation, "isLoop") != Some(false);
+			let next_time = if is_loop { time } else { time.min(record.clip_duration).max(0.0) };
+			if !is_loop && next_time == record.time {
+				continue; // 끝에서 멈췄다.
+			}
+			record.time = next_time;
 			record.is_pose_dirty = true;
 		}
 	}
