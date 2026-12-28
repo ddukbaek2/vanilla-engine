@@ -70369,8 +70369,8 @@
 								}
 							},
 							"description": {
-								"ko": "텍스처 짓기. (initial_data 를 주지 않은 자리의 내용은 정해지지 않는다)",
-								"en": "Create a texture. (the contents of places not given initial_data are undefined)"
+								"ko": "텍스처 짓기.\n- 렌더 판에 붙이거나 옮겨 쓰는 텍스처(is_render_target, is_copied)는 initial_data 가 채우지 않은 모든 단계와 층이 WebGL 처럼 색 0, 깊이 1, 스텐실 0 이다. 그래서 막 지은 판을 Load 로 열어도 어느 백엔드에서나 같다. 판에 붙이지 않고 밉맵을 짓는 텍스처(is_mipmap_generated)의 아래 단계는 generate_mipmap 이 채우므로 여기 들지 않는다. 비울 것이 있는지는 TextureDescriptor::needs_clear 가 알려 준다.\n- 읽기만 하는 텍스처에서 initial_data 를 주지 않은 자리의 내용은 정해지지 않는다. 쓴 뒤에 읽는다.\n- 메모리를 비워 주지 않는 그래픽 API 의 백엔드는 지을 때 한 번 비운다. Metal 은 비우며 여는 빈 패스, DirectX 12 는 ClearRenderTargetView 와 ClearDepthStencilView, Vulkan 은 vkCmdClearColorImage 와 vkCmdClearDepthStencilImage, 데스크탑 OpenGL 은 glClearBuffer 다. 브라우저의 WebGL2 는 스스로 비운다.",
+								"en": "Create a texture.\n- For a texture attached to a render target or written by copies (is_render_target, is_copied), every level and layer that initial_data does not fill is color 0, depth 1 and stencil 0, as in WebGL. So opening a newly created target with Load gives the same result on every backend. The lower levels of a texture that builds mipmaps without being attached to a target (is_mipmap_generated) are not included, because generate_mipmap fills them. TextureDescriptor::needs_clear tells whether there is anything to clear.\n- In a texture that is only read, the contents of places not given in initial_data are undefined. Write before reading.\n- Backends of graphics APIs that do not clear memory clear it once on creation. Metal uses an empty pass that opens with a clear, DirectX 12 uses ClearRenderTargetView and ClearDepthStencilView, Vulkan uses vkCmdClearColorImage and vkCmdClearDepthStencilImage, and desktop OpenGL uses glClearBuffer. WebGL2 in the browser clears by itself."
 							},
 							"since": "0.4.5",
 							"source": "src/core/graphicsdevice/mod.rs"
@@ -70872,8 +70872,8 @@
 								}
 							},
 							"description": {
-								"ko": "표면 짓기. (멀티샘플 판과 셰이더가 읽지 않는 깊이 판, 내용은 정해지지 않는다)",
-								"en": "Create a surface. (a multisample render target and a depth target the shader does not read; the contents are undefined)"
+								"ko": "표면 짓기. (멀티샘플 판과 셰이더가 읽지 않는 깊이 판)\n- 처음 내용은 모든 표본이 WebGL 처럼 색 0, 깊이 1, 스텐실 0 이다. 백엔드가 지을 때 한 번 비운다. (create_texture 와 같다)",
+								"en": "Create a surface. (a multisample render target and a depth target the shader does not read)\n- At first every sample is color 0, depth 1 and stencil 0, as in WebGL. The backend clears it once on creation. (same as create_texture)"
 							},
 							"since": "0.4.5",
 							"source": "src/core/graphicsdevice/mod.rs"
@@ -71419,8 +71419,8 @@
 								}
 							},
 							"description": {
-								"ko": "프레임 열기. (앞 프레임을 기다리는 유일한 자리, screen_size 는 화면의 픽셀이고 바뀌었으면 화면 판을 다시 짓는다)\n- 첫 프레임 앞(엔진과 게임의 init)이나 프레임 사이에 그리면 앞단이 그 자리에서 연다. 자원을 짓고 쓰는 것은 프레임 밖에서도 온다.\n- 화면의 내용은 앞 프레임의 것이 남지 않는다. (정해지지 않은 채로 연다) 앞단은 화면을 비우지 않은 자리도 Load 로 열 수 있다. 백엔드는 이 프레임에 아직 쓰지 않은 화면과, 쓴 적이 없는 이미지를 Load 로 열면 읽어 들이지 않아도 된다.\n- ScreenOutdated 를 주면 앞단이 같은 크기로 한 번 더 부른다. 그때 화면 판을 다시 짓는다.\n- OpenGL 은 기다리지 않는다. 걸린 것의 기억을 모두 잊어 프레임의 첫 그리기가 모두 다시 건다. (프레임 사이에 플랫폼과 게임이 GL 을 부를 수 있다) 컨텍스트를 잃은 동안이면 DeviceLost 다.\n- Metal 은 동시에 도는 프레임 수를 세마포어로 막고 CAMetalLayer 의 nextDrawable 을 받는다. DirectX 12 는 그 프레임 자리의 펜스를 기다리고, 창의 크기가 바뀌었으면 ResizeBuffers 를 부른다.",
-								"en": "Begin a frame. (the only place that waits for the previous frame; screen_size is the screen in pixels, and if it changed the screen target is rebuilt)\n- If drawing happens before the first frame (init of the engine and the game) or between frames, the front end opens one there. Creating and writing resources also arrives outside a frame.\n- The screen contents do not keep those of the previous frame. (it starts undefined) The front end may open with Load even where it has not cleared the screen. The backend need not read in when a screen not yet written in this frame, or an image never written, is opened with Load.\n- If it gives ScreenOutdated, the front end calls once more with the same size. The screen target is rebuilt then.\n- OpenGL does not wait. It forgets all memory of what is bound, so the first draw of the frame binds everything again. (the platform and the game may call GL between frames) While the context is lost it is DeviceLost.\n- Metal limits the number of frames in flight with a semaphore and takes the nextDrawable of the CAMetalLayer. DirectX 12 waits on the fence of that frame slot and calls ResizeBuffers if the window size changed."
+								"ko": "프레임 열기. (앞 프레임을 기다리는 유일한 자리, screen_size 는 화면의 픽셀이고 바뀌었으면 화면 판을 다시 짓는다)\n- 첫 프레임 앞(엔진과 게임의 init)이나 프레임 사이에 그리면 앞단이 그 자리에서 연다. 자원을 짓고 쓰는 것은 프레임 밖에서도 온다.\n- 화면의 내용은 앞 프레임의 것이 남지 않는다. (정해지지 않은 채로 연다) 앞단은 화면을 비우지 않은 자리도 Load 로 열 수 있다. 백엔드는 이 프레임에 아직 쓰지 않은 화면을 Load 로 열면 읽어 들이지 않아도 된다. 함께 온 백엔드는 그때 색 0, 깊이 1, 스텐실 0 으로 비우며 연다.\n- ScreenOutdated 를 주면 앞단이 같은 크기로 한 번 더 부른다. 그때 화면 판을 다시 짓는다.\n- OpenGL 은 기다리지 않는다. 걸린 것의 기억을 모두 잊어 프레임의 첫 그리기가 모두 다시 건다. (프레임 사이에 플랫폼과 게임이 GL 을 부를 수 있다) 컨텍스트를 잃은 동안이면 DeviceLost 다.\n- Metal 은 동시에 도는 프레임 수를 세마포어로 막고 CAMetalLayer 의 nextDrawable 을 받는다. DirectX 12 는 그 프레임 자리의 펜스를 기다리고, 창의 크기가 바뀌었으면 ResizeBuffers 를 부른다.",
+								"en": "Begin a frame. (the only place that waits for the previous frame; screen_size is the screen in pixels, and if it changed the screen target is rebuilt)\n- If drawing happens before the first frame (init of the engine and the game) or between frames, the front end opens one there. Creating and writing resources also arrives outside a frame.\n- The screen contents do not keep those of the previous frame. (it starts undefined) The front end may open with Load even where it has not cleared the screen. The backend need not read in when a screen not yet written in this frame is opened with Load. The bundled backends then open it cleared to color 0, depth 1 and stencil 0.\n- If it gives ScreenOutdated, the front end calls once more with the same size. The screen target is rebuilt then.\n- OpenGL does not wait. It forgets all memory of what is bound, so the first draw of the frame binds everything again. (the platform and the game may call GL between frames) While the context is lost it is DeviceLost.\n- Metal limits the number of frames in flight with a semaphore and takes the nextDrawable of the CAMetalLayer. DirectX 12 waits on the fence of that frame slot and calls ResizeBuffers if the window size changed."
 							},
 							"since": "0.4.5",
 							"source": "src/core/graphicsdevice/mod.rs"
@@ -76250,8 +76250,8 @@
 								}
 							},
 							"description": {
-								"ko": "장마다의 바이트. (0 단계부터 단계마다, 큐브는 단계마다 면 여섯, 배열과 3D 는 단계마다 층을 이어 붙인 하나, 행 사이에 빈틈이 없고 첫 행이 아래)\n- 단계 수보다 적게 주면 나머지 단계의 내용은 정해지지 않는다.",
-								"en": "Bytes per image. (from level 0, level by level; six faces per level for a cube; for array and 3D one per level with layers concatenated; no gaps between rows and the first row at the bottom)\n- If fewer than the level count are given, the contents of the remaining levels are undefined."
+								"ko": "장마다의 바이트. (0 단계부터 단계마다, 큐브는 단계마다 면 여섯, 배열과 3D 는 단계마다 층을 이어 붙인 하나, 행 사이에 빈틈이 없고 첫 행이 아래)\n- 단계 수보다 적게 주면 나머지 단계의 내용은 처음 바이트를 주지 않은 것과 같다. (TextureDescriptor 의 initial_data)",
+								"en": "Bytes per image. (from level 0, level by level; six faces per level for a cube; for array and 3D one per level with layers concatenated; no gaps between rows and the first row at the bottom)\n- If fewer than the level count are given, the contents of the remaining levels are the same as when no initial bytes are given. (initial_data of TextureDescriptor)"
 							},
 							"since": "0.4.5",
 							"source": "src/core/graphicsdevice/types.rs"
@@ -76466,8 +76466,8 @@
 								}
 							},
 							"description": {
-								"ko": "처음 채울 바이트. (None 이면 내용이 정해지지 않는다)",
-								"en": "Bytes to fill at first. (None leaves the contents undefined)"
+								"ko": "처음 채울 바이트. (None 이면 렌더 판에 붙이거나 옮겨 쓰는 텍스처는 WebGL 처럼 색 0, 깊이 1, 스텐실 0 이고, 읽기만 하는 텍스처의 내용은 정해지지 않는다)",
+								"en": "Bytes to fill at first. (With None, a texture attached to a render target or written by copies is color 0, depth 1 and stencil 0 as in WebGL, and the contents of a texture that is only read are undefined)"
 							},
 							"since": "0.4.5",
 							"source": "src/core/graphicsdevice/types.rs"
@@ -76575,6 +76575,35 @@
 							},
 							"since": "0.4.5",
 							"source": "src/core/graphicsdevice/types.rs"
+						},
+						{
+							"kind": "method",
+							"name": "needs_clear",
+							"signature": "pub fn needs_clear(&self) -> bool",
+							"params": [],
+							"returns": {
+								"type": "bool",
+								"description": {
+									"ko": "비워야 하면 true.",
+									"en": "true if it has to be cleared."
+								}
+							},
+							"description": {
+								"ko": "지을 때 비워야 하는 텍스처인지. (백엔드가 create_texture 에서 묻는다)\n- 렌더 판에 붙이거나 옮겨 쓰는 텍스처(is_render_target, is_copied)의 처음 내용은 색 0, 깊이 1, 스텐실 0 이다. 처음 바이트가 모든 단계를 채우면 비울 것이 없다. 압축 형식은 그릴 수 없어 비우지 않는다.",
+								"en": "Whether the texture has to be cleared on creation. (the backend asks in create_texture)\n- The first contents of a texture attached to a render target or written by copies (is_render_target, is_copied) are color 0, depth 1 and stencil 0. When the initial bytes fill every level there is nothing to clear. Compressed formats cannot be drawn to and are not cleared."
+							},
+							"since": "0.4.5",
+							"source": "src/core/graphicsdevice/types.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "바이트 없이 지은 판과 바이트로 채운 판",
+										"en": "A target created without bytes and one filled with bytes"
+									},
+									"code": "use vanilla::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};\n\nlet sampler = SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge);\nlet empty = TextureDescriptor::new_target_plane(\"scene color\", TextureFormat::Rgba8Unorm, [1, 1], sampler);\nassert!(empty.needs_clear());\nlet filled = TextureDescriptor { initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&[255; 4]] }), ..empty };\nassert!(!filled.needs_clear());",
+									"language": "rust"
+								}
+							]
 						}
 					],
 					"examples": [
@@ -77334,8 +77363,8 @@
 					"name": "SurfaceDescriptor",
 					"kind": "struct",
 					"summary": {
-						"ko": "지을 표면. (그리기만 하고 셰이더가 읽지 않는 판, 멀티샘플 색과 깊이, 읽지 않는 깊이)\n- GL 은 렌더버퍼로 짓는다. Metal 과 DirectX 12 에서는 셰이더가 읽지 않는 텍스처 하나다.",
-						"en": "Surface to create. (a target only drawn to and not read by shaders; multisample color and depth, depth that is not read)\n- GL creates it as a renderbuffer. In Metal and DirectX 12 it is one texture the shader does not read."
+						"ko": "지을 표면. (그리기만 하고 셰이더가 읽지 않는 판, 멀티샘플 색과 깊이, 읽지 않는 깊이)\n- GL 은 렌더버퍼로 짓는다. Metal 과 DirectX 12 에서는 셰이더가 읽지 않는 텍스처 하나다.\n- 처음 내용은 색 0, 깊이 1, 스텐실 0 이다. (모든 표본)",
+						"en": "Surface to create. (a target only drawn to and not read by shaders; multisample color and depth, depth that is not read)\n- GL creates it as a renderbuffer. In Metal and DirectX 12 it is one texture the shader does not read.\n- At first it is color 0, depth 1 and stencil 0. (every sample)"
 					},
 					"traits": [
 						"Clone",
@@ -149132,8 +149161,8 @@
 		{
 			"name": "graphics3d/scene3d",
 			"summary": {
-				"ko": "3D 씬. (.scene3d.json 하나로 카메라, 빛, 환경, 그림자, 툰, 후처리, 재질, 물체를 짓고 그리고 저장한다, 원본 src/graphics3d/scene3d.js, 유니티의 씬 파일, 언리얼의 레벨 자리)\n- 같은 씬 파일과 같은 모형 파일이면 어느 도구에서 열어도 같은 화면이다. 팀마다 뷰어를 따로 짓지 않고 씬 파일 하나를 나눠 쓴다.\n- 새 렌더러가 아니다. ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, SkinnedModel 을 문서대로 조립한다.\n  그래서 화면은 같은 값으로 손수 조립한 것과 바이트까지 같다.\n- 문서가 하나뿐인 원본이다. 고치는 함수는 모두 문서를 고치고 엔진 객체를 문서에 맞춘다. 그래서 to_json_text 가 곧 지금 상태이고, 읽고 저장하고 다시 읽으면 같은 화면이다.\n  엔진 객체(get_renderer, get_post_process_mut 같은 것)를 바로 고친 것은 문서에 담기지 않는다.\n- 읽기: load_from_url(애셋 경로나 주소, 손잡이) 와 load_from_url_async(엔진 작업에서 await), create_from_files(글, 파일 읽는 함수). 파일 경로는 씬 파일이 든 폴더에서의 자리다. 빈 씬은 new 로 짓는다.\n- 고치기: 구역은 set_settings(gl, SceneSection3D::X, 값), 카메라는 set_camera_settings, 재질은 set_material_settings, 물체는 add_object, remove_object, find_object 다. 값은 씬 파일의 칸 이름을 쓰는 serde_json::Value 다.\n  준 칸만 고치고 null 은 그 칸을 지워 처음 값으로 돌린다. 파일을 읽는 고침은 부른 차례대로 하나씩 한다.\n- 그리기: 프레임마다 update(흐른 시간) 와 draw(gl, ...). 엔진 씬 안에서는 attach_to_view(ToonView3D) 로 노드 사각형에 그린다.\n- 적지 않은 구역은 쓰지 않는다. (postProcess, screenOutline, shadow, fog, 환경의 sky 와 file) 빈 객체를 적으면 엔진의 처음 값으로 켠다.\n- 빈 자리(isSlot): 모형을 갈아 끼우라고 비워 둔 물체다. fit 을 적으면 모형의 기본 자세를 그 크기로 맞춰 바닥 가운데를 물체의 자리에 놓으므로, 센티미터로 만든 모형도 미터로 만든 모형도 같은 크기로 선다.\n- 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.\n- 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다.\n- 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.\n  재질을 적지 않은 모형은 파일의 재질(LitMaterial), 기본 도형은 흰 Lit 이다.\n- 반사 프로브: faceFiles 를 적지 않은 것은 그릴 때 장면을 찍고, 씬을 고치면 다시 찍는다. (클립이 움직인 것만으로는 다시 찍지 않는다, 움직이는 것까지 비추려면 refresh 를 continuous 로)\n- 색 공간: 씬 파일의 colorSpace 로 그린다. (적지 않으면 gamma) 엔진의 색 공간과 다르면 한 번 알린다. (엔진이 그리는 2D 와 다른 3D 는 이 씬의 값 그대로 맞게 나온다)\n- 품질 단계: 엔진이 있으면 파일에 적지 않은 품질 항목(그림자 해상도 같은 것)은 엔진의 품질 단계를 따른다. 어디서나 똑같아야 하는 값은 파일에 적는다.\n- 컨텍스트를 잃으면(웹) 되살아난 뒤 첫 그리기에서 문서와 파일로 다시 짓는다. (그동안 draw 는 아무것도 하지 않는다)\n- glTF 2.0 과 같은 뜻: 오른손 좌표와 +Y 위, 회전 쿼터니언 [x, y, z, w], 라디안, 선형 색, 세로 시야각, 스포트라이트의 안팎 각, 빛이 나아가는 쪽, Lit 재질의 인자.\n  다른 것: 이름이 겹치지 않아야 하고(부모와 재질을 이름으로 가리킨다), 카메라와 빛은 노드에 붙지 않는 월드 값이며, 바탕색의 알파는 opacity, 직교 카메라의 orthographicHeight 는 ymag 의 두 배다.\n  빛의 세기는 칸델라가 아니라 엔진의 배다. (light.isEnergyNormalized 를 켜면 바탕색을 π 로 나눠 칸델라와 같은 셈이 된다)\n- 원본과 다른 점: GL 을 쓰는 함수는 gl 을 받는다. 원본이 프로미스를 돌려주는 고침은 여기서 Result<SceneTask3D> 다. 꼴이 틀렸거나 그 자리에서 읽어 실패하면 바로 Err 이고(문서와 화면은 앞의 값으로 돌아간다),\n  웹처럼 파일을 받는 동안이면 아직 끝나지 않은 SceneTask3D 다. 받는 동안의 일은 draw 와 SceneTask3D 의 await 가 이어 간다.\n  Scene3D 와 SceneObject3D 는 원본의 참조처럼 나눠 드는 손잡이다. (clone 은 같은 씬을 가리킨다) 다 쓰면 destroy 를 부른다.",
-				"en": "3D scene. (builds, draws, and saves the camera, light, environment, shadows, toon, post-processing, materials, and objects from one .scene3d.json, the original src/graphics3d/scene3d.js, the place of the scene file of Unity and the level of Unreal)\n- The same scene file and the same model file give the same picture in any tool. Teams share one scene file instead of building a viewer each.\n- It is not a new renderer. It assembles ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, and SkinnedModel as the document says.\n  So the picture is byte for byte the same as one assembled by hand with the same values.\n- The document is the single source. Every function that changes something changes the document and makes the engine objects match it. So to_json_text is the current state, and reading, saving, and reading again gives the same picture.\n  Changes made directly to engine objects (such as get_renderer or get_post_process_mut) are not carried into the document.\n- Reading: load_from_url (an asset path or address, returns a handle), load_from_url_async (await in an engine task), and create_from_files (text, a file reading function). File paths are seen from the folder that holds the scene file. An empty scene is built with new.\n- Changing: sections with set_settings(gl, SceneSection3D::X, values), cameras with set_camera_settings, materials with set_material_settings, objects with add_object, remove_object, and find_object. Values are serde_json::Value using the field names of the scene file.\n  Only the fields that are passed change, and null removes the field and returns it to the initial value. Changes that read files run one at a time in the order they were called.\n- Drawing: update(elapsed time) and draw(gl, ...) every frame. Inside an engine scene it is drawn in a node rectangle with attach_to_view(ToonView3D).\n- A section that is not written is not used. (postProcess, screenOutline, shadow, fog, and the sky and file of the environment) Writing an empty object turns it on with the initial values of the engine.\n- Slot (isSlot): an object left empty so a model can be swapped in. With fit, the default pose of the model is sized to that size and the middle of its bottom is placed at the position of the object, so a model made in centimeters and one made in meters stand at the same size.\n- Automatic fitting: the fit of a camera sets the distance and the target so the object fits the screen, and a shadow without an extent is fitted to cover every caster. Both include the places a clip reaches while it plays, so they do not shake with the time of the clip.\n- Animation: a model without animation is in the default pose of the model file. With it, that clip advances by the time passed to update.\n- Materials: lit, toon, unlit, skin. With isMaterialFollowed on, the materials of the model file (base image, normal map, emissive, face and alpha) are inherited and only the written fields override them. Whatever model comes into a slot becomes toon with its own images.\n  A model without a material uses the materials of the file (LitMaterial), and a primitive shape is a white Lit.\n- Reflection probes: one without faceFiles captures the scene when drawing and captures again when the scene changes. (A moving clip alone does not trigger it. To reflect moving things, set refresh to continuous)\n- Color space: drawn in the colorSpace of the scene file. (gamma when omitted) A notice is shown once if it differs from the color space of the engine. (The 3D, which differs from the 2D the engine draws, comes out right with the values of this scene as they are)\n- Quality level: when there is an engine, quality items that the file does not write (such as the shadow resolution) follow the quality level of the engine. Write values that must be the same everywhere in the file.\n- When the context is lost (web), it is rebuilt from the document and the files at the first draw after it comes back. (draw does nothing in the meantime)\n- Same meaning as glTF 2.0: right-handed coordinates with +Y up, rotation quaternion [x, y, z, w], radians, linear colors, vertical field of view, inner and outer angles of a spotlight, the direction the light travels, and the parameters of the Lit material.\n  Different: names must not repeat (parents and materials are referred to by name), cameras and lights are world values not attached to a node, the alpha of the base color is opacity, and orthographicHeight of an orthographic camera is twice ymag.\n  The light intensity is a multiplier of the engine, not candela. (With light.isEnergyNormalized on, the base color is divided by pi and the calculation is the same as candela)\n- Differences from the original: functions that use GL take gl. A change that returns a promise in the original is a Result<SceneTask3D> here. If the shape is wrong or reading on the spot fails it is an Err at once (the document and the picture go back to the previous values),\n  and while files are arriving, as on the web, it is a SceneTask3D that has not finished yet. The work during arrival is carried on by draw and by the await of the SceneTask3D.\n  Scene3D and SceneObject3D are shared handles like the references of the original. (clone points to the same scene) Call destroy when you are done."
+				"ko": "3D 씬. (.scene3d.json 하나로 카메라, 빛, 환경, 그림자, 툰, 후처리, 재질, 물체를 짓고 그리고 저장한다, 원본 src/graphics3d/scene3d.js, 유니티의 씬 파일, 언리얼의 레벨 자리)\n- 같은 씬 파일과 같은 모형 파일이면 어느 도구에서 열어도 같은 화면이다. 팀마다 뷰어를 따로 짓지 않고 씬 파일 하나를 나눠 쓴다.\n- 새 렌더러가 아니다. ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, SkinnedModel 을 문서대로 조립한다.\n  그래서 화면은 같은 값으로 손수 조립한 것과 바이트까지 같다.\n- 문서가 하나뿐인 원본이다. 고치는 함수는 모두 문서를 고치고 엔진 객체를 문서에 맞춘다. 그래서 to_json_text 가 곧 지금 상태이고, 읽고 저장하고 다시 읽으면 같은 화면이다.\n  엔진 객체(get_renderer, get_post_process_mut 같은 것)를 바로 고친 것은 문서에 담기지 않는다.\n- 읽기: load_from_url(애셋 경로나 주소, 손잡이) 와 load_from_url_async(엔진 작업에서 await), create_from_files(글, 파일 읽는 함수). 파일 경로는 씬 파일이 든 폴더에서의 자리다. 빈 씬은 new 로 짓는다.\n- 고치기: 구역은 set_settings(gl, SceneSection3D::X, 값), 카메라는 set_camera_settings, 재질은 set_material_settings, 물체는 add_object, remove_object, find_object 다. 값은 씬 파일의 칸 이름을 쓰는 serde_json::Value 다.\n  준 칸만 고치고 null 은 그 칸을 지워 처음 값으로 돌린다. 파일을 읽는 고침은 부른 차례대로 하나씩 한다.\n- 그리기: 프레임마다 update(흐른 시간) 와 draw(gl, ...). 엔진 씬 안에서는 attach_to_view(ToonView3D) 로 노드 사각형에 그린다.\n- 적지 않은 구역은 쓰지 않는다. (postProcess, screenOutline, shadow, fog, 환경의 sky 와 file) 빈 객체를 적으면 엔진의 처음 값으로 켠다.\n- 빈 자리(isSlot): 모형을 갈아 끼우라고 비워 둔 물체다. fit 을 적으면 모형의 기본 자세를 그 크기로 맞춰 바닥 가운데를 물체의 자리에 놓으므로, 센티미터로 만든 모형도 미터로 만든 모형도 같은 크기로 선다.\n- 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.\n- 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.\n- 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다.\n- 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.\n  재질을 적지 않은 모형은 파일의 재질(LitMaterial), 기본 도형은 흰 Lit 이다.\n- 반사 프로브: faceFiles 를 적지 않은 것은 그릴 때 장면을 찍고, 씬을 고치면 다시 찍는다. (클립이 움직인 것만으로는 다시 찍지 않는다, 움직이는 것까지 비추려면 refresh 를 continuous 로)\n- 색 공간: 씬 파일의 colorSpace 로 그린다. (적지 않으면 gamma) 엔진의 색 공간과 다르면 한 번 알린다. (엔진이 그리는 2D 와 다른 3D 는 이 씬의 값 그대로 맞게 나온다)\n- 품질 단계: 엔진이 있으면 파일에 적지 않은 품질 항목(그림자 해상도 같은 것)은 엔진의 품질 단계를 따른다. 어디서나 똑같아야 하는 값은 파일에 적는다.\n- 컨텍스트를 잃으면(웹) 되살아난 뒤 첫 그리기에서 문서와 파일로 다시 짓는다. (그동안 draw 는 아무것도 하지 않는다)\n- glTF 2.0 과 같은 뜻: 오른손 좌표와 +Y 위, 회전 쿼터니언 [x, y, z, w], 라디안, 선형 색, 세로 시야각, 스포트라이트의 안팎 각, 빛이 나아가는 쪽, Lit 재질의 인자.\n  다른 것: 이름이 겹치지 않아야 하고(부모와 재질을 이름으로 가리킨다), 카메라와 빛은 노드에 붙지 않는 월드 값이며, 바탕색의 알파는 opacity, 직교 카메라의 orthographicHeight 는 ymag 의 두 배다.\n  빛의 세기는 칸델라가 아니라 엔진의 배다. (light.isEnergyNormalized 를 켜면 바탕색을 π 로 나눠 칸델라와 같은 셈이 된다)\n- 원본과 다른 점: GL 을 쓰는 함수는 gl 을 받는다. 원본이 프로미스를 돌려주는 고침은 여기서 Result<SceneTask3D> 다. 꼴이 틀렸거나 그 자리에서 읽어 실패하면 바로 Err 이고(문서와 화면은 앞의 값으로 돌아간다),\n  웹처럼 파일을 받는 동안이면 아직 끝나지 않은 SceneTask3D 다. 받는 동안의 일은 draw 와 SceneTask3D 의 await 가 이어 간다.\n  Scene3D 와 SceneObject3D 는 원본의 참조처럼 나눠 드는 손잡이다. (clone 은 같은 씬을 가리킨다) 다 쓰면 destroy 를 부른다.",
+				"en": "3D scene. (builds, draws, and saves the camera, light, environment, shadows, toon, post-processing, materials, and objects from one .scene3d.json, the original src/graphics3d/scene3d.js, the place of the scene file of Unity and the level of Unreal)\n- The same scene file and the same model file give the same picture in any tool. Teams share one scene file instead of building a viewer each.\n- It is not a new renderer. It assembles ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, and SkinnedModel as the document says.\n  So the picture is byte for byte the same as one assembled by hand with the same values.\n- The document is the single source. Every function that changes something changes the document and makes the engine objects match it. So to_json_text is the current state, and reading, saving, and reading again gives the same picture.\n  Changes made directly to engine objects (such as get_renderer or get_post_process_mut) are not carried into the document.\n- Reading: load_from_url (an asset path or address, returns a handle), load_from_url_async (await in an engine task), and create_from_files (text, a file reading function). File paths are seen from the folder that holds the scene file. An empty scene is built with new.\n- Changing: sections with set_settings(gl, SceneSection3D::X, values), cameras with set_camera_settings, materials with set_material_settings, objects with add_object, remove_object, and find_object. Values are serde_json::Value using the field names of the scene file.\n  Only the fields that are passed change, and null removes the field and returns it to the initial value. Changes that read files run one at a time in the order they were called.\n- Drawing: update(elapsed time) and draw(gl, ...) every frame. Inside an engine scene it is drawn in a node rectangle with attach_to_view(ToonView3D).\n- A section that is not written is not used. (postProcess, screenOutline, shadow, fog, and the sky and file of the environment) Writing an empty object turns it on with the initial values of the engine.\n- Slot (isSlot): an object left empty so a model can be swapped in. With fit, the default pose of the model is sized to that size and the middle of its bottom is placed at the position of the object, so a model made in centimeters and one made in meters stand at the same size.\n- Automatic fitting: the fit of a camera sets the distance and the target so the object fits the screen, and a shadow without an extent is fitted to cover every caster. Both include the places a clip reaches while it plays, so they do not shake with the time of the clip.\n- Model files: GLB (.glb, .vrm) and binary FBX (.fbx). For FBX, the units and axes in the file are resolved to meters and +Y up, and meshes without a skin are drawn too. External textures are looked up at the relative path seen from the model file and next to the model. One that is not found is left out and reported by get_model_warning_list.\n- Animation: a model without animation is in the default pose of the model file. With it, that clip advances by the time passed to update.\n- Materials: lit, toon, unlit, skin. With isMaterialFollowed on, the materials of the model file (base image, normal map, emissive, face and alpha) are inherited and only the written fields override them. Whatever model comes into a slot becomes toon with its own images.\n  A model without a material uses the materials of the file (LitMaterial), and a primitive shape is a white Lit.\n- Reflection probes: one without faceFiles captures the scene when drawing and captures again when the scene changes. (A moving clip alone does not trigger it. To reflect moving things, set refresh to continuous)\n- Color space: drawn in the colorSpace of the scene file. (gamma when omitted) A notice is shown once if it differs from the color space of the engine. (The 3D, which differs from the 2D the engine draws, comes out right with the values of this scene as they are)\n- Quality level: when there is an engine, quality items that the file does not write (such as the shadow resolution) follow the quality level of the engine. Write values that must be the same everywhere in the file.\n- When the context is lost (web), it is rebuilt from the document and the files at the first draw after it comes back. (draw does nothing in the meantime)\n- Same meaning as glTF 2.0: right-handed coordinates with +Y up, rotation quaternion [x, y, z, w], radians, linear colors, vertical field of view, inner and outer angles of a spotlight, the direction the light travels, and the parameters of the Lit material.\n  Different: names must not repeat (parents and materials are referred to by name), cameras and lights are world values not attached to a node, the alpha of the base color is opacity, and orthographicHeight of an orthographic camera is twice ymag.\n  The light intensity is a multiplier of the engine, not candela. (With light.isEnergyNormalized on, the base color is divided by pi and the calculation is the same as candela)\n- Differences from the original: functions that use GL take gl. A change that returns a promise in the original is a Result<SceneTask3D> here. If the shape is wrong or reading on the spot fails it is an Err at once (the document and the picture go back to the previous values),\n  and while files are arriving, as on the web, it is a SceneTask3D that has not finished yet. The work during arrival is carried on by draw and by the await of the SceneTask3D.\n  Scene3D and SceneObject3D are shared handles like the references of the original. (clone points to the same scene) Call destroy when you are done."
 			},
 			"examples": [
 				{
@@ -149555,8 +149584,8 @@
 									"name": "file",
 									"type": "Option<&str>",
 									"description": {
-										"ko": "모형 파일의 경로. (.glb, .vrm 같은 GLB, 씬 파일에서 본 자리, None 이면 비운다)",
-										"en": "Path of the model file. (a GLB such as .glb or .vrm, seen from the scene file, None empties it)"
+										"ko": "모형 파일의 경로. (.glb, .vrm 같은 GLB 나 이진 .fbx, 확장자가 아니라 파일의 첫머리로 가른다, 씬 파일에서 본 자리, None 이면 비운다)",
+										"en": "Path of the model file. (a GLB such as .glb or .vrm, or a binary .fbx, told by the head of the file and not the extension, seen from the scene file, None empties it)"
 									}
 								},
 								{
@@ -149612,6 +149641,35 @@
 								"class": "SceneObject3D",
 								"name": "getModel"
 							}
+						},
+						{
+							"kind": "method",
+							"name": "get_model_warning_list",
+							"signature": "pub fn get_model_warning_list(&self) -> Vec<String>",
+							"params": [],
+							"returns": {
+								"type": "Vec<String>",
+								"description": {
+									"ko": "알릴 글. (모두 읽었거나 모형이 없으면 빈 목록, 콘솔에도 모형을 읽을 때 한 번 알린다)",
+									"en": "The warnings. (an empty list when everything was read or there is no model, also reported once in the console when the model is read)"
+								}
+							},
+							"description": {
+								"ko": "모형 파일에서 다 읽지 못한 것 반환. (FBX 가 가리키는 텍스처 파일이 없거나 풀 수 없는 꼴인 것, 메시가 없는 것, 그것 없이 그린다)",
+								"en": "Returns what could not be fully read from the model file. (a texture file an FBX points to that is missing or cannot be decoded, a file without meshes, the model is drawn without them)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "모형을 끼운 뒤 없는 텍스처를 알리기",
+										"en": "Reporting missing textures after putting in a model"
+									},
+									"code": "use vanilla::{GlContext, Scene3D};\n\nfn show_model(gl: &GlContext, scene: &Scene3D, fbx_bytes: &[u8]) -> Result<(), String> {\n\tlet object = scene.find_slot().ok_or(\"no slot\")?;\n\tobject.set_model(gl, Some(\"mannequin.fbx\"), Some(fbx_bytes))?;\n\tfor warning in object.get_model_warning_list() {\n\t\tprintln!(\"{}\", warning);\n\t}\n\tOk(())\n}",
+									"language": "rust"
+								}
+							]
 						},
 						{
 							"kind": "method",

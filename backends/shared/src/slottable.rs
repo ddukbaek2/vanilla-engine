@@ -32,6 +32,7 @@ struct Slot<T> {
 /// let second = table.insert("second");
 /// // The slot is reused, but the old number does not reach it.
 /// assert_eq!((table.get(first), table.get(second)), (None, Some(&"second")));
+/// assert_eq!(table.iter_mut().count(), 1);
 /// ```
 //==============================================================================
 pub struct SlotTable<T> {
@@ -117,6 +118,16 @@ impl<T> SlotTable<T> {
 		slot.generation = (slot.generation + 1) & GENERATION_MASK;
 		self.free_slot_list.push(slot_index);
 		Some(value)
+	}
+
+	//==============================================================================
+	/// 살아 있는 것 모두 고치기. (칸의 차례)
+	///
+	/// # 돌려줌
+	/// 살아 있는 값마다 하나.
+	//==============================================================================
+	pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+		self.slot_list.iter_mut().filter_map(|slot| slot.value.as_mut())
 	}
 
 	//==============================================================================

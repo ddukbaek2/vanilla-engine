@@ -1984,10 +1984,11 @@ mod tests {
 		drop(screen_effect);
 		assert_eq!(live_object_count(), 0);
 		let mut failing_effect = ScreenEffect::new();
-		fake_gl::fail_after(FakeGlObject::Framebuffer, 3);
+		// 판마다 프레임버퍼를 둘 짓는다. (막 지은 텍스처를 비우고 지우는 임시 판, 제 판)
+		fake_gl::fail_after(FakeGlObject::Framebuffer, 7);
 		assert!(failing_effect.ensure_targets(&gl, 64, 32).is_err());
 		assert_eq!(live_object_count(), 0);
-		fake_gl::fail_after(FakeGlObject::Framebuffer, 5);
+		fake_gl::fail_after(FakeGlObject::Framebuffer, 10);
 		failing_effect.ensure_targets(&gl, 64, 32).expect("targets");
 		assert_eq!(live_object_count(), 10);
 	}

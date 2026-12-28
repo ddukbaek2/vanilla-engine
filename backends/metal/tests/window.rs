@@ -101,6 +101,36 @@ fn check_screen_copies(device: &MetalDevice, [width, height]: [u32; 2]) {
 }
 
 //==============================================================================
+/// 패스 가운데에 GPU 시간 재기를 끝내고 더 그리지 않은 채 닫아도, 그 프레임에 그린 것이 넘어간다. (프레임 프로파일러가 프레임의 끝에서 그렇게 부른다)
+/// - 프레임마다 다른 색으로 덮는다. 앞 프레임에서 푼 그림이 남아 보이면 색이 어긋난다.
+///
+/// # 인자
+/// - `pass_count`: 프레임의 화면 패스 수. (마지막 것에서 재기를 끝낸다)
+//==============================================================================
+#[cfg(target_os = "macos")]
+fn check_timed_screen(device: &MetalDevice, [width, height]: [u32; 2], pass_count: u8) {
+	let mut timer = None;
+	for frame_index in 0..5u8 {
+		device.begin_frame([width, height]).unwrap();
+		timer = device.begin_timer(timer);
+		let mut color = [0u8; 4];
+		for pass_index in 0..pass_count {
+			color = [frame_index * 40 + 15, pass_index * 60 + 5, 200, 255];
+			open_pass(device, None, (pass_index == 0).then_some(BLUE));
+			device.clear_rect([0, 0, width as i32, height as i32], &[Some(color.map(|value| f32::from(value) / 255.0))], [true; 4], None, None);
+			if pass_index + 1 == pass_count {
+				device.end_timer();
+			}
+			device.end_pass();
+		}
+		device.end_frame().unwrap();
+		let presented = device.read_presented_screen().unwrap();
+		assert_eq!(read_presented_pixel(&presented, width / 2, height / 2), color, "재는 프레임 {}, 패스 {} 개", frame_index, pass_count);
+	}
+	device.delete_timer(timer.expect("재기"));
+}
+
+//==============================================================================
 /// 받은 창마다의 확인. (표본 수마다 새 장치를 붙였다 뗀다)
 //==============================================================================
 #[cfg(target_os = "macos")]
@@ -197,6 +227,8 @@ fn check_window(request: &GraphicsDeviceRequest) {
 			assert_eq!(read_presented_pixel(&device.read_presented_screen().unwrap(), 3, 3), [0, 255, 0, 255]);
 		}
 		check_screen_copies(&device, [width, height]);
+		check_timed_screen(&device, [width, height], 1);
+		check_timed_screen(&device, [width, height], 2);
 		assert_eq!(device.read_error_count(), 0, "GPU 의 오류");
 	}
 

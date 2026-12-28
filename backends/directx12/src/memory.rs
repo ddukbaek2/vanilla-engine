@@ -7,7 +7,7 @@
 //==============================================================================
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -55,8 +55,8 @@ pub(crate) enum Retired {
 	Resource(ID3D12Resource, Option<HeapLease>),
 	/// 서술자 더미.
 	DescriptorHeap(ID3D12DescriptorHeap),
-	/// GPU 의 힙에 둔 버퍼의 한 구간.
-	BufferRange(Rc<BufferChunk>, usize, usize),
+	/// GPU 의 힙에 둔 버퍼의 한 구간. (덩어리가 무덤을 쥐므로 여기서는 덩어리를 붙들지 않는다. 서로 붙들면 장치를 버려도 자원이 남아 잃은 장치를 붙든다)
+	BufferRange(Weak<BufferChunk>, usize, usize),
 }
 
 /// 무덤. (GPU 가 다 쓰기를 기다리는 것들)
@@ -100,8 +100,11 @@ impl Graveyard {
 			};
 			for (_, retired) in dead_list {
 				if let Retired::BufferRange(chunk, start, byte_count) = &retired {
-					if let Some(free_ranges) = &mut *chunk.free_ranges.borrow_mut() {
-						free_ranges.give(*start as u64, *byte_count as u64);
+					// 덩어리를 먼저 버렸으면 돌려줄 곳이 없다.
+					if let Some(chunk) = chunk.upgrade() {
+						if let Some(free_ranges) = &mut *chunk.free_ranges.borrow_mut() {
+							free_ranges.give(*start as u64, *byte_count as u64);
+						}
 					}
 				}
 				drop(retired);
@@ -284,7 +287,7 @@ impl Drop for RangeLease {
 	/// 구간 돌려주기.
 	//==============================================================================
 	fn drop(&mut self) {
-		self.chunk.graveyard.bury(self.last_use_serial.get(), Retired::BufferRange(self.chunk.clone(), self.start, self.byte_count));
+		self.chunk.graveyard.bury(self.last_use_serial.get(), Retired::BufferRange(Rc::downgrade(&self.chunk), self.start, self.byte_count));
 	}
 }
 

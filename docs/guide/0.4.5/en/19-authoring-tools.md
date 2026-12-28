@@ -10,7 +10,7 @@ This chapter covers how the Rust version loads files made by the authoring tools
 | Timeline Editor | [Open](https://vanillapunch.com/tools/editor/timelineeditor/) | `.timeline.json` (default name `titlecard.timeline.json`) | `Timeline::load_from_text`, `load_from_url`, `create_from_json_asset` |
 | Particle Editor | [Open](https://vanillapunch.com/tools/editor/particleeditor/) | `.vfx.json` (default name `effect.vfx.json`) | `ParticleSystem::apply_description` |
 | Visual Editor | [Open](https://vanillapunch.com/tools/editor/visualeditor/) | `scenes/*.scene.json`, `prefabs/*.prefab.json` | `UIDocument::from_json_text` |
-| Scene Viewer | [Download](https://github.com/ddukbaek2/vanilla.js/blob/release/tools/sceneviewer/sceneviewer.html) | `.scene3d.json` | `Scene3D::load_from_url`, `load_from_url_async`, `create_from_files` ("3D" chapter) |
+| Scene Viewer | [Open](https://vanillapunch.com/tools/editor/sceneviewer/) | `.scene3d.json` | `Scene3D::load_from_url`, `load_from_url_async`, `create_from_files` ("3D" chapter) |
 
 - Each editor is `tools/<tool name>/<tool name>.html` in the [vanilla.js repository](https://github.com/ddukbaek2/vanilla.js). It is a build that bundles the engine into one file, so it works when opened as a file without a server.
 - The UI Editor, Timeline Editor, and Particle Editor save through a browser download. The Visual Editor writes straight into a folder opened with the folder picker in Chromium-based browsers, and uses a download in other browsers.
@@ -449,7 +449,7 @@ Address tails choose what to show. All of them are optional.
 | `lang` | the language of the tool (`ko`, `en`) |
 | `capture` | with `1` it draws on the whole window with no controls. After the models and textures are read and the shaders are built it freezes the picture and sets `window.__sceneReady` to true, and if reading fails it puts the message in `window.__sceneError` |
 
-- Drag and drop: `.scene3d.json` (with the models and textures it lists, a whole folder also works), `.glb` and `.vrm` (into the slot), `.hdr` (as the environment). Changing to another scene keeps the model you put in.
+- Drag and drop: `.scene3d.json` (with the models and textures it lists, a whole folder also works), `.glb`, `.vrm` and `.fbx` (into the slot, drop the external textures of an FBX with it), `.hdr` (as the environment). Changing to another scene keeps the model you put in.
 - Controls: drag to orbit, right drag or shift drag to pan, wheel and two fingers to zoom, double click or `F` to fit the model. The right panel edits animation, camera field of view, sun, environment, and post-processing.
 - Download: everything you changed is held in the scene document and goes into the downloaded `.scene3d.json`. A team's scene file is made by copying and editing a default scene (`tools/sceneviewer/scenes` in the vanilla.js repository).
 

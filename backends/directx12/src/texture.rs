@@ -76,6 +76,13 @@ impl TextureResource {
 	}
 
 	//==============================================================================
+	/// 면의 수. (스텐실이 붙은 깊이는 둘)
+	//==============================================================================
+	pub(crate) fn plane_count(&self) -> u32 {
+		self.plane_count
+	}
+
+	//==============================================================================
 	/// 하위 자원의 수.
 	//==============================================================================
 	pub(crate) fn count_subresources(&self) -> u32 {
@@ -216,6 +223,21 @@ impl TextureBuilder {
 	/// 자원 짓기. (색 판은 RENDER_TARGET, 깊이 판은 DEPTH_WRITE, 나머지는 COPY_DEST 상태로 시작한다)
 	//==============================================================================
 	pub(crate) fn create_resource(&mut self, label: &str, plan: &ResourcePlan) -> Result<Rc<TextureResource>, String> {
+		self.create_formatted_resource(label, plan, None)
+	}
+
+	//==============================================================================
+	/// 부호 있는 네 정수의 자원 짓기. (엔진의 형식에는 없는 것이라 계획은 부호 없는 Rgba16Uint 로 적는다, create_signed_view 로 읽는다)
+	/// - 바이트는 부호 없는 형식으로 옮긴다. 비트의 배치가 같은 형식끼리는 그대로 옮겨진다.
+	//==============================================================================
+	pub(crate) fn create_signed_resource(&mut self, label: &str, plan: &ResourcePlan) -> Result<Rc<TextureResource>, String> {
+		self.create_formatted_resource(label, plan, Some(DXGI_FORMAT_R16G16B16A16_SINT))
+	}
+
+	//==============================================================================
+	/// 자원 짓기. (자원의 형식을 주지 않으면 계획의 형식의 것)
+	//==============================================================================
+	fn create_formatted_resource(&mut self, label: &str, plan: &ResourcePlan, resource_format: Option<DXGI_FORMAT>) -> Result<Rc<TextureResource>, String> {
 		let format_set = find_format_set(plan.format).ok_or_else(|| format!("DirectX 12 장치: '{}' 의 형식 {:?} 이 없습니다.", label, plan.format))?;
 		let slice_count = match plan.shape {
 			TextureShape::Flat => 1,
@@ -239,7 +261,7 @@ impl TextureBuilder {
 			Height: plan.size[1].max(1),
 			DepthOrArraySize: depth_or_array_size as u16,
 			MipLevels: plan.level_count as u16,
-			Format: format_set.resource,
+			Format: resource_format.unwrap_or(format_set.resource),
 			SampleDesc: DXGI_SAMPLE_DESC { Count: plan.sample_count.max(1), Quality: 0 },
 			Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
 			Flags: flags,
@@ -294,7 +316,7 @@ impl TextureBuilder {
 	}
 
 	//==============================================================================
-	/// 부호 없는 네 정수의 텍스처를 부호 있는 정수로 읽는 보기 짓기. (부호 있는 정수의 샘플러에 거는 빈 텍스처)
+	/// create_signed_resource 로 지은 텍스처를 읽는 보기 짓기. (부호 있는 정수의 샘플러에 거는 빈 텍스처)
 	//==============================================================================
 	pub(crate) fn create_signed_view(&mut self, resource: &TextureResource, shape: TextureShape, selection: Subresources) -> Result<Rc<Descriptor>, String> {
 		let description = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R16G16B16A16_SINT, ..describe_view(shape, selection) };
@@ -380,6 +402,42 @@ impl TextureBuilder {
 		// SAFETY: 위와 같다.
 		attachment.view = Some(self.target_pool.create(|device, handle| unsafe { device.CreateRenderTargetView(resource.get_resource(), Some(&description), handle) })?);
 		Ok(attachment)
+	}
+
+	//==============================================================================
+	/// 막 지은 판을 비울 때 쓰는 보기들. (단계마다 그 단계의 모든 층을 덮는 것 하나. 명령을 적는 순간에 읽히므로 적은 뒤에 버린다)
+	///
+	/// # 인자
+	/// - `resource`: 판에 붙일 수 있게 지은 텍스처.
+	/// - `format`: 형식.
+	/// - `shape`: 꼴.
+	/// - `level_count`: 밉 단계 수.
+	/// - `sample_count`: 표본 수.
+	//==============================================================================
+	pub(crate) fn create_clear_views(&mut self, resource: &TextureResource, format: TextureFormat, shape: TextureShape, level_count: u32, sample_count: u32) -> Result<Vec<Rc<Descriptor>>, String> {
+		let format_set: FormatSet = find_format_set(format).ok_or_else(|| format!("DirectX 12 장치: 형식 {:?} 이 없습니다.", format))?;
+		(0..level_count).map(|level| {
+			let layer_count = read_layer_count(shape, level);
+			if format.is_depth() {
+				let (dimension, anonymous) = if sample_count > 1 {
+					(D3D12_DSV_DIMENSION_TEXTURE2DMS, D3D12_DEPTH_STENCIL_VIEW_DESC_0::default())
+				}
+				else {
+					(D3D12_DSV_DIMENSION_TEXTURE2DARRAY, D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_DSV { MipSlice: level, FirstArraySlice: 0, ArraySize: layer_count } })
+				};
+				let description = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: format_set.target, ViewDimension: dimension, Flags: D3D12_DSV_FLAG_NONE, Anonymous: anonymous };
+				// SAFETY: 서술자는 이 자원의 단계와 층 안이고, 칸은 막 받은 것이다.
+				return self.depth_pool.create(|device, handle| unsafe { device.CreateDepthStencilView(resource.get_resource(), Some(&description), handle) });
+			}
+			let (dimension, anonymous) = match (sample_count > 1, shape) {
+				(true, _) => (D3D12_RTV_DIMENSION_TEXTURE2DMS, D3D12_RENDER_TARGET_VIEW_DESC_0::default()),
+				(false, TextureShape::Volume(_)) => (D3D12_RTV_DIMENSION_TEXTURE3D, D3D12_RENDER_TARGET_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_RTV { MipSlice: level, FirstWSlice: 0, WSize: layer_count } }),
+				(false, _) => (D3D12_RTV_DIMENSION_TEXTURE2DARRAY, D3D12_RENDER_TARGET_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_RTV { MipSlice: level, FirstArraySlice: 0, ArraySize: layer_count, PlaneSlice: 0 } }),
+			};
+			let description = D3D12_RENDER_TARGET_VIEW_DESC { Format: format_set.target, ViewDimension: dimension, Anonymous: anonymous };
+			// SAFETY: 위와 같다.
+			self.target_pool.create(|device, handle| unsafe { device.CreateRenderTargetView(resource.get_resource(), Some(&description), handle) })
+		}).collect()
 	}
 
 	//==============================================================================

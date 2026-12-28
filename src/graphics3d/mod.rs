@@ -51,6 +51,7 @@ pub mod rendertarget;
 pub mod scene3d;
 pub mod scene3dbounds;
 pub mod scene3ddocument;
+mod scene3dfbx;
 mod scene3dsettings;
 pub mod screenoutline;
 pub(crate) mod screenreflection;

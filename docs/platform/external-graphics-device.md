@@ -130,6 +130,7 @@ impl ShaderBackend for MyShaders {
 | `find_uniform`, `write_uniform`, `find_attribute` | `Program` 의 같은 이름의 함수. `write_uniform` 이 참을 주면 텍스처를 다시 건다 |
 | `prepare_pipeline`, `set_pipeline` | `ShaderBuilder::prepare_pipeline`, `open_pipeline` 이 준 자리를 `wait` |
 | 그리기 앞 | 단계마다 `LooseBlock::find_slice` 로 올린 자리를 건다 |
+| 프레임을 닫을 때 | 올린 자리가 큰 덩어리를 붙들면 `SlotTable::iter_mut` 의 프로그램마다 `Program::release_uploads`. 쉬는 프로그램이 덩어리를 쥐고 남지 않는다 |
 | 장치를 버릴 때 | 짓는 일이 장치를 붙들고 있으면 안 되는 API 는 `WorkerPool::stop` |
 
 꾸러미에 적힌 것과 그릴 때 고른 것이 같은 꼴이 되게 한다. 두 길 모두 `reduce_state` 로 뜻이 없는 상태를 지우고, 속성은 `match_attributes` 로 맞댄다. (꾸러미의 것은 `list_baked_attributes`, 그릴 때의 것은 `Program::attribute_list`) 꼴에 손잡이의 번호를 넣지 않는다. 꼴이 다르면 미리 지은 것을 두고 그릴 때 또 짓는다.
@@ -233,7 +234,7 @@ end_frame                                화면의 패스를 열었으니 화면
 
 | 함수 | 불리는 곳 | 하는 일과 돌려줄 것 |
 |---|---|---|
-| `create_texture`, `delete_texture` | 둘 다 | 텍스처. 처음 바이트를 함께 줄 수 있다. 못 지으면 `Err`. |
+| `create_texture`, `delete_texture` | 둘 다 | 텍스처. 처음 바이트를 함께 줄 수 있다. 판에 붙이거나 옮겨 쓰는 텍스처의 빈 자리는 비워 둔다. 못 지으면 `Err`. |
 | `write_texture` | 둘 다 | 한 네모에 바이트 쓰기. 패스 안에서 오면 그 패스 앞으로 보내도 된다. (12 절의 예외) |
 | `set_texture_sampler` | 둘 다 | 텍스처에 붙은 샘플러 바꾸기. |
 | `generate_mipmap` | 밖 | 0 단계로 나머지 단계 짓기. sRGB 형식은 선형에서 평균한다. |
@@ -244,9 +245,11 @@ end_frame                                화면의 패스를 열었으니 화면
 | `create_vertex_input`, `delete_vertex_input` | 둘 다 | 속성과 버퍼와 색인의 묶음. (GL 의 버텍스 어레이) |
 | `add_vertex_attributes`, `set_vertex_buffer`, `set_index_buffer` | 둘 다 | 지은 묶음 고치기. `set_vertex_buffer` 는 그리기마다 올 수 있어 가벼워야 한다. |
 | `read_vertex_layout` | 둘 다 | 꼴 번호. 속성과 걸음이 같으면 같은 번호, 1 부터. |
-| `create_surface`, `read_surface_sample_count`, `delete_surface` | 둘 다 | 셰이더가 읽지 않는 판. (멀티샘플 색과 깊이) |
+| `create_surface`, `read_surface_sample_count`, `delete_surface` | 둘 다 | 셰이더가 읽지 않는 판. (멀티샘플 색과 깊이) 비워 둔다. |
 | `create_render_target`, `check_render_target`, `set_render_target_view`, `delete_render_target` | 둘 다 | 색 판과 깊이 판의 묶음. |
 | `read_target_signature` | 둘 다 | 판의 형식과 표본 수. `None` 이면 화면이다. |
+
+막 지은 판의 내용은 WebGL 과 같이 색 0, 깊이 1, 스텐실 0 이다. 단계와 층과 표본 모두에 든다. 앞단과 게임은 막 지은 판을 `Load` 로 열 수 있다. 나눠 받은 메모리에는 앞서 놓인 텍스처가 남아 있으므로, 그래픽 API 가 비워 주지 않으면 백엔드가 지을 때 한 번 비운다. 표면은 늘 비우고, 텍스처는 `TextureDescriptor::needs_clear` 가 참일 때 비운다. 연 패스를 끊지 않게, 다음 명령보다 먼저 가는 명령 묶음에 적는다. 읽기만 하는 텍스처의 빈 자리는 정해지지 않은 것이라 비우지 않아도 된다. `backends/testscenes` 의 `check_fresh_targets` 가 모든 형식과 꼴로 확인한다.
 
 ### 셰이더와 파이프라인
 
@@ -331,7 +334,7 @@ library.add_pack(ShaderPack::open(std::path::Path::new("game.shaderpack"))?);
 Metal 과 DirectX 12 는 파이프라인을 처음 쓸 때 드라이버가 셰이더를 GPU 의 말로 컴파일한다. 그리는 순간에 하면 그 프레임이 선다. 그래서 개발할 때 쓰인 파이프라인을 적어 두고, 게임이 켜질 때 뒤에서 미리 짓는다.
 
 1. 적기: `VANILLA_SHADER_RECORD_PATH` 를 주면 앞단이 `set_pipeline` 을 부를 때마다 처음 보는 꼴을 파일 하나로 적는다. 앞단이 있는 길에서만 적히므로, 데스크탑에서 적기를 켜면 OpenGL 을 고른 때도 `opengl-explicit` 으로 돈다. 그 길은 그림이 OpenGL 을 바로 부른 것과 바이트까지 같고, 파이프라인을 아는 유일한 OpenGL 의 길이다.
-2. 싣기: `shaderbaker` 가 셰이더의 짝마다 목록으로 꾸러미에 넣는다. 새로 적은 파이프라인만 늘었으면 `--merge` 로 셰이더를 다시 굽지 않고 더한다.
+2. 싣기: `shaderbaker` 가 셰이더의 짝마다 목록으로 꾸러미에 넣는다. 새로 적은 파이프라인만 늘었으면 `--merge` 로 셰이더를 다시 굽지 않고 더한다. 도구의 판을 올렸으면 `--merge` 없이 새로 굽는다.
 3. 짓기: 백엔드가 `ShaderPackPair::pipelines` 를 받아 뒤 스레드에서 짓는다.
 
 `ShaderPipeline` 에는 손잡이가 없다. 정점 속성은 구운 자리로, 판은 형식으로 적혀 있어 다른 실행과 다른 기계와 다른 백엔드에서 그대로 쓴다. 백엔드가 맞출 것은 셋이다.
@@ -436,6 +439,7 @@ device.begin_frame([640, 360]).unwrap();
 - 패스 가운데의 텍스처 쓰기는 따로 연 명령 버퍼의 blit 으로 앞에 낸다. 같은 묶음의 앞선 패스가 이미 쓴 텍스처면 패스를 끊고 이어 연다.
 - 점의 크기는 정점 셰이더의 `[[point_size]]` 다. 크기가 정수가 아니어도 그대로 그린다. (OpenGL ES 3.0 의 명세와 크롬과 메사의 코어 컨텍스트가 그렇다. 맥의 OpenGL 만 정수로 반올림한다) 이어진 삼각형은 가장 큰 색인에서 늘 끊긴다.
 - 애플 GPU 는 색인으로 그려 꼭짓점을 나눠 쓰는 이웃한 삼각형의 모서리를 삼각형마다 따로 칠하지 않는다. 그 화소들에서 `dFdx`, `dFdy`, `fwidth` 와 저절로 고르는 밉 단계가 틀리고, 멀티샘플이면 보간한 값도 이웃 삼각형의 것이 된다. 조각 셰이더의 결과가 `[[barycentric_coord]]` 에 기대면 바르다. 구운 MSL 에는 그 글이 함수 상수와 함께 들어 있다. (`read_msl_edge_guard`) 백엔드는 `supportsFamily(Apple1)` 이고 `supportsShaderBarycentricCoordinates` 면 상수를 참으로 정해 함수를 꺼낸다.
+- 새 텍스처(`newTextureWithDescriptor`)의 내용은 정해지지 않는다. 막 지은 판은 여는 일이 `Clear` 이고 그리는 것이 없는 패스로 비운다. `renderTargetArrayLength` 를 층의 수로 주면 단계마다 패스 하나로 모든 층이 비워진다.
 - `Uscaled16x4` 는 `MTLVertexFormatUShort4` 를 `float4` 속성에 걸면 된다.
 - 애플 실리콘은 24 비트 깊이가 없고, 시각을 명령 묶음의 처음과 끝에서만 찍는다. 재기가 패스를 끊는다.
 - 틀린 값에 오류를 주지 않고 프로세스를 멈추므로 한도와 범위를 먼저 본다. 검사 층은 `MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1`.
@@ -450,7 +454,7 @@ device.begin_frame([640, 360]).unwrap();
 - GPU 의 힙에 둔 버퍼는 낼 때마다 `COMMON` 으로 돌아온다. 한 묶음 안에서 옮겨 쓰고 읽으면 그 사이에 장벽이 있어야 한다. 올리기 힙의 버퍼는 늘 `GENERIC_READ` 라 장벽이 없다. 유니폼으로도 걸 수 있게 크기와 시작 자리를 256 의 배수로 맞춘다. 한도의 `uniform_offset_alignment` 는 256 이다.
 - 텍스처로 올리는 바이트는 행을 256 바이트에, 시작 자리를 512 바이트에 맞춘 중간 버퍼를 거친다.
 - 명령 목록은 자원을 붙들지 않는다. 지운 텍스처와 버퍼와 파이프라인은 마지막으로 쓴 명령의 펜스가 지난 뒤에 놓는다.
-- 큰 힙에서 자리를 받은 렌더 판은 비우거나 버리거나 통째로 옮겨 쓴 뒤에야 쓸 수 있다. 지은 자리에서 `DiscardResource` 를 부르면 `Load` 로 여는 패스도 된다.
+- 큰 힙에서 자리를 받은 렌더 판은 비우거나 버리거나 통째로 옮겨 쓴 뒤에야 쓸 수 있다. 지은 자리에서 `ClearRenderTargetView` 와 `ClearDepthStencilView` 로 비우면 막 지은 판의 약속까지 함께 지킨다. 단계마다 모든 층을 덮는 보기 하나면 되고, 자원을 지을 때 알린 값(`D3D12_CLEAR_VALUE`)과 같아 빠르게 비운다. `DiscardResource` 는 내용을 정하지 않으므로 백엔드가 곧바로 통째로 쓰는 판에만 쓴다.
 - 밉맵과 색을 바꾸는 옮기기는 백엔드가 스스로 그린다. 단계가 둘 이상인 텍스처는 모두 그릴 수 있게 짓는다.
 - 깊이와 멀티샘플은 한 장을 통째로만 옮길 수 있다. 일부만 옮기거나 쓰는 것은 그려서 한다.
 - 깊이와 스텐실은 평균해 풀 수 없다. 첫 표본을 읽는 패스로 푼다. 조각 셰이더가 스텐실의 값을 정하지 못하는 GPU 가 있어, 스텐실은 비트마다 한 번씩 그려 옮긴다.

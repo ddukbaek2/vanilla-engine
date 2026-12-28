@@ -9,8 +9,8 @@
 //!
 //! # 크기
 //! - 화면의 크기가 버퍼와 달라지면 프레임 머리에서 GPU 를 비우고 다시 짓는다. 창이 크기를 정해 주는 곳(윈도우, X11)에서는 창의 크기가 이기고, 정해 주지 않는 곳(웨이랜드)에서는 엔진이 준 크기로 짓는다. 창과 엔진의 크기가 어긋난 한두 프레임은 넘기지 않는다.
-//! - 드라이버가 낡았다고 하면(OUT_OF_DATE) 다음 프레임 머리에서 다시 짓는다. 넘어가기는 하지만 맞지 않는다는 답(SUBOPTIMAL)이면 한 번만 다시 짓고, 그래도 같은 답이면 그대로 쓴다. 늘 그렇게 답하는 창이 있다.
-//! - 표면을 잃으면(SURFACE_LOST) 같은 창에 표면부터 다시 짓는다.
+//! - 드라이버가 낡았다고 하면(OUT_OF_DATE) 다음 프레임 머리에서 다시 짓는다. 넘어가기는 하지만 맞지 않는다는 답(SUBOPTIMAL)이면 한 번만 다시 짓고, 그래도 같은 답이면 그대로 쓴다. 늘 그렇게 답하는 창이 있다. 그 답이 한동안 오지 않으면, 다음에 오는 것은 새 까닭으로 보고 다시 한 번 짓는다. (SuboptimalMemory)
+//! - 표면을 잃으면(SURFACE_LOST) 같은 창에 표면부터 다시 짓는다. 짓지 못하면 표면이 없는 채로 1 초 뒤에 다시 짓는다.
 //!
 //! # 기다리는 자리
 //! - 화면의 주사를 기다리는 곳은 프레임을 닫는 끝의 wait_for_next_frame 하나다. 방금 그린 것을 넘긴 뒤, 다음 버퍼를 받아 그 버퍼를 정말 쓸 수 있을 때까지 선다. 받는 함수는 버퍼가 비기 전에 번호만 먼저 줄 수 있어, 함께 켜지는 펜스까지 기다린다.
@@ -44,6 +44,8 @@ const WINDOW_BUFFER_COUNT: u32 = 3;
 const TURN_WAIT_DURATION: Duration = Duration::from_millis(100);
 /// 스왑체인을 짓지 못했을 때 다시 지어 볼 때까지.
 const REBUILD_WAIT_DURATION: Duration = Duration::from_secs(1);
+/// 맞지 않는다는 답이 이만큼 이어서 오지 않으면 창이 맞게 된 것으로 본다. (새로 지은 스왑체인도 처음 몇 프레임은 맞다고 한 뒤에 맞지 않는다고 하는 드라이버가 있다. 버퍼의 수보다 훨씬 많아야 그 창에서 되풀이해 짓지 않는다)
+const FITTING_FRAME_COUNT: u32 = 60;
 
 /// 버퍼를 받을 때 켜지는 신호와 펜스.
 #[derive(Clone, Copy)]
@@ -58,6 +60,45 @@ struct AcquiredBuffer {
 	turn: Turn,
 	/// 화면이 다 쓰고 돌려준 것인지.
 	is_ready: bool,
+	/// 받을 때 맞지 않는다는 답이 왔는지.
+	is_suboptimal: bool,
+}
+
+/// 맞지 않는다는 답(SUBOPTIMAL)의 기억.
+#[derive(Default)]
+struct SuboptimalMemory {
+	/// 마지막 답이 그것인지.
+	is_suboptimal: bool,
+	/// 그 답 때문에 이미 다시 지었는지. (그러면 같은 답이 이어져도 그대로 쓴다)
+	is_accepted: bool,
+	/// 그 답 없이 이어서 넘긴 수.
+	fitting_count: u32,
+}
+
+impl SuboptimalMemory {
+	//==============================================================================
+	/// 답 하나 적기. (맞지 않는다는 답은 올 때마다, 맞는다는 답은 프레임을 넘길 때마다)
+	//==============================================================================
+	fn note_answer(&mut self, is_suboptimal: bool) {
+		self.is_suboptimal = is_suboptimal;
+		self.fitting_count = if is_suboptimal { 0 } else { self.fitting_count.saturating_add(1) };
+		self.is_accepted &= self.fitting_count < FITTING_FRAME_COUNT;
+	}
+
+	//==============================================================================
+	/// 스왑체인을 다시 짓는다고 적기.
+	//==============================================================================
+	fn note_rebuild(&mut self) {
+		self.is_accepted |= std::mem::take(&mut self.is_suboptimal);
+		self.fitting_count = 0;
+	}
+
+	//==============================================================================
+	/// 이 답 때문에 다시 지어야 하는지.
+	//==============================================================================
+	fn needs_rebuild(&self) -> bool {
+		self.is_suboptimal && !self.is_accepted
+	}
 }
 
 /// 스왑체인 하나.
@@ -87,9 +128,7 @@ pub(crate) struct WindowOutput {
 	/// 다시 지어야 하는지.
 	is_outdated: bool,
 	is_surface_lost: bool,
-	/// 맞지 않는다는 답을 받았는지와, 그 답 때문에 이미 다시 지었는지.
-	is_suboptimal: bool,
-	is_suboptimal_accepted: bool,
+	suboptimal: SuboptimalMemory,
 	/// 짓지 못했을 때 다시 지어 볼 때.
 	rebuild_instant: Option<Instant>,
 	/// 지금까지 넘긴 수.
@@ -141,6 +180,13 @@ fn read_buffer_size(capabilities: &vk::SurfaceCapabilitiesKHR, screen_size: [u32
 }
 
 //==============================================================================
+/// 버퍼를 화면에 놓는 방향. (돌리지 않고 그리므로, 되면 돌리지 않은 것으로 내고 돌린 화면에 맞추는 것은 창에 맡긴다. 크기는 어느 쪽이든 표면이 받는 범위의 것이라 달라지지 않는다)
+//==============================================================================
+fn select_pre_transform(capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::SurfaceTransformFlagsKHR {
+	if capabilities.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) { vk::SurfaceTransformFlagsKHR::IDENTITY } else { capabilities.current_transform }
+}
+
+//==============================================================================
 /// 지을 버퍼의 수. (받는 가장 큰 수가 0 이면 한도가 없다)
 //==============================================================================
 fn read_buffer_count(capabilities: &vk::SurfaceCapabilitiesKHR) -> u32 {
@@ -177,8 +223,7 @@ impl WindowOutput {
 			stale_turn_list: Vec::new(),
 			is_outdated: true,
 			is_surface_lost: false,
-			is_suboptimal: false,
-			is_suboptimal_accepted: false,
+			suboptimal: SuboptimalMemory::default(),
 			rebuild_instant: None,
 			present_count: 0,
 			use_vertical_sync,
@@ -209,9 +254,13 @@ impl WindowOutput {
 	//==============================================================================
 	pub(crate) fn needs_rebuild(&mut self, screen_size: [u32; 2]) -> bool {
 		let is_same_size = self.swapchain.as_ref().is_some_and(|swapchain| swapchain.size == screen_size);
-		let is_wrong = self.is_outdated || self.is_suboptimal && !self.is_suboptimal_accepted;
+		let is_wrong = self.is_outdated || self.suboptimal.needs_rebuild();
 		if is_same_size && !is_wrong || screen_size.contains(&0) || !self.is_shown() || self.rebuild_instant.is_some_and(|rebuild_instant| Instant::now() < rebuild_instant) {
 			return false;
+		}
+		// 잃은 표면에는 묻지 않는다. (새로 짓다 실패했으면 널이다)
+		if self.is_surface_lost {
+			return true;
 		}
 		self.surface.target.follow_window();
 		match self.surface.read_capabilities(self.gpu.physical_device) {
@@ -251,10 +300,10 @@ impl WindowOutput {
 	//==============================================================================
 	pub(crate) fn rebuild(&mut self, builder: &mut TextureBuilder, screen_size: [u32; 2]) -> Result<(), vk::Result> {
 		self.refresh_duration = self.surface.target.read_refresh_duration();
-		self.is_suboptimal_accepted = std::mem::take(&mut self.is_suboptimal);
+		self.suboptimal.note_rebuild();
 		if self.is_surface_lost {
 			self.destroy_swapchain();
-			let result = self.surface.renew(&self.gpu.entry, &self.gpu.instance);
+			let result = self.surface.renew(&self.gpu.entry, &self.gpu.instance, self.gpu.physical_device, self.gpu.queue_family);
 			self.delay_after_failure(result)?;
 			self.is_surface_lost = false;
 		}
@@ -293,7 +342,7 @@ impl WindowOutput {
 			.image_array_layers(1)
 			.image_usage(if is_readable { vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::COLOR_ATTACHMENT })
 			.image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-			.pre_transform(capabilities.current_transform)
+			.pre_transform(select_pre_transform(&capabilities))
 			.composite_alpha(composite_alpha)
 			.present_mode(self.present_mode)
 			// 가려진 자리의 화소는 그리지 않아도 된다. 화면은 따로 있는 텍스처라 읽는 값은 달라지지 않는다.
@@ -439,8 +488,10 @@ impl WindowOutput {
 			// SAFETY: 신호와 펜스는 쉬고 있다. 한도 없이 서지 않는다.
 			match unsafe { self.loader.acquire_next_image(swapchain, timeout.as_nanos() as u64, turn.semaphore, turn.fence) } {
 				Ok((index, is_suboptimal)) => {
-					self.is_suboptimal |= is_suboptimal;
-					self.acquired = Some(AcquiredBuffer { index: index as usize, turn, is_ready: false });
+					if is_suboptimal {
+						self.suboptimal.note_answer(true);
+					}
+					self.acquired = Some(AcquiredBuffer { index: index as usize, turn, is_ready: false, is_suboptimal });
 				}
 				Err(error) => {
 					// 받지 못했으면 신호도 펜스도 켜지지 않는다.
@@ -519,7 +570,7 @@ impl WindowOutput {
 		// SAFETY: 버퍼는 넘기는 상태로 옮겼고, 큐는 이 스레드만 쓴다. 넘기지 못했다고 해도 신호는 쓴 것이 된다.
 		match unsafe { self.loader.queue_present(self.gpu.queue, &information) } {
 			Ok(is_suboptimal) => {
-				self.is_suboptimal |= is_suboptimal;
+				self.suboptimal.note_answer(is_suboptimal || acquired.is_suboptimal);
 				self.present_count += 1;
 				Ok(true)
 			}
@@ -532,7 +583,7 @@ impl WindowOutput {
 	//==============================================================================
 	/// 다음 프레임을 시작할 때까지 기다리기. (명령을 내고 넘긴 뒤에 부른다)
 	/// - 넘긴 프레임이면 다음 버퍼가 빌 때까지 선다. 수직 동기를 껐으면 GPU 가 밀린 만큼만 서고, 화면을 기다리는 법밖에 없는 창이면 묻기만 한다.
-	/// - 넘기지 않은 프레임은 화면이 걸음을 맞춰 주지 않으므로, 수직 동기를 켰으면 앞 프레임에서 주사 한 번만큼 쉰다.
+	/// - 넘기지 않은 프레임은 화면이 걸음을 맞춰 주지 않으므로, 수직 동기를 켰거나 창이 보이지 않으면 앞 프레임에서 주사 한 번만큼 쉰다.
 	///
 	/// # 인자
 	/// - `is_presented`: 이 프레임을 넘겼는지.
@@ -543,7 +594,8 @@ impl WindowOutput {
 			self.acquire(if is_waiting { TURN_WAIT_DURATION } else { Duration::ZERO })?;
 		}
 		let now = Instant::now();
-		if !self.use_vertical_sync || is_presented {
+		// 보이지 않는 창은 수직 동기를 껐어도 쉰다.
+		if is_presented || !self.use_vertical_sync && self.is_shown() {
 			self.last_frame_instant = now;
 			return Ok(());
 		}
@@ -610,6 +662,44 @@ mod tests {
 		assert_eq!(read_buffer_size(&create_capabilities([300, 200], [300, 200], [2, 0]), [320, 240]), Some([300, 200]));
 		assert_eq!(read_buffer_size(&create_capabilities([1, 1], [16384, 16384], [2, 0]), [320, 240]), Some([320, 240]));
 		assert_eq!(read_buffer_size(&create_capabilities([0, 0], [0, 0], [2, 0]), [320, 240]), None);
+	}
+
+	//==============================================================================
+	/// 돌린 화면에서도 돌리지 않은 것으로 낸다. 창이 받지 않을 때만 창의 방향을 따른다.
+	//==============================================================================
+	#[test]
+	fn pre_transform_prefers_identity() {
+		use vk::SurfaceTransformFlagsKHR as Transform;
+		let select = |supported_transforms: Transform, current_transform: Transform| select_pre_transform(&vk::SurfaceCapabilitiesKHR { supported_transforms, current_transform, ..Default::default() });
+		assert!(select(Transform::IDENTITY, Transform::IDENTITY) == Transform::IDENTITY);
+		assert!(select(Transform::IDENTITY | Transform::ROTATE_90, Transform::ROTATE_90) == Transform::IDENTITY);
+		assert!(select(Transform::ROTATE_90, Transform::ROTATE_90) == Transform::ROTATE_90);
+	}
+
+	//==============================================================================
+	/// 맞지 않는다는 답에는 한 번만 다시 짓고, 한동안 맞은 뒤에 다시 오면 또 한 번 짓는다.
+	//==============================================================================
+	#[test]
+	fn suboptimal_answers_rebuild_once() {
+		let mut memory = SuboptimalMemory::default();
+		// 프레임마다의 답을 넣어 다시 지은 수를 센다.
+		let mut run = |answer_list: &mut dyn Iterator<Item = bool>| {
+			let mut rebuild_count = 0;
+			for is_suboptimal in answer_list {
+				memory.note_answer(is_suboptimal);
+				if memory.needs_rebuild() {
+					memory.note_rebuild();
+					rebuild_count += 1;
+				}
+			}
+			rebuild_count
+		};
+		assert_eq!(run(&mut std::iter::repeat_n(false, 100)), 0);
+		assert_eq!(run(&mut std::iter::repeat_n(true, 1000)), 1);
+		// 다시 지을 때마다 몇 프레임만 맞다고 하는 창에서도 되풀이하지 않는다.
+		assert_eq!(run(&mut (0..1000).map(|index| index % 5 == 4)), 0);
+		assert_eq!(run(&mut std::iter::repeat_n(false, FITTING_FRAME_COUNT as usize)), 0);
+		assert_eq!(run(&mut (0..1000).map(|index| index % 5 == 4)), 1);
 	}
 
 	//==============================================================================

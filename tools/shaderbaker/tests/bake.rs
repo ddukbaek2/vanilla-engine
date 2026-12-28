@@ -272,6 +272,44 @@ fn recorded_pipelines_are_packed() {
 }
 
 //==============================================================================
+/// 다른 판의 도구로 구운 짝이 합친 꾸러미에 남으면 몇 개인지 --quiet 여도 알린다. 모두 새로 구웠거나 판이 같으면 말이 없다.
+//==============================================================================
+#[test]
+fn stale_pairs_are_counted_when_merging() {
+	if common::find_toolchain().is_none() {
+		return;
+	}
+	let folder = TestFolder::create("stale");
+	folder.write_pair("first", "a", VERTEX_SOURCE, FRAGMENT_SOURCE);
+	folder.write_pair("second", "b", VERTEX_SOURCE, &FRAGMENT_SOURCE.replace("uv)", "uv * 2.0)"));
+	let run = |argument_list: &[&str]| {
+		let output = folder.run(argument_list);
+		let error_text = String::from_utf8_lossy(&output.stderr).into_owned();
+		assert!(output.status.success(), "{}", error_text);
+		error_text
+	};
+	run(&["first", "second", "--output", "current.shaderpack", "--target", "msl"]);
+	let pack = ShaderPack::open(&folder.path.join("current.shaderpack")).expect("꾸러미");
+	let pair_list: Vec<ShaderPackPair> = pack.list_entries().iter().map(|entry| pack.read_pair(entry).expect("짝")).collect();
+	std::fs::write(folder.path.join("old.shaderpack"), write_shader_pack("shaderbaker 0.0.1, glslang 1.0.0", &pair_list)).expect("쓰기");
+	for (source_list, target_text, merged_name, stale_count) in [
+		(&["first"][..], "msl", "old.shaderpack", 1),
+		(&["first", "second"][..], "msl", "old.shaderpack", 0),
+		// 새로 구운 짝에도 이번에 굽지 않은 표적은 앞의 것이 남는다.
+		(&["first", "second"][..], "spirv", "old.shaderpack", 2),
+		(&["first"][..], "msl", "current.shaderpack", 0),
+	] {
+		let error_text = run(&[source_list, &["--output", "merged.shaderpack", "--target", target_text, "--merge", merged_name, "--quiet"]].concat());
+		if stale_count == 0 {
+			assert!(error_text.is_empty(), "{}", error_text);
+		}
+		else {
+			assert!(error_text.contains(&format!("짝 {} 개가 다른 판의 도구로", stale_count)) && error_text.contains("shaderbaker 0.0.1") && error_text.contains("--merge 없이"), "{}", error_text);
+		}
+	}
+}
+
+//==============================================================================
 /// metallib 는 MSL 과 함께 실리고 두 번 구워도 같은 바이트다. 고른 컴파일러가 없으면 까는 법을 말한다.
 //==============================================================================
 #[test]

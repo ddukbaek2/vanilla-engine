@@ -92,7 +92,7 @@ fn main() {
 cargo run --example quickstart
 ```
 
-`vanilla_nativegraphics::install()` 한 줄이 그 운영체제의 그래픽 API 를 고릅니다. 맥은 Metal, 윈도우는 DirectX 12, 다른 곳은 OpenGL 과 WebGL2 입니다. Metal 과 DirectX 12 는 미리 구운 셰이더로 그리므로 개발 기계에는 굽는 도구를 한 번 깝니다. 깔지 않아도 게임은 OpenGL 로 돕니다. (출시할 때 셰이더를 굽는 법은 [TOOLS.md](tools/TOOLS.md) 의 shaderbaker 절)
+`vanilla_nativegraphics::install()` 한 줄이 그 운영체제의 그래픽 API 를 고릅니다. 맥은 Metal(맥 11 부터, 그 앞의 맥은 OpenGL), 윈도우는 DirectX 12, 다른 곳은 OpenGL 과 WebGL2 입니다. Metal 과 DirectX 12 는 미리 구운 셰이더로 그리므로 개발 기계에는 굽는 도구를 한 번 깝니다. 깔지 않아도 게임은 OpenGL 로 돕니다. (출시할 때 셰이더를 굽는 법은 [TOOLS.md](tools/TOOLS.md) 의 shaderbaker 절)
 
 ```bash
 brew install glslang spirv-cross                                          # 맥

@@ -7,10 +7,12 @@ use crate::dxil::has_hash;
 use crate::edgeguard::add_edge_guard;
 use crate::screenaxis::add_screen_axis;
 use crate::source::{write_compile_errors, PreparedSource};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use vanilla::graphicsdevice::shaderpack::{read_msl_build_options, ShaderTarget, FRAGMENT_STAGE, VERTEX_STAGE};
+use std::time::Duration;
+use vanilla::graphicsdevice::shaderpack::{read_msl_build_options, run_with_time_limit, ShaderTarget, FRAGMENT_STAGE, VERTEX_STAGE};
 
 /// 이 도구를 확인한 glslang 의 앞자리 판. (다르면 알리기만 한다)
 const VERIFIED_GLSLANG_VERSION: &str = "16.";
@@ -26,6 +28,8 @@ pub(crate) const STAGE_EXTENSION_LIST: [&str; 2] = ["vert", "frag"];
 const DXIL_PROFILE_LIST: [&str; 2] = ["vs_6_0", "ps_6_0"];
 /// metal 에 주는 언어의 판과 가장 낮은 맥. (MSL 2.3 을 읽는 첫 맥이 11 이고, 글로 지을 때도 같은 판이다)
 const METALLIB_ARGUMENT_LIST: [&str; 2] = ["-std=macos-metal2.3", "-mmacosx-version-min=11.0"];
+/// 프로그램 하나를 부르는 시간의 한도. (셰이더 하나는 길어야 몇 초다, 엔진이 이 도구를 기다리는 한도보다 짧아야 한다)
+const PROGRAM_TIME_LIMIT: Duration = Duration::from_secs(120);
 /// 도구의 판에서 dxc 의 앞에 오는 글.
 pub(crate) const DXC_VERSION_PREFIX: &str = ", dxc ";
 /// 도구의 판에서 metal 의 앞에 오는 글.
@@ -91,7 +95,7 @@ impl Drop for WorkFolder {
 }
 
 //==============================================================================
-/// 프로그램 하나를 불러 끝 코드와 두 출력을 받기.
+/// 프로그램 하나를 불러 끝 코드와 두 출력을 받기. (PROGRAM_TIME_LIMIT 을 넘으면 끝내고 까닭을 준다)
 //==============================================================================
 fn run_program(program: &Path, argument_list: &[&str], folder: Option<&Path>) -> std::io::Result<(bool, Vec<u8>, String)> {
 	let mut command = Command::new(program);
@@ -99,7 +103,7 @@ fn run_program(program: &Path, argument_list: &[&str], folder: Option<&Path>) ->
 	if let Some(folder) = folder {
 		command.current_dir(folder);
 	}
-	let output = command.output()?;
+	let output = run_with_time_limit(&mut command, PROGRAM_TIME_LIMIT)?;
 	Ok((output.status.success(), output.stdout, String::from_utf8_lossy(&output.stderr).into_owned()))
 }
 
@@ -125,8 +129,14 @@ impl Toolchain {
 		let find_program = |name: &str, option: &str, chosen_path: Option<&Path>, name_list: &[&str], argument: &str| -> Result<(PathBuf, String), String> {
 			let candidate_list: Vec<PathBuf> = chosen_path.map_or_else(|| name_list.iter().map(PathBuf::from).collect(), |path| vec![read_absolute_program(path)]);
 			for candidate in &candidate_list {
-				if let Ok((_, standard_output, standard_error)) = run_program(candidate, &[argument], None) {
-					return Ok((candidate.clone(), join_output(&standard_output, &standard_error)));
+				match run_program(candidate, &[argument], None) {
+					Ok((_, standard_output, standard_error)) => {
+						return Ok((candidate.clone(), join_output(&standard_output, &standard_error)));
+					}
+					Err(error) if error.kind() == ErrorKind::TimedOut => {
+						return Err(format!("{} 를 부르지 못했다. ({})", name, error));
+					}
+					Err(_) => {}
 				}
 			}
 			let place = chosen_path.map_or(String::from("PATH 에 없다"), |path| format!("{} 을 부르지 못한다", path.display()));
@@ -152,10 +162,13 @@ impl Toolchain {
 	//==============================================================================
 	pub fn find_dxc(&mut self, path: Option<&Path>) -> Result<(), String> {
 		let program = path.map_or_else(|| PathBuf::from("dxc"), read_absolute_program);
-		let Ok((_, standard_output, standard_error)) = run_program(&program, &["--version"], None) else {
+		let (_, standard_output, standard_error) = run_program(&program, &["--version"], None).map_err(|error| {
+			if error.kind() == ErrorKind::TimedOut {
+				return format!("dxc 를 부르지 못했다. ({})", error);
+			}
 			let place = path.map_or(String::from("PATH 에 없다"), |path| format!("{} 을 부르지 못한다", path.display()));
-			return Err(format!("dxc 를 찾지 못했다. ({}) DXIL 을 구울 때만 쓴다.\n  까는 법: 윈도우 `winget install Microsoft.DirectX.ShaderCompiler`, 맥은 LunarG 의 Vulkan SDK(https://vulkan.lunarg.com/sdk/home), 리눅스는 그 SDK 나 https://github.com/microsoft/DirectXShaderCompiler/releases 의 linux_dxc 묶음\n  다른 자리에 있으면 --dxc <경로> 로 준다. DXIL 이 필요 없으면 --target msl,spirv 로 굽는다.", place));
-		};
+			format!("dxc 를 찾지 못했다. ({}) DXIL 을 구울 때만 쓴다.\n  까는 법: 윈도우 `winget install Microsoft.DirectX.ShaderCompiler`, 맥은 LunarG 의 Vulkan SDK(https://vulkan.lunarg.com/sdk/home), 리눅스는 그 SDK 나 https://github.com/microsoft/DirectXShaderCompiler/releases 의 linux_dxc 묶음\n  다른 자리에 있으면 --dxc <경로> 로 준다. DXIL 이 필요 없으면 --target msl,spirv 로 굽는다.", place)
+		})?;
 		self.dxc = Some((program, read_dxc_version(&join_output(&standard_output, &standard_error))));
 		self.compile_dxil(b"float4 main() : SV_Position { return 0.0; }\n", VERTEX_STAGE).map(|_| ())
 	}
@@ -178,7 +191,11 @@ impl Toolchain {
 			}
 		};
 		// 컴포넌트를 받지 않은 Xcode 는 metal 이 있어도 판을 말하지 않고 실패한다.
-		let version = run_program(&program, &["--version"], None).ok().filter(|(is_run, _, _)| *is_run).and_then(|(_, standard_output, _)| read_metal_version(&String::from_utf8_lossy(&standard_output)));
+		let version_output = run_program(&program, &["--version"], None);
+		if let Some(error) = version_output.as_ref().err().filter(|error| error.kind() == ErrorKind::TimedOut) {
+			return Err(format!("애플의 Metal 컴파일러를 부르지 못했다. ({})", error));
+		}
+		let version = version_output.ok().filter(|(is_run, _, _)| *is_run).and_then(|(_, standard_output, _)| read_metal_version(&String::from_utf8_lossy(&standard_output)));
 		let Some(version) = version else {
 			return Err(format!("애플의 Metal 컴파일러를 부르지 못했다. ({}) metallib 를 구울 때만 쓴다.\n  까는 법: 맥에 Xcode 를 깔고 `xcodebuild -downloadComponent MetalToolchain`\n  다른 자리에 있으면 --metal <경로> 로 준다. metallib 가 필요 없으면 --target 에서 뺀다.", program.display()));
 		};

@@ -160,7 +160,7 @@ fn check_assembled(target: &Target) {
 		"light": { "sunDirection": [-0.5, -1, -0.4], "sunColor": [1, 0.95, 0.9], "skyColor": [0.3, 0.35, 0.45], "groundColor": [0.2, 0.18, 0.15], "fillDirection": [0.8, -0.2, -0.5], "fillColor": [0.1, 0.12, 0.2], "pointLights": [{ "position": [1.5, 1.6, 1], "color": [1, 0.7, 0.4], "intensity": 3, "range": 6, "castsShadow": true }] },
 		"environment": { "sky": { "zenithColor": [0.2, 0.3, 0.6] }, "reflectionResolution": 32, "isSkyVisible": true, "exposure": 0.8, "backgroundColor": [0.1, 0.2, 0.3] },
 		"shadow": { "resolution": 512, "filter": "pcss16", "strength": 0.8, "depthBias": 1.5, "normalBias": 1, "focusPosition": [0, 0.5, 0], "extent": 4, "nearDistance": 0.5, "farDistance": 20, "atlas": { "resolution": 512, "tileResolution": 128 } },
-		"toon": { "shade": { "step": 0.45, "feather": 0.05, "color": [0.5, 0.4, 0.6] }, "rimLight": { "color": [0.3, 0.3, 0.4], "power": 4, "feather": 0.4 } },
+		"toon": { "shade": { "step": 0.45, "feather": 0.05, "color": [0.5, 0.4, 0.6] }, "rimLight": { "color": [0.3, 0.3, 0.4], "power": 4, "feather": 0.4, "lift": 0.1 } },
 		"postProcess": { "sampleCount": 4, "depthBits": 24, "exposure": 1.1, "toneMapping": "neutral", "bloom": { "isEnabled": true, "strength": 0.4, "thresholdStart": 0.8, "thresholdEnd": 1.4 }, "ambientOcclusion": { "isEnabled": true, "intensity": 0.6, "radius": 0.3 }, "vignetteStrength": 0.2, "colorGrade": { "saturation": 0.9, "contrast": 1.05 }, "fxaa": { "isEnabled": true, "sharpenStrength": 0.2 } },
 		"screenOutline": { "color": [0.2, 0.05, 0.05, 1], "width": 1.5, "crease": { "angle": 50, "width": 1, "opacity": 0.5 } },
 		"materials": [{ "name": "floor", "type": "lit", "baseColorFactor": [0.4, 0.45, 0.4], "roughnessFactor": 0.3, "metallicFactor": 0.1 }, { "name": "ball", "type": "toon", "tintColor": [0.9, 0.5, 0.3, 1], "specularScale": 0.5, "castsShadow": true }],
@@ -197,6 +197,7 @@ fn check_assembled(target: &Target) {
 	let light_response = light_set.get_light_response_mut();
 	light_response.set_shade(ToonShade { step: 0.45, feather: 0.05, color: [0.5, 0.4, 0.6], ..ToonShade::default() });
 	light_response.set_rim_light([0.3, 0.3, 0.4], 4.0, 0.4, light_response.get_rim_light().light_mask);
+	light_response.set_rim_lift(0.1);
 	let no_outline = ToonPartOptions { has_outline: false, ..ToonPartOptions::default() };
 	let floor_mesh = create_mesh(gl, &renderer, &create_box_geometry(6.0, 0.2, 6.0), no_outline);
 	let ball_mesh = create_mesh(gl, &renderer, &create_sphere_geometry(0.4, 32, 20, std::f64::consts::PI), no_outline);

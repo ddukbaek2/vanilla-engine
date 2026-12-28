@@ -3,7 +3,7 @@
 // - 쓰는 법 (러스트 저장소에서, 원본은 읽기만 한다):
 //   NODE_PATH=$(npm root -g) node tests/assets/scene3d/scene3dcompare.mjs <원본 저장소 경로> <폴더>
 //   안에서 SCREEN_DUMP_PATH=<폴더> cargo test --lib screens_for_comparison 으로 러스트 쪽을 그린다. (--skip-rust 를 주면 이미 그린 것을 쓴다)
-// - 장면: 기본 씬 셋(스튜디오, 툰, 실사)에 여우(Survey 1.2 초)와 VRM, 예제 씬(camp)의 카메라 셋과 저녁, 여러 칸을 고친 씬. 두 쪽 다 엔진 없이 그린다. (엔진이 있으면 품질 단계가 끼어든다, 크롬은 헤드리스)
+// - 장면: 기본 씬 셋(스튜디오, 툰, 실사)에 여우(Survey 1.2 초)와 VRM, 예제 씬(camp)의 카메라 셋과 저녁, 여러 칸을 고친 씬, FBX(스킨 모형 마네킹과, 원본 시험의 도우미로 <폴더>/fbx 에 지은 상자: 센티미터에 +Y 위와 +Z 위, 클립, 재질 셋, 든 그림과 바깥 그림과 없는 그림, 이어받은 툰). 두 쪽 다 엔진 없이 그린다. (엔진이 있으면 품질 단계가 끼어든다, 크롬은 헤드리스)
 // - 결과: <폴더>/compare.json (장면마다 RGB 의 평균 차이, 가장 큰 차이, 2 와 16 을 넘는 화소의 몫, 저장한 글이 같은지)과 <이름>_vanillajs.png, <이름>_vanillaengine.png, <이름>_diff.png(차이의 4 배)
 //==============================================================================
 import childProcess from "node:child_process";
@@ -23,6 +23,7 @@ fs.mkdirSync(folderText, { recursive: true });
 
 const FOX = "examples/assets/ancientmountain/fox.glb";
 const VRM = "examples/assets/toonshading/VRM1_Constraint_Twist_Sample.vrm";
+const MANNEQUIN = "examples/assets/ancientmountain/mannequin.fbx";
 const CAMP = { scene: "examples/assets/scene3d/camp.scene3d.json", directory: "examples/assets/scene3d/", size: [960, 540] };
 const sceneList = [];
 for (const name of ["studio", "toon", "realistic"]) {
@@ -44,6 +45,29 @@ sceneList.push({ name: "edited", scene: "tests/assets/scene3d/toon.scene3d.json"
 	["postProcess", { vignetteStrength: 0.3, bloom: { strength: 0.6 }, colorGrade: { saturation: 1.1, contrast: 1.05 } }], ["shadow", { filter: "pcss16", margin: 0.1 }], ["toon", { backlight: { color: [0.4, 0.3, 0.2] }, bandCount: null }],
 	["environment", { backgroundColor: [0.3, 0.4, 0.5] }], ["fog", null], ["fog", { color: [0.3, 0.4, 0.5], startDistance: 4, endDistance: 1e1 }],
 ], fitCamera: 1.15 });
+for (const name of ["studio", "toon", "realistic"]) {
+	sceneList.push({ name: name + "_mannequin_fbx", scene: `tests/assets/scene3d/${name}.scene3d.json`, size: [960, 720], model: MANNEQUIN });
+}
+const { createPatternPng, createTestFbx } = await import(pathToFileURL(path.join(originalPath, "tests/graphics3d/fbxfixture.mjs")).href);
+const fbxPath = path.join(folderText, "fbx");
+fs.mkdirSync(path.join(fbxPath, "textures"), { recursive: true });
+const fbxFileTable = {
+	"embedded.fbx": createTestFbx({ imageBytes: createPatternPng() }), "zup.fbx": createTestFbx({ up: [0, 0, 1], front: [0, -1, 0] }), "missing.fbx": createTestFbx({ imageRelativeName: "nothing.png", imageFileName: "nothing.png" }),
+	"textures/pattern.png": createPatternPng(),
+};
+for (const [name, bytes] of Object.entries(fbxFileTable)) {
+	fs.writeFileSync(path.join(fbxPath, name), bytes);
+}
+for (const [name, model, isFollowed] of [["embedded", "embedded.fbx", false], ["zup", "zup.fbx", false], ["missing", "missing.fbx", false], ["toon", "zup.fbx", true]]) {
+	const sceneFile = path.join(fbxPath, name + ".scene3d.json");
+	fs.writeFileSync(sceneFile, JSON.stringify({
+		kind: "scene3d", version: 1, cameras: [{ name: "main", eyePosition: [1.2, 1.3, 2.6], targetPosition: [0.15, 0.55, 0], nearDistance: 0.1, farDistance: 20 }],
+		materials: [{ name: "followed", type: "toon", isMaterialFollowed: true }, { name: "floor", baseColorFactor: [0.4, 0.42, 0.45] }], shadow: {}, light: { sunDirection: [0.4, -0.8, -0.5] },
+		objects: [{ name: "model", model: model, animation: { clip: "Swing", time: 0.4, isPlaying: false }, ...(isFollowed ? { material: "followed" } : {}) }, { name: "floor", mesh: { type: "plane", width: 6, depth: 6 }, material: "floor" }],
+	}));
+	const scene = path.relative(enginePath, sceneFile);
+	sceneList.push({ name: "fbx_" + name, scene: scene, directory: path.dirname(scene) + "/", size: [640, 480] });
+}
 fs.writeFileSync(path.join(folderText, "scenes.json"), JSON.stringify(sceneList));
 
 if (!process.argv.includes("--skip-rust")) {
@@ -81,8 +105,8 @@ function writePng(filePath, pixels, width, height) {
 	fs.writeFileSync(filePath, Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), createChunk("IHDR", header), createChunk("IDAT", zlib.deflateSync(rows)), createChunk("IEND", Buffer.alloc(0))]));
 }
 
-// /original/ 은 원본 저장소, /engine/ 은 러스트 저장소의 파일.
-const rootTable = { "/original/": originalPath, "/engine/": enginePath };
+// /original/ 은 원본 저장소, /engine/ 은 러스트 저장소의 파일. (지은 FBX 는 /engine/ 에서 본 ../ 자리라 주소에서는 /files/ 로 바꾼다)
+const rootTable = { "/original/": originalPath, "/engine/": enginePath, "/files/": path.join(folderText, "fbx") };
 const server = http.createServer((request, response) => {
 	const requestPath = decodeURIComponent(new URL(request.url, "http://localhost").pathname);
 	const prefix = Object.keys(rootTable).find((name) => requestPath.startsWith(name));
@@ -113,14 +137,15 @@ try {
 			const { Scene3D } = await import("/original/import.js");
 			const canvas = Object.assign(document.getElementById("canvas"), { width: item.size[0], height: item.size[1] });
 			const gl = canvas.getContext("webgl2", { antialias: false, stencil: true, preserveDrawingBuffer: true });
+			const readAddress = (filePath) => item.name.startsWith("fbx_") ? "/files/" + filePath.split("/fbx/").pop() : "/engine/" + filePath;
 			const readFile = async (filePath) => {
-				const response = await fetch(new URL("/engine/" + (item.directory ?? "") + filePath, location.href));
+				const response = await fetch(new URL(readAddress((item.directory ?? "") + filePath), location.href));
 				if (!response.ok) {
 					throw new Error("missing file " + filePath);
 				}
 				return new Uint8Array(await response.arrayBuffer());
 			};
-			const scene = await Scene3D.createFromFiles(gl, await (await fetch("/engine/" + item.scene)).text(), readFile);
+			const scene = await Scene3D.createFromFiles(gl, await (await fetch(readAddress(item.scene))).text(), readFile);
 			scene.getRenderer().setAsyncProgramBuild(false);
 			if (item.model !== undefined) {
 				await scene.findSlot().setModel(item.model, new Uint8Array(await (await fetch("/engine/" + item.model)).arrayBuffer()));

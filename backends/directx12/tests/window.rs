@@ -205,7 +205,7 @@ mod checks {
 	//==============================================================================
 	fn check_hidden_window(request: &GraphicsDeviceRequest) {
 		let [width, height] = request.screen_size;
-		// 수직 동기를 켰으면 주사율만큼 쉰다.
+		// 넘기지 않는 프레임은 수직 동기를 껐어도 주사율만큼 쉰다.
 		for use_vertical_sync in [true, false] {
 			let mut request = request.clone();
 			request.use_vertical_sync = use_vertical_sync;
@@ -221,7 +221,7 @@ mod checks {
 			println!("숨긴 창 30 프레임, 수직 동기 {}: {:.3} 초", use_vertical_sync, second_count);
 			assert_eq!(device.read_window_values().map(|(_, count)| count), Some(0), "숨긴 창에 넘겼다");
 			assert!(second_count < 3.0, "숨긴 창에서 화면을 기다렸다");
-			assert!(!use_vertical_sync || second_count > 0.08, "넘기지 않는 프레임이 쉬지 않고 돌았다");
+			assert!(second_count > 0.08, "넘기지 않는 프레임이 쉬지 않고 돌았다");
 		}
 
 		// 윈도우의 창이 아니면 까닭을 준다.
@@ -312,6 +312,10 @@ mod checks {
 		for is_inside_frame in [false, true] {
 			let device = create_window_device(request).expect("앞서 지었다");
 			device.keep_presented_screen();
+			// 지우지 않은 채 장치를 버리는 고정 버퍼. (하나라도 남으면 잃은 장치를 붙들어 새 장치를 짓지 못한다)
+			for kind in [BufferKind::Vertex, BufferKind::Index] {
+				device.create_buffer(&BufferDescriptor { label: "Window test", kind, update: BufferUpdate::Rarely, byte_count: 1024, initial_bytes: Some(&[7; 1024]) }).expect("고정 버퍼");
+			}
 			draw_pattern_frame(&device, request.screen_size, 1);
 			if is_inside_frame {
 				device.begin_frame(request.screen_size).unwrap();

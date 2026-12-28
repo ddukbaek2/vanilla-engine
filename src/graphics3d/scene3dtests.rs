@@ -8,6 +8,7 @@
 use crate::core::asset::AssetLoadHandle;
 use crate::core::graphic::GlFramebuffer;
 use crate::graphics3d::scene3d::{Scene3D, SceneFileFetcher, SceneFileSource};
+use crate::graphics3d::scene3dfbx::tests::{create_pattern_png, create_test_fbx, TestFbxOptions};
 use crate::graphics3d::scene3ddocument::{parse_scene_text, SceneSection3D};
 use crate::GlContext;
 use serde_json::{json, Value};
@@ -85,7 +86,7 @@ fn create_fetched_scene(gl: &GlContext, json_text: &str) -> (Scene3D, RequestTab
 		closure_table.borrow_mut().insert(String::from(path), load_handle.clone());
 		load_handle
 	};
-	let file_source = SceneFileSource::Fetch(SceneFileFetcher { request: Rc::new(RefCell::new(request)), table: HashMap::new() });
+	let file_source = SceneFileSource::Fetch(SceneFileFetcher { request: Rc::new(RefCell::new(request)), table: HashMap::new(), fbx_texture_table: HashMap::new() });
 	(Scene3D::create_from_document(gl, parse_scene_text(json_text).expect("씬 글"), file_source).expect("씬"), request_table)
 }
 
@@ -181,6 +182,137 @@ fn lightmap_files_are_requested_after_bake_data() {
 	assert!(scene.is_ready());
 	let immediate_scene = Scene3D::create_from_files(gl, &json_text, read_file).expect("씬");
 	assert_eq!(draw_scene(gl, framebuffer, &immediate_scene), pixels);
+	immediate_scene.destroy(gl);
+	scene.destroy(gl);
+}
+
+//==============================================================================
+/// 두 화면에서 눈에 띄게 다른 화소의 수.
+//==============================================================================
+fn count_differences(pixels: &[u8], others: &[u8]) -> usize {
+	pixels.chunks_exact(4).zip(others.chunks_exact(4)).filter(|(pixel, other)| (0..3).any(|channel| pixel[channel].abs_diff(other[channel]) > 8)).count()
+}
+
+//==============================================================================
+/// FBX 상자를 그리는 씬의 글.
+//==============================================================================
+fn create_fbx_scene(model: &str, is_swinging: bool) -> String {
+	let mut object = json!({ "name": "model", "model": model });
+	if is_swinging {
+		object["animation"] = json!({ "clip": "Swing", "time": 0.999, "isPlaying": false });
+	}
+	json!({
+		"kind": "scene3d", "version": 1,
+		"cameras": [{ "name": "main", "eyePosition": [0.8, 0.9, 3], "targetPosition": [0.1, 0.6, 0], "nearDistance": 0.1, "farDistance": 20 }],
+		"objects": [object],
+	}).to_string()
+}
+
+//==============================================================================
+/// 센티미터, 미터, 단위를 적지 않은 것, Z 위로 저장한 같은 FBX 가 같은 화면이다. 바깥 텍스처를 찾고, 없으면 그것 없이 그리고 알린다. (원본 scene3dfbxchrome.test.mjs 의 1, 3, 4, 5, 6)
+//==============================================================================
+#[test]
+fn fbx_models_stand_the_same_in_any_unit_and_axis() {
+	let glow_context = create_context();
+	let gl: &GlContext = &glow_context;
+	let framebuffer = create_target(gl, SIZE);
+	let read_test_file = |path: &str| -> Result<Vec<u8>, String> {
+		let embedded = || TestFbxOptions { image_bytes: Some(create_pattern_png()), ..TestFbxOptions::default() };
+		Ok(match path {
+			"centimeter.fbx" | "renamed.glb" => create_test_fbx(embedded()),
+			"meter.fbx" => create_test_fbx(TestFbxOptions { unit_scale_factor: Some(100.0), ..embedded() }),
+			"nounit.fbx" => create_test_fbx(TestFbxOptions { unit_scale_factor: None, ..embedded() }),
+			"zup.fbx" => create_test_fbx(TestFbxOptions { up: [0.0, 0.0, 1.0], front: [0.0, -1.0, 0.0], ..embedded() }),
+			"relative/box.fbx" | "beside/box.fbx" | "missing/box.fbx" => create_test_fbx(TestFbxOptions::default()),
+			"relative/textures/pattern.png" | "beside/pattern.png" => create_pattern_png(),
+			"targa/box.fbx" => create_test_fbx(TestFbxOptions { image_bytes: Some(vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 24, 0, 1, 2, 3]), ..TestFbxOptions::default() }),
+			"empty.fbx" => create_test_fbx(TestFbxOptions { has_mesh: false, ..TestFbxOptions::default() }),
+			"ascii.fbx" => b"; FBX 7.4.0 project file\nFBXHeaderExtension:  {\n}\n".to_vec(),
+			_ => {
+				return Err(format!("missing file {}", path));
+			}
+		})
+	};
+	let draw_model = |model: &str, is_swinging: bool| {
+		let scene = Scene3D::create_from_files(gl, &create_fbx_scene(model, is_swinging), read_test_file).expect(model);
+		let pixels = draw_scene(gl, framebuffer, &scene);
+		let warning_list = scene.find_object("model").expect("물체").get_model_warning_list();
+		scene.destroy(gl);
+		(pixels, warning_list)
+	};
+	let (pixels, warning_list) = draw_model("centimeter.fbx", false);
+	let (swing_pixels, _) = draw_model("centimeter.fbx", true);
+	assert!(warning_list.is_empty(), "{:?}", warning_list);
+	// 원본 시험의 5000 화소(320 x 240)를 이 판의 넓이로 줄인 수.
+	let drawn_count = count_differences(&pixels, &vec![0; pixels.len()]);
+	assert!(drawn_count > 800, "그려진 화소: {}", drawn_count);
+	assert!(count_differences(&pixels, &swing_pixels) > 200, "클립으로 팔이 움직인다");
+	for model in ["meter.fbx", "nounit.fbx", "zup.fbx", "renamed.glb", "relative/box.fbx", "beside/box.fbx"] {
+		let (other_pixels, other_warning_list) = draw_model(model, false);
+		// 배정밀도로 옮긴 자리의 끝자리가 달라 모서리의 화소 몇 개는 다를 수 있다.
+		assert!(count_differences(&pixels, &other_pixels) <= 8 && other_warning_list.is_empty(), "{}: {}", model, count_differences(&pixels, &other_pixels));
+		assert!(count_differences(&swing_pixels, &draw_model(model, true).0) <= 8, "{} 의 Swing", model);
+	}
+	let (missing_pixels, missing_warning_list) = draw_model("missing/box.fbx", false);
+	assert!(count_differences(&pixels, &missing_pixels) > 200, "그림 없이 그린다");
+	assert!(missing_warning_list.len() == 1 && missing_warning_list[0].contains("missing/textures/pattern.png, missing/pattern.png"), "{:?}", missing_warning_list);
+	assert!(draw_model("targa/box.fbx", false).1.concat().contains("pattern.png"));
+	assert_eq!(draw_model("empty.fbx", false).1.len(), 1);
+
+	// 읽지 못하면 거절하고 그대로.
+	let scene = Scene3D::create_from_files(gl, &create_fbx_scene("centimeter.fbx", false), read_test_file).expect("씬");
+	let text = scene.to_json_text();
+	let error_message = scene.find_object("model").expect("물체").set_model(gl, Some("ascii.fbx"), None).err().expect("글로 저장한 FBX");
+	assert!(error_message.contains("ascii.fbx") && error_message.contains("이진(Binary) FBX"), "{}", error_message);
+	assert!(scene.to_json_text() == text && draw_scene(gl, framebuffer, &scene) == pixels);
+	scene.destroy(gl);
+
+	// 이어받은 재질. (정면에서 앞면의 위와 아래, 팔, 재질의 색은 선형이라 화면에서는 밝아진다)
+	let mut followed_data: Value = serde_json::from_str(&create_fbx_scene("centimeter.fbx", false)).expect("씬");
+	followed_data["materials"] = json!([{ "name": "flat", "type": "unlit", "isMaterialFollowed": true }]);
+	followed_data["objects"][0]["material"] = json!("flat");
+	followed_data["cameras"] = json!([{ "name": "main", "isOrthographic": true, "orthographicHeight": 1.2, "eyePosition": [0, 0.5, 3], "targetPosition": [0, 0.5, 0], "nearDistance": 0.1, "farDistance": 20 }]);
+	let followed_scene = Scene3D::create_from_files(gl, &followed_data.to_string(), read_test_file).expect("씬");
+	let followed_pixels = draw_scene(gl, framebuffer, &followed_scene);
+	let units = f64::from(SIZE[1]) / 1.2;
+	for (x, y, color) in [(0.0, 0.8, [230, 20, 20]), (0.0, 0.2, [20, 20, 230]), (0.5, 0.8, [243, 231, 89])] {
+		let offset = (((y - 0.5) * units + f64::from(SIZE[1]) / 2.0) as usize * SIZE[0] as usize + (x * units + f64::from(SIZE[0]) / 2.0) as usize) * 4;
+		assert!((0..3).all(|channel| followed_pixels[offset + channel].abs_diff(color[channel]) <= 3), "이어받은 색 {:?}: {:?}", color, &followed_pixels[offset..offset + 3]);
+	}
+	followed_scene.destroy(gl);
+	assert_eq!(unsafe { gl.get_error() }, 0);
+}
+
+//==============================================================================
+/// 받는 씬은 FBX 를 받은 뒤 바깥 텍스처를 찾을 자리의 차례대로 부탁하고, 다 받으면 그 자리에서 읽은 씬과 같은 화면이다.
+//==============================================================================
+#[test]
+fn fbx_textures_are_requested_after_the_model() {
+	let glow_context = create_context();
+	let gl: &GlContext = &glow_context;
+	let framebuffer = create_target(gl, SIZE);
+	let embedded_bytes = create_test_fbx(TestFbxOptions { image_bytes: Some(create_pattern_png()), ..TestFbxOptions::default() });
+	let immediate_scene = Scene3D::create_from_files(gl, &create_fbx_scene("models/box.fbx", false), move |_| Ok(embedded_bytes.clone())).expect("씬");
+	let pixels = draw_scene(gl, framebuffer, &immediate_scene);
+	let (scene, request_table) = create_fetched_scene(gl, &create_fbx_scene("models/box.fbx", false));
+	for (path, result) in [("models/box.fbx", Ok(create_test_fbx(TestFbxOptions::default()))), ("models/textures/pattern.png", Err(String::from("없다"))), ("models/pattern.png", Ok(create_pattern_png()))] {
+		assert!(!scene.is_ready());
+		let request_list = std::mem::take(&mut *request_table.borrow_mut());
+		assert_eq!(request_list.keys().collect::<Vec<&String>>(), [path]);
+		request_list[path].finish(result);
+		draw_scene(gl, framebuffer, &scene);
+	}
+	assert!(scene.is_ready() && scene.find_object("model").expect("물체").get_model_warning_list().is_empty());
+	assert_eq!(draw_scene(gl, framebuffer, &scene), pixels);
+
+	// 바이트를 준 FBX 도 텍스처를 부탁한다. (준 텍스처는 부탁하지 않는다)
+	let object = scene.find_object("model").expect("물체");
+	let task = object.set_model(gl, Some("given.fbx"), Some(&create_test_fbx(TestFbxOptions::default()))).expect("고침");
+	assert!(!task.is_finished() && request_table.borrow().keys().eq(["textures/pattern.png"]));
+	scene.set_file_bytes("pattern.png", Some(create_pattern_png()));
+	finish_requests(&request_table);
+	assert_eq!(draw_scene(gl, framebuffer, &scene), pixels);
+	assert!(matches!(task.get_result(), Some(Ok(()))) && object.get_model_warning_list().is_empty());
 	immediate_scene.destroy(gl);
 	scene.destroy(gl);
 }

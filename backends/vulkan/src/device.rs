@@ -14,7 +14,7 @@ use crate::pass::{PassState, CHANGED_BLOCK, CHANGED_PIPELINE, CHANGED_TEXTURE, C
 use crate::pipeline::PipelineCache;
 use crate::quads::{Quad, QuadKind, QuadRenderer};
 use crate::renderpass::FramebufferTable;
-use crate::texture::{read_layer_count, read_level_size, ImageView, ResourcePlan, Sampler, SurfaceRecord, TargetAttachment, TextureBuilder, TextureRecord, TextureResource};
+use crate::texture::{read_layer_count, read_level_size, ImageState, ImageView, ResourcePlan, Sampler, SurfaceRecord, TargetAttachment, TextureBuilder, TextureRecord, TextureResource};
 use crate::vertexinput::{BufferMemory, BufferRecord};
 use crate::window::{WindowOutput, WINDOW_FORMAT};
 use crate::windowtarget::{WindowSurface, WindowTarget};
@@ -739,12 +739,15 @@ impl GraphicsDevice for VulkanDevice {
 	}
 
 	//==============================================================================
-	/// 텍스처 짓기. (처음 바이트는 고리 버퍼를 거쳐 올린다)
+	/// 텍스처 짓기. (처음 바이트는 고리 버퍼를 거쳐 올린다, 판에 붙이는 텍스처는 먼저 비운다)
 	//==============================================================================
 	fn create_texture(&self, descriptor: &TextureDescriptor) -> Result<TextureHandle, String> {
 		let state = &mut *self.state.borrow_mut();
 		let record = TextureRecord::new(&mut state.builder, descriptor, &self.limits)?;
 		let level_count = record.level_count;
+		if descriptor.needs_clear() {
+			state.commands.clear_fresh_target(&record.resource, if record.is_target { ImageState::Target } else { ImageState::Sampled });
+		}
 		let texture = TextureHandle::from_index(state.texture_table.insert(record));
 		let Some(initial_data) = descriptor.initial_data else {
 			return Ok(texture);
@@ -922,11 +925,12 @@ impl GraphicsDevice for VulkanDevice {
 	}
 
 	//==============================================================================
-	/// 표면 짓기.
+	/// 표면 짓기. (비워 둔다)
 	//==============================================================================
 	fn create_surface(&self, descriptor: &SurfaceDescriptor) -> Result<SurfaceHandle, String> {
 		let state = &mut *self.state.borrow_mut();
 		let record = SurfaceRecord::new(&mut state.builder, descriptor, &self.limits)?;
+		state.commands.clear_fresh_target(&record.attachment.resource, ImageState::Target);
 		Ok(SurfaceHandle::from_index(state.surface_table.insert(record)))
 	}
 
@@ -1170,6 +1174,10 @@ impl GraphicsDevice for VulkanDevice {
 		state.frame_serial_list.push_back(serial);
 		let is_presented = window_semaphores.is_some() && state.present_window(serial);
 		let serials = state.commands.read_serials();
+		// 쉬는 프로그램이 앞 프레임에 올린 자리를 쥐고 있으면 그 덩어리를 다시 쓰지 못한다.
+		for program in state.program_table.iter_mut().filter_map(ProgramRecord::find_ready_mut) {
+			program.release_uploads(serials[0]);
+		}
 		state.buffers.trim(serials);
 		state.descriptor_tables.trim(serials);
 		state.framebuffers.sweep();

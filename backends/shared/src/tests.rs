@@ -109,6 +109,11 @@ fn only_changed_blocks_are_uploaded() {
 		is_uploaded
 	});
 	assert_eq!([upload(program, 1), upload(program, 1), upload(program, 2)], [[true; 2], [false; 2], [true; 2]]);
+	// 지난 차례의 자리만 놓는다.
+	program.release_uploads(2);
+	assert_eq!(upload(program, 2), [false; 2]);
+	program.release_uploads(3);
+	assert_eq!(upload(program, 2), [true; 2]);
 	let (transform, tints) = (program.find_uniform("transform").expect("행렬"), program.find_uniform("tints[1]").expect("색"));
 	let matrix = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
 	assert!(!program.write_uniform(transform, UniformValue::Matrix3(&matrix)));

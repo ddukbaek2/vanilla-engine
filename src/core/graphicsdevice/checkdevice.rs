@@ -1043,6 +1043,12 @@ impl GraphicsDevice for CheckDevice {
 			let filled_image_count = (0..filled_level_count).map(|level| read_layer_count(descriptor.shape, level)).sum::<u32>() as usize;
 			(0..filled_image_count).for_each(|image_index| content.write_all_aspects(image_index));
 		}
+		if descriptor.needs_clear() {
+			// 장치가 비워 준다. (색 0, 깊이 1, 스텐실 0. generate_mipmap 이 채울 아래 단계는 약속에 들지 않는다)
+			let cleared_level_count = if descriptor.usage.is_mipmap_generated && !descriptor.usage.is_render_target { 1 } else { descriptor.level_count };
+			let cleared_image_count = (0..cleared_level_count).map(|level| read_layer_count(descriptor.shape, level)).sum::<u32>() as usize;
+			(0..cleared_image_count.min(image_count)).for_each(|image_index| content.write_all_aspects(image_index));
+		}
 		let serial = memory.create_serial();
 		memory.texture_table.insert(texture, TextureMemory { serial, label: String::from(descriptor.label), shape: descriptor.shape, format: descriptor.format, size: descriptor.size, level_count: descriptor.level_count.max(1), usage: descriptor.usage, sampler: descriptor.sampler, sampler_revision: 0, content });
 		Ok(texture)
@@ -1300,7 +1306,9 @@ impl GraphicsDevice for CheckDevice {
 		let surface = self.inner.create_surface(descriptor)?;
 		self.expect_new_handle(!memory.surface_table.contains_key(&surface), NAME, descriptor.label);
 		let serial = memory.create_serial();
-		memory.surface_table.insert(surface, SurfaceMemory { serial, label: String::from(descriptor.label), format: descriptor.format, size: descriptor.size, sample_count: descriptor.sample_count, content: ImageContent::new(descriptor.format, 1) });
+		let mut content = ImageContent::new(descriptor.format, 1);
+		content.write_all_aspects(0);
+		memory.surface_table.insert(surface, SurfaceMemory { serial, label: String::from(descriptor.label), format: descriptor.format, size: descriptor.size, sample_count: descriptor.sample_count, content });
 		Ok(surface)
 	}
 

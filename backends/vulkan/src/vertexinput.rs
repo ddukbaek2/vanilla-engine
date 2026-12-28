@@ -3,10 +3,11 @@
 //! - 쓰기는 앞서 맡긴 그리기가 쓰기 전의 내용을 읽게 한다. GPU 가 아직 읽을 수 있는 자리면 새 자리를 받아 쓰고 다음 그리기부터 그 자리를 건다. 나머지를 버리지 않는 쓰기면 앞의 내용을 옮겨 온다.
 //! - 다만 한 번도 쓰지 않은 자리에 잇는 쓰기는 새 자리를 받지 않는다. 앞서 맡긴 그리기가 읽을 내용이 없던 자리다.
 //! - 거의 고치지 않는 정점과 색인은 GPU 의 메모리에 두고 앞 명령에서 옮겨 쓴다. 나머지(유니폼도)는 CPU 가 바로 쓰는 메모리에 둔다.
+//! - CPU 가 바로 쓰는 메모리는 읽기에는 아주 느릴 수 있다. (캐시를 거치지 않는다) 그래서 앞의 내용이 필요했던 버퍼는 그때부터 내용의 사본을 보통 메모리에 쥐고, 다음부터는 그것을 읽는다. 통째로만 고치는 버퍼에는 사본이 없다.
 //==============================================================================
 use crate::commands::CommandStream;
 use crate::memory::{BufferArena, BufferSlice, BufferSource, StaticBufferArena};
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use vanilla::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate};
 
 /// 버퍼의 메모리 셋.
@@ -64,6 +65,8 @@ pub(crate) struct BufferRecord {
 	pub(crate) last_use_serial: Cell<u64>,
 	/// 지금 자리에 앞 명령에서 옮겨 쓴 차례. (GPU 의 메모리만)
 	copy_serial: u64,
+	/// 내용의 사본. (CPU 가 바로 쓰는 메모리의 버퍼만, 앞의 내용을 처음 읽을 때 뜨고 그 뒤로는 쓸 때마다 같이 고친다. byte_count 보다 짧지 않다)
+	content_copy: OnceCell<Vec<u8>>,
 }
 
 impl BufferRecord {
@@ -77,7 +80,7 @@ impl BufferRecord {
 			}
 		}
 		let is_fixed = descriptor.update == BufferUpdate::Rarely && descriptor.kind != BufferKind::Uniform;
-		let mut record = BufferRecord { label: String::from(descriptor.label), is_fixed, slice: None, byte_count: descriptor.byte_count, written_range: [0, 0], last_use_serial: Cell::new(0), copy_serial: 0 };
+		let mut record = BufferRecord { label: String::from(descriptor.label), is_fixed, slice: None, byte_count: descriptor.byte_count, written_range: [0, 0], last_use_serial: Cell::new(0), copy_serial: 0, content_copy: OnceCell::new() };
 		if descriptor.byte_count > 0 {
 			record.slice = Some(record.allocate(memory, commands, descriptor.byte_count)?);
 			if let Some(initial_bytes) = descriptor.initial_bytes {
@@ -97,6 +100,10 @@ impl BufferRecord {
 		};
 		if !self.is_fixed {
 			slice.write(byte_offset, bytes);
+			if let Some(content_copy) = self.content_copy.get_mut() {
+				content_copy.resize(self.byte_count, 0);
+				content_copy[byte_offset..byte_offset + bytes.len()].copy_from_slice(bytes);
+			}
 			return Ok(());
 		}
 		let serial = commands.get_serial();
@@ -158,6 +165,14 @@ impl BufferRecord {
 	}
 
 	//==============================================================================
+	/// 지금의 내용. (CPU 가 바로 쓰는 메모리의 버퍼만, 처음 부를 때만 그 메모리를 읽는다)
+	//==============================================================================
+	pub(crate) fn read_content(&self) -> &[u8] {
+		let content_copy = self.content_copy.get_or_init(|| self.slice.as_ref().map_or_else(Vec::new, |slice| slice.read(self.byte_count).to_vec()));
+		&content_copy[..self.byte_count]
+	}
+
+	//==============================================================================
 	/// 앞 자리의 내용을 새 자리로 옮기기.
 	//==============================================================================
 	fn move_content(&mut self, commands: &mut CommandStream, slice: &BufferSlice) {
@@ -165,7 +180,7 @@ impl BufferRecord {
 			return;
 		};
 		if !self.is_fixed {
-			slice.write(0, previous_slice.read(self.byte_count));
+			slice.write(0, self.read_content());
 			return;
 		}
 		// 앞 자리에 이 앞 명령에서 쓴 것이 있을 수 있어 그 뒤에 읽는다.
