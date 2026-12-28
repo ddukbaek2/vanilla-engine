@@ -4,22 +4,21 @@
 //!   판은 화면을 보고 노멀만 판마다 다르다. 보는 쪽은 직교라 어디서나 +Z 다.
 //! - 감마와 선형 색 공간 모두 본다. (그림을 푸는 곡선과 화면에 쓰는 곡선이 감마는 pow 2.2, 선형은 sRGB 표준 곡선)
 //! - 텍스처 흐름, 화면 비율 바깥선, 기본 빛 따라가기, 지우기도 보고, GL 오류가 없다.
-//! - 같은 판을 뼈대 모형(SkinnedModel)으로 읽어 드로어블마다의 꼴로 그려도 같은 화소다.
+//! - 같은 판을 뼈대 모형(SkinnedModel)으로 읽어 MtoonMaterialSet::load_for_skinned_model 의 드로어블마다의 꼴로 그려도 같은 화소다. (노드 차례가 장면 나무의 차례와 달라도)
 //! - 뼈대 모형의 바깥선 껍데기는 read_glb_arrays_with_options 가 지은 껍데기와 화소마다 같고, 뼈대와 모프를 따르고, 켜지 않은 모형에는 없다.
 //==============================================================================
 
 use serde_json::{json, Value};
 
 use super::glbmeshreader::{read_glb_arrays_with_options, ToonGlbReadOptions};
-use super::mtoonmaterial::{encode_mtoon_color, MtoonPixels};
+use super::mtoonmaterial::MtoonPixels;
 use super::mtoonmaterialset::MtoonMaterialSet;
 use super::mtoonmaterialtests::{create_mtoon_glb, create_mtoon_glb_with_layout, create_mtoon_material, TestLayout, TestPlate};
-use super::toonmaterial::{ToonMaterial, ToonMaterialChunks};
 use super::toonrenderer::{ToonDrawOptions, ToonMesh, ToonRenderer, ToonRendererOptions};
 use crate::base::matrix4::Matrix4;
 use crate::core::colorspace::ColorSpace;
 use crate::core::glcontext::GlContext;
-use crate::{DrawQueue3D, DrawableKey3D, DrawableOptions3D, SkinnedModel, Vector3};
+use crate::{DrawQueue3D, SkinnedModel, Vector3};
 use glow::HasContext;
 
 /// 빛이 나아가는 쪽. (+Z 판의 dot(N, L) 은 0.8)
@@ -357,7 +356,6 @@ fn outline_widths_match_material() {
 
 //==============================================================================
 /// 뼈대 모형(SkinnedModel)의 드로어블마다의 꼴로 주어도 메시로 그린 것과 같은 화소다.
-/// - 드로어블은 프리미티브의 차례라 재질 범위와 하나씩 짝이다. 번호 자리는 드로어블의 것이라 0 으로 두고, 꼭짓점 색에 없는 바탕색은 틴트로 준다.
 /// - 읽기 꼴을 주지 않고 읽은 모형의 드로어블에는 껍데기가 없어 MToon 의 껍데기 바깥선은 나오지 않는다.
 //==============================================================================
 #[test]
@@ -368,7 +366,6 @@ fn skinned_model_draws_same_plates() {
 	bind_target(gl);
 	let cases = create_cases();
 	let glb = create_plate_glb(&cases, &create_images(), true);
-	let toon_material = ToonMaterial::new(ToonMaterialChunks { name: String::from("mtoon"), ..ToonMaterialChunks::default() });
 	for color_space in [ColorSpace::Gamma, ColorSpace::Linear] {
 		let mut renderer = create_renderer(gl, color_space);
 		let read_options = ToonGlbReadOptions { is_mtoon_followed: true, ..ToonGlbReadOptions::default() };
@@ -384,11 +381,8 @@ fn skinned_model_draws_same_plates() {
 			mesh_queue.add_mesh(&mesh, &Matrix4::create_identity(), ToonDrawOptions { joint_matrices: Some(&joint_matrices), ..draw_options });
 		}
 		let mesh_colors = read_plates(&draw_queue(gl, &mut renderer, &mesh_queue));
-		let drawable_options_list: Vec<DrawableOptions3D> = material_set.get_draw_options_list().into_iter().zip(arrays.material_ranges.iter()).enumerate().map(|(drawable_index, (draw_options, material_range))| {
-			let [red, green, blue, _] = material_range.base_color_factor;
-			let [red, green, blue] = encode_mtoon_color([red, green, blue], color_space);
-			DrawableOptions3D { drawable: DrawableKey3D::Index(drawable_index), options: ToonDrawOptions { material: Some(&toon_material), tint_color: [red, green, blue, 1.0], index_start: 0, index_count: 0, has_outline: false, ..draw_options } }
-		}).collect();
+		let mut drawable_set = MtoonMaterialSet::load_for_skinned_model(gl, &renderer, &glb).expect("드로어블마다의 묶음");
+		let drawable_options_list = drawable_set.get_drawable_options_list();
 		let mut skinned_queue = DrawQueue3D::new();
 		skinned_queue.add_skinned_model(&skinned_model, &Matrix4::create_identity(), ToonDrawOptions::default(), &drawable_options_list);
 		let skinned_colors = read_plates(&draw_queue(gl, &mut renderer, &skinned_queue));
@@ -398,13 +392,16 @@ fn skinned_model_draws_same_plates() {
 		}
 		drop(skinned_queue);
 		drop(mesh_queue);
+		drop(drawable_options_list);
+		drawable_set.destroy(gl, &renderer);
+		assert!(drawable_set.get_drawable_options_list().is_empty());
 		material_set.destroy(gl, &renderer);
 		skinned_model.destroy(gl);
 	}
 }
 
 //==============================================================================
-/// 바깥선 시험의 모형 하나. (상자 넷, 0 은 모프와 꼭짓점 색, 1 은 굵기 그림, 2 는 바깥선이 없고, 3 은 _MainTex 의 옮김으로 그림의 오른쪽 반(초록)을 읽는 0.x)
+/// 바깥선 시험의 모형 하나. (상자 넷, 0 은 모프와 꼭짓점 색, 1 은 굵기 그림, 2 는 바깥선이 없고, 3 은 _MainTex 의 옮김으로 그림의 오른쪽 반(초록)을 읽는 0.x, 노드를 나눈 모형에는 MToon 이 아닌 빛나는 상자를 더한다)
 //==============================================================================
 fn create_shell_glb(layout: &TestLayout) -> Vec<u8> {
 	let red_material = json!({ "pbrMetallicRoughness": { "baseColorFactor": [1, 0, 0, 1] } });
@@ -414,7 +411,7 @@ fn create_shell_glb(layout: &TestLayout) -> Vec<u8> {
 		extension["outlineLightingMixFactor"] = json!(0);
 		create_mtoon_material(extension, red_material.clone())
 	};
-	let materials = vec![
+	let mut materials = vec![
 		create_outlined(json!({ "outlineWidthMode": "worldCoordinates", "outlineWidthFactor": 0.1 })),
 		create_outlined(json!({ "outlineWidthMode": "worldCoordinates", "outlineWidthFactor": 0.2, "outlineWidthMultiplyTexture": { "index": 0 } })),
 		create_mtoon_material(json!({ "shadeColorFactor": [0, 0, 0] }), red_material.clone()),
@@ -427,7 +424,11 @@ fn create_shell_glb(layout: &TestLayout) -> Vec<u8> {
 		"textureProperties": { "_MainTex": 1 }
 	});
 	let create_plate = |center: [f64; 2], material: usize| -> TestPlate { TestPlate { center, material, is_box: true, ..TestPlate::default() } };
-	let plates = vec![TestPlate { morph: Some([0.3, 0.2, 0.0]), color: Some([0.0, 0.0, 1.0, 1.0]), ..create_plate([1.0, 1.0], 0) }, create_plate([3.0, 1.0], 1), create_plate([1.0, 3.0], 2), create_plate([3.0, 3.0], 3)];
+	let mut plates = vec![TestPlate { morph: Some([0.3, 0.2, 0.0]), color: Some([0.0, 0.0, 1.0, 1.0]), ..create_plate([1.0, 1.0], 0) }, create_plate([3.0, 1.0], 1), create_plate([1.0, 3.0], 2), create_plate([3.0, 3.0], 3)];
+	if layout.is_split {
+		materials.push(json!({ "pbrMetallicRoughness": { "baseColorFactor": [0.2, 0.1, 0.05, 1] }, "emissiveFactor": [0.4, 0.2, 0.1] }));
+		plates.push(TestPlate { size: 0.5, ..create_plate([4.5, 2.0], 4) });
+	}
 	let images = [create_solid_image([255, 128, 0]), MtoonPixels { width: 2, height: 1, data: vec![255, 0, 0, 255, 0, 255, 0, 255] }];
 	create_mtoon_glb_with_layout(&plates, &materials, &images, &json!({ "extensions": { "VRM": { "materialProperties": [{}, {}, {}, legacy_properties] } } }), layout)
 }
@@ -443,6 +444,8 @@ struct ShellResult {
 	blue_count: usize,
 	/// 0.x 상자 가운데의 색.
 	legacy_color: [f64; 3],
+	/// MToon 이 아닌 빛나는 판의 색. (노드를 나눈 모형만)
+	emissive_color: [f64; 3],
 }
 
 //==============================================================================
@@ -478,17 +481,14 @@ fn compare_shell_scene(gl: &GlContext, renderer: &mut ToonRenderer, glb: &[u8], 
 	}).collect();
 	skinned_model.apply_pose(&pose_values);
 	skinned_model.set_morph_weight("raise", morph_weight);
-	let toon_material = ToonMaterial::new(ToonMaterialChunks { name: String::from("mtoon"), ..ToonMaterialChunks::default() });
-	let arrays = read_glb_arrays_with_options(glb, None, Some(color_space), Some(&read_options)).expect("읽기");
-	let drawable_options_list: Vec<DrawableOptions3D> = material_set.get_draw_options_list().into_iter().zip(arrays.material_ranges.iter()).enumerate().map(|(drawable_index, (draw_options, material_range))| {
-		let [red, green, blue, _] = material_range.base_color_factor;
-		let [red, green, blue] = encode_mtoon_color([red, green, blue], color_space);
-		DrawableOptions3D { drawable: DrawableKey3D::Index(drawable_index), options: ToonDrawOptions { material: Some(&toon_material), tint_color: [red, green, blue, 1.0], index_start: 0, index_count: 0, outline_index_start: 0, outline_index_count: 0, ..draw_options } }
-	}).collect();
+	let mut drawable_set = MtoonMaterialSet::load_for_skinned_model(gl, renderer, glb).expect("드로어블마다의 묶음");
+	let drawable_options_list = drawable_set.get_drawable_options_list();
 	let mut skinned_queue = DrawQueue3D::new();
 	skinned_queue.add_skinned_model(&skinned_model, &Matrix4::create_identity(), ToonDrawOptions::default(), &drawable_options_list);
 	let skinned_pixels = draw_queue(gl, renderer, &skinned_queue);
 	drop(skinned_queue);
+	drop(drawable_options_list);
+	drawable_set.destroy(gl, renderer);
 	let morph_weights = [morph_weight as f32];
 	let joint_matrices = skinned_model.get_skin_list()[0].joint_matrix_array.clone();
 	let mut mesh_queue = DrawQueue3D::new();
@@ -499,7 +499,7 @@ fn compare_shell_scene(gl: &GlContext, renderer: &mut ToonRenderer, glb: &[u8], 
 	drop(mesh_queue);
 	let maximum_difference = mesh_pixels.iter().zip(skinned_pixels.iter()).map(|(mesh_value, skinned_value)| mesh_value.abs_diff(*skinned_value)).max().unwrap_or(0);
 	assert!(maximum_difference <= 1, "{name}: read_glb_arrays_with_options 의 껍데기와 다른 화소 {maximum_difference}");
-	let mut result = ShellResult { green_count: 0, green_top: 0, blue_count: 0, legacy_color: read_pixel(&skinned_pixels, 3.0, 3.0) };
+	let mut result = ShellResult { green_count: 0, green_top: 0, blue_count: 0, legacy_color: read_pixel(&skinned_pixels, 3.0, 3.0), emissive_color: read_pixel(&skinned_pixels, 4.5, 2.0) };
 	for (pixel_index, pixel) in skinned_pixels.chunks(4).enumerate() {
 		if pixel[..3] == [0, 255, 0] {
 			result.green_count += 1;
@@ -533,6 +533,7 @@ fn skinned_model_outline_follows_body() {
 	let shell_glb = create_shell_glb(&TestLayout { is_skinned: true, ..TestLayout::default() });
 	let node = json!({ "translation": [4.5, 0.2, 0], "rotation": [0, 0, 0.05f64.sin(), 0.05f64.cos()], "scale": [-0.9, 0.9, 0.9] });
 	let static_shell_glb = create_shell_glb(&TestLayout { node, ..TestLayout::default() });
+	let split_glb = create_shell_glb(&TestLayout { is_split: true, ..TestLayout::default() });
 	let keep_pose = |_: &str, _: &mut [f64; 10]| {};
 	let bend_pose = |name: &str, values: &mut [f64; 10]| {
 		if name == "bend" {
@@ -546,6 +547,8 @@ fn skinned_model_outline_follows_body() {
 		let bent = compare_shell_scene(gl, &mut renderer, &shell_glb, &bend_pose, 0.0, "굽힌 자세");
 		let morphed = compare_shell_scene(gl, &mut renderer, &shell_glb, &bend_pose, 0.8, "모프");
 		compare_shell_scene(gl, &mut renderer, &static_shell_glb, &keep_pose, 0.8, "뒤집힌 노드");
+		let split = compare_shell_scene(gl, &mut renderer, &split_glb, &keep_pose, 0.0, "노드 차례가 다른 GLB");
+		assert!(split.emissive_color[0] > split.emissive_color[1] && split.emissive_color[1] > 60.0, "MToon 이 아닌 재질의 빛남 {:?}", split.emissive_color);
 		// 위쪽 본이 오른쪽과 위로 움직이면 바깥선의 맨 위도 따라 올라간다. (0.2 월드가 8 화소, 돌림으로 더 오른다) 모프는 거기서 더 옮긴다.
 		assert!(bent.green_top >= rest.green_top + 8, "바깥선이 뼈대를 따름 {} -> {}", rest.green_top, bent.green_top);
 		assert_ne!(morphed.green_count, bent.green_count, "바깥선이 모프를 따름");

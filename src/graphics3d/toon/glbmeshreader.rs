@@ -221,7 +221,7 @@ impl ShellReadOptions<'_> {
 //==============================================================================
 /// 재질의 선형 baseColorFactor 를 꼭짓점 sRGB 색으로. (감마 색 공간은 pow 1 / 2.2, 선형 색 공간은 sRGB 표준 곡선, 원본 readVertexBaseColor, add_primitive 의 몸 색과 같은 셈)
 //==============================================================================
-fn read_vertex_base_color(base_color: [f64; 4], color_space: ColorSpace) -> [f64; 3] {
+pub(crate) fn read_vertex_base_color(base_color: [f64; 4], color_space: ColorSpace) -> [f64; 3] {
 	let encode = |value: f64| -> f64 {
 		if color_space == ColorSpace::Linear {
 			let linear = value.clamp(0.0, 1.0);
@@ -1386,24 +1386,58 @@ fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, pr
 		}
 		draw_options = Some(mtoon_draw_options);
 	}
-	builder.add_material_range(ToonMaterialRange {
+	builder.add_material_range(ToonMaterialRange { draw_options, mtoon, ..create_material_range(chunks, primitive, part_node, index_start, index_count, uvs.is_some()) });
+	Ok(())
+}
+
+//==============================================================================
+/// 프리미티브의 재질 범위. (원본 createMaterialRange, 그리기 꼴과 MToon 서술은 부르는 쪽이 얹는다)
+//==============================================================================
+fn create_material_range(chunks: &GlbChunks, primitive: &Value, part_node: &Value, index_start: usize, index_count: usize, has_uv: bool) -> ToonMaterialRange {
+	let material = read_material(chunks, primitive);
+	ToonMaterialRange {
 		name: String::from(material["name"].as_str().unwrap_or("")),
 		material_index: primitive["material"].as_u64().map(|material_index| material_index as usize),
 		node_name: read_node_name(part_node),
 		index_start,
 		index_count,
 		extras: if material["extras"].is_object() { material["extras"].clone() } else { Value::Object(serde_json::Map::new()) },
-		alpha_mode,
+		alpha_mode: String::from(material["alphaMode"].as_str().unwrap_or("OPAQUE")),
 		alpha_cutoff: material["alphaCutoff"].as_f64().unwrap_or(0.5),
-		base_color_factor: base_color,
+		base_color_factor: read_float_array(&material["pbrMetallicRoughness"]["baseColorFactor"], [1.0; 4]),
 		emissive_factor: read_float_array(&material["emissiveFactor"], [0.0; 3]),
 		base_color_image: read_texture_image(chunks, &material["pbrMetallicRoughness"]["baseColorTexture"]),
-		emissive_image,
-		has_uv: uvs.is_some(),
-		draw_options,
-		mtoon,
-	});
-	Ok(())
+		emissive_image: read_texture_image(chunks, &material["emissiveTexture"]),
+		has_uv,
+		draw_options: None,
+		mtoon: None,
+	}
+}
+
+//==============================================================================
+/// 뼈대 모형(SkinnedModel)의 드로어블마다의 재질 범위. (원본 readGlbDrawableRanges, MToon 을 따른다, 기하는 읽지 않는다)
+/// - 차례는 SkinnedModel 의 드로어블과 같은 노드 번호 차례다. (read_glb_arrays 의 재질 범위는 장면 나무를 도는 차례라 다를 수 있다)
+/// - 드로어블은 저마다 제 모형이라 그리기 꼴에 번호 범위가 없다. (index_start 와 index_count 는 0)
+//==============================================================================
+pub(crate) fn read_glb_drawable_ranges(bytes: &[u8], color_space: ColorSpace) -> Result<Vec<ToonMaterialRange>, String> {
+	let mut chunks = read_glb_chunks(bytes)?;
+	prepare_mtoon_read(&mut chunks, None);
+	let mut material_ranges = Vec::new();
+	for node in chunks.json["nodes"].as_array().into_iter().flatten() {
+		for primitive in read_primitives(&chunks, node).iter() {
+			let mut material_range = create_material_range(&chunks, primitive, node, 0, 0, primitive["attributes"]["TEXCOORD_0"].is_u64());
+			let material = read_material(&chunks, primitive);
+			let mut draw_options = create_surface_draw_options(material, 0, 0);
+			material_range.mtoon = read_mtoon_description(&chunks.json, material);
+			if let Some(mtoon) = material_range.mtoon.as_ref() {
+				draw_options = create_mtoon_draw_options(draw_options, mtoon, &material_range.alpha_mode, color_space);
+				draw_options.has_outline = is_mtoon_outlined(mtoon);
+			}
+			material_range.draw_options = Some(draw_options);
+			material_ranges.push(material_range);
+		}
+	}
+	Ok(material_ranges)
 }
 
 //==============================================================================

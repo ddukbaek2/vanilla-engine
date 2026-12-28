@@ -2,6 +2,7 @@
 //! VRM 툰 재질(MToon)의 그리기 꼴 묶음. (vanilla.js graphics3d/toon/mtoonmaterialset.js, 재질 범위마다의 그리기 꼴과 그것이 쓰는 텍스처, 재질마다의 빛 묶음을 쥔다)
 //! - read_glb_arrays_with_options 를 is_mtoon_followed 로 읽은 재질 범위를 받는다. MToon 이 아닌 범위는 바탕 텍스처와 빛남 텍스처만 더한다.
 //! - 그리기 꼴은 get_draw_options_list 가 재질 범위의 차례로 준다. 그대로 ToonRenderer::draw_mesh 나 DrawQueue3D::add_mesh 에 주고, 뼈대가 있으면 joint_matrices 를, 표정이 있으면 morph_weights 를 더해 쓴다.
+//! - 뼈대 모형(SkinnedModel)은 load_for_skinned_model 로 지어 get_drawable_options_list 를 DrawQueue3D::add_skinned_model 이나 ToonRenderer::draw_skinned_model 의 드로어블마다의 꼴로 준다.
 //! - 그늘 띠와 림과 바탕빛 고르기는 재질마다 달라 빛 묶음(ToonLightSet)을 재질마다 하나 둔다. 값은 렌더러의 기본 빛 묶음에서 베껴 온다.
 //!   기본 빛을 고치면 update 를 부른 뒤부터 따라간다. (판 번호가 같으면 베끼지 않는다) 그림자는 렌더러의 기본 빛 묶음 것을 받는다.
 //! - 텍스처 흐름(uvAnimationScroll)은 update 가 uv_transform 의 옮김으로 건다.
@@ -32,15 +33,43 @@
 //! 	Ok(())
 //! }
 //! ```
+//!
+//! VRM 을 뼈대 모형으로 그리기
+//! ```rust,no_run
+//! use vanilla::{Camera3D, DrawQueue3D, Matrix4, MtoonMaterialSet, SkinnedModel, ToonDrawOptions, ToonGlbReadOptions, ToonRenderer, Vector3};
+//!
+//! fn draw_skinned_model(gl: &vanilla::GlContext, bytes: &[u8]) -> Result<(), String> {
+//! 	let mut renderer = ToonRenderer::new(gl)?;
+//! 	let read_options = ToonGlbReadOptions { is_mtoon_followed: true, ..ToonGlbReadOptions::default() };
+//! 	let mut skinned_model = SkinnedModel::load_from_bytes_with_options(gl, bytes, None, renderer.get_color_space(), Some(&read_options))?;
+//! 	let mut material_set = MtoonMaterialSet::load_for_skinned_model(gl, &renderer, bytes)?;
+//! 	let mut camera = Camera3D::new();
+//! 	camera.set_perspective(0.8, 0.1, 100.0);
+//! 	camera.look_at(Vector3::create(0.0, 1.5, 4.0), Vector3::create(0.0, 1.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+//! 	skinned_model.update(1.0 / 60.0);
+//! 	material_set.update(&renderer, 1.0 / 60.0);
+//! 	let drawable_options_list = material_set.get_drawable_options_list();
+//! 	let mut queue = DrawQueue3D::new();
+//! 	queue.add_skinned_model(&skinned_model, &Matrix4::create_identity(), ToonDrawOptions::default(), &drawable_options_list);
+//! 	queue.draw(gl, &mut renderer, &camera);
+//! 	drop(queue);
+//! 	drop(drawable_options_list);
+//! 	material_set.destroy(gl, &renderer);
+//! 	skinned_model.destroy(gl);
+//! 	Ok(())
+//! }
+//! ```
 //==============================================================================
 use std::collections::HashMap;
 
 use crate::core::graphic::GlTexture;
 use crate::core::glcontext::GlContext;
-use crate::graphics3d::toon::glbmeshreader::{decode_glb_image, read_glb_images};
+use crate::graphics3d::skinnedmodelmesh::{DrawableKey3D, DrawableOptions3D};
+use crate::graphics3d::toon::glbmeshreader::{decode_glb_image, read_glb_drawable_ranges, read_glb_images, read_vertex_base_color};
 use crate::graphics3d::toon::meshbuilder::ToonMaterialRange;
 use crate::graphics3d::toon::mtoonmaterial::{apply_mtoon_ambient_light, apply_mtoon_light_response, encode_mtoon_color, is_color_given, is_mtoon_outlined, multiply_mtoon_pixels, pack_mtoon_mask_pixels, read_mtoon_outline_width_pixels, resolve_mtoon_shade, MtoonDescription, MtoonOutlineWidthMode, MtoonPixels, MtoonTexture};
 use crate::graphics3d::toon::toonlightset::ToonLightSet;
+use crate::graphics3d::toon::toonmaterial::{ToonMaterial, ToonMaterialChunks};
 use crate::graphics3d::toon::toonrenderer::{ToonDrawOptions, ToonRenderer, ToonTextureOptions};
 
 /// 그림 차례마다의 풀어 낸 그림.
@@ -104,6 +133,8 @@ pub struct MtoonMaterialSet {
 	environment_key: Option<(u64, u64)>,
 	/// 마지막으로 베낀 빛 반응의 판 번호.
 	response_version: Option<u64>,
+	/// 뼈대 모형의 드로어블을 툰으로 그리게 하는 재질. (load_for_skinned_model 로 지은 묶음만)
+	toon_material: Option<ToonMaterial>,
 }
 
 //==============================================================================
@@ -168,6 +199,31 @@ impl MtoonMaterialSet {
 	}
 
 	//==============================================================================
+	/// 뼈대 모형(SkinnedModel)의 드로어블마다의 묶음. (재질 범위를 따로 읽지 않아도 된다, 원본 loadForSkinnedModel)
+	/// - 드로어블마다의 꼴은 get_drawable_options_list 로 받는다. 드로어블은 저마다 제 모형이라 번호 범위가 없고, 바탕색은 tint_color 에, 툰으로 그리게 하는 ToonMaterial 은 material 에 담아 둔다.
+	/// - 바깥선은 모형도 is_mtoon_followed 로 읽어야 나온다. (SkinnedModel::load_from_bytes_with_options, 켜지 않고 읽은 모형에는 껍데기가 없어 몸만 그린다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `renderer`: 그릴 렌더러.
+	/// - `bytes`: GLB 파일 전체. (모형을 읽은 것)
+	///
+	/// # 돌려줌
+	/// 지은 묶음. (다 쓰면 destroy) GLB 가 아니거나 그림을 풀지 못하거나 텍스처를 짓지 못하면 Err(까닭 글).
+	//==============================================================================
+	pub fn load_for_skinned_model(gl: &GlContext, renderer: &ToonRenderer, bytes: &[u8]) -> Result<MtoonMaterialSet, String> {
+		let color_space = renderer.get_color_space();
+		let material_ranges = read_glb_drawable_ranges(bytes, color_space)?;
+		let mut material_set = MtoonMaterialSet::load(gl, renderer, bytes, &material_ranges)?;
+		for (draw_entry, material_range) in material_set.draw_list.iter_mut().zip(material_ranges.iter()) {
+			let [red, green, blue] = read_vertex_base_color(material_range.base_color_factor, color_space);
+			draw_entry.draw_options.tint_color = [red, green, blue, 1.0];
+		}
+		material_set.toon_material = Some(ToonMaterial::new(ToonMaterialChunks { name: String::from("mtoon"), ..ToonMaterialChunks::default() }));
+		Ok(material_set)
+	}
+
+	//==============================================================================
 	/// 재질 범위 하나의 그리기 꼴 짓기.
 	//==============================================================================
 	fn add_material_range(&mut self, source: &TextureSource, material_range: &ToonMaterialRange) -> Result<(), String> {
@@ -209,7 +265,8 @@ impl MtoonMaterialSet {
 		let create_reference = |image_index: Option<usize>| -> Option<MtoonTexture> { image_index.map(|image_index| MtoonTexture { image_index, ..MtoonTexture::default() }) };
 		draw_options.base_color_texture = self.read_image_texture(source, create_reference(material_range.base_color_image), true)?;
 		draw_options.emissive_texture = self.read_image_texture(source, create_reference(material_range.emissive_image), true)?;
-		if draw_options.emissive_texture.is_some() {
+		// 드로어블(번호 범위가 없는 것)은 꼭짓점에 구운 빛남이 없어 그림이 없어도 색을 건다.
+		if draw_options.emissive_texture.is_some() || (material_range.index_count == 0 && is_color_given(material_range.emissive_factor)) {
 			draw_options.emissive_color = encode_mtoon_color(material_range.emissive_factor, source.renderer.get_color_space());
 		}
 		Ok(())
@@ -335,8 +392,19 @@ impl MtoonMaterialSet {
 		self.draw_list.iter().map(|draw_entry| {
 			let mut draw_options: ToonDrawOptions<'_> = draw_entry.draw_options;
 			draw_options.light_set = draw_entry.light_position.map(|light_position| &self.light_list[light_position].light_set);
+			draw_options.material = self.toon_material.as_ref();
 			draw_options
 		}).collect()
+	}
+
+	//==============================================================================
+	/// 뼈대 모형의 드로어블마다의 꼴 반환. (load_for_skinned_model 로 지은 묶음의 것, 원본 getDrawableOptionsList)
+	///
+	/// # 돌려줌
+	/// DrawQueue3D::add_skinned_model 과 ToonRenderer::draw_skinned_model 의 drawable_options_list. (get_draw_options_list 와 같은 값이라 update 와 update_screen_outline 이 그대로 걸린다)
+	//==============================================================================
+	pub fn get_drawable_options_list(&self) -> Vec<DrawableOptions3D<'_>> {
+		self.get_draw_options_list().into_iter().enumerate().map(|(drawable_index, options)| DrawableOptions3D { drawable: DrawableKey3D::Index(drawable_index), options }).collect()
 	}
 
 	//==============================================================================
