@@ -2,7 +2,7 @@
 
 엔진 저장소를 고치지 않고 OpenGL 이 아닌 그래픽 API(Metal, DirectX 12, Vulkan, 기기 전용 API)로 vanilla-engine 을 그리게 하려는 사람이 읽는 글이다. 엔진 밖의 크레이트 하나가 `GraphicsDevice` 트레이트를 구현하고, 게임의 시작 파일이나 바깥 플랫폼이 그것을 엔진에 끼운다. 게임의 코드는 그대로다.
 
-보기가 셋 있다. 저장소의 `backends/metal` 과 `backends/directx12` 는 이 트레이트를 맥의 Metal 과 윈도우의 DirectX 12 로 모두 구현한 크레이트이고(둘 다 창에 낸다. 게임은 시작 파일에서 `vanilla_metal::install();` 이나 `vanilla_directx12::install();` 한 줄을 부른다. 운영체제에 맞는 것을 고르기만 하려면 `backends/native` 의 `vanilla_nativegraphics::install();` 이다. `backends/vulkan` 은 Vulkan 1.1 로 같은 것을 짓고 `vanilla_vulkan::install();` 로 끼운다. 리눅스에서는 메사의 소프트웨어 드라이버(lavapipe)로, 맥에서는 MoltenVK 로 돌려 보았고 진짜 GPU 의 드라이버에서는 아직이다. `backends/native` 는 고르지 않는다), `tools/externalgraphicsdevice` 는 부른 수만 세는 가장 작은 장치를 두 길로 끼워 돌리는 크레이트다.
+보기가 넷 있다. 저장소의 `backends/metal` 과 `backends/directx12` 는 이 트레이트를 맥의 Metal 과 윈도우의 DirectX 12 로 모두 구현한 크레이트이고(둘 다 창에 낸다. 게임은 시작 파일에서 `vanilla_metal::install();` 이나 `vanilla_directx12::install();` 한 줄을 부른다. 운영체제에 맞는 것을 고르기만 하려면 `backends/native` 의 `vanilla_nativegraphics::install();` 이다. `backends/vulkan` 은 Vulkan 1.1 로 같은 것을 짓고 `vanilla_vulkan::install();` 로 끼운다. 리눅스에서는 메사의 소프트웨어 드라이버(lavapipe)로, 맥에서는 MoltenVK 로 돌려 보았고 진짜 GPU 의 드라이버에서는 아직이다. `backends/native` 는 고르지 않는다), `tools/externalgraphicsdevice` 는 부른 수만 세는 가장 작은 장치를 두 길로 끼워 돌리는 크레이트다.
 
 ## 1. 언제 쓰는가
 
@@ -56,7 +56,7 @@ let location = UniformLocationHandle::from_index(0);
 
 ### 3.1 같이 쓰는 코드
 
-트레이트를 구현하는 데 드는 일 가운데 그래픽 API 와 상관없는 것은 크레이트 `backends/shared`(vanilla-engine-backendshared)에 모여 있다. `backends/metal` 과 `backends/directx12` 가 이것으로 지어졌다. 쓰지 않아도 되고, 필요한 것만 골라 써도 된다. 엔진 하나에만 기대고 운영체제를 부르는 것이 없어 어느 표적에서나 지어진다.
+트레이트를 구현하는 데 드는 일 가운데 그래픽 API 와 상관없는 것은 크레이트 `backends/shared`(vanilla-engine-backendshared)에 모여 있다. `backends/metal` 과 `backends/directx12` 와 `backends/vulkan` 이 이것으로 지어졌다. 쓰지 않아도 되고, 필요한 것만 골라 써도 된다. 엔진 하나에만 기대고 운영체제를 부르는 것이 없어 어느 표적에서나 지어진다.
 
 ```toml
 [dependencies]
@@ -308,9 +308,9 @@ end_frame                                화면의 패스를 열었으니 화면
 
 엔진과 게임의 셰이더는 GLSL ES 3.00 의 글이다. 백엔드는 글을 옮기지 않고, 미리 구운 꾸러미에서 두 글의 SHA-256 으로 옮긴 셰이더와 되비추기 자료를 찾는다. 굽는 도구는 `tools/shaderbaker` 다. ([TOOLS.md](../../tools/TOOLS.md) 의 shaderbaker 절)
 
-1. 게임을 데스크탑에서 OpenGL 로 돌려 짓는 셰이더와 그리는 파이프라인을 모두 적는다. `VANILLA_SHADER_RECORD_PATH=<글 폴더>` 여러 번, 여러 기계에서 돌려 모아도 된다. 품질 설정의 단계와 항목, 창의 크기와 비, 렌더 배율, 화면의 멀티샘플, 기계의 한도가 바뀌면 엔진이 지을 셰이더는 그 실행에 나오지 않아도 함께 적힌다. 게임의 내용(재질, 켠 효과, 빛의 꼴)은 그 실행에서 쓴 것만 적히므로 게임의 화면을 골고루 지나간다.
+1. 게임을 데스크탑에서 OpenGL 로 돌려 짓는 셰이더와 그리는 파이프라인을 모두 적는다. `VANILLA_GRAPHICS_DEVICE=opengl VANILLA_SHADER_RECORD_PATH=<글 폴더>` (백엔드를 끼운 게임은 앞의 것을 주어야 OpenGL 로 돈다) 여러 번, 여러 기계에서 돌려 모아도 된다. 품질 설정의 단계와 항목, 창의 크기와 비, 렌더 배율, 화면의 멀티샘플, 기계의 한도가 바뀌면 엔진이 지을 셰이더는 그 실행에 나오지 않아도 함께 적힌다. 게임의 내용(재질, 켠 효과, 빛의 꼴)은 그 실행에서 쓴 것만 적히므로 게임의 화면을 골고루 지나간다.
 2. 굽는다. `shaderbaker <글 폴더> --output shaders.shaderpack --target dxil`
-3. 장치를 지을 때 싣는다. `ShaderPackLibrary::find_installed` 는 `VANILLA_SHADER_PACK=<파일>` 이나, 실행 파일의 폴더와 맥 앱 묶음의 Resources 와 지금 폴더의 `shaders.shaderpack` 을 찾아 싣고, 없으면 무엇을 해야 하는지 까닭으로 준다. 꾸러미가 게임의 파일 꼴에 들어 있으면 바이트로 연다.
+3. 장치를 지을 때 싣는다. `ShaderPackLibrary::find_installed` 는 `VANILLA_SHADER_PACK=<파일>` 이나, 실행 파일의 폴더와 맥 앱 묶음의 Resources 와 지금 폴더의 `<실행 파일의 이름>.shaderpack` 과 `shaders.shaderpack` 을 차례로 찾아 싣고, 없으면 무엇을 해야 하는지 까닭으로 준다. 꾸러미가 게임의 파일 꼴에 들어 있으면 바이트로 연다.
 
 ```rust
 use vanilla::graphicsdevice::shaderpack::{ShaderPack, ShaderPackLibrary, ShaderTarget};

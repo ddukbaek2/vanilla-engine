@@ -29,7 +29,7 @@
 //!   winget install KhronosGroup.VulkanSDK Microsoft.DirectX.ShaderCompiler                (윈도우)
 //!   cargo install --path tools/shaderbaker
 //!   ```
-//! - 출시할 때는 게임을 `VANILLA_SHADER_RECORD_PATH=<폴더>` 로 돌려 셰이더를 적고, `shaderbaker <폴더> --output shaders.shaderpack` 으로 구워 실행 파일 옆이나 앱 묶음의 Resources 에 둔다. 같은 폴더에 프로그램이 여럿이면 `<실행 파일의 이름>.shaderpack` 으로 저마다 둔다.
+//! - 출시할 때는 게임을 `VANILLA_GRAPHICS_DEVICE=opengl VANILLA_SHADER_RECORD_PATH=<폴더>` 로 돌려 셰이더를 적고, `shaderbaker <폴더> --output shaders.shaderpack` 으로 구워 실행 파일 옆이나 앱 묶음의 Resources 에 둔다. 같은 폴더에 프로그램이 여럿이면 `<실행 파일의 이름>.shaderpack` 으로 저마다 둔다.
 //! - 꾸러미도 도구도 없거나 그 그래픽 API 를 쓸 수 없는 기계면 까닭을 표준 오류에 적고 OpenGL 로 그린다. 게임은 그대로 돈다.
 //! - 환경 변수 `VANILLA_GRAPHICS_DEVICE=opengl` 을 주면 이 줄을 부른 게임도 OpenGL 로 돈다. (그림을 견줄 때)
 //==============================================================================
