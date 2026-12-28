@@ -23,7 +23,6 @@ pub mod physicsuserdata3d;
 pub mod physicsworld3d;
 pub(crate) mod query3d;
 pub mod shape3d;
-pub(crate) mod softness;
 pub(crate) mod solver3d;
 pub(crate) mod trianglecollision3d;
 

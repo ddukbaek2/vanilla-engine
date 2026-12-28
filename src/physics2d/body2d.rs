@@ -1,15 +1,15 @@
 //==============================================================================
 //! 2D 물리의 몸. (강체)
-//! - 초안: 0.4.0 뒤 기능, API 가 바뀔 수 있다. 원본 src/experimental/physics2d/body2d.js 와 같은 API, 같은 셈이다.
+//! - 원본 src/physics2d/body2d.js 와 같은 API, 같은 셈이다.
 //! - 자리는 몸의 원점, 속도는 질량 중심의 속도다. (Box2D, 유니티 Rigidbody2D 와 같다)
-//! - 원본과 다른 점: 사용자 값은 PhysicsUserData2D(Rc<dyn Any>, 견줌은 같은 값을 가리키는지)다. 벡터는 f64 의 PhysicsVector2 다.
+//! - 원본과 다른 점: 사용자 값은 PhysicsUserData2D(Rc<dyn Any>, 견줌은 같은 값을 가리키는지)다. 벡터는 f64 의 Vector2 다.
 //==============================================================================
 // 옮긴 원문: Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
 use crate::base::jsmath::js_max;
 use super::physicsid2d::{BodyId2D, ShapeId2D};
-use super::physicsmath2d::{PhysicsMath2D, Rotation2D};
+use crate::base::physicsmath2d::{is_usable_number, is_usable_vector_2d, PhysicsMath2D, Rotation2D};
 use super::physicsuserdata2d::PhysicsUserData2D;
-use super::physicsvector2::PhysicsVector2;
+use crate::base::vector2::Vector2;
 
 //==============================================================================
 /// 몸의 종류.
@@ -25,16 +25,45 @@ pub enum BodyType2D {
 }
 
 //==============================================================================
+/// 축 잠금. (비트를 더해 쓴다, 월드 축)
+///
+/// # 예제
+/// 넘어지지 않는 몸
+/// ```rust
+/// use vanilla::{BodyDefinition2D, BodyType2D, MotionLock2D};
+///
+/// let mut body_definition = BodyDefinition2D::new();
+/// body_definition.body_type = BodyType2D::Dynamic;
+/// body_definition.motion_locks = MotionLock2D::ROTATION;
+/// assert_eq!(MotionLock2D::POSITION, MotionLock2D::POSITION_X | MotionLock2D::POSITION_Y);
+/// ```
+//==============================================================================
+pub struct MotionLock2D;
+
+impl MotionLock2D {
+	/// 잠그지 않는다.
+	pub const NONE: u32 = 0;
+	/// x 로 옮겨 가지 않는다.
+	pub const POSITION_X: u32 = 1;
+	/// y 로 옮겨 가지 않는다.
+	pub const POSITION_Y: u32 = 2;
+	/// 어디로도 옮겨 가지 않는다.
+	pub const POSITION: u32 = 3;
+	/// 돌지 않는다.
+	pub const ROTATION: u32 = 4;
+}
+
+//==============================================================================
 /// 몸 정의. (create_body 에 넘기는 값)
 ///
 /// # 예제
 /// 떨어지는 동적 몸 정의
 /// ```rust
-/// use vanilla::experimental::physics2d::{BodyDefinition2D, BodyType2D, PhysicsVector2};
+/// use vanilla::{BodyDefinition2D, BodyType2D, Vector2};
 ///
 /// let mut body_definition = BodyDefinition2D::new();
 /// body_definition.body_type = BodyType2D::Dynamic;
-/// body_definition.position = PhysicsVector2::create(100.0, 50.0);
+/// body_definition.position = Vector2::create(100.0, 50.0);
 /// body_definition.angle = 0.3;
 /// assert_eq!(body_definition.gravity_scale, 1.0);
 /// ```
@@ -44,11 +73,11 @@ pub struct BodyDefinition2D {
 	/// 종류. (기본 정적)
 	pub body_type: BodyType2D,
 	/// 몸의 원점 자리. (월드)
-	pub position: PhysicsVector2,
+	pub position: Vector2,
 	/// 돌림. (라디안)
 	pub angle: f64,
 	/// 처음 선속도. (질량 중심의 속도)
-	pub linear_velocity: PhysicsVector2,
+	pub linear_velocity: Vector2,
 	/// 처음 각속도. (초당 라디안)
 	pub angular_velocity: f64,
 	/// 선속도 감쇠. (기본 0)
@@ -61,8 +90,10 @@ pub struct BodyDefinition2D {
 	pub enable_sleep: bool,
 	/// 깨어 있는 채로 시작할지. (기본 true)
 	pub is_awake: bool,
-	/// 돌지 않게 할지. (기본 false)
-	pub is_fixed_rotation: bool,
+	/// 총알인지. (기본 거짓, 참이면 움직이는 몸도 뚫지 않게 본다. 정적 모양은 모든 동적 몸이 본다)
+	pub is_bullet: bool,
+	/// 축 잠금. (MotionLock2D 비트의 합, 기본 0)
+	pub motion_locks: u32,
 	/// 사용자 값.
 	pub user_data: PhysicsUserData2D,
 }
@@ -86,16 +117,17 @@ impl BodyDefinition2D {
 	pub fn new() -> BodyDefinition2D {
 		BodyDefinition2D {
 			body_type: BodyType2D::Static,
-			position: PhysicsVector2::zero(),
+			position: Vector2::zero(),
 			angle: 0.0,
-			linear_velocity: PhysicsVector2::zero(),
+			linear_velocity: Vector2::zero(),
 			angular_velocity: 0.0,
 			linear_damping: 0.0,
 			angular_damping: 0.0,
 			gravity_scale: 1.0,
 			enable_sleep: true,
 			is_awake: true,
-			is_fixed_rotation: false,
+			is_bullet: false,
+			motion_locks: MotionLock2D::NONE,
 			user_data: PhysicsUserData2D::default(),
 		}
 	}
@@ -109,14 +141,14 @@ impl BodyDefinition2D {
 /// # 예제
 /// 몸에 충격 주기
 /// ```rust
-/// use vanilla::experimental::physics2d::{BodyDefinition2D, BodyType2D, PhysicsVector2, PhysicsWorld2D, Polygon2D, ShapeDefinition2D, WorldDefinition2D};
+/// use vanilla::{BodyDefinition2D, BodyType2D, PhysicsWorld2D, Polygon2D, ShapeDefinition2D, Vector2, WorldDefinition2D};
 ///
 /// let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(1.0));
 /// let mut body_definition = BodyDefinition2D::new();
 /// body_definition.body_type = BodyType2D::Dynamic;
 /// let body_id = world.create_body(&body_definition);
 /// world.create_shape(body_id, &ShapeDefinition2D::new(), Polygon2D::make_box(0.5, 0.5));
-/// world[body_id].apply_linear_impulse_to_center(PhysicsVector2::create(2.0, 0.0), true);
+/// world[body_id].apply_linear_impulse_to_center(Vector2::create(2.0, 0.0), true);
 /// world.step(1.0 / 60.0, 4);
 /// assert_eq!(world[body_id].get_mass(), 1.0);
 /// assert!((world[body_id].get_linear_velocity().x - 2.0).abs() < 1e-12);
@@ -154,11 +186,16 @@ pub struct Body2D {
 	pub(crate) is_awake: bool,
 	pub(crate) enable_sleep: bool,
 	pub(crate) sleep_time: f64,
-	pub(crate) is_fixed_rotation: bool,
+	pub(crate) motion_locks: u32,
+	pub(crate) is_bullet: bool,
 	pub(crate) is_transform_dirty: bool,
 	pub(crate) is_mass_dirty: bool,
 	pub(crate) maximum_extent: f64,
+	/// 모양 속에 드는 가장 작은 원의 반지름.
+	pub(crate) core_radius: f64,
 	pub(crate) shape_id_list: Vec<ShapeId2D>,
+	/// 이어진 이음매의 자리.
+	pub(crate) joint_index_list: Vec<usize>,
 	pub(crate) user_data: PhysicsUserData2D,
 	pub(crate) solver_index: usize,
 	pub(crate) island_parent: usize,
@@ -203,11 +240,14 @@ impl Body2D {
 			is_awake: true,
 			enable_sleep: true,
 			sleep_time: 0.0,
-			is_fixed_rotation: false,
+			motion_locks: 0,
+			is_bullet: false,
 			is_transform_dirty: false,
 			is_mass_dirty: false,
 			maximum_extent: 0.0,
+			core_radius: 0.0,
 			shape_id_list: Vec::new(),
+			joint_index_list: Vec::new(),
 			user_data: PhysicsUserData2D::default(),
 			solver_index: NO_INDEX,
 			island_parent: NO_INDEX,
@@ -220,6 +260,25 @@ impl Body2D {
 	pub(crate) fn update_center(&mut self) {
 		self.center_x = self.rotation_cosine * self.local_center_x - self.rotation_sine * self.local_center_y + self.position_x;
 		self.center_y = self.rotation_sine * self.local_center_x + self.rotation_cosine * self.local_center_y + self.position_y;
+	}
+
+	//==============================================================================
+	/// 잠근 축의 속도 지우기.
+	//==============================================================================
+	pub(crate) fn apply_motion_locks(&mut self) {
+		let locks = self.motion_locks;
+		if locks == 0 {
+			return;
+		}
+		if (locks & MotionLock2D::POSITION_X) != 0 {
+			self.linear_velocity_x = 0.0;
+		}
+		if (locks & MotionLock2D::POSITION_Y) != 0 {
+			self.linear_velocity_y = 0.0;
+		}
+		if (locks & MotionLock2D::ROTATION) != 0 {
+			self.angular_velocity = 0.0;
+		}
 	}
 
 	//==============================================================================
@@ -248,8 +307,8 @@ impl Body2D {
 	/// # 돌려줌
 	/// 몸 원점의 월드 자리.
 	//==============================================================================
-	pub fn get_position(&self) -> PhysicsVector2 {
-		PhysicsVector2::create(self.position_x, self.position_y)
+	pub fn get_position(&self) -> Vector2 {
+		Vector2::create(self.position_x, self.position_y)
 	}
 
 	//==============================================================================
@@ -279,8 +338,10 @@ impl Body2D {
 	/// - `position`: 원점의 새 자리.
 	/// - `angle`: 새 돌림. (라디안)
 	//==============================================================================
-	pub fn set_transform(&mut self, position: impl Into<PhysicsVector2>, angle: f64) {
-		let position = position.into();
+	pub fn set_transform(&mut self, position: Vector2, angle: f64) {
+		if !is_usable_vector_2d(position) || !is_usable_number(angle) {
+			return;
+		}
 		let rotation = PhysicsMath2D::compute_rotation(angle);
 		self.position_x = position.x;
 		self.position_y = position.y;
@@ -303,9 +364,8 @@ impl Body2D {
 	/// - `angle`: 목표 돌림. (라디안)
 	/// - `time_step`: 다음 걸음의 시간. (초)
 	//==============================================================================
-	pub fn set_target_transform(&mut self, position: impl Into<PhysicsVector2>, angle: f64, time_step: f64) {
-		let position = position.into();
-		if self.body_type == BodyType2D::Static || time_step <= 0.0 || time_step.is_nan() {
+	pub fn set_target_transform(&mut self, position: Vector2, angle: f64, time_step: f64) {
+		if self.body_type == BodyType2D::Static || !(time_step > 0.0) || !is_usable_number(1.0 / time_step) || !is_usable_vector_2d(position) || !is_usable_number(angle) {
 			return;
 		}
 		let rotation = PhysicsMath2D::compute_rotation(angle);
@@ -317,6 +377,7 @@ impl Body2D {
 		let relative_sine = rotation.sine * self.rotation_cosine - rotation.cosine * self.rotation_sine;
 		let relative_cosine = rotation.cosine * self.rotation_cosine + rotation.sine * self.rotation_sine;
 		self.angular_velocity = inverse_time_step * PhysicsMath2D::compute_atan2(relative_sine, relative_cosine);
+		self.apply_motion_locks();
 		self.wake();
 	}
 
@@ -326,8 +387,8 @@ impl Body2D {
 	/// # 돌려줌
 	/// 질량 중심. (월드)
 	//==============================================================================
-	pub fn get_world_center_of_mass(&self) -> PhysicsVector2 {
-		PhysicsVector2::create(self.center_x, self.center_y)
+	pub fn get_world_center_of_mass(&self) -> Vector2 {
+		Vector2::create(self.center_x, self.center_y)
 	}
 
 	//==============================================================================
@@ -336,8 +397,8 @@ impl Body2D {
 	/// # 돌려줌
 	/// 질량 중심. (몸 기준)
 	//==============================================================================
-	pub fn get_local_center_of_mass(&self) -> PhysicsVector2 {
-		PhysicsVector2::create(self.local_center_x, self.local_center_y)
+	pub fn get_local_center_of_mass(&self) -> Vector2 {
+		Vector2::create(self.local_center_x, self.local_center_y)
 	}
 
 	//==============================================================================
@@ -346,8 +407,10 @@ impl Body2D {
 	/// # 인자
 	/// - `linear_velocity`: 질량 중심의 새 속도.
 	//==============================================================================
-	pub fn set_linear_velocity(&mut self, linear_velocity: impl Into<PhysicsVector2>) {
-		let linear_velocity = linear_velocity.into();
+	pub fn set_linear_velocity(&mut self, linear_velocity: Vector2) {
+		if !is_usable_vector_2d(linear_velocity) {
+			return;
+		}
 		if self.body_type == BodyType2D::Static {
 			return;
 		}
@@ -356,6 +419,7 @@ impl Body2D {
 		}
 		self.linear_velocity_x = linear_velocity.x;
 		self.linear_velocity_y = linear_velocity.y;
+		self.apply_motion_locks();
 	}
 
 	//==============================================================================
@@ -364,8 +428,8 @@ impl Body2D {
 	/// # 돌려줌
 	/// 질량 중심의 속도.
 	//==============================================================================
-	pub fn get_linear_velocity(&self) -> PhysicsVector2 {
-		PhysicsVector2::create(self.linear_velocity_x, self.linear_velocity_y)
+	pub fn get_linear_velocity(&self) -> Vector2 {
+		Vector2::create(self.linear_velocity_x, self.linear_velocity_y)
 	}
 
 	//==============================================================================
@@ -375,7 +439,7 @@ impl Body2D {
 	/// - `angular_velocity`: 새 각속도. (초당 라디안)
 	//==============================================================================
 	pub fn set_angular_velocity(&mut self, angular_velocity: f64) {
-		if self.body_type == BodyType2D::Static || self.is_fixed_rotation {
+		if self.body_type == BodyType2D::Static || (self.motion_locks & MotionLock2D::ROTATION) != 0 || !is_usable_number(angular_velocity) {
 			return;
 		}
 		if angular_velocity != 0.0 {
@@ -403,11 +467,10 @@ impl Body2D {
 	/// # 돌려줌
 	/// 그 점의 속도.
 	//==============================================================================
-	pub fn get_world_point_velocity(&self, world_point: impl Into<PhysicsVector2>) -> PhysicsVector2 {
-		let world_point = world_point.into();
+	pub fn get_world_point_velocity(&self, world_point: Vector2) -> Vector2 {
 		let offset_x = world_point.x - self.center_x;
 		let offset_y = world_point.y - self.center_y;
-		PhysicsVector2::create(self.linear_velocity_x - self.angular_velocity * offset_y, self.linear_velocity_y + self.angular_velocity * offset_x)
+		Vector2::create(self.linear_velocity_x - self.angular_velocity * offset_y, self.linear_velocity_y + self.angular_velocity * offset_x)
 	}
 
 	//==============================================================================
@@ -419,9 +482,10 @@ impl Body2D {
 	/// - `world_point`: 힘을 주는 월드 점.
 	/// - `wake`: 몸을 깨울지.
 	//==============================================================================
-	pub fn apply_force(&mut self, force: impl Into<PhysicsVector2>, world_point: impl Into<PhysicsVector2>, wake: bool) {
-		let force = force.into();
-		let world_point = world_point.into();
+	pub fn apply_force(&mut self, force: Vector2, world_point: Vector2, wake: bool) {
+		if !is_usable_vector_2d(force) || !is_usable_vector_2d(world_point) {
+			return;
+		}
 		if !self.prepare_apply(wake) {
 			return;
 		}
@@ -437,8 +501,10 @@ impl Body2D {
 	/// - `force`: 힘. (월드)
 	/// - `wake`: 몸을 깨울지.
 	//==============================================================================
-	pub fn apply_force_to_center(&mut self, force: impl Into<PhysicsVector2>, wake: bool) {
-		let force = force.into();
+	pub fn apply_force_to_center(&mut self, force: Vector2, wake: bool) {
+		if !is_usable_vector_2d(force) {
+			return;
+		}
 		if !self.prepare_apply(wake) {
 			return;
 		}
@@ -454,6 +520,9 @@ impl Body2D {
 	/// - `wake`: 몸을 깨울지.
 	//==============================================================================
 	pub fn apply_torque(&mut self, torque: f64, wake: bool) {
+		if !is_usable_number(torque) {
+			return;
+		}
 		if !self.prepare_apply(wake) {
 			return;
 		}
@@ -468,15 +537,17 @@ impl Body2D {
 	/// - `world_point`: 충격을 주는 월드 점.
 	/// - `wake`: 몸을 깨울지.
 	//==============================================================================
-	pub fn apply_linear_impulse(&mut self, impulse: impl Into<PhysicsVector2>, world_point: impl Into<PhysicsVector2>, wake: bool) {
-		let impulse = impulse.into();
-		let world_point = world_point.into();
+	pub fn apply_linear_impulse(&mut self, impulse: Vector2, world_point: Vector2, wake: bool) {
+		if !is_usable_vector_2d(impulse) || !is_usable_vector_2d(world_point) {
+			return;
+		}
 		if !self.prepare_apply(wake) {
 			return;
 		}
 		self.linear_velocity_x += self.inverse_mass * impulse.x;
 		self.linear_velocity_y += self.inverse_mass * impulse.y;
 		self.angular_velocity += self.inverse_inertia * ((world_point.x - self.center_x) * impulse.y - (world_point.y - self.center_y) * impulse.x);
+		self.apply_motion_locks();
 	}
 
 	//==============================================================================
@@ -486,13 +557,16 @@ impl Body2D {
 	/// - `impulse`: 충격. (월드)
 	/// - `wake`: 몸을 깨울지.
 	//==============================================================================
-	pub fn apply_linear_impulse_to_center(&mut self, impulse: impl Into<PhysicsVector2>, wake: bool) {
-		let impulse = impulse.into();
+	pub fn apply_linear_impulse_to_center(&mut self, impulse: Vector2, wake: bool) {
+		if !is_usable_vector_2d(impulse) {
+			return;
+		}
 		if !self.prepare_apply(wake) {
 			return;
 		}
 		self.linear_velocity_x += self.inverse_mass * impulse.x;
 		self.linear_velocity_y += self.inverse_mass * impulse.y;
+		self.apply_motion_locks();
 	}
 
 	//==============================================================================
@@ -503,10 +577,14 @@ impl Body2D {
 	/// - `wake`: 몸을 깨울지.
 	//==============================================================================
 	pub fn apply_angular_impulse(&mut self, impulse: f64, wake: bool) {
+		if !is_usable_number(impulse) {
+			return;
+		}
 		if !self.prepare_apply(wake) {
 			return;
 		}
 		self.angular_velocity += self.inverse_inertia * impulse;
+		self.apply_motion_locks();
 	}
 
 	//==============================================================================
@@ -549,6 +627,9 @@ impl Body2D {
 	/// - `linear_damping`: 선속도 감쇠. (0 이상)
 	//==============================================================================
 	pub fn set_linear_damping(&mut self, linear_damping: f64) {
+		if !is_usable_number(linear_damping) {
+			return;
+		}
 		self.linear_damping = js_max(linear_damping, 0.0);
 	}
 
@@ -569,6 +650,9 @@ impl Body2D {
 	/// - `angular_damping`: 각속도 감쇠. (0 이상)
 	//==============================================================================
 	pub fn set_angular_damping(&mut self, angular_damping: f64) {
+		if !is_usable_number(angular_damping) {
+			return;
+		}
 		self.angular_damping = js_max(angular_damping, 0.0);
 	}
 
@@ -589,6 +673,9 @@ impl Body2D {
 	/// - `gravity_scale`: 중력 배율.
 	//==============================================================================
 	pub fn set_gravity_scale(&mut self, gravity_scale: f64) {
+		if !is_usable_number(gravity_scale) {
+			return;
+		}
 		self.gravity_scale = gravity_scale;
 	}
 
@@ -671,29 +758,48 @@ impl Body2D {
 	}
 
 	//==============================================================================
-	/// 돌지 않게 할지 설정. (다음 걸음 앞에서 회전 관성을 다시 셈한다)
+	/// 축 잠금 설정. (잠근 축의 속도는 0 이 되고 몸이 깬다)
 	///
 	/// # 인자
-	/// - `is_fixed_rotation`: 돌지 않게 할지.
+	/// - `motion_locks`: MotionLock2D 비트의 합.
 	//==============================================================================
-	pub fn set_fixed_rotation(&mut self, is_fixed_rotation: bool) {
-		self.is_fixed_rotation = is_fixed_rotation;
+	pub fn set_motion_locks(&mut self, motion_locks: u32) {
+		self.motion_locks = motion_locks & 7;
 		self.is_mass_dirty = true;
-		if is_fixed_rotation {
-			self.angular_velocity = 0.0;
-		}
+		self.apply_motion_locks();
 		self.wake();
 	}
 
 	//==============================================================================
-	/// 돌지 않는지.
+	/// 축 잠금 반환.
 	///
 	/// # 돌려줌
-	/// 돌지 않게 했으면 true.
+	/// MotionLock2D 비트의 합.
 	//==============================================================================
-	pub fn is_fixed_rotation(&self) -> bool {
-		self.is_fixed_rotation
+	pub fn get_motion_locks(&self) -> u32 {
+		self.motion_locks
 	}
+
+	//==============================================================================
+	/// 총알로 볼지 설정. (움직이는 몸도 뚫지 않게 본다. 정적 모양은 모든 동적 몸이 본다)
+	///
+	/// # 인자
+	/// - `is_bullet`: 총알이면 참.
+	//==============================================================================
+	pub fn set_bullet(&mut self, is_bullet: bool) {
+		self.is_bullet = is_bullet;
+	}
+
+	//==============================================================================
+	/// 총알인지.
+	///
+	/// # 돌려줌
+	/// 총알이면 참.
+	//==============================================================================
+	pub fn is_bullet(&self) -> bool {
+		self.is_bullet
+	}
+
 
 	//==============================================================================
 	/// 붙은 모양 아이디 목록 반환. (붙인 차례)
@@ -714,9 +820,8 @@ impl Body2D {
 	/// # 돌려줌
 	/// 월드 점.
 	//==============================================================================
-	pub fn get_world_point(&self, local_point: impl Into<PhysicsVector2>) -> PhysicsVector2 {
-		let local_point = local_point.into();
-		PhysicsVector2::create(self.rotation_cosine * local_point.x - self.rotation_sine * local_point.y + self.position_x, self.rotation_sine * local_point.x + self.rotation_cosine * local_point.y + self.position_y)
+	pub fn get_world_point(&self, local_point: Vector2) -> Vector2 {
+		Vector2::create(self.rotation_cosine * local_point.x - self.rotation_sine * local_point.y + self.position_x, self.rotation_sine * local_point.x + self.rotation_cosine * local_point.y + self.position_y)
 	}
 
 	//==============================================================================
@@ -728,11 +833,10 @@ impl Body2D {
 	/// # 돌려줌
 	/// 몸 기준 점.
 	//==============================================================================
-	pub fn get_local_point(&self, world_point: impl Into<PhysicsVector2>) -> PhysicsVector2 {
-		let world_point = world_point.into();
+	pub fn get_local_point(&self, world_point: Vector2) -> Vector2 {
 		let offset_x = world_point.x - self.position_x;
 		let offset_y = world_point.y - self.position_y;
-		PhysicsVector2::create(self.rotation_cosine * offset_x + self.rotation_sine * offset_y, -self.rotation_sine * offset_x + self.rotation_cosine * offset_y)
+		Vector2::create(self.rotation_cosine * offset_x + self.rotation_sine * offset_y, -self.rotation_sine * offset_x + self.rotation_cosine * offset_y)
 	}
 
 	//==============================================================================
@@ -744,9 +848,8 @@ impl Body2D {
 	/// # 돌려줌
 	/// 월드 방향.
 	//==============================================================================
-	pub fn get_world_vector(&self, local_vector: impl Into<PhysicsVector2>) -> PhysicsVector2 {
-		let local_vector = local_vector.into();
-		PhysicsVector2::create(self.rotation_cosine * local_vector.x - self.rotation_sine * local_vector.y, self.rotation_sine * local_vector.x + self.rotation_cosine * local_vector.y)
+	pub fn get_world_vector(&self, local_vector: Vector2) -> Vector2 {
+		Vector2::create(self.rotation_cosine * local_vector.x - self.rotation_sine * local_vector.y, self.rotation_sine * local_vector.x + self.rotation_cosine * local_vector.y)
 	}
 
 	//==============================================================================
@@ -758,9 +861,8 @@ impl Body2D {
 	/// # 돌려줌
 	/// 몸 기준 방향.
 	//==============================================================================
-	pub fn get_local_vector(&self, world_vector: impl Into<PhysicsVector2>) -> PhysicsVector2 {
-		let world_vector = world_vector.into();
-		PhysicsVector2::create(self.rotation_cosine * world_vector.x + self.rotation_sine * world_vector.y, -self.rotation_sine * world_vector.x + self.rotation_cosine * world_vector.y)
+	pub fn get_local_vector(&self, world_vector: Vector2) -> Vector2 {
+		Vector2::create(self.rotation_cosine * world_vector.x + self.rotation_sine * world_vector.y, -self.rotation_sine * world_vector.x + self.rotation_cosine * world_vector.y)
 	}
 
 	//==============================================================================
@@ -772,8 +874,8 @@ impl Body2D {
 	/// # 돌려줌
 	/// 보간한 자리.
 	//==============================================================================
-	pub fn get_interpolated_position(&self, alpha: f64) -> PhysicsVector2 {
-		PhysicsVector2::create(self.previous_position_x + alpha * (self.position_x - self.previous_position_x), self.previous_position_y + alpha * (self.position_y - self.previous_position_y))
+	pub fn get_interpolated_position(&self, alpha: f64) -> Vector2 {
+		Vector2::create(self.previous_position_x + alpha * (self.position_x - self.previous_position_x), self.previous_position_y + alpha * (self.position_y - self.previous_position_y))
 	}
 
 	//==============================================================================

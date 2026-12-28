@@ -12,7 +12,6 @@ use crate::base::trigonometry;
 use crate::base::vector2::Vector2;
 use crate::core::image::Image;
 use crate::base::jsmath::js_max;
-use crate::experimental::physics2d::PhysicsVector2;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -109,10 +108,10 @@ impl TileAnimationFrame {
 /// 모양을 만들고 옮기기
 /// ```rust
 /// use vanilla::experimental::tilemap::{TileCollisionShape, TileCollisionShapeKind};
-/// use vanilla::experimental::physics2d::PhysicsVector2;
+/// use vanilla::Vector2;
 /// use vanilla::TransformMatrix;
 ///
-/// let slope = TileCollisionShape::create_polygon(0.0, 16.0, &[PhysicsVector2::create(0.0, 0.0), PhysicsVector2::create(16.0, -16.0), PhysicsVector2::create(16.0, 0.0)]);
+/// let slope = TileCollisionShape::create_polygon(0.0, 16.0, &[Vector2::create(0.0, 0.0), Vector2::create(16.0, -16.0), Vector2::create(16.0, 0.0)]);
 /// let mut move_right = TransformMatrix::identity();
 /// move_right.translate(32.0, 0.0);
 /// let moved_slope = slope.create_transformed(&move_right);
@@ -136,7 +135,7 @@ pub struct TileCollisionShape {
 	/// 기준점을 축으로 한 시계 방향 회전. (도)
 	pub rotation: f64,
 	/// 기준점에서 잰 꼭짓점. (다각형, 꺾은선)
-	pub points: Vec<PhysicsVector2>,
+	pub points: Vec<Vector2>,
 }
 
 impl TileCollisionShape {
@@ -211,7 +210,7 @@ impl TileCollisionShape {
 	/// # 돌려줌
 	/// 새 다각형 모양.
 	//==============================================================================
-	pub fn create_polygon(x: f64, y: f64, points: &[PhysicsVector2]) -> TileCollisionShape {
+	pub fn create_polygon(x: f64, y: f64, points: &[Vector2]) -> TileCollisionShape {
 		let mut shape = TileCollisionShape::new(TileCollisionShapeKind::Polygon);
 		shape.x = x;
 		shape.y = y;
@@ -230,7 +229,7 @@ impl TileCollisionShape {
 	/// # 돌려줌
 	/// 새 꺾은선 모양.
 	//==============================================================================
-	pub fn create_polyline(x: f64, y: f64, points: &[PhysicsVector2]) -> TileCollisionShape {
+	pub fn create_polyline(x: f64, y: f64, points: &[Vector2]) -> TileCollisionShape {
 		let mut shape = TileCollisionShape::create_polygon(x, y, points);
 		shape.kind = TileCollisionShapeKind::Polyline;
 		shape
@@ -293,7 +292,7 @@ impl TileCollisionShape {
 				let rotated_y = point_x * sin_rotation + point_y * cos_rotation;
 				let transformed_x = matrix_a * rotated_x + matrix_c * rotated_y;
 				let transformed_y = matrix_b * rotated_x + matrix_d * rotated_y;
-				shape.points.push(PhysicsVector2::create(transformed_x, transformed_y));
+				shape.points.push(Vector2::create(transformed_x, transformed_y));
 			}
 			return shape;
 		}
@@ -322,10 +321,10 @@ impl TileCollisionShape {
 			shape.kind = TileCollisionShapeKind::Polygon;
 			shape.x = corner_x;
 			shape.y = corner_y;
-			shape.points.push(PhysicsVector2::create(0.0, 0.0));
-			shape.points.push(PhysicsVector2::create(axis_x_x, axis_x_y));
-			shape.points.push(PhysicsVector2::create(axis_x_x + axis_y_x, axis_x_y + axis_y_y));
-			shape.points.push(PhysicsVector2::create(axis_y_x, axis_y_y));
+			shape.points.push(Vector2::create(0.0, 0.0));
+			shape.points.push(Vector2::create(axis_x_x, axis_x_y));
+			shape.points.push(Vector2::create(axis_x_x + axis_y_x, axis_x_y + axis_y_y));
+			shape.points.push(Vector2::create(axis_y_x, axis_y_y));
 			return shape;
 		}
 		let rotation = if axis_x_length > 0.0 {

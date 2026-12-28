@@ -1,6 +1,6 @@
 //==============================================================================
 //! 동적 AABB 나무. (2D, 넓은 단계와 공간 거르기)
-//! - 초안: 0.4.0 뒤 기능, API 가 바뀔 수 있다. 원본 src/experimental/spatial/dynamictree.js 와 같은 API, 같은 셈이다.
+//! - 원본 src/base/dynamictree2d.js 와 같은 API, 같은 셈이다.
 //! - Box2D 의 b2DynamicTree 와 같은 꼴의 이진 경계 부피 계층(BVH)이다. 잎 하나가 프록시 하나(상자, 분류 비트, 사용자 값)다.
 //!   넣을 때는 표면적 휴리스틱(SAH, 2D 는 둘레)으로 형제를 고르고, 올라가며 나무 돌리기(Kensler 2008)로 둘레 합을 줄인다.
 //! - 물리의 넓은 단계뿐 아니라 노드 거르기(화면 상자로 query), 터치 맞추기(점 상자로 query), 광선 맞추기(ray_cast)에도 쓴다.
@@ -76,9 +76,9 @@ fn combined_perimeter<T>(first: &TreeNode<T>, second: &TreeNode<T>) -> f64 {
 /// # 예제
 /// 프록시를 넣고 상자와 광선으로 찾기
 /// ```rust
-/// use vanilla::experimental::spatial::{AABB2D, DynamicTree};
+/// use vanilla::{AABB2D, DynamicTree2D};
 ///
-/// let mut tree: DynamicTree<String> = DynamicTree::new();
+/// let mut tree: DynamicTree2D<String> = DynamicTree2D::new();
 /// for index in 0..10 {
 /// 	let x = index as f64 * 30.0;
 /// 	tree.create_proxy(&AABB2D::create(x, 0.0, x + 20.0, 20.0), u32::MAX, format!("box{}", index));
@@ -105,31 +105,31 @@ fn combined_perimeter<T>(first: &TreeNode<T>, second: &TreeNode<T>) -> f64 {
 /// ```
 //==============================================================================
 #[derive(Clone, Debug)]
-pub struct DynamicTree<T> {
+pub struct DynamicTree2D<T> {
 	nodes: Vec<TreeNode<T>>,
 	root: usize,
 	free_list: usize,
 	proxy_count: usize,
 }
 
-impl<T> Default for DynamicTree<T> {
+impl<T> Default for DynamicTree2D<T> {
 	//==============================================================================
 	/// 기본값. (new 와 같다)
 	//==============================================================================
-	fn default() -> DynamicTree<T> {
-		DynamicTree::new()
+	fn default() -> DynamicTree2D<T> {
+		DynamicTree2D::new()
 	}
 }
 
-impl<T> DynamicTree<T> {
+impl<T> DynamicTree2D<T> {
 	//==============================================================================
 	/// 생성. (빈 나무)
 	///
 	/// # 돌려줌
 	/// 빈 나무.
 	//==============================================================================
-	pub fn new() -> DynamicTree<T> {
-		DynamicTree {
+	pub fn new() -> DynamicTree2D<T> {
+		DynamicTree2D {
 			nodes: Vec::new(),
 			root: NULL_NODE,
 			free_list: NULL_NODE,
@@ -658,10 +658,37 @@ impl<T> DynamicTree<T> {
 	/// - `mask_bits`: 찾을 분류.
 	/// - `callback`: (proxy_id, maximum_fraction) -> 새 몫.
 	//==============================================================================
-	pub fn ray_cast(&self, origin_x: f64, origin_y: f64, translation_x: f64, translation_y: f64, mask_bits: u32, mut callback: impl FnMut(usize, f64) -> f64) {
+	pub fn ray_cast(&self, origin_x: f64, origin_y: f64, translation_x: f64, translation_y: f64, mask_bits: u32, callback: impl FnMut(usize, f64) -> f64) {
+		self.cast_internal([origin_x, origin_y], [0.0, 0.0], [translation_x, translation_y], mask_bits, callback);
+	}
+
+	//==============================================================================
+	/// 상자를 옮기며 스치는 프록시 찾기. (모양 쓸기의 넓은 단계)
+	/// - 상자가 aabb 에서 translation 만큼 옮겨 가는 동안 겹칠 수 있는 잎마다 callback(proxy_id, maximum_fraction) 을 부른다. 돌려주는 값은 ray_cast 와 같다.
+	///
+	/// # 인자
+	/// - `aabb`: 옮길 상자의 처음 자리.
+	/// - `translation_x`: x 이동.
+	/// - `translation_y`: y 이동.
+	/// - `mask_bits`: 찾을 분류.
+	/// - `callback`: (proxy_id, maximum_fraction) -> 새 몫.
+	//==============================================================================
+	pub fn box_cast(&self, aabb: &AABB2D, translation_x: f64, translation_y: f64, mask_bits: u32, callback: impl FnMut(usize, f64) -> f64) {
+		let center = [0.5 * (aabb.min_x + aabb.max_x), 0.5 * (aabb.min_y + aabb.max_y)];
+		let extent = [0.5 * (aabb.max_x - aabb.min_x), 0.5 * (aabb.max_y - aabb.min_y)];
+		self.cast_internal(center, extent, [translation_x, translation_y], mask_bits, callback);
+	}
+
+	//==============================================================================
+	/// 크기가 있는 광선으로 나무 훑기. (노드 상자를 그 크기만큼 부풀려 선분과 견준다)
+	//==============================================================================
+	fn cast_internal(&self, origin: [f64; 2], cast_extent: [f64; 2], translation: [f64; 2], mask_bits: u32, mut callback: impl FnMut(usize, f64) -> f64) {
 		if self.root == NULL_NODE {
 			return;
 		}
+		let [origin_x, origin_y] = origin;
+		let [cast_extent_x, cast_extent_y] = cast_extent;
+		let [translation_x, translation_y] = translation;
 		let length_squared = translation_x * translation_x + translation_y * translation_y;
 		if length_squared <= 0.0 {
 			return;
@@ -678,10 +705,10 @@ impl<T> DynamicTree<T> {
 		let mut maximum_fraction = 1.0;
 		let mut end_x = origin_x + maximum_fraction * translation_x;
 		let mut end_y = origin_y + maximum_fraction * translation_y;
-		let mut segment_min_x = js_min(origin_x, end_x);
-		let mut segment_min_y = js_min(origin_y, end_y);
-		let mut segment_max_x = js_max(origin_x, end_x);
-		let mut segment_max_y = js_max(origin_y, end_y);
+		let mut segment_min_x = js_min(origin_x, end_x) - cast_extent_x;
+		let mut segment_min_y = js_min(origin_y, end_y) - cast_extent_y;
+		let mut segment_max_x = js_max(origin_x, end_x) + cast_extent_x;
+		let mut segment_max_y = js_max(origin_y, end_y) + cast_extent_y;
 
 		let mut stack = vec![self.root];
 		while let Some(index) = stack.pop() {
@@ -694,8 +721,8 @@ impl<T> DynamicTree<T> {
 			}
 			let center_x = 0.5 * (node.min_x + node.max_x);
 			let center_y = 0.5 * (node.min_y + node.max_y);
-			let extent_x = 0.5 * (node.max_x - node.min_x);
-			let extent_y = 0.5 * (node.max_y - node.min_y);
+			let extent_x = 0.5 * (node.max_x - node.min_x) + cast_extent_x;
+			let extent_y = 0.5 * (node.max_y - node.min_y) + cast_extent_y;
 			let separation = (perpendicular_x * (origin_x - center_x) + perpendicular_y * (origin_y - center_y)).abs() - (absolute_perpendicular_x * extent_x + absolute_perpendicular_y * extent_y);
 			if separation > 0.0 {
 				continue;
@@ -709,10 +736,10 @@ impl<T> DynamicTree<T> {
 					maximum_fraction = value;
 					end_x = origin_x + maximum_fraction * translation_x;
 					end_y = origin_y + maximum_fraction * translation_y;
-					segment_min_x = js_min(origin_x, end_x);
-					segment_min_y = js_min(origin_y, end_y);
-					segment_max_x = js_max(origin_x, end_x);
-					segment_max_y = js_max(origin_y, end_y);
+					segment_min_x = js_min(origin_x, end_x) - cast_extent_x;
+					segment_min_y = js_min(origin_y, end_y) - cast_extent_y;
+					segment_max_x = js_max(origin_x, end_x) + cast_extent_x;
+					segment_max_y = js_max(origin_y, end_y) + cast_extent_y;
 				}
 			}
 			else {
@@ -787,7 +814,7 @@ mod tests {
 	//==============================================================================
 	#[test]
 	fn tree_insert_move_remove_query() {
-		let mut tree: DynamicTree<usize> = DynamicTree::new();
+		let mut tree: DynamicTree2D<usize> = DynamicTree2D::new();
 		let mut seed = 7u64;
 		let mut box_list = Vec::new();
 		let mut proxy_list = Vec::new();
@@ -841,7 +868,7 @@ mod tests {
 	//==============================================================================
 	#[test]
 	fn tree_ray_cast() {
-		let mut tree: DynamicTree<usize> = DynamicTree::new();
+		let mut tree: DynamicTree2D<usize> = DynamicTree2D::new();
 		for index in 0..20 {
 			let x = 100.0 + index as f64 * 50.0;
 			tree.create_proxy(&AABB2D::create(x, -10.0, x + 20.0, 10.0), 1, index);

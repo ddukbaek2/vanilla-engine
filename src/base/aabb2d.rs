@@ -1,6 +1,6 @@
 //==============================================================================
 //! 축 정렬 경계 상자. (2D, AABB)
-//! - 초안: 0.4.0 뒤 기능, API 가 바뀔 수 있다. 원본 src/experimental/spatial/aabb2d.js 와 같은 API, 같은 셈이다.
+//! - 원본 src/base/aabb2d.js 와 같은 API, 같은 셈이다.
 //! - 가장 작은 꼭짓점(min_x, min_y)과 가장 큰 꼭짓점(max_x, max_y)으로 적는다. 동적 AABB 나무와 2D 물리가 쓴다.
 //! - 값은 원본 자바스크립트 수와 같은 f64 다. (두 엔진의 물리 결과를 같게 하려고)
 //==============================================================================
@@ -12,7 +12,7 @@ use crate::base::jsmath::{js_max, js_min};
 /// # 예제
 /// 두 상자의 겹침과 합친 상자
 /// ```rust
-/// use vanilla::experimental::spatial::AABB2D;
+/// use vanilla::AABB2D;
 ///
 /// let first = AABB2D::create(0.0, 0.0, 10.0, 10.0);
 /// let second = AABB2D::create(5.0, 5.0, 20.0, 12.0);

@@ -1,6 +1,6 @@
 //==============================================================================
 //! 강체 컴포넌트. (노드를 2D 물리 몸에 잇는다)
-//! - 초안: 0.4.0 뒤 기능, API 가 바뀔 수 있다. 원본 src/experimental/physics2d/rigidbody2d.js 와 같은 API 다.
+//! - 원본 src/physics2d/rigidbody2d.js 와 같은 API 다.
 //! - set_body(world, body_id) 로 월드의 몸 하나를 맡으면, tick 마다 몸의 자리와 돌림을 노드의 로컬 자리와 돌림(도)에 넣는다. (유니티 Rigidbody2D 가 Transform 을 움직이는 것과 같다)
 //!   몸이 노드를 움직이고 노드가 몸을 움직이지는 않는다. 노드를 옮기려면 몸의 set_transform 을 부른다.
 //! - 월드 좌표가 노드 부모의 좌표와 같다고 본다. 물리 노드들은 월드 공간 하나를 맡은 부모 아래에 둔다.
@@ -11,7 +11,7 @@
 //!   노드 자리(엔진 Vector2)에 몸의 자리를 그대로 넣는다. (두 쪽 다 f64)
 //==============================================================================
 // 옮긴 원문: Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::rc::Rc;
 
 use super::body2d::Body2D;
@@ -30,12 +30,12 @@ use crate::core::node::worldnode::{NodeTransform, WorldNode};
 /// use std::cell::RefCell;
 /// use std::rc::Rc;
 /// use vanilla::{Engine, EngineConfiguration, NodeTree};
-/// use vanilla::experimental::physics2d::{BodyDefinition2D, BodyType2D, PhysicsVector2, PhysicsWorld2D, Polygon2D, RigidBody2D, ShapeDefinition2D, WorldDefinition2D};
+/// use vanilla::{BodyDefinition2D, BodyType2D, PhysicsWorld2D, Polygon2D, RigidBody2D, ShapeDefinition2D, Vector2, WorldDefinition2D};
 ///
 /// let world = Rc::new(RefCell::new(PhysicsWorld2D::new(&WorldDefinition2D::new(50.0))));
 /// let mut body_definition = BodyDefinition2D::new();
 /// body_definition.body_type = BodyType2D::Dynamic;
-/// body_definition.position = PhysicsVector2::create(640.0, 100.0);
+/// body_definition.position = Vector2::create(640.0, 100.0);
 /// let body_id = world.borrow_mut().create_body(&body_definition);
 /// world.borrow_mut().create_shape(body_id, &ShapeDefinition2D::new(), Polygon2D::make_box(40.0, 40.0));
 ///
@@ -113,12 +113,11 @@ impl RigidBody2D {
 	/// ```
 	/// use std::cell::RefCell;
 	/// use std::rc::Rc;
-	/// use vanilla::{NodeTree, Vector2};
-	/// use vanilla::experimental::physics2d::{BodyDefinition2D, PhysicsVector2, PhysicsWorld2D, RigidBody2D, WorldDefinition2D};
+	/// use vanilla::{BodyDefinition2D, NodeTree, PhysicsWorld2D, RigidBody2D, Vector2, WorldDefinition2D};
 	///
 	/// let world = Rc::new(RefCell::new(PhysicsWorld2D::new(&WorldDefinition2D::new(50.0))));
 	/// let mut body_definition = BodyDefinition2D::new();
-	/// body_definition.position = PhysicsVector2::create(30.0, 40.0);
+	/// body_definition.position = Vector2::create(30.0, 40.0);
 	/// let body_id = world.borrow_mut().create_body(&body_definition);
 	/// let mut node_tree = NodeTree::new();
 	/// let root_id = node_tree.get_root_id();
@@ -194,6 +193,35 @@ impl RigidBody2D {
 	}
 
 	//==============================================================================
+	/// 맡은 몸 읽기. (돌려준 것을 쥐고 있는 동안은 월드를 고치지 못한다)
+	///
+	/// # 돌려줌
+	/// 몸. (정하지 않았거나 없어졌으면 None)
+	///
+	/// # 예제
+	/// ```
+	/// use std::cell::RefCell;
+	/// use std::rc::Rc;
+	/// use vanilla::{BodyDefinition2D, PhysicsWorld2D, RigidBody2D, Vector2, WorldDefinition2D};
+	///
+	/// let world = Rc::new(RefCell::new(PhysicsWorld2D::new(&WorldDefinition2D::new(50.0))));
+	/// let mut body_definition = BodyDefinition2D::new();
+	/// body_definition.position = Vector2::create(30.0, 40.0);
+	/// let body_id = world.borrow_mut().create_body(&body_definition);
+	/// let mut rigid_body = RigidBody2D::new();
+	/// assert!(rigid_body.get_body().is_none());
+	/// rigid_body.set_body(world.clone(), body_id);
+	/// assert_eq!(rigid_body.get_body().expect("body").get_position(), Vector2::create(30.0, 40.0));
+	/// ```
+	//==============================================================================
+	pub fn get_body(&self) -> Option<Ref<'_, Body2D>> {
+		let (Some(world), Some(body_id)) = (self.world.as_ref(), self.body_id) else {
+			return None;
+		};
+		Ref::filter_map(world.borrow(), |world| world.get_body(body_id)).ok()
+	}
+
+	//==============================================================================
 	/// 보간을 쓸지 설정.
 	///
 	/// # 인자
@@ -243,7 +271,7 @@ fn synchronize_transform(world: &Rc<RefCell<PhysicsWorld2D>>, body_id: BodyId2D,
 	};
 	let position = body.get_interpolated_position(alpha);
 	let angle = body.get_interpolated_angle(alpha);
-	transform.set_local_position(position.to_vector2());
+	transform.set_local_position(position);
 	transform.set_local_rotation(angle * 180.0 / std::f64::consts::PI);
 }
 

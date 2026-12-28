@@ -1,6 +1,6 @@
 //==============================================================================
 //! 2D 물리의 풀이기. (안에서 쓴다, 공개 API 아님)
-//! - 초안: 0.4.0 뒤 기능, API 가 바뀔 수 있다. 원본 src/experimental/physics2d/solver2d.js 와 같은 셈, 같은 차례다.
+//! - 원본 src/physics2d/solver2d.js 와 같은 셈, 같은 차례다.
 //! - Box2D 3 의 부드러운 걸음(Soft Step)과 같은 꼴이다. 한 걸음을 하위 걸음 여럿으로 나누고, 하위 걸음마다
 //!   속도 적분, 웜 스타트, 부드러운 구속으로 풀기(겹침을 밀어내는 치우침 포함), 자리 적분, 치우침 없이 이완하기를 한다.
 //!   하위 걸음이 끝나면 반발을 한 번 주고 충격을 다음 걸음의 웜 스타트로 남긴다. (box2d.org/posts/2024/02/solver2d)
@@ -9,14 +9,14 @@
 // 옮긴 원문: Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
 use crate::base::jsmath::{js_max, js_min};
 use super::body2d::{Body2D, NO_INDEX};
-use super::narrowphase2d::Manifold;
-use crate::physics3d::softness::Softness;
+use super::narrowphase2d::Manifold2D;
+use crate::base::softness::Softness;
 
 //==============================================================================
 /// 걸음 값. (한 걸음 동안 같은 값)
 //==============================================================================
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct StepContext {
+pub(crate) struct StepContext2D {
 	pub(crate) time_step: f64,
 	pub(crate) inverse_time_step: f64,
 	pub(crate) sub_step_time: f64,
@@ -38,7 +38,7 @@ pub(crate) struct StepContext {
 /// 풀이 몸. (깨어 있는 정적 아닌 몸 하나의 걸음 동안 값)
 //==============================================================================
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SolverBody {
+pub(crate) struct SolverBody2D {
 	pub(crate) body_index: usize,
 	pub(crate) linear_velocity_x: f64,
 	pub(crate) linear_velocity_y: f64,
@@ -47,12 +47,14 @@ pub(crate) struct SolverBody {
 	pub(crate) delta_position_y: f64,
 	pub(crate) delta_rotation_cosine: f64,
 	pub(crate) delta_rotation_sine: f64,
-	pub(crate) inverse_mass: f64,
+	/// 축을 잠근 몸은 그 축의 값이 0 이다.
+	pub(crate) inverse_mass_x: f64,
+	pub(crate) inverse_mass_y: f64,
 	pub(crate) inverse_inertia: f64,
 }
 
 /// 정적 몸 자리의 풀이 몸. (읽기만 한다)
-pub(crate) const STATIC_SOLVER_BODY: SolverBody = SolverBody {
+pub(crate) const STATIC_SOLVER_BODY: SolverBody2D = SolverBody2D {
 	body_index: NO_INDEX,
 	linear_velocity_x: 0.0,
 	linear_velocity_y: 0.0,
@@ -61,14 +63,15 @@ pub(crate) const STATIC_SOLVER_BODY: SolverBody = SolverBody {
 	delta_position_y: 0.0,
 	delta_rotation_cosine: 1.0,
 	delta_rotation_sine: 0.0,
-	inverse_mass: 0.0,
+	inverse_mass_x: 0.0,
+	inverse_mass_y: 0.0,
 	inverse_inertia: 0.0,
 };
 
 //==============================================================================
 /// 풀이 몸 읽기. (번호가 없으면 정적 자리)
 //==============================================================================
-pub(crate) fn read_solver_body(solver_body_list: &[SolverBody], solver_index: usize) -> SolverBody {
+pub(crate) fn read_solver_body(solver_body_list: &[SolverBody2D], solver_index: usize) -> SolverBody2D {
 	if solver_index != NO_INDEX {
 		return solver_body_list[solver_index];
 	}
@@ -78,7 +81,7 @@ pub(crate) fn read_solver_body(solver_body_list: &[SolverBody], solver_index: us
 //==============================================================================
 /// 풀이 몸에 속도 쓰기. (번호가 없으면 쓰지 않는다)
 //==============================================================================
-pub(crate) fn write_solver_velocity(solver_body_list: &mut [SolverBody], solver_index: usize, linear_velocity_x: f64, linear_velocity_y: f64, angular_velocity: f64) {
+pub(crate) fn write_solver_velocity(solver_body_list: &mut [SolverBody2D], solver_index: usize, linear_velocity_x: f64, linear_velocity_y: f64, angular_velocity: f64) {
 	if solver_index == NO_INDEX {
 		return;
 	}
@@ -89,10 +92,23 @@ pub(crate) fn write_solver_velocity(solver_body_list: &mut [SolverBody], solver_
 }
 
 //==============================================================================
+/// 한쪽만 막는 발판과의 닿음 상태.
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OneWayState2D {
+	/// 닿지 않았다.
+	None,
+	/// 받친다.
+	Solid,
+	/// 지나간다.
+	Passing,
+}
+
+//==============================================================================
 /// 닿음. (넓은 단계가 찾은 모양 짝 하나)
 //==============================================================================
 #[derive(Clone, Debug)]
-pub(crate) struct Contact {
+pub(crate) struct Contact2D {
 	pub(crate) shape_index_a: usize,
 	pub(crate) shape_index_b: usize,
 	pub(crate) body_index_a: usize,
@@ -101,9 +117,13 @@ pub(crate) struct Contact {
 	pub(crate) is_sensor: bool,
 	pub(crate) is_touching: bool,
 	pub(crate) is_alive: bool,
-	pub(crate) manifold: Manifold,
+	pub(crate) manifold: Manifold2D,
 	pub(crate) friction: f64,
 	pub(crate) restitution: f64,
+	/// 두 모양의 표면 속도의 합.
+	pub(crate) surface_speed: f64,
+	/// 한쪽만 막는 발판이 이 짝을 막는지.
+	pub(crate) one_way_state: OneWayState2D,
 	/// 구름 저항의 길이. (계수 x 반지름, 0 이면 없음)
 	pub(crate) rolling_resistance: f64,
 	pub(crate) rolling_mass: f64,
@@ -111,18 +131,20 @@ pub(crate) struct Contact {
 	pub(crate) softness: Softness,
 	pub(crate) solver_index_a: usize,
 	pub(crate) solver_index_b: usize,
-	pub(crate) inverse_mass_a: f64,
-	pub(crate) inverse_mass_b: f64,
+	pub(crate) inverse_mass_a_x: f64,
+	pub(crate) inverse_mass_a_y: f64,
+	pub(crate) inverse_mass_b_x: f64,
+	pub(crate) inverse_mass_b_y: f64,
 	pub(crate) inverse_inertia_a: f64,
 	pub(crate) inverse_inertia_b: f64,
 }
 
-impl Contact {
+impl Contact2D {
 	//==============================================================================
 	/// 생성.
 	//==============================================================================
-	pub(crate) fn new() -> Contact {
-		Contact {
+	pub(crate) fn new() -> Contact2D {
+		Contact2D {
 			shape_index_a: NO_INDEX,
 			shape_index_b: NO_INDEX,
 			body_index_a: NO_INDEX,
@@ -131,17 +153,21 @@ impl Contact {
 			is_sensor: false,
 			is_touching: false,
 			is_alive: false,
-			manifold: Manifold::default(),
+			manifold: Manifold2D::default(),
 			friction: 0.0,
 			restitution: 0.0,
+			surface_speed: 0.0,
+			one_way_state: OneWayState2D::None,
 			rolling_resistance: 0.0,
 			rolling_mass: 0.0,
 			rolling_impulse: 0.0,
 			softness: Softness::new(),
 			solver_index_a: NO_INDEX,
 			solver_index_b: NO_INDEX,
-			inverse_mass_a: 0.0,
-			inverse_mass_b: 0.0,
+			inverse_mass_a_x: 0.0,
+			inverse_mass_a_y: 0.0,
+			inverse_mass_b_x: 0.0,
+			inverse_mass_b_y: 0.0,
 			inverse_inertia_a: 0.0,
 			inverse_inertia_b: 0.0,
 		}
@@ -151,17 +177,21 @@ impl Contact {
 //==============================================================================
 /// 닿음 풀이 준비. (닿음점의 팔, 유효 질량, 반발용 처음 속도)
 //==============================================================================
-pub(crate) fn prepare_contact(contact: &mut Contact, body_data_a: &Body2D, body_data_b: &Body2D, solver_body_list: &[SolverBody], context: &StepContext) {
+pub(crate) fn prepare_contact(contact: &mut Contact2D, body_data_a: &Body2D, body_data_b: &Body2D, solver_body_list: &[SolverBody2D], context: &StepContext2D) {
 	contact.solver_index_a = body_data_a.solver_index;
 	contact.solver_index_b = body_data_b.solver_index;
 	let solver_body_a = read_solver_body(solver_body_list, contact.solver_index_a);
 	let solver_body_b = read_solver_body(solver_body_list, contact.solver_index_b);
-	let inverse_mass_a = solver_body_a.inverse_mass;
-	let inverse_mass_b = solver_body_b.inverse_mass;
+	let inverse_mass_a_x = solver_body_a.inverse_mass_x;
+	let inverse_mass_a_y = solver_body_a.inverse_mass_y;
+	let inverse_mass_b_x = solver_body_b.inverse_mass_x;
+	let inverse_mass_b_y = solver_body_b.inverse_mass_y;
 	let inverse_inertia_a = solver_body_a.inverse_inertia;
 	let inverse_inertia_b = solver_body_b.inverse_inertia;
-	contact.inverse_mass_a = inverse_mass_a;
-	contact.inverse_mass_b = inverse_mass_b;
+	contact.inverse_mass_a_x = inverse_mass_a_x;
+	contact.inverse_mass_a_y = inverse_mass_a_y;
+	contact.inverse_mass_b_x = inverse_mass_b_x;
+	contact.inverse_mass_b_y = inverse_mass_b_y;
 	contact.inverse_inertia_a = inverse_inertia_a;
 	contact.inverse_inertia_b = inverse_inertia_b;
 	let rolling_mass_inverse = inverse_inertia_a + inverse_inertia_b;
@@ -174,7 +204,7 @@ pub(crate) fn prepare_contact(contact: &mut Contact, body_data_a: &Body2D, body_
 	if !(contact.rolling_resistance > 0.0) {
 		contact.rolling_impulse = 0.0;
 	}
-	contact.softness = if inverse_mass_a == 0.0 || inverse_mass_b == 0.0 {
+	contact.softness = if body_data_a.inverse_mass == 0.0 || body_data_b.inverse_mass == 0.0 {
 		context.static_softness
 	}
 	else {
@@ -205,7 +235,7 @@ pub(crate) fn prepare_contact(contact: &mut Contact, body_data_a: &Body2D, body_
 		manifold_point.base_separation = manifold_point.separation - ((anchor_b_x - anchor_a_x) * normal_x + (anchor_b_y - anchor_a_y) * normal_y);
 		let cross_normal_a = anchor_a_x * normal_y - anchor_a_y * normal_x;
 		let cross_normal_b = anchor_b_x * normal_y - anchor_b_y * normal_x;
-		let normal_mass_inverse = inverse_mass_a + inverse_mass_b + inverse_inertia_a * cross_normal_a * cross_normal_a + inverse_inertia_b * cross_normal_b * cross_normal_b;
+		let normal_mass_inverse = (inverse_mass_a_x + inverse_mass_b_x) * normal_x * normal_x + (inverse_mass_a_y + inverse_mass_b_y) * normal_y * normal_y + inverse_inertia_a * cross_normal_a * cross_normal_a + inverse_inertia_b * cross_normal_b * cross_normal_b;
 		manifold_point.normal_mass = if normal_mass_inverse > 0.0 {
 			1.0 / normal_mass_inverse
 		}
@@ -214,7 +244,7 @@ pub(crate) fn prepare_contact(contact: &mut Contact, body_data_a: &Body2D, body_
 		};
 		let cross_tangent_a = anchor_a_x * tangent_y - anchor_a_y * tangent_x;
 		let cross_tangent_b = anchor_b_x * tangent_y - anchor_b_y * tangent_x;
-		let tangent_mass_inverse = inverse_mass_a + inverse_mass_b + inverse_inertia_a * cross_tangent_a * cross_tangent_a + inverse_inertia_b * cross_tangent_b * cross_tangent_b;
+		let tangent_mass_inverse = (inverse_mass_a_x + inverse_mass_b_x) * tangent_x * tangent_x + (inverse_mass_a_y + inverse_mass_b_y) * tangent_y * tangent_y + inverse_inertia_a * cross_tangent_a * cross_tangent_a + inverse_inertia_b * cross_tangent_b * cross_tangent_b;
 		manifold_point.tangent_mass = if tangent_mass_inverse > 0.0 {
 			1.0 / tangent_mass_inverse
 		}
@@ -231,11 +261,13 @@ pub(crate) fn prepare_contact(contact: &mut Contact, body_data_a: &Body2D, body_
 //==============================================================================
 /// 닿음 웜 스타트. (앞 걸음의 충격을 먼저 준다)
 //==============================================================================
-pub(crate) fn warm_start_contact(contact: &Contact, solver_body_list: &mut [SolverBody]) {
+pub(crate) fn warm_start_contact(contact: &Contact2D, solver_body_list: &mut [SolverBody2D]) {
 	let solver_body_a = read_solver_body(solver_body_list, contact.solver_index_a);
 	let solver_body_b = read_solver_body(solver_body_list, contact.solver_index_b);
-	let inverse_mass_a = contact.inverse_mass_a;
-	let inverse_mass_b = contact.inverse_mass_b;
+	let inverse_mass_a_x = contact.inverse_mass_a_x;
+	let inverse_mass_a_y = contact.inverse_mass_a_y;
+	let inverse_mass_b_x = contact.inverse_mass_b_x;
+	let inverse_mass_b_y = contact.inverse_mass_b_y;
 	let inverse_inertia_a = contact.inverse_inertia_a;
 	let inverse_inertia_b = contact.inverse_inertia_b;
 	let mut velocity_a_x = solver_body_a.linear_velocity_x;
@@ -254,11 +286,11 @@ pub(crate) fn warm_start_contact(contact: &Contact, solver_body_list: &mut [Solv
 		let impulse_x = manifold_point.normal_impulse * normal_x + manifold_point.tangent_impulse * tangent_x;
 		let impulse_y = manifold_point.normal_impulse * normal_y + manifold_point.tangent_impulse * tangent_y;
 		angular_velocity_a -= inverse_inertia_a * (manifold_point.anchor_a_x * impulse_y - manifold_point.anchor_a_y * impulse_x);
-		velocity_a_x -= inverse_mass_a * impulse_x;
-		velocity_a_y -= inverse_mass_a * impulse_y;
+		velocity_a_x -= inverse_mass_a_x * impulse_x;
+		velocity_a_y -= inverse_mass_a_y * impulse_y;
 		angular_velocity_b += inverse_inertia_b * (manifold_point.anchor_b_x * impulse_y - manifold_point.anchor_b_y * impulse_x);
-		velocity_b_x += inverse_mass_b * impulse_x;
-		velocity_b_y += inverse_mass_b * impulse_y;
+		velocity_b_x += inverse_mass_b_x * impulse_x;
+		velocity_b_y += inverse_mass_b_y * impulse_y;
 	}
 	if contact.rolling_resistance > 0.0 {
 		angular_velocity_a -= inverse_inertia_a * contact.rolling_impulse;
@@ -271,11 +303,13 @@ pub(crate) fn warm_start_contact(contact: &Contact, solver_body_list: &mut [Solv
 //==============================================================================
 /// 닿음 풀기. (use_bias 면 겹침을 부드럽게 밀어내고, 아니면 속도만 맞춘다(이완))
 //==============================================================================
-pub(crate) fn solve_contact(contact: &mut Contact, solver_body_list: &mut [SolverBody], context: &StepContext, use_bias: bool) {
+pub(crate) fn solve_contact(contact: &mut Contact2D, solver_body_list: &mut [SolverBody2D], context: &StepContext2D, use_bias: bool) {
 	let solver_body_a = read_solver_body(solver_body_list, contact.solver_index_a);
 	let solver_body_b = read_solver_body(solver_body_list, contact.solver_index_b);
-	let inverse_mass_a = contact.inverse_mass_a;
-	let inverse_mass_b = contact.inverse_mass_b;
+	let inverse_mass_a_x = contact.inverse_mass_a_x;
+	let inverse_mass_a_y = contact.inverse_mass_a_y;
+	let inverse_mass_b_x = contact.inverse_mass_b_x;
+	let inverse_mass_b_y = contact.inverse_mass_b_y;
 	let inverse_inertia_a = contact.inverse_inertia_a;
 	let inverse_inertia_b = contact.inverse_inertia_b;
 	let mut velocity_a_x = solver_body_a.linear_velocity_x;
@@ -292,6 +326,7 @@ pub(crate) fn solve_contact(contact: &mut Contact, solver_body_list: &mut [Solve
 	let rotation_sine_b = solver_body_b.delta_rotation_sine;
 	let softness = contact.softness;
 	let friction = contact.friction;
+	let surface_speed = contact.surface_speed;
 	let manifold = &mut contact.manifold;
 	let normal_x = manifold.normal_x;
 	let normal_y = manifold.normal_y;
@@ -335,11 +370,11 @@ pub(crate) fn solve_contact(contact: &mut Contact, solver_body_list: &mut [Solve
 		manifold_point.maximum_normal_impulse = js_max(manifold_point.maximum_normal_impulse, impulse);
 		let impulse_x = impulse * normal_x;
 		let impulse_y = impulse * normal_y;
-		velocity_a_x -= inverse_mass_a * impulse_x;
-		velocity_a_y -= inverse_mass_a * impulse_y;
+		velocity_a_x -= inverse_mass_a_x * impulse_x;
+		velocity_a_y -= inverse_mass_a_y * impulse_y;
 		angular_velocity_a -= inverse_inertia_a * (anchor_a_x * impulse_y - anchor_a_y * impulse_x);
-		velocity_b_x += inverse_mass_b * impulse_x;
-		velocity_b_y += inverse_mass_b * impulse_y;
+		velocity_b_x += inverse_mass_b_x * impulse_x;
+		velocity_b_y += inverse_mass_b_y * impulse_y;
 		angular_velocity_b += inverse_inertia_b * (anchor_b_x * impulse_y - anchor_b_y * impulse_x);
 	}
 
@@ -353,18 +388,18 @@ pub(crate) fn solve_contact(contact: &mut Contact, solver_body_list: &mut [Solve
 		let relative_velocity_x = velocity_b_x - angular_velocity_b * anchor_b_y - velocity_a_x + angular_velocity_a * anchor_a_y;
 		let relative_velocity_y = velocity_b_y + angular_velocity_b * anchor_b_x - velocity_a_y - angular_velocity_a * anchor_a_x;
 		let tangent_velocity = tangent_x * relative_velocity_x + tangent_y * relative_velocity_y;
-		let mut impulse = -manifold_point.tangent_mass * tangent_velocity;
+		let mut impulse = -manifold_point.tangent_mass * (tangent_velocity + surface_speed);
 		let maximum_friction = friction * manifold_point.normal_impulse;
 		let new_impulse = js_max(-maximum_friction, js_min(manifold_point.tangent_impulse + impulse, maximum_friction));
 		impulse = new_impulse - manifold_point.tangent_impulse;
 		manifold_point.tangent_impulse = new_impulse;
 		let impulse_x = impulse * tangent_x;
 		let impulse_y = impulse * tangent_y;
-		velocity_a_x -= inverse_mass_a * impulse_x;
-		velocity_a_y -= inverse_mass_a * impulse_y;
+		velocity_a_x -= inverse_mass_a_x * impulse_x;
+		velocity_a_y -= inverse_mass_a_y * impulse_y;
 		angular_velocity_a -= inverse_inertia_a * (anchor_a_x * impulse_y - anchor_a_y * impulse_x);
-		velocity_b_x += inverse_mass_b * impulse_x;
-		velocity_b_y += inverse_mass_b * impulse_y;
+		velocity_b_x += inverse_mass_b_x * impulse_x;
+		velocity_b_y += inverse_mass_b_y * impulse_y;
 		angular_velocity_b += inverse_inertia_b * (anchor_b_x * impulse_y - anchor_b_y * impulse_x);
 	}
 
@@ -389,15 +424,17 @@ pub(crate) fn solve_contact(contact: &mut Contact, solver_body_list: &mut [Solve
 //==============================================================================
 /// 반발. (하위 걸음이 끝난 뒤 한 번, 처음 다가오던 속력이 문턱보다 크고 실제로 밀어낸 점만)
 //==============================================================================
-pub(crate) fn apply_contact_restitution(contact: &mut Contact, solver_body_list: &mut [SolverBody], context: &StepContext) {
+pub(crate) fn apply_contact_restitution(contact: &mut Contact2D, solver_body_list: &mut [SolverBody2D], context: &StepContext2D) {
 	let restitution = contact.restitution;
 	if restitution == 0.0 {
 		return;
 	}
 	let solver_body_a = read_solver_body(solver_body_list, contact.solver_index_a);
 	let solver_body_b = read_solver_body(solver_body_list, contact.solver_index_b);
-	let inverse_mass_a = contact.inverse_mass_a;
-	let inverse_mass_b = contact.inverse_mass_b;
+	let inverse_mass_a_x = contact.inverse_mass_a_x;
+	let inverse_mass_a_y = contact.inverse_mass_a_y;
+	let inverse_mass_b_x = contact.inverse_mass_b_x;
+	let inverse_mass_b_y = contact.inverse_mass_b_y;
 	let inverse_inertia_a = contact.inverse_inertia_a;
 	let inverse_inertia_b = contact.inverse_inertia_b;
 	let mut velocity_a_x = solver_body_a.linear_velocity_x;
@@ -429,11 +466,11 @@ pub(crate) fn apply_contact_restitution(contact: &mut Contact, solver_body_list:
 		manifold_point.maximum_normal_impulse = js_max(manifold_point.maximum_normal_impulse, impulse);
 		let impulse_x = impulse * normal_x;
 		let impulse_y = impulse * normal_y;
-		velocity_a_x -= inverse_mass_a * impulse_x;
-		velocity_a_y -= inverse_mass_a * impulse_y;
+		velocity_a_x -= inverse_mass_a_x * impulse_x;
+		velocity_a_y -= inverse_mass_a_y * impulse_y;
 		angular_velocity_a -= inverse_inertia_a * (anchor_a_x * impulse_y - anchor_a_y * impulse_x);
-		velocity_b_x += inverse_mass_b * impulse_x;
-		velocity_b_y += inverse_mass_b * impulse_y;
+		velocity_b_x += inverse_mass_b_x * impulse_x;
+		velocity_b_y += inverse_mass_b_y * impulse_y;
 		angular_velocity_b += inverse_inertia_b * (anchor_b_x * impulse_y - anchor_b_y * impulse_x);
 	}
 	write_solver_velocity(solver_body_list, contact.solver_index_a, velocity_a_x, velocity_a_y, angular_velocity_a);

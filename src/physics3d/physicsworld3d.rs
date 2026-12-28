@@ -26,7 +26,7 @@ use crate::base::quaternion::Quaternion;
 use crate::base::vector3::Vector3;
 use crate::base::jsmath::{js_max, js_min};
 use crate::physics3d::body3d::NO_INDEX;
-use crate::physics3d::softness::make_softness;
+use crate::base::softness::make_softness;
 use crate::base::aabb3d::AABB3D;
 use crate::base::dynamictree3d::DynamicTree3D;
 use crate::misc::fixedstepper::FixedStepper;

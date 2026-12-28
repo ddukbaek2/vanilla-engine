@@ -15,7 +15,7 @@
 //!   타일셋, 층 번호를 못 찾으면 None 이다. (원본은 -1, null) 애니메이션 시계는 f64 다.
 //! - 칸 크기, 육각 변 길이, 배치 셈(칸 자리, 칸을 감싸는 사각형, 칸 그리는 자리), 타일셋 격자 크기(타일 크기, 여백, 간격), 충돌 모양,
 //!   층 오프셋과 불투명도는 원본처럼 f64 이고 Tiled 값을 자르지 않는다. (16.5 는 16.5, 반 나누기는 원본 Math.trunc 처럼 0 쪽으로)
-//!   f64 2D 값(충돌 꼭짓점, 층 오프셋)은 초안 물리와 같은 PhysicsVector2 다. 엔진 Vector2, Rect, Color 도 f64 라 값이 그대로 오가고, 그리기의 정점 버퍼에서만 f32 로 줄인다.
+//!   f64 2D 값(충돌 꼭짓점, 층 오프셋)은 엔진 Vector2 다. Rect, Color 도 f64 라 값이 그대로 오가고, 그리기의 정점 버퍼에서만 f32 로 줄인다.
 //!   회전의 사인, 코사인, 아크 탄젠트 둘은 base::trigonometry 로 크롬 Math 와 같은 비트다.
 //==============================================================================
 // 옮긴 원문: libtiled 의 렌더러 셈에서 옮김, BSD-2-Clause, THIRD_PARTY_LICENSES.md
@@ -1954,7 +1954,6 @@ impl Component for Tilemap {
 mod tests {
 	use super::*;
 	use crate::experimental::tilemap::tileset::{TileAnimationFrame, TileCollisionShapeKind};
-	use crate::experimental::physics2d::PhysicsVector2;
 
 	//==============================================================================
 	/// 소수 넷째 자리까지 같은지.
@@ -2150,7 +2149,7 @@ mod tests {
 		collision_tileset.set_columns(8);
 		collision_tileset.set_tile_count(24);
 		collision_tileset.set_tile_collision_shapes(11, &[TileCollisionShape::create_rectangle(0.0, 5.0, 16.0, 7.0)]);
-		collision_tileset.set_tile_collision_shapes(12, &[TileCollisionShape::create_polygon(0.0, 16.0, &[PhysicsVector2::create(0.0, 0.0), PhysicsVector2::create(16.0, -16.0), PhysicsVector2::create(16.0, 0.0)])]);
+		collision_tileset.set_tile_collision_shapes(12, &[TileCollisionShape::create_polygon(0.0, 16.0, &[Vector2::create(0.0, 0.0), Vector2::create(16.0, -16.0), Vector2::create(16.0, 0.0)])]);
 		let mut ellipse_shape = TileCollisionShape::create_ellipse(2.0, 3.0, 12.0, 6.0);
 		ellipse_shape.rotation = 30.0;
 		collision_tileset.set_tile_collision_shapes(9, &[ellipse_shape]);
