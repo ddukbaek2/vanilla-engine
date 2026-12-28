@@ -53,8 +53,8 @@ thread_local! {
 }
 
 thread_local! {
-	/// 컨텍스트마다 살아 있는 뼈 행렬 블록 버퍼. (원본 liveBufferTable, (컨텍스트 자리, 버퍼) 를 지은 차례로, 지운 것은 뺀다, 바인딩 자리를 비우지 않게 지울 때 남은 것을 다시 묶는다)
-	static LIVE_BUFFER_LIST: RefCell<Vec<(usize, GlBuffer)>> = const { RefCell::new(Vec::new()) };
+	/// 컨텍스트마다 살아 있는 뼈 행렬 블록 버퍼. (원본 liveBufferTable, (컨텍스트의 열쇠, 버퍼) 를 지은 차례로, 지운 것은 뺀다, 바인딩 자리를 비우지 않게 지울 때 남은 것을 다시 묶는다)
+	static LIVE_BUFFER_LIST: RefCell<Vec<((usize, u32), GlBuffer)>> = const { RefCell::new(Vec::new()) };
 }
 
 //==============================================================================
@@ -151,6 +151,8 @@ impl JointBlockBuffer {
 			if let Some(buffer_index) = live_buffer_list.iter().position(|entry| *entry == (context_key, buffer)) {
 				live_buffer_list.remove(buffer_index);
 			}
+			// 컨텍스트를 잃었다 되살린 뒤에는 지우지 않고 버린 렌더러의 버퍼가 목록에 남는다. 새 컨텍스트의 것이 아니라 묶을 수 없으니 뺀다.
+			live_buffer_list.retain(|entry| entry.0.0 != context_key.0 || entry.0.1 == context_key.1);
 			live_buffer_list.iter().rev().find(|entry| entry.0 == context_key).map(|entry| entry.1)
 		});
 		let Some(live_buffer) = live_buffer else {
@@ -249,10 +251,10 @@ impl JointBlockBufferPool {
 }
 
 //==============================================================================
-// 컨텍스트를 가르는 열쇠. (GlContext 의 자리, 원본 liveBufferTable 의 WeakMap 열쇠 자리)
+// 컨텍스트를 가르는 열쇠. (GlContext 의 자리와 잃은 수, 원본 liveBufferTable 의 WeakMap 열쇠 자리)
 //==============================================================================
-fn read_context_key(gl: &GlContext) -> usize {
-	gl as *const GlContext as usize
+fn read_context_key(gl: &GlContext) -> (usize, u32) {
+	(gl as *const GlContext as usize, crate::core::glcontext::read_context_loss().1)
 }
 
 //==============================================================================
@@ -322,6 +324,26 @@ mod tests {
 		assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
 		assert!(LIVE_BUFFER_LIST.with(|live_buffer_list| live_buffer_list.borrow().is_empty()));
 	}
+
+	//==============================================================================
+	/// 컨텍스트를 잃기 전에 짓고 지우지 않은 버퍼는, 되살린 뒤 지은 버퍼를 지울 때 다시 묶지 않는다. (원본 contextlosteffectschrome 의 버린 렌더러 갈래)
+	//==============================================================================
+	#[test]
+	fn destroy_skips_buffers_of_the_lost_context() {
+		let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
+			eprintln!("jointblock: 창 없는 GL 컨텍스트를 짓지 못해 건너뜀");
+			return;
+		};
+		let gl: &GlContext = &glow_context;
+		let _abandoned = JointBlockBuffer::new(gl).expect("잃기 전 버퍼");
+		GlContext::set_context_lost(true);
+		GlContext::set_context_lost(false);
+		let restored = JointBlockBuffer::new(gl).expect("되살린 뒤 버퍼");
+		restored.destroy(gl);
+		assert_eq!(read_bound_buffer_name(gl), 0, "잃기 전 버퍼는 묶지 않는다");
+		assert!(LIVE_BUFFER_LIST.with(|live_buffer_list| live_buffer_list.borrow().is_empty()));
+	}
+
 	//==============================================================================
 	/// 버퍼 모음의 자리: 배열마다 하나, 열여섯 프레임을 넘게 쉰 자리는 새 배열이 이어 쓴다. (원본 skinnedmodelqueuechrome 의 모음 갈래와 같은 차례)
 	//==============================================================================
