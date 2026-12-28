@@ -30,7 +30,7 @@ struct LooseException {
 /// - 3D 는 모서리의 래스터와 표본의 자리, 그림자의 경계, 반짝임의 끝에서 갈린다. 넓게 달라진 것은 8 x 8 화소의 평균이 잡는다.
 /// - 메사의 소프트웨어 GPU(llvmpipe 의 OpenGL 과 lavapipe 의 Vulkan)는 텍스처의 자리와 밉 단계를 더 거칠게 셈한다. 두 그림은 서로 같으므로 백엔드의 탓이 아니다. 글자, 색조와 밝기 섞기, 이웃 화소의 차이를 키우는 효과(edgeDetect, sharpen)의 몇 화소가 4 를 조금 넘고, 밉 단계의 보정은 단계의 소수가 0.04 쯤 달라 단색의 그림이 통째로 11 까지 다르다.
 /// - 색을 나누는 섞기(닷지, 번)와 채도 섞기는 0 에 가까운 수로 나눈다. 실수 큐브는 밝은 면과 어두운 면의 이음새에서 거르는 법이 갈린다.
-const LOOSE_EXCEPTION_LIST: [LooseException; 20] = [
+const LOOSE_EXCEPTION_LIST: [LooseException; 21] = [
 	// 살의 경계가 화소의 줄에 걸려, 표본 넷일 때 그 줄이 어느 쪽인지 GPU 마다 갈린다.
 	LooseException { name_start: "효과 blinds", allowed_ratio: 0.014, maximum_difference: 255.0 },
 	LooseException { name_start: "효과 checkerWipe", allowed_ratio: 0.01, maximum_difference: 255.0 },
@@ -52,6 +52,8 @@ const LOOSE_EXCEPTION_LIST: [LooseException; 20] = [
 	LooseException { name_start: "Rgba8UnormSrgb 식 ReverseSubtract", allowed_ratio: 0.04, maximum_difference: 8.0 },
 	// 확장(VK_EXT_line_rasterization)이 없는 Vulkan 의 GPU 는 선을 폭이 1 인 네모로 덮을 수 있다. OpenGL 의 법과 선마다 끝 화소 하나가 갈린다.
 	LooseException { name_start: "Lines", allowed_ratio: 0.004, maximum_difference: 255.0 },
+	// 기울인 네모에 4 x 4 텍스처를 거르지 않고 읽는다. 칸의 경계에서 0.0014 칸 안에 놓인 화소 여섯이 정점의 자리를 1/256 화소로 자르는 데 따라 갈린다. (AMD 의 DirectX 12 에서 셋)
+	LooseException { name_start: "유니폼", allowed_ratio: 0.006, maximum_difference: 64.0 },
 	LooseException { name_start: "3D ", allowed_ratio: 0.02, maximum_difference: 255.0 },
 	LooseException { name_start: "Rgba16Float 큐브", allowed_ratio: 0.02, maximum_difference: 40.0 },
 ];
