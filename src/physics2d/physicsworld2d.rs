@@ -1707,6 +1707,18 @@ impl PhysicsWorld2D {
 	/// 순간 이동한 몸의 모양 상자와 나무 고치기. (닿아 있던 몸을 깨운다, 안에서 쓴다)
 	//==============================================================================
 	fn synchronize_transform_changes(&mut self) {
+		// 닿아 있던 몸은 디디던 것을 잃었을 수 있다. (옮긴 몸이 많아도 닿기는 한 번만 훑는다)
+		if self.body_list.iter().flatten().any(|body| body.is_transform_dirty) {
+			for contact_index in 0..self.contact_list.len() {
+				let contact = &self.contact_list[contact_index];
+				let (body_index_a, body_index_b) = (contact.body_index_a, contact.body_index_b);
+				let is_moved = |body_index: usize| self.body_list[body_index].as_ref().is_some_and(|body| body.is_transform_dirty);
+				if contact.is_alive && contact.is_touching && !contact.is_sensor && (is_moved(body_index_a) || is_moved(body_index_b)) {
+					self.wake_body_index(body_index_a);
+					self.wake_body_index(body_index_b);
+				}
+			}
+		}
 		for body_index in 0..self.body_list.len() {
 			let (position_x, position_y, rotation_cosine, rotation_sine, shape_id_list) = match self.body_list[body_index].as_mut() {
 				Some(body) if body.is_transform_dirty => {
@@ -1719,15 +1731,6 @@ impl PhysicsWorld2D {
 				let shape_index = shape_id.get_index();
 				move_shape(self.shape_list[shape_index].as_mut().expect("모양"), position_x, position_y, rotation_cosine, rotation_sine);
 				self.synchronize_proxy(shape_index, true);
-			}
-			// 닿아 있던 몸은 디디던 것을 잃었을 수 있다.
-			for contact_index in 0..self.contact_list.len() {
-				let contact = &self.contact_list[contact_index];
-				let (body_index_a, body_index_b) = (contact.body_index_a, contact.body_index_b);
-				if contact.is_alive && contact.is_touching && !contact.is_sensor && (body_index_a == body_index || body_index_b == body_index) {
-					self.wake_body_index(body_index_a);
-					self.wake_body_index(body_index_b);
-				}
 			}
 		}
 	}

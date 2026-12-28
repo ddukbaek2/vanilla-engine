@@ -1427,6 +1427,38 @@ fn physics2d_wake_support() {
 }
 
 //==============================================================================
+/// 한꺼번에 옮긴 받침 위의 몸만 깬다. (옮기지 않은 받침 위의 몸은 잠든 채)
+//==============================================================================
+#[test]
+fn physics2d_wake_moved_supports() {
+	let mut world = create_world(10.0);
+	let pair_list: Vec<(BodyId2D, BodyId2D)> = (0..12)
+		.map(|index| {
+			let x = index as f64 * 4.0;
+			let (support_id, _) = create_body(&mut world, BodyType2D::Static, vector(x, 0.5), Polygon2D::make_box(1.0, 0.5), |_, _| {});
+			(support_id, drop_body(&mut world, vector(x, -0.5), Polygon2D::make_box(0.5, 0.5)))
+		})
+		.collect();
+	run(&mut world, 200, |_, _| {});
+	assert!(pair_list.iter().all(|&(_, sleeper_id)| !world[sleeper_id].is_awake()), "잠듦");
+	for (index, &(support_id, _)) in pair_list.iter().enumerate() {
+		if index % 3 != 0 {
+			world[support_id].set_transform(vector(index as f64 * 4.0, 50.0), 0.0);
+		}
+	}
+	run(&mut world, 60, |_, _| {});
+	for (index, &(_, sleeper_id)) in pair_list.iter().enumerate() {
+		let is_right = if index % 3 != 0 {
+			world[sleeper_id].get_position().y > 4.0
+		}
+		else {
+			!world[sleeper_id].is_awake()
+		};
+		assert!(is_right, "옮긴 받침 위만 떨어진다 {index}");
+	}
+}
+
+//==============================================================================
 /// 빠른 몸은 얇은 벽을 뚫지 않고, 총알은 움직이는 몸도 뚫지 않는다.
 //==============================================================================
 #[test]
