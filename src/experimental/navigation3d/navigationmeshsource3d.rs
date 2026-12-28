@@ -9,7 +9,7 @@ use crate::base::vector3::Vector3;
 use crate::experimental::physics2d::physicsmath2d::PhysicsMath2D;
 use crate::experimental::physics3d::geometry3d::{create_box_hull, Box3D, HeightField3D, ShapeGeometry3D};
 use crate::experimental::physics3d::hullbuilder3d::HullData3D;
-use crate::experimental::physics3d::physicsmath3d::write_rotation_matrix;
+use crate::experimental::physics3d::physicsmath3d::{is_usable_number, is_usable_rotation, is_usable_vector, write_rotation_matrix};
 use crate::experimental::spatial::aabb3d::AABB3D;
 use std::f64::consts::PI;
 
@@ -215,7 +215,7 @@ impl NavigationMeshSource3D {
 	//==============================================================================
 	pub fn add_triangles(&mut self, positions: &[f64], indices: &[u32], area: u8) -> u32 {
 		let vertex_count = positions.len() / 3;
-		if positions.iter().any(|value| !value.is_finite()) || indices.iter().any(|&index| index as usize >= vertex_count) {
+		if positions.iter().any(|&value| !is_usable_number(value)) || indices.iter().any(|&index| index as usize >= vertex_count) {
 			return 0;
 		}
 		let mut entry = NavigationSourceEntry3D::new(SourceKind3D::Triangles);
@@ -301,6 +301,9 @@ impl NavigationMeshSource3D {
 		let Some(entry) = self.entry_list.iter_mut().find(|entry| entry.id == source_id) else {
 			return false;
 		};
+		if !is_usable_vector(position) || !is_usable_rotation(rotation) {
+			return false;
+		}
 		self.changed_bounds_list.push(entry.bounds);
 		entry.transform(position, rotation);
 		self.changed_bounds_list.push(entry.bounds);
@@ -358,6 +361,38 @@ impl NavigationMeshSource3D {
 	}
 
 	//==============================================================================
+	/// 구울 자리의 상자들 반환. (삼각형 묶음마다 하나, 멀리 떨어진 덩이 사이의 빈 자리가 빠진다)
+	/// - NavigationMeshBuilder3D 에 넘기면 원본 전체를 굽는다. 넓은 맵에서는 get_bounds 하나보다 볼 타일이 적다.
+	///
+	/// # 돌려줌
+	/// 상자들. (걸을 면이 없는 구역 상자는 뺀다)
+	///
+	/// ```
+	/// use vanilla_engine::*;
+	/// use vanilla_engine::experimental::navigation3d::*;
+	/// use vanilla_engine::experimental::physics3d::*;
+	///
+	/// let mut source = NavigationMeshSource3D::new();
+	/// source.add_shape(Box3D::make_box(5.0, 0.5, 5.0), Vector3::create(0.0, -0.5, 0.0), Quaternion::identity(), NavigationArea3D::WALKABLE);
+	/// source.add_shape(Box3D::make_box(5.0, 0.5, 5.0), Vector3::create(5000.0, -0.5, 0.0), Quaternion::identity(), NavigationArea3D::WALKABLE);
+	/// let mut mesh = NavigationMesh3D::new(&NavigationMeshSettings3D::new());
+	/// let mut builder = NavigationMeshBuilder3D::new(&mesh, &source.get_build_bounds());
+	/// while !builder.step(&mut mesh, &source, 64) {
+	/// 	// one frame
+	/// }
+	/// assert!(builder.get_tile_count() < 20 && mesh.get_tile_count() > 0);
+	/// ```
+	//==============================================================================
+	pub fn get_build_bounds(&self) -> Vec<AABB3D> {
+		self.entry_list
+			.iter()
+			.filter(|entry| entry.kind != SourceKind3D::Volume)
+			.flat_map(|entry| entry.chunk_bounds.chunks_exact(6))
+			.map(|bounds| AABB3D::create(bounds[0], bounds[1], bounds[2], bounds[3], bounds[4], bounds[5]))
+			.collect()
+	}
+
+	//==============================================================================
 	/// 바뀐 자리를 꺼내고 비우기. (지난번 꺼낸 뒤에 넣고 옮기고 뺀 것의 상자들)
 	///
 	/// # 돌려줌
@@ -371,6 +406,9 @@ impl NavigationMeshSource3D {
 	/// 원본 하나를 목록에 넣기.
 	//==============================================================================
 	fn add_entry(&mut self, mut entry: NavigationSourceEntry3D, position: Vector3, rotation: Quaternion, area: u8) -> u32 {
+		if !is_usable_vector(position) || !is_usable_rotation(rotation) || entry.local_positions.iter().any(|&value| !is_usable_number(value)) {
+			return 0;
+		}
 		entry.id = self.next_id;
 		entry.area = area.min(NAVIGATION3D_MAXIMUM_AREAS as u8 - 1);
 		self.next_id += 1;

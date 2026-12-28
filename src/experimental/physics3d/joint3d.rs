@@ -7,7 +7,7 @@
 //==============================================================================
 use super::body3d::Body3D;
 use super::physicsid3d::{BodyId3D, JointId3D};
-use super::physicsmath3d::{invert_symmetric, write_rotation_matrix, PhysicsMath3D};
+use super::physicsmath3d::{choose_number, choose_usable_number, invert_symmetric, is_usable_number, write_rotation_matrix, PhysicsMath3D};
 use super::physicsworld3d::PhysicsWorld3D;
 use super::solver3d::{apply_solver_impulse, compute_axis_inertia, StepContext3D, BODY_DELTA, BODY_INVERSE_INERTIA, BODY_MATRIX, BODY_STRIDE};
 use super::PhysicsUserData3D;
@@ -1005,7 +1005,7 @@ impl Joint3D {
 	/// - `length`: 쉬는 길이. (0 보다 커야 한다)
 	//==============================================================================
 	pub fn set_length(&mut self, length: f64) {
-		if length > 0.0 {
+		if length > 0.0 && is_usable_number(length) {
 			self.rest_length = length;
 			self.is_wake_requested = true;
 		}
@@ -1050,7 +1050,7 @@ impl Joint3D {
 	/// - `hertz`: 진동수. (헤르츠, 0 이상)
 	//==============================================================================
 	pub fn set_spring_hertz(&mut self, hertz: f64) {
-		self.hertz = js_max(0.0, hertz);
+		self.hertz = js_max(0.0, choose_usable_number(hertz, self.hertz));
 		self.is_wake_requested = true;
 	}
 
@@ -1061,7 +1061,7 @@ impl Joint3D {
 	/// - `damping_ratio`: 감쇠비. (0 이상)
 	//==============================================================================
 	pub fn set_spring_damping_ratio(&mut self, damping_ratio: f64) {
-		self.damping_ratio = js_max(0.0, damping_ratio);
+		self.damping_ratio = js_max(0.0, choose_usable_number(damping_ratio, self.damping_ratio));
 		self.is_wake_requested = true;
 	}
 
@@ -1072,7 +1072,7 @@ impl Joint3D {
 	/// - `spring_target`: 각도나 자리.
 	//==============================================================================
 	pub fn set_spring_target(&mut self, spring_target: f64) {
-		self.spring_target = spring_target;
+		self.spring_target = choose_usable_number(spring_target, self.spring_target);
 		self.is_wake_requested = true;
 	}
 
@@ -1115,7 +1115,7 @@ impl Joint3D {
 	/// - `motor_speed`: 초당 라디안. (미닫이는 초당 길이)
 	//==============================================================================
 	pub fn set_motor_speed(&mut self, motor_speed: f64) {
-		self.motor_speed = motor_speed;
+		self.motor_speed = choose_usable_number(motor_speed, self.motor_speed);
 		self.is_wake_requested = true;
 	}
 
@@ -1136,7 +1136,7 @@ impl Joint3D {
 	/// - `max_motor_torque`: 돌림힘. (미닫이는 힘, 0 이상)
 	//==============================================================================
 	pub fn set_max_motor_torque(&mut self, max_motor_torque: f64) {
-		self.max_motor_torque = js_max(0.0, max_motor_torque);
+		self.max_motor_torque = js_max(0.0, choose_number(max_motor_torque, self.max_motor_torque));
 		self.is_wake_requested = true;
 	}
 
@@ -1184,6 +1184,9 @@ impl Joint3D {
 	/// - `upper`: 위 한도.
 	//==============================================================================
 	pub fn set_limits(&mut self, lower: f64, upper: f64) {
+		if lower.is_nan() || upper.is_nan() {
+			return;
+		}
 		let low = js_min(lower, upper);
 		let high = js_max(lower, upper);
 		if self.joint_type == JointType3D::Distance {
@@ -1234,7 +1237,7 @@ impl Joint3D {
 	//==============================================================================
 	pub fn set_cone_limit(&mut self, enable_cone_limit: bool, cone_angle: f64) {
 		self.enable_cone_limit = enable_cone_limit;
-		self.cone_angle = js_max(0.0, cone_angle);
+		self.cone_angle = js_max(0.0, choose_number(cone_angle, self.cone_angle));
 		self.impulses[10] = 0.0;
 		self.is_wake_requested = true;
 	}
@@ -1246,7 +1249,7 @@ impl Joint3D {
 	/// - `steering_angle`: 각도. (라디안)
 	//==============================================================================
 	pub fn set_steering_angle(&mut self, steering_angle: f64) {
-		self.steering_angle = steering_angle;
+		self.steering_angle = choose_usable_number(steering_angle, self.steering_angle);
 		self.is_wake_requested = true;
 	}
 
@@ -1268,8 +1271,8 @@ impl Joint3D {
 	/// - `damping_ratio`: 감쇠비.
 	//==============================================================================
 	pub fn set_linear_spring(&mut self, hertz: f64, damping_ratio: f64) {
-		self.linear_hertz = js_max(0.0, hertz);
-		self.linear_damping_ratio = js_max(0.0, damping_ratio);
+		self.linear_hertz = js_max(0.0, choose_usable_number(hertz, self.linear_hertz));
+		self.linear_damping_ratio = js_max(0.0, choose_usable_number(damping_ratio, self.linear_damping_ratio));
 		self.is_wake_requested = true;
 	}
 
@@ -1281,8 +1284,8 @@ impl Joint3D {
 	/// - `damping_ratio`: 감쇠비.
 	//==============================================================================
 	pub fn set_angular_spring(&mut self, hertz: f64, damping_ratio: f64) {
-		self.angular_hertz = js_max(0.0, hertz);
-		self.angular_damping_ratio = js_max(0.0, damping_ratio);
+		self.angular_hertz = js_max(0.0, choose_usable_number(hertz, self.angular_hertz));
+		self.angular_damping_ratio = js_max(0.0, choose_usable_number(damping_ratio, self.angular_damping_ratio));
 		self.is_wake_requested = true;
 	}
 

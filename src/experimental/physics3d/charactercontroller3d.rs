@@ -10,6 +10,7 @@
 //==============================================================================
 use super::geometry3d::Capsule3D;
 use super::physicsid3d::{BodyId3D, ShapeId3D};
+use super::physicsmath3d::{choose_usable_number, is_usable_number, is_usable_vector, PhysicsMath3D};
 use super::physicsworld3d::{MoverHit3D, PhysicsWorld3D};
 use super::shape3d::{move_shape, set_shape_geometry, QueryFilter3D, Shape3D};
 use crate::base::vector3::Vector3;
@@ -28,6 +29,8 @@ const PROBE_DEPTH: f64 = 1.0;
 const PROBE_HEIGHT: f64 = 4.0;
 /// 위나 아래를 보는 면으로 치는 기울기. (법선의 가로 길이)
 const ABOVE_ALIGNMENT: f64 = 0.01;
+// 캡슐의 가장 작은 반지름. (0 이면 부딪힐 겉면이 없다)
+const MINIMUM_RADIUS: f64 = 0.0001;
 /// 돌리지 않는 행렬.
 const IDENTITY_MATRIX: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
@@ -173,8 +176,8 @@ impl CharacterController3D {
 	/// 원점에 선 캐릭터 제어기.
 	//==============================================================================
 	pub fn new(radius: f64, height: f64) -> CharacterController3D {
-		let radius = js_max(0.0, radius);
-		let height = js_max(2.0 * radius, height);
+		let radius = js_max(MINIMUM_RADIUS, choose_usable_number(radius, 0.4));
+		let height = js_max(2.0 * radius, choose_usable_number(height, 1.8));
 		let step_height = height / 6.0;
 		let slope_limit = 0.25 * PI;
 		let up_direction = Vector3::create(0.0, 1.0, 0.0);
@@ -211,8 +214,11 @@ impl CharacterController3D {
 	/// - `height`: 온 키. (양 끝 반구까지)
 	//==============================================================================
 	pub fn set_size(&mut self, radius: f64, height: f64) {
+		if !is_usable_number(radius) || !is_usable_number(height) {
+			return;
+		}
 		let foot_position = self.get_foot_position();
-		self.radius = js_max(0.0, radius);
+		self.radius = js_max(MINIMUM_RADIUS, radius);
 		self.height = js_max(2.0 * self.radius, height);
 		self.is_shape_changed = true;
 		self.set_foot_position(foot_position);
@@ -245,6 +251,9 @@ impl CharacterController3D {
 	/// - `skin_width`: 겉두께. (0 보다 커야 한다, 반지름의 5% 쯤)
 	//==============================================================================
 	pub fn set_skin_width(&mut self, skin_width: f64) {
+		if !is_usable_number(skin_width) {
+			return;
+		}
 		self.skin_width = js_max(0.0001 * self.radius, skin_width);
 		self.is_shape_changed = true;
 	}
@@ -266,6 +275,9 @@ impl CharacterController3D {
 	/// - `step_height`: 높이. (0 이면 턱을 오르지 않는다)
 	//==============================================================================
 	pub fn set_step_height(&mut self, step_height: f64) {
+		if !is_usable_number(step_height) {
+			return;
+		}
 		self.step_height = js_max(0.0, step_height);
 	}
 
@@ -286,6 +298,9 @@ impl CharacterController3D {
 	/// - `slope_limit`: 기울기 한도. (라디안, 0 부터 반의 파이까지)
 	//==============================================================================
 	pub fn set_slope_limit(&mut self, slope_limit: f64) {
+		if slope_limit.is_nan() {
+			return;
+		}
 		self.slope_limit = js_min(js_max(0.0, slope_limit), 0.5 * PI);
 		self.slope_cosine = PhysicsMath2D::compute_rotation(self.slope_limit).cosine;
 	}
@@ -307,6 +322,9 @@ impl CharacterController3D {
 	/// - `ground_snap_distance`: 거리. (0 이면 붙지 않는다)
 	//==============================================================================
 	pub fn set_ground_snap_distance(&mut self, ground_snap_distance: f64) {
+		if !is_usable_number(ground_snap_distance) {
+			return;
+		}
 		self.ground_snap_distance = js_max(0.0, ground_snap_distance);
 	}
 
@@ -327,7 +345,7 @@ impl CharacterController3D {
 	/// - `up_direction`: 위 방향. (길이는 맞추지 않아도 된다, 길이가 0 이면 그대로 둔다)
 	//==============================================================================
 	pub fn set_up_direction(&mut self, up_direction: Vector3) {
-		if !(up_direction.length() > 0.0) {
+		if !(up_direction.length() > 0.0) || !is_usable_vector(up_direction) {
 			return;
 		}
 		self.up_direction = up_direction.normalize();
@@ -371,6 +389,9 @@ impl CharacterController3D {
 	/// - `position`: 캡슐 가운데 자리. (월드)
 	//==============================================================================
 	pub fn set_position(&mut self, position: Vector3) {
+		if !is_usable_vector(position) {
+			return;
+		}
 		self.position = position;
 	}
 
@@ -391,6 +412,9 @@ impl CharacterController3D {
 	/// - `foot_position`: 캡슐 맨 아래 자리. (월드)
 	//==============================================================================
 	pub fn set_foot_position(&mut self, foot_position: Vector3) {
+		if !is_usable_vector(foot_position) {
+			return;
+		}
 		self.position = foot_position.add(self.up_direction.multiply_scalar(0.5 * self.height));
 	}
 
@@ -472,6 +496,26 @@ impl CharacterController3D {
 	}
 
 	//==============================================================================
+	/// 선 점이 땅과 함께 움직인 거리. (월드가 걸은 뒤의 몸에서 거꾸로 셈한다)
+	/// - 도는 발판에서는 속도에 시간을 곱하면 원의 접선으로 나가 조금씩 바깥으로 밀린다. 돈 만큼 돌려서 옮긴다.
+	//==============================================================================
+	fn compute_ground_translation(&self, world: &PhysicsWorld3D, time_step: f64) -> Vector3 {
+		let shape = self.get_ground_shape_id().and_then(|shape_id| world.get_shape(shape_id));
+		let Some(body) = shape.and_then(|shape| world.get_body(shape.get_body_id())) else {
+			return Vector3::zero();
+		};
+		let movement = body.get_linear_velocity().multiply_scalar(time_step);
+		let angular_velocity = body.get_angular_velocity();
+		let speed = angular_velocity.length();
+		if !(speed > 0.0) {
+			return movement;
+		}
+		let center = body.get_world_center_of_mass();
+		let lever = self.ground_point.subtract(center.subtract(movement));
+		center.add(PhysicsMath3D::rotate_vector(PhysicsMath3D::compute_rotation(angular_velocity, speed * time_step), lever)).subtract(self.ground_point)
+	}
+
+	//==============================================================================
 	/// 지난 move_by 에서 부딪힌 자리 반환. (부딪힌 차례, 선 땅도 든다)
 	///
 	/// # 돌려줌
@@ -490,8 +534,8 @@ impl CharacterController3D {
 	/// - `time_step`: 월드가 걸은 시간. (초)
 	//==============================================================================
 	pub fn follow_ground(&mut self, world: &mut PhysicsWorld3D, time_step: f64) {
-		let translation = self.get_ground_velocity(world).multiply_scalar(time_step);
-		if !(translation.length_squared() > 0.0) {
+		let translation = self.compute_ground_translation(world, time_step);
+		if !(translation.length_squared() > 0.0) || !is_usable_vector(translation) {
 			return;
 		}
 		self.prepare(world);
@@ -526,12 +570,19 @@ impl CharacterController3D {
 	pub fn move_by(&mut self, world: &mut PhysicsWorld3D, translation: Vector3) -> u32 {
 		self.prepare(world);
 		let was_grounded = self.grounded;
+		let start_position = self.position;
 		self.collisions = CharacterCollision3D::NONE;
 		self.hit_list.clear();
 		self.recover(world);
 		let up = self.up_direction;
-		let rise = translation.dot(up);
-		let horizontal = translation.subtract(up.multiply_scalar(rise));
+		let usable_translation = if is_usable_vector(translation) {
+			translation
+		}
+		else {
+			Vector3::zero()
+		};
+		let rise = usable_translation.dot(up);
+		let horizontal = usable_translation.subtract(up.multiply_scalar(rise));
 		let is_walking = was_grounded && rise <= 0.0;
 		if !is_walking {
 			self.grounded = false;
@@ -543,6 +594,10 @@ impl CharacterController3D {
 		self.move_sideways(world, horizontal, is_walking);
 		if rise <= 0.0 {
 			self.move_down(world, -rise, is_walking);
+		}
+		// 셈할 수 없는 자리로 가면 옮기지 않은 것으로 둔다.
+		if !is_usable_vector(self.position) {
+			self.position = start_position;
 		}
 		self.collisions
 	}

@@ -8,6 +8,7 @@ use super::navigationmesh3d::NavigationMesh3D;
 use super::navigationquery3d::{collect_walls, find_corridor, move_along_surface, pull_string, NavigationCorridor3D, NavigationPathPoint3D, NavigationPoint3D, NavigationQueryFilter3D};
 use super::navigationtile3d::{compute_segment_amount, POLYGON_RANGE};
 use crate::base::vector3::Vector3;
+use crate::experimental::physics3d::physicsmath3d::{choose_usable_number, is_usable_number, is_usable_vector};
 use crate::experimental::jsmath::{js_max, js_min};
 use std::cmp::Ordering;
 
@@ -214,24 +215,26 @@ impl NavigationAgent3D {
 	/// 생성. (NavigationCrowd3D 의 add_agent 가 만든다)
 	//==============================================================================
 	fn new(id: u32, definition: &NavigationAgentDefinition3D) -> NavigationAgent3D {
+		let fallback = NavigationAgentDefinition3D::new();
+		let position = if is_usable_vector(definition.position) { definition.position } else { fallback.position };
 		NavigationAgent3D {
 			id,
-			radius: js_max(0.0, definition.radius),
-			height: definition.height,
-			maximum_speed: js_max(0.0, definition.maximum_speed),
-			maximum_acceleration: js_max(0.0, definition.maximum_acceleration),
-			stopping_distance: js_max(0.0, definition.stopping_distance),
-			neighbor_distance: js_max(0.0, definition.neighbor_distance),
+			radius: js_max(0.0, choose_usable_number(definition.radius, fallback.radius)),
+			height: choose_usable_number(definition.height, fallback.height),
+			maximum_speed: js_max(0.0, choose_usable_number(definition.maximum_speed, fallback.maximum_speed)),
+			maximum_acceleration: js_max(0.0, choose_usable_number(definition.maximum_acceleration, fallback.maximum_acceleration)),
+			stopping_distance: js_max(0.0, choose_usable_number(definition.stopping_distance, fallback.stopping_distance)),
+			neighbor_distance: js_max(0.0, choose_usable_number(definition.neighbor_distance, fallback.neighbor_distance)),
 			maximum_neighbor_count: definition.maximum_neighbor_count,
-			time_horizon: js_max(0.01, definition.time_horizon),
-			wall_time_horizon: js_max(0.01, definition.wall_time_horizon),
+			time_horizon: js_max(0.01, choose_usable_number(definition.time_horizon, fallback.time_horizon)),
+			wall_time_horizon: js_max(0.01, choose_usable_number(definition.wall_time_horizon, fallback.wall_time_horizon)),
 			avoidance_priority: definition.avoidance_priority,
 			is_avoidance_enabled: definition.is_avoidance_enabled,
 			is_moved_externally: definition.is_moved_externally,
 			filter: definition.filter.clone(),
-			x: definition.position.x,
-			y: definition.position.y,
-			z: definition.position.z,
+			x: position.x,
+			y: position.y,
+			z: position.z,
 			polygon: 0,
 			velocity_x: 0.0,
 			velocity_y: 0.0,
@@ -274,6 +277,9 @@ impl NavigationAgent3D {
 	/// - `target`: 목표 자리. (월드)
 	//==============================================================================
 	pub fn set_target(&mut self, target: Vector3) {
+		if !is_usable_vector(target) {
+			return;
+		}
 		self.target = Some(target);
 		self.is_path_needed = true;
 		if self.state != NavigationAgentState3D::CrossingLink && self.corridor.is_none() {
@@ -312,6 +318,9 @@ impl NavigationAgent3D {
 	/// - `position`: 자리. (월드)
 	//==============================================================================
 	pub fn set_position(&mut self, position: Vector3) {
+		if !is_usable_vector(position) {
+			return;
+		}
 		self.pending_position = Some(position);
 	}
 
@@ -421,7 +430,7 @@ impl NavigationAgent3D {
 	/// - `maximum_speed`: 속도.
 	//==============================================================================
 	pub fn set_maximum_speed(&mut self, maximum_speed: f64) {
-		self.maximum_speed = js_max(0.0, maximum_speed);
+		self.maximum_speed = js_max(0.0, choose_usable_number(maximum_speed, self.maximum_speed));
 	}
 
 	//==============================================================================
@@ -863,7 +872,7 @@ impl NavigationCrowd3D {
 	/// - `time_step`: 걸음의 시간. (초)
 	//==============================================================================
 	pub fn update(&mut self, mesh: &NavigationMesh3D, time_step: f64) {
-		if !(time_step > 0.0) {
+		if !(time_step > 0.0) || !is_usable_number(time_step) || !is_usable_number(1.0 / time_step) {
 			return;
 		}
 		let is_mesh_changed = self.mesh_revision != mesh.get_revision();

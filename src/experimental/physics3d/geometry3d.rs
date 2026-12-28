@@ -4,7 +4,7 @@
 //! - 원본과 다른 점: createShape 가 받는 모양 하나를 ShapeGeometry3D 열거로 묶었다. (원본은 여섯 클래스 가운데 하나) 원본의 기본 인자(꼭짓점 한도 32, 한쪽 면)는 늘 적어 넘긴다.
 //==============================================================================
 use super::hullbuilder3d::{build_convex_hull, compute_hull_mass, create_hull_data, HullData3D};
-use super::physicsmath3d::write_rotation_matrix;
+use super::physicsmath3d::{is_usable_number, write_rotation_matrix};
 use crate::base::quaternion::Quaternion;
 use crate::base::vector3::Vector3;
 use crate::experimental::jsmath::{js_max, js_min};
@@ -302,7 +302,7 @@ impl ConvexHull3D {
 	//==============================================================================
 	pub fn make_hull_from_positions(positions: &[f64], maximum_vertices: usize) -> Option<ConvexHull3D> {
 		let limit = maximum_vertices.clamp(4, PHYSICS3D_MAXIMUM_HULL_VERTICES);
-		if positions.iter().any(|value| !value.is_finite()) {
+		if positions.iter().any(|&value| !is_usable_number(value)) {
 			return None;
 		}
 		let hull = build_convex_hull(positions, limit)?;
@@ -479,13 +479,16 @@ impl HeightField3D {
 	/// 새 높이판. (값이 맞지 않으면 None)
 	//==============================================================================
 	pub fn create(column_count: usize, row_count: usize, heights: &[f64], cell_width: f64, cell_depth: f64) -> Option<HeightField3D> {
-		if column_count < 2 || row_count < 2 || heights.len() < column_count * row_count || !(cell_width > 0.0) || !(cell_depth > 0.0) {
+		if column_count < 2 || row_count < 2 || column_count.checked_mul(row_count).is_none_or(|count| heights.len() < count) || !(cell_width > 0.0) || !(cell_depth > 0.0) {
+			return None;
+		}
+		if !is_usable_number((column_count - 1) as f64 * cell_width) || !is_usable_number((row_count - 1) as f64 * cell_depth) {
 			return None;
 		}
 		let mut minimum_height = heights[0];
 		let mut maximum_height = heights[0];
 		for &height in &heights[..column_count * row_count] {
-			if !height.is_finite() {
+			if !is_usable_number(height) {
 				return None;
 			}
 			minimum_height = js_min(minimum_height, height);
@@ -764,7 +767,7 @@ fn build_triangle_mesh(positions: &[f64], indices: &[usize], is_double_sided: bo
 	// 자리가 같은 점 합치기. (정렬해 이웃한 것끼리 견준다)
 	let mut order_list = Vec::new();
 	for index in 0..source_vertex_count {
-		if !positions[index * 3].is_finite() || !positions[index * 3 + 1].is_finite() || !positions[index * 3 + 2].is_finite() {
+		if !is_usable_number(positions[index * 3]) || !is_usable_number(positions[index * 3 + 1]) || !is_usable_number(positions[index * 3 + 2]) {
 			return None;
 		}
 		order_list.push(index);

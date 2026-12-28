@@ -16,7 +16,7 @@ use super::geometry3d::{ShapeGeometry3D, ShapeType3D};
 use super::joint3d::{compute_anchor_distance, compute_axis_translation, compute_hinge_angle, compute_steering_angle, compute_twist_angle, measure_joint, prepare_joint, solve_joint, BallJointDefinition3D, DistanceJointDefinition3D, HingeJointDefinition3D, Joint3D, JointType3D, SliderJointDefinition3D, WeldJointDefinition3D, WheelJointDefinition3D, JOINT_MODE_RELAX, JOINT_MODE_SOLVE, JOINT_MODE_WARM_START};
 use super::narrowphase3d::{collide_convex_shapes, reduce_contact_points, CollisionWork3D, CONTACT_POINT_STRIDE};
 use super::physicsid3d::{BodyId3D, JointId3D, ShapeId3D};
-use super::physicsmath3d::{invert_symmetric, write_rotation_matrix};
+use super::physicsmath3d::{choose_number, choose_usable_number, invert_symmetric, is_usable_number, is_usable_rotation, is_usable_vector, write_rotation_matrix};
 use super::query3d::{cast_shape_on_shape, compute_shape_impact, compute_shape_penetration, is_shape_overlapped, ray_cast_shape, BodySweep3D, QueryWork3D};
 use super::shape3d::{compute_shape_core_radius, compute_shape_extent, compute_shape_mass, find_closest_point_on_shape, load_shape_triangle, move_shape, query_shape_triangles, set_shape_geometry, should_filters_collide, QueryFilter3D, Shape3D, ShapeDefinition3D};
 use super::solver3d::{apply_manifold_restitution, integrate_body_position, integrate_body_velocity, load_solver_body, load_static_solver_body, order_contacts, prepare_manifold, solve_manifold, store_manifold_impulses, warm_start_manifold, Contact3D, Manifold3D, StepContext3D, BODY_ROTATION, BODY_STRIDE, MANIFOLD_STRIDE};
@@ -46,6 +46,8 @@ const MATCH_ALIGNMENT: f64 = 0.9;
 const CACHE_MOTION: f64 = 0.5;
 /// 순간 이동한 몸의 움직인 거리에 더하는 값. (고른 면을 다시 쓰지 않게)
 const TELEPORT_MOTION: f64 = 1000.0;
+/// 한 걸음을 나누는 하위 걸음의 최대 수. (이보다 많이 청하면 이 수로 나눈다)
+const MAXIMUM_SUB_STEP_COUNT: u32 = 256;
 
 //==============================================================================
 /// 월드 정의. (PhysicsWorld3D 에 넘기는 값)
@@ -110,7 +112,7 @@ impl WorldDefinition3D {
 	/// 새 정의.
 	//==============================================================================
 	pub fn new(length_units_per_meter: f64) -> WorldDefinition3D {
-		let units_per_meter = if length_units_per_meter > 0.0 {
+		let units_per_meter = if length_units_per_meter > 0.0 && is_usable_number(length_units_per_meter) {
 			length_units_per_meter
 		}
 		else {
@@ -443,30 +445,37 @@ impl PhysicsWorld3D {
 	/// 빈 월드.
 	//==============================================================================
 	pub fn new(world_definition: &WorldDefinition3D) -> PhysicsWorld3D {
-		let units_per_meter = if world_definition.length_units_per_meter > 0.0 {
+		let units_per_meter = if world_definition.length_units_per_meter > 0.0 && is_usable_number(world_definition.length_units_per_meter) {
 			world_definition.length_units_per_meter
 		}
 		else {
 			1.0
+		};
+		let fallback = WorldDefinition3D::new(units_per_meter);
+		let gravity = if is_usable_vector(world_definition.gravity) {
+			world_definition.gravity
+		}
+		else {
+			fallback.gravity
 		};
 		let linear_slop = 0.005 * units_per_meter;
 		let mut solver_bodies = vec![0.0; BODY_STRIDE];
 		load_static_solver_body(&mut solver_bodies);
 		PhysicsWorld3D {
 			length_units_per_meter: units_per_meter,
-			gravity_x: world_definition.gravity.x,
-			gravity_y: world_definition.gravity.y,
-			gravity_z: world_definition.gravity.z,
+			gravity_x: gravity.x,
+			gravity_y: gravity.y,
+			gravity_z: gravity.z,
 			enable_sleep: world_definition.enable_sleep,
 			enable_continuous: world_definition.enable_continuous,
-			contact_hertz: js_max(0.0, world_definition.contact_hertz),
-			contact_damping_ratio: js_max(0.0, world_definition.contact_damping_ratio),
-			joint_hertz: js_max(0.0, world_definition.joint_hertz),
-			joint_damping_ratio: js_max(0.0, world_definition.joint_damping_ratio),
-			restitution_threshold: js_max(0.0, world_definition.restitution_threshold),
-			hit_event_threshold: js_max(0.0, world_definition.hit_event_threshold),
-			maximum_contact_push_speed: js_max(0.0, world_definition.maximum_contact_push_speed),
-			maximum_linear_speed: js_max(0.0, world_definition.maximum_linear_speed),
+			contact_hertz: js_max(0.0, choose_usable_number(world_definition.contact_hertz, fallback.contact_hertz)),
+			contact_damping_ratio: js_max(0.0, choose_usable_number(world_definition.contact_damping_ratio, fallback.contact_damping_ratio)),
+			joint_hertz: js_max(0.0, choose_usable_number(world_definition.joint_hertz, fallback.joint_hertz)),
+			joint_damping_ratio: js_max(0.0, choose_usable_number(world_definition.joint_damping_ratio, fallback.joint_damping_ratio)),
+			restitution_threshold: js_max(0.0, choose_number(world_definition.restitution_threshold, fallback.restitution_threshold)),
+			hit_event_threshold: js_max(0.0, choose_number(world_definition.hit_event_threshold, fallback.hit_event_threshold)),
+			maximum_contact_push_speed: js_max(0.0, choose_number(world_definition.maximum_contact_push_speed, fallback.maximum_contact_push_speed)),
+			maximum_linear_speed: js_max(0.0, choose_number(world_definition.maximum_linear_speed, fallback.maximum_linear_speed)),
 			linear_slop,
 			speculative_distance: 4.0 * linear_slop,
 			aabb_margin: 0.05 * units_per_meter,
@@ -537,6 +546,9 @@ impl PhysicsWorld3D {
 	/// - `gravity`: 중력 가속도.
 	//==============================================================================
 	pub fn set_gravity(&mut self, gravity: Vector3) {
+		if !is_usable_vector(gravity) {
+			return;
+		}
 		self.gravity_x = gravity.x;
 		self.gravity_y = gravity.y;
 		self.gravity_z = gravity.z;
@@ -631,25 +643,28 @@ impl PhysicsWorld3D {
 		let mut data = Body3D::new_empty();
 		data.id = BodyId3D::new(index, self.body_generation_list[index]);
 		data.body_type = body_definition.body_type;
-		data.position_x = body_definition.position.x;
-		data.position_y = body_definition.position.y;
-		data.position_z = body_definition.position.z;
+		let position = choose_usable_vector(body_definition.position);
+		data.position_x = position.x;
+		data.position_y = position.y;
+		data.position_z = position.z;
 		set_body_rotation(&mut data, body_definition.rotation.x, body_definition.rotation.y, body_definition.rotation.z, body_definition.rotation.w);
 		save_previous_transform(&mut data);
 		update_body_transform(&mut data);
 		data.motion_locks = body_definition.motion_locks & 63;
 		if data.body_type != BodyType3D::Static {
-			data.linear_velocity_x = body_definition.linear_velocity.x;
-			data.linear_velocity_y = body_definition.linear_velocity.y;
-			data.linear_velocity_z = body_definition.linear_velocity.z;
-			data.angular_velocity_x = body_definition.angular_velocity.x;
-			data.angular_velocity_y = body_definition.angular_velocity.y;
-			data.angular_velocity_z = body_definition.angular_velocity.z;
+			let linear_velocity = choose_usable_vector(body_definition.linear_velocity);
+			let angular_velocity = choose_usable_vector(body_definition.angular_velocity);
+			data.linear_velocity_x = linear_velocity.x;
+			data.linear_velocity_y = linear_velocity.y;
+			data.linear_velocity_z = linear_velocity.z;
+			data.angular_velocity_x = angular_velocity.x;
+			data.angular_velocity_y = angular_velocity.y;
+			data.angular_velocity_z = angular_velocity.z;
 			apply_motion_locks(&mut data);
 		}
-		data.linear_damping = js_max(0.0, body_definition.linear_damping);
-		data.angular_damping = js_max(0.0, body_definition.angular_damping);
-		data.gravity_scale = body_definition.gravity_scale;
+		data.linear_damping = js_max(0.0, choose_number(body_definition.linear_damping, 0.0));
+		data.angular_damping = js_max(0.0, choose_number(body_definition.angular_damping, 0.0));
+		data.gravity_scale = choose_usable_number(body_definition.gravity_scale, 1.0);
 		data.enable_sleep = body_definition.enable_sleep;
 		data.is_awake = data.body_type != BodyType3D::Static && body_definition.is_awake;
 		data.is_bullet = body_definition.is_bullet;
@@ -867,10 +882,10 @@ impl PhysicsWorld3D {
 		data.id = ShapeId3D::new(index, self.shape_generation_list[index]);
 		data.body_id = body_data.id;
 		data.body_index = body_index;
-		data.density = js_max(0.0, shape_definition.density);
-		data.friction = js_max(0.0, shape_definition.friction);
-		data.restitution = js_max(0.0, shape_definition.restitution);
-		data.rolling_resistance = js_max(0.0, shape_definition.rolling_resistance);
+		data.density = js_max(0.0, choose_usable_number(shape_definition.density, 1.0));
+		data.friction = js_max(0.0, choose_usable_number(shape_definition.friction, 0.6));
+		data.restitution = js_max(0.0, choose_usable_number(shape_definition.restitution, 0.0));
+		data.rolling_resistance = js_max(0.0, choose_usable_number(shape_definition.rolling_resistance, 0.0));
 		data.category_bits = shape_definition.filter.category_bits;
 		data.mask_bits = shape_definition.filter.mask_bits;
 		data.group_index = shape_definition.filter.group_index;
@@ -1012,7 +1027,7 @@ impl PhysicsWorld3D {
 	fn create_joint_internal(&mut self, joint_type: JointType3D, body_ids: (Option<BodyId3D>, Option<BodyId3D>), anchors: (Vector3, Vector3), rotations: (Quaternion, Quaternion), collide_connected: bool, user_data: &PhysicsUserData3D, fill: impl FnOnce(&mut Joint3D)) -> Option<JointId3D> {
 		let body_index_a = self.resolve_body_index(body_ids.0?)?;
 		let body_index_b = self.resolve_body_index(body_ids.1?)?;
-		if body_index_a == body_index_b {
+		if body_index_a == body_index_b || !is_usable_vector(anchors.0) || !is_usable_vector(anchors.1) || !is_usable_rotation(rotations.0) || !is_usable_rotation(rotations.1) {
 			return None;
 		}
 		let index = if let Some(free_index) = self.joint_free_list.pop() {
@@ -1080,12 +1095,12 @@ impl PhysicsWorld3D {
 		let linear_slop = self.linear_slop;
 		let rotations = (Quaternion::identity(), Quaternion::identity());
 		self.create_joint_internal(JointType3D::Distance, (definition.body_id_a, definition.body_id_b), (definition.local_anchor_a, definition.local_anchor_b), rotations, definition.collide_connected, &definition.user_data, |data| {
-			data.rest_length = js_max(linear_slop, definition.length);
-			data.min_length = js_max(0.0, js_min(definition.min_length, definition.max_length));
-			data.max_length = js_max(definition.min_length, definition.max_length);
+			data.rest_length = js_max(linear_slop, choose_usable_number(definition.length, 1.0));
+			data.min_length = js_max(0.0, js_min(choose_number(definition.min_length, 0.0), choose_number(definition.max_length, 0.0)));
+			data.max_length = js_max(choose_number(definition.min_length, 0.0), choose_number(definition.max_length, 0.0));
 			data.enable_spring = definition.enable_spring;
-			data.hertz = js_max(0.0, definition.hertz);
-			data.damping_ratio = js_max(0.0, definition.damping_ratio);
+			data.hertz = js_max(0.0, choose_usable_number(definition.hertz, 0.0));
+			data.damping_ratio = js_max(0.0, choose_usable_number(definition.damping_ratio, 0.0));
 			data.enable_limit = definition.enable_limit;
 		})
 	}
@@ -1102,10 +1117,10 @@ impl PhysicsWorld3D {
 	pub fn create_ball_joint(&mut self, definition: &BallJointDefinition3D) -> Option<JointId3D> {
 		self.create_joint_internal(JointType3D::Ball, (definition.body_id_a, definition.body_id_b), (definition.local_anchor_a, definition.local_anchor_b), (definition.local_rotation_a, definition.local_rotation_b), definition.collide_connected, &definition.user_data, |data| {
 			data.enable_cone_limit = definition.enable_cone_limit;
-			data.cone_angle = js_max(0.0, definition.cone_angle);
+			data.cone_angle = js_max(0.0, choose_number(definition.cone_angle, 0.0));
 			data.enable_limit = definition.enable_twist_limit;
-			data.lower_limit = js_min(definition.lower_twist_angle, definition.upper_twist_angle);
-			data.upper_limit = js_max(definition.lower_twist_angle, definition.upper_twist_angle);
+			data.lower_limit = js_min(choose_number(definition.lower_twist_angle, 0.0), choose_number(definition.upper_twist_angle, 0.0));
+			data.upper_limit = js_max(choose_number(definition.lower_twist_angle, 0.0), choose_number(definition.upper_twist_angle, 0.0));
 		})
 	}
 
@@ -1121,15 +1136,15 @@ impl PhysicsWorld3D {
 	pub fn create_hinge_joint(&mut self, definition: &HingeJointDefinition3D) -> Option<JointId3D> {
 		self.create_joint_internal(JointType3D::Hinge, (definition.body_id_a, definition.body_id_b), (definition.local_anchor_a, definition.local_anchor_b), (definition.local_rotation_a, definition.local_rotation_b), definition.collide_connected, &definition.user_data, |data| {
 			data.enable_spring = definition.enable_spring;
-			data.hertz = js_max(0.0, definition.hertz);
-			data.damping_ratio = js_max(0.0, definition.damping_ratio);
-			data.spring_target = definition.target_angle;
+			data.hertz = js_max(0.0, choose_usable_number(definition.hertz, 0.0));
+			data.damping_ratio = js_max(0.0, choose_usable_number(definition.damping_ratio, 0.0));
+			data.spring_target = choose_usable_number(definition.target_angle, 0.0);
 			data.enable_motor = definition.enable_motor;
-			data.max_motor_torque = js_max(0.0, definition.max_motor_torque);
-			data.motor_speed = definition.motor_speed;
+			data.max_motor_torque = js_max(0.0, choose_number(definition.max_motor_torque, 0.0));
+			data.motor_speed = choose_usable_number(definition.motor_speed, 0.0);
 			data.enable_limit = definition.enable_limit;
-			data.lower_limit = js_min(definition.lower_angle, definition.upper_angle);
-			data.upper_limit = js_max(definition.lower_angle, definition.upper_angle);
+			data.lower_limit = js_min(choose_number(definition.lower_angle, 0.0), choose_number(definition.upper_angle, 0.0));
+			data.upper_limit = js_max(choose_number(definition.lower_angle, 0.0), choose_number(definition.upper_angle, 0.0));
 		})
 	}
 
@@ -1145,15 +1160,15 @@ impl PhysicsWorld3D {
 	pub fn create_slider_joint(&mut self, definition: &SliderJointDefinition3D) -> Option<JointId3D> {
 		self.create_joint_internal(JointType3D::Slider, (definition.body_id_a, definition.body_id_b), (definition.local_anchor_a, definition.local_anchor_b), (definition.local_rotation_a, definition.local_rotation_b), definition.collide_connected, &definition.user_data, |data| {
 			data.enable_spring = definition.enable_spring;
-			data.hertz = js_max(0.0, definition.hertz);
-			data.damping_ratio = js_max(0.0, definition.damping_ratio);
-			data.spring_target = definition.target_translation;
+			data.hertz = js_max(0.0, choose_usable_number(definition.hertz, 0.0));
+			data.damping_ratio = js_max(0.0, choose_usable_number(definition.damping_ratio, 0.0));
+			data.spring_target = choose_usable_number(definition.target_translation, 0.0);
 			data.enable_motor = definition.enable_motor;
-			data.max_motor_torque = js_max(0.0, definition.max_motor_force);
-			data.motor_speed = definition.motor_speed;
+			data.max_motor_torque = js_max(0.0, choose_number(definition.max_motor_force, 0.0));
+			data.motor_speed = choose_usable_number(definition.motor_speed, 0.0);
 			data.enable_limit = definition.enable_limit;
-			data.lower_limit = js_min(definition.lower_translation, definition.upper_translation);
-			data.upper_limit = js_max(definition.lower_translation, definition.upper_translation);
+			data.lower_limit = js_min(choose_number(definition.lower_translation, 0.0), choose_number(definition.upper_translation, 0.0));
+			data.upper_limit = js_max(choose_number(definition.lower_translation, 0.0), choose_number(definition.upper_translation, 0.0));
 		})
 	}
 
@@ -1168,10 +1183,10 @@ impl PhysicsWorld3D {
 	//==============================================================================
 	pub fn create_weld_joint(&mut self, definition: &WeldJointDefinition3D) -> Option<JointId3D> {
 		self.create_joint_internal(JointType3D::Weld, (definition.body_id_a, definition.body_id_b), (definition.local_anchor_a, definition.local_anchor_b), (definition.local_rotation_a, definition.local_rotation_b), definition.collide_connected, &definition.user_data, |data| {
-			data.linear_hertz = js_max(0.0, definition.linear_hertz);
-			data.linear_damping_ratio = js_max(0.0, definition.linear_damping_ratio);
-			data.angular_hertz = js_max(0.0, definition.angular_hertz);
-			data.angular_damping_ratio = js_max(0.0, definition.angular_damping_ratio);
+			data.linear_hertz = js_max(0.0, choose_usable_number(definition.linear_hertz, 0.0));
+			data.linear_damping_ratio = js_max(0.0, choose_usable_number(definition.linear_damping_ratio, 0.0));
+			data.angular_hertz = js_max(0.0, choose_usable_number(definition.angular_hertz, 0.0));
+			data.angular_damping_ratio = js_max(0.0, choose_usable_number(definition.angular_damping_ratio, 0.0));
 		})
 	}
 
@@ -1187,17 +1202,17 @@ impl PhysicsWorld3D {
 	pub fn create_wheel_joint(&mut self, definition: &WheelJointDefinition3D) -> Option<JointId3D> {
 		self.create_joint_internal(JointType3D::Wheel, (definition.body_id_a, definition.body_id_b), (definition.local_anchor_a, definition.local_anchor_b), (definition.local_rotation_a, definition.local_rotation_b), definition.collide_connected, &definition.user_data, |data| {
 			data.enable_spring = definition.enable_spring;
-			data.hertz = js_max(0.0, definition.hertz);
-			data.damping_ratio = js_max(0.0, definition.damping_ratio);
+			data.hertz = js_max(0.0, choose_usable_number(definition.hertz, 0.0));
+			data.damping_ratio = js_max(0.0, choose_usable_number(definition.damping_ratio, 0.0));
 			data.enable_limit = definition.enable_limit;
-			data.lower_limit = js_min(definition.lower_translation, definition.upper_translation);
-			data.upper_limit = js_max(definition.lower_translation, definition.upper_translation);
+			data.lower_limit = js_min(choose_number(definition.lower_translation, 0.0), choose_number(definition.upper_translation, 0.0));
+			data.upper_limit = js_max(choose_number(definition.lower_translation, 0.0), choose_number(definition.upper_translation, 0.0));
 			data.enable_motor = definition.enable_motor;
-			data.max_motor_torque = js_max(0.0, definition.max_motor_torque);
-			data.motor_speed = definition.motor_speed;
-			data.steering_angle = definition.steering_angle;
-			data.angular_hertz = js_max(0.0, definition.steering_hertz);
-			data.angular_damping_ratio = js_max(0.0, definition.steering_damping_ratio);
+			data.max_motor_torque = js_max(0.0, choose_number(definition.max_motor_torque, 0.0));
+			data.motor_speed = choose_usable_number(definition.motor_speed, 0.0);
+			data.steering_angle = choose_usable_number(definition.steering_angle, 0.0);
+			data.angular_hertz = js_max(0.0, choose_usable_number(definition.steering_hertz, 0.0));
+			data.angular_damping_ratio = js_max(0.0, choose_usable_number(definition.steering_damping_ratio, 0.0));
 		})
 	}
 
@@ -1450,7 +1465,7 @@ impl PhysicsWorld3D {
 	/// - `sub_step_count`: 한 걸음의 하위 걸음 수.
 	//==============================================================================
 	pub fn set_sub_step_count(&mut self, sub_step_count: u32) {
-		self.sub_step_count = sub_step_count.max(1);
+		self.sub_step_count = sub_step_count.clamp(1, MAXIMUM_SUB_STEP_COUNT);
 	}
 
 	//==============================================================================
@@ -1524,10 +1539,10 @@ impl PhysicsWorld3D {
 		self.apply_pending_changes();
 		self.update_pairs();
 		self.collide();
-		if !(time_step > 0.0) {
+		if !(time_step > 0.0) || !is_usable_number(time_step) || !is_usable_number(1.0 / time_step) {
 			return;
 		}
-		let step_count = sub_step_count.max(1) as usize;
+		let step_count = sub_step_count.clamp(1, MAXIMUM_SUB_STEP_COUNT) as usize;
 		let context = &mut self.context;
 		context.time_step = time_step;
 		context.inverse_time_step = 1.0 / time_step;
@@ -2290,6 +2305,9 @@ impl PhysicsWorld3D {
 	/// - `callback`: (shape_id, point, normal, fraction) -> 새 몫.
 	//==============================================================================
 	pub fn cast_ray(&mut self, origin: Vector3, translation: Vector3, query_filter: &QueryFilter3D, mut callback: impl FnMut(ShapeId3D, Vector3, Vector3, f64) -> f64) {
+		if !is_usable_vector(origin) || !is_usable_vector(translation) {
+			return;
+		}
 		self.synchronize_transform_changes();
 		let tree = &self.tree;
 		let shape_list = &self.shape_list;
@@ -2371,6 +2389,9 @@ impl PhysicsWorld3D {
 	/// - `callback`: (shape_id, point, normal, fraction) -> 새 몫.
 	//==============================================================================
 	pub fn cast_shape(&mut self, geometry: impl Into<ShapeGeometry3D>, position: Vector3, rotation: Quaternion, translation: Vector3, query_filter: &QueryFilter3D, mut callback: impl FnMut(ShapeId3D, Vector3, Vector3, f64) -> f64) {
+		if !is_usable_vector(translation) {
+			return;
+		}
 		self.synchronize_transform_changes();
 		let Some(query_data) = create_query_shape(&geometry.into(), position, rotation) else {
 			return;
@@ -2478,6 +2499,9 @@ impl PhysicsWorld3D {
 	/// - `callback`: (shape_id) -> 이어 갈지.
 	//==============================================================================
 	pub fn overlap_point(&mut self, point: Vector3, query_filter: &QueryFilter3D, mut callback: impl FnMut(ShapeId3D) -> bool) {
+		if !is_usable_vector(point) {
+			return;
+		}
 		self.synchronize_transform_changes();
 		let tree = &self.tree;
 		let shape_list = &self.shape_list;
@@ -2541,6 +2565,9 @@ impl PhysicsWorld3D {
 	/// 가장 가까운 것. (없으면 None)
 	//==============================================================================
 	pub fn find_closest_point(&mut self, point: Vector3, maximum_distance: f64, query_filter: &QueryFilter3D) -> Option<ClosestPointResult3D> {
+		if !is_usable_vector(point) || maximum_distance.is_nan() {
+			return None;
+		}
 		self.synchronize_transform_changes();
 		let tree = &self.tree;
 		let shape_list = &self.shape_list;
@@ -2714,7 +2741,7 @@ fn compare_hits(fraction1: f64, shape_id1: ShapeId3D, fraction2: f64, shape_id2:
 //==============================================================================
 fn create_query_shape(geometry: &ShapeGeometry3D, position: Vector3, rotation: Quaternion) -> Option<Shape3D> {
 	let mut query_data = Shape3D::new_empty();
-	if !set_shape_geometry(&mut query_data, geometry) || query_data.shape_type >= ShapeType3D::TriangleMesh {
+	if !set_shape_geometry(&mut query_data, geometry) || !is_usable_vector(position) || !is_usable_rotation(rotation) || query_data.shape_type >= ShapeType3D::TriangleMesh {
 		return None;
 	}
 	let mut matrix = [0.0; 9];
@@ -3074,5 +3101,17 @@ impl IndexMut<JointId3D> for PhysicsWorld3D {
 	//==============================================================================
 	fn index_mut(&mut self, joint_id: JointId3D) -> &mut Joint3D {
 		self.get_joint_mut(joint_id).expect("없는 이음매 아이디")
+	}
+}
+
+//==============================================================================
+/// 셈에 넣어도 되는 벡터면 그대로, 아니면 0.
+//==============================================================================
+fn choose_usable_vector(vector: Vector3) -> Vector3 {
+	if is_usable_vector(vector) {
+		vector
+	}
+	else {
+		Vector3::zero()
 	}
 }

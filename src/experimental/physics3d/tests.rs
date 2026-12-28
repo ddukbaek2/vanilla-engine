@@ -424,6 +424,7 @@ fn run_comparison_scene() -> String {
 	let tree = world.get_broad_phase_tree();
 	line_list.push(format!("tree {} {} {}", tree.get_proxy_count(), tree.get_height(), to_bits(tree.get_area_ratio())));
 	run_rolling_scene(&mut line_list);
+	run_broken_scene(&mut line_list);
 	line_list.join("\n") + "\n"
 }
 
@@ -503,6 +504,117 @@ fn comparison3d_matches_vanilla_js() {
 		assert_eq!(actual_line, expected_line, "{} 줄", line_index + 1);
 	}
 	assert_eq!(actual_text.lines().count(), expected_text.lines().count());
+}
+
+//==============================================================================
+/// 쓸 수 없는 값: 몸과 모양과 이음매와 질의와 캐릭터에 넣고, 받지 않은 것과 그 뒤의 상태를 적는다. 옆의 몸은 멀쩡해야 한다.
+//==============================================================================
+fn run_broken_scene(line_list: &mut Vec<String>) {
+	let identity = Quaternion::identity();
+	let query_filter = QueryFilter3D::new();
+	for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300] {
+		let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+		let ground_id = world.create_body(&BodyDefinition3D::new());
+		let shape_definition = ShapeDefinition3D::new();
+		world.create_shape(ground_id, &shape_definition, Box3D::make_offset_box(20.0, 0.5, 20.0, vector(0.0, -0.5, 0.0), identity));
+		let mut body_id_list = Vec::new();
+		for index in 0..5 {
+			body_id_list.push(create_dynamic_body(&mut world, vector(index as f64 * 2.0 - 4.0, 1.0, 0.0), identity, &shape_definition, Box3D::make_box(0.5, 0.5, 0.5)));
+		}
+		let mut broken_definition = BodyDefinition3D::new();
+		broken_definition.body_type = BodyType3D::Dynamic;
+		broken_definition.position = vector(value, 1.0, 0.0);
+		broken_definition.linear_velocity = vector(0.0, value, 0.0);
+		broken_definition.linear_damping = value;
+		let broken_id = world.create_body(&broken_definition);
+		let mut broken_shape_definition = ShapeDefinition3D::new();
+		broken_shape_definition.density = value;
+		broken_shape_definition.friction = value;
+		let geometry_list: [Option<ShapeGeometry3D>; 8] = [
+			Some(Sphere3D::create(Vector3::zero(), value).into()),
+			Some(Sphere3D::create(vector(value, 0.0, 0.0), 1.0).into()),
+			Some(Capsule3D::create(vector(0.0, value, 0.0), vector(0.0, 1.0, 0.0), 0.5).into()),
+			Some(Box3D::make_box(value, 1.0, 1.0).into()),
+			HeightField3D::create(2, 2, &[0.0; 4], value, 1.0).map(ShapeGeometry3D::from),
+			HeightField3D::create(2, 2, &[0.0, value, 0.0, 0.0], 1.0, 1.0).map(ShapeGeometry3D::from),
+			TriangleMesh3D::create(&[0.0, 0.0, 0.0, 0.0, value, 1.0, 1.0, 0.0, 0.0], &[0, 1, 2], false).map(ShapeGeometry3D::from),
+			ConvexHull3D::make_hull(&[Vector3::zero(), vector(value, 0.0, 0.0), vector(0.0, 1.0, 0.0), vector(0.0, 0.0, 1.0)], 0).map(ShapeGeometry3D::from),
+		];
+		let made_list: Vec<&str> = geometry_list
+			.into_iter()
+			.map(|geometry| match geometry {
+				None => "-",
+				Some(geometry) => {
+					if world.create_shape(broken_id, &broken_shape_definition, geometry).is_none() {
+						"0"
+					}
+					else {
+						"1"
+					}
+				}
+			})
+			.collect();
+		line_list.push(format!("broken shapes {}", made_list.join(" ")));
+		world.create_shape(broken_id, &broken_shape_definition, Sphere3D::create(Vector3::zero(), 0.5));
+		let first = &mut world[body_id_list[0]];
+		first.set_linear_velocity(vector(value, 0.0, 0.0));
+		first.set_angular_velocity(vector(0.0, value, 0.0));
+		let second = &mut world[body_id_list[1]];
+		second.apply_force(vector(0.0, value, 0.0), vector(1.0, 1.0, 1.0), true);
+		second.apply_linear_impulse(vector(0.0, 1.0, 0.0), vector(value, 1.0, 1.0), true);
+		let third = &mut world[body_id_list[2]];
+		third.set_transform(vector(0.0, value, 0.0), identity);
+		third.set_transform(vector(0.0, 3.0, 0.0), Quaternion::create(value, 0.0, 0.0, 1.0));
+		third.set_target_transform(vector(0.0, 3.0, value), identity, 1.0 / 60.0);
+		let fourth = &mut world[body_id_list[3]];
+		fourth.set_gravity_scale(value);
+		fourth.set_linear_damping(value);
+		let shape_id = fourth.get_shape_ids()[0];
+		let shape = world.get_shape_mut(shape_id).expect("모양");
+		shape.set_friction(value);
+		shape.set_restitution(value);
+		shape.set_rolling_resistance(value);
+		let mut joint_definition = HingeJointDefinition3D::new();
+		joint_definition.body_id_a = Some(body_id_list[3]);
+		joint_definition.body_id_b = Some(body_id_list[4]);
+		joint_definition.local_anchor_a = vector(1.0, 0.0, 0.0);
+		joint_definition.local_anchor_b = vector(value, 0.0, 0.0);
+		let broken_joint_id = world.create_hinge_joint(&joint_definition);
+		joint_definition.local_anchor_b = vector(-1.0, 0.0, 0.0);
+		joint_definition.motor_speed = value;
+		joint_definition.enable_motor = true;
+		joint_definition.max_motor_torque = 5.0;
+		let joint_id = world.create_hinge_joint(&joint_definition);
+		world.get_joint_mut(joint_id.expect("이음매")).expect("이음매").set_motor_speed(value);
+		line_list.push(format!("broken joints {} {}", u32::from(broken_joint_id.is_some()), u32::from(joint_id.is_some())));
+		world.set_gravity(vector(0.0, value, 0.0));
+		let mut controller = CharacterController3D::new(value, value);
+		controller.set_skin_width(value);
+		controller.set_step_height(value);
+		controller.set_slope_limit(value);
+		controller.set_ground_snap_distance(value);
+		controller.set_up_direction(vector(0.0, value, 0.0));
+		controller.set_foot_position(vector(0.0, 0.1, 5.0));
+		controller.set_foot_position(vector(value, 0.1, 5.0));
+		for step_index in 0..90 {
+			world.step(if step_index == 10 { value } else { 1.0 / 60.0 }, 4);
+			controller.move_by(&mut world, vector(if step_index == 20 { value } else { 0.02 }, -0.05, 0.0));
+		}
+		line_list.push(format!("broken walker {} {}", u32::from(controller.is_grounded()), vector_bits(controller.get_position())));
+		for body_id in body_id_list.iter().chain([&broken_id]) {
+			let body = &world[*body_id];
+			line_list.push(format!("broken body {} {} {} {}", body_id.get_index(), vector_bits(body.get_position()), vector_bits(body.get_linear_velocity()), vector_bits(body.get_angular_velocity())));
+		}
+		let sphere = Sphere3D::create(Vector3::zero(), 0.5);
+		let result_list = [
+			world.cast_ray_closest(vector(value, 5.0, 0.0), vector(0.0, -10.0, 0.0), &query_filter).is_some(),
+			world.cast_ray_closest(vector(0.0, 5.0, 0.0), vector(0.0, value, 0.0), &query_filter).is_some(),
+			world.cast_shape_closest(sphere, vector(0.0, 5.0, 0.0), identity, vector(0.0, value, 0.0), &query_filter).is_some(),
+			world.find_closest_point(vector(0.0, value, 0.0), 10.0, &query_filter).is_some(),
+		];
+		let result_text: Vec<&str> = result_list.iter().map(|&is_found| if is_found { "1" } else { "0" }).collect();
+		line_list.push(format!("broken queries {}", result_text.join(" ")));
+	}
 }
 
 //==============================================================================
@@ -1797,6 +1909,160 @@ fn physics3d_character() {
 	let mut surveyor = create_character(-36.0, 1.02, -34.0);
 	walk(&mut world, &mut surveyor, vector(4.0, 0.0, 3.1), 120, |controller| assert!(controller.is_grounded(), "메시 위"));
 	check_near(&to_array(surveyor.get_foot_position()), &[-28.0, 1.0 + skin, -34.0 + 6.2], 1e-3, "메시 위를 곧게 걸음");
+}
+
+//==============================================================================
+/// 맵에서 흔한 길: 지형의 비탈, 계단, 좁은 틈, 벽과 바닥의 이음매, 비탈 한도, 움직이는 발판, 높은 데서 떨어지기.
+//==============================================================================
+#[test]
+fn physics3d_map_walk() {
+	let skin = 0.02;
+	let place = |world: &mut PhysicsWorld3D, geometry: ShapeGeometry3D, position: Vector3| {
+		create_body(world, BodyType3D::Static, position, geometry, &Options::default());
+	};
+
+	// 지형: 오르내리는 동안 땅에서 뜨지도 묻히지도 않는다.
+	let mut terrain_data = TerrainData::create(&TerrainDataOptions { resolution: 65, width: 64.0, depth: 64.0, ..TerrainDataOptions::default() }).expect("지형");
+	for row in 0..65 {
+		for column in 0..65 {
+			let (x, z) = (column as f64, row as f64);
+			terrain_data.set_height(column, row, 2.0 * PhysicsMath2D::compute_sine(x * 0.25) * PhysicsMath2D::compute_cosine(z * 0.2) + 0.15 * PhysicsMath2D::compute_sine(x * 1.7 + z * 2.3));
+		}
+	}
+	let mut terrain_world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	place(&mut terrain_world, HeightField3D::create_from_terrain(&terrain_data).into(), Vector3::zero());
+	for (speed_x, speed_z) in [(4.0, 0.0), (2.8, 2.8), (0.0, 7.0)] {
+		let mut hiker = create_character(4.0, 4.0, 4.0);
+		walk(&mut terrain_world, &mut hiker, Vector3::zero(), 90, |_| {});
+		walk(&mut terrain_world, &mut hiker, vector(speed_x, 0.0, speed_z), 400, |hiker| {
+			let foot = hiker.get_foot_position();
+			let gap = foot.y - terrain_data.read_height(foot.x, foot.z);
+			assert!(hiker.is_grounded() && gap > 0.0 && gap < 0.13, "지형 위 {gap}");
+		});
+		assert!(hiker.get_position().x + hiker.get_position().z > 8.0 + (speed_x + speed_z) * 400.0 * STEP * 0.95, "지형에서 멈추지 않음");
+	}
+	// 떨어지기: 캐릭터와 빠른 강체가 지형을 뚫지 않는다. (지형 밖으로 나간 것은 보지 않는다)
+	for index in 0..40 {
+		let index = index as f64;
+		let mut faller = create_character(8.0 + (index * 7.31) % 48.0, 40.0 + index * 4.0, 8.0 + (index * 3.77) % 48.0);
+		walk(&mut terrain_world, &mut faller, vector(1.0, 0.0, 0.5), 400, |_| {});
+		let foot = faller.get_foot_position();
+		assert!(faller.is_grounded() && foot.y > terrain_data.read_height(foot.x, foot.z), "떨어진 캐릭터 {index}");
+	}
+	let mut faller_list = Vec::new();
+	for index in 0..24 {
+		let geometry: ShapeGeometry3D = match index % 3 {
+			0 => Sphere3D::create(Vector3::zero(), 0.1).into(),
+			1 => Box3D::make_box(0.1, 0.1, 0.1).into(),
+			_ => Capsule3D::create(vector(0.0, -0.2, 0.0), vector(0.0, 0.2, 0.0), 0.1).into(),
+		};
+		let index = index as f64;
+		let options = Options {
+			linear_velocity: vector(0.0, -80.0, 0.0),
+			..Options::default()
+		};
+		faller_list.push(create_body(&mut terrain_world, BodyType3D::Dynamic, vector(20.0 + (index * 7.31) % 24.0, 60.0 + index * 3.0, 20.0 + (index * 3.77) % 24.0), geometry, &options).0);
+	}
+	for _ in 0..300 {
+		terrain_world.step(STEP, 4);
+		for &faller in &faller_list {
+			let position = terrain_world[faller].get_position();
+			let is_outside = position.x < 0.0 || position.x > 64.0 || position.z < 0.0 || position.z > 64.0;
+			assert!(is_outside || position.y > terrain_data.read_height(position.x, position.z) - 0.1, "떨어진 강체 {} {} {}", position.x, position.y, position.z);
+		}
+	}
+
+	// 계단: 한 칸 0.25, 비스듬히 오르고 내려온다.
+	let mut stair_world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	create_ground(&mut stair_world);
+	for index in 0..10 {
+		let half_height = (index as f64 + 1.0) * 0.125;
+		place(&mut stair_world, Box3D::make_box(10.0, half_height, 20.0).into(), vector(12.0 + index as f64 * 0.3, half_height, 0.0));
+	}
+	let mut climber = create_character(0.0, 0.05, 0.0);
+	walk(&mut stair_world, &mut climber, Vector3::zero(), 10, |_| {});
+	walk(&mut stair_world, &mut climber, vector(2.6, 0.0, 1.4), 200, |climber| assert!(climber.is_grounded(), "계단에서 땅에"));
+	check_near(&[climber.get_foot_position().y], &[2.5 + skin], 0.005, "계단 위");
+	walk(&mut stair_world, &mut climber, vector(-2.6, 0.0, -1.4), 200, |climber| assert!(climber.is_grounded(), "내려오며 땅에"));
+	check_near(&[climber.get_foot_position().y], &[skin], 0.005, "계단 아래");
+
+	// 틈: 지름과 겉두께보다 넓으면 어긋나게 들어가도 지나고, 좁으면 막힌다.
+	for (gap, offset, is_open) in [(0.86, 0.0, true), (0.86, 0.3, true), (1.0, 0.3, true), (0.8, 0.0, false)] {
+		let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+		create_ground(&mut world);
+		place(&mut world, Box3D::make_box(1.0, 2.0, 5.0).into(), vector(4.0, 2.0, gap / 2.0 + 5.0));
+		place(&mut world, Box3D::make_box(1.0, 2.0, 5.0).into(), vector(4.0, 2.0, -gap / 2.0 - 5.0));
+		let mut walker = create_character(0.0, 0.05, offset);
+		walk(&mut world, &mut walker, vector(3.0, 0.0, 0.0), 200, |_| {});
+		assert_eq!(walker.get_position().x > 5.5, is_open, "틈 {gap} {offset} {}", walker.get_position().x);
+	}
+
+	// 이음매: 상자를 이은 바닥은 곧게, 상자와 삼각형을 이은 벽은 밀면서도 앞으로 간다.
+	let mut seam_world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	for row in 0..14 {
+		for column in 0..14 {
+			place(&mut seam_world, Box3D::make_box(0.5, 0.25, 0.5).into(), vector(column as f64, -0.25, row as f64));
+		}
+	}
+	let mut surveyor = create_character(1.0, 0.05, 1.0);
+	walk(&mut seam_world, &mut surveyor, Vector3::zero(), 10, |_| {});
+	walk(&mut seam_world, &mut surveyor, vector(4.0, 0.0, 3.1), 150, |surveyor| assert!(surveyor.is_grounded(), "상자 바닥 위"));
+	check_near(&to_array(surveyor.get_foot_position()), &[11.0, skin, 8.75], 1e-3, "상자 바닥을 곧게 걸음");
+	let mut wall_positions = Vec::new();
+	let mut wall_indices = Vec::new();
+	for row in 0..=6u32 {
+		for column in 0..=40u32 {
+			wall_positions.extend_from_slice(&[column as f64 * 0.5, row as f64 * 0.5, 0.0]);
+			if row < 6 && column < 40 {
+				let first = row * 41 + column;
+				wall_indices.extend_from_slice(&[first, first + 42, first + 1, first, first + 41, first + 42]);
+			}
+		}
+	}
+	let mut wall_world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	create_ground(&mut wall_world);
+	place(&mut wall_world, TriangleMesh3D::create(&wall_positions, &wall_indices, false).expect("벽").into(), vector(0.0, 0.0, 2.0));
+	for index in 0..40 {
+		place(&mut wall_world, Box3D::make_box(0.25, 1.5, 0.25).into(), vector(index as f64 * 0.5, 1.5, -2.0));
+	}
+	for side in [1.0, -1.0] {
+		let mut pusher = create_character(1.0, 0.05, 0.0);
+		walk(&mut wall_world, &mut pusher, vector(3.0, 0.0, 2.5 * side), 200, |_| {});
+		check_near(&[pusher.get_position().x], &[11.0], 0.02, "이은 벽을 따라감");
+	}
+
+	// 비탈: 한도(45 도) 아래는 오르고 위는 막힌다.
+	for (degree, is_open) in [(30.0, true), (44.0, true), (46.0, false)] {
+		let angle = degree * PI / 180.0;
+		let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+		create_ground(&mut world);
+		let rotation = PhysicsMath2D::compute_rotation(angle);
+		let options = Options {
+			rotation: Some(PhysicsMath3D::compute_rotation(vector(0.0, 0.0, 1.0), angle)),
+			..Options::default()
+		};
+		create_body(&mut world, BodyType3D::Static, vector(2.0 + 10.0 * rotation.cosine + 0.5 * rotation.sine, 10.0 * rotation.sine - 0.5 * rotation.cosine, 0.0), Box3D::make_box(10.0, 0.5, 10.0), &options);
+		let mut walker = create_character(0.0, 0.05, 0.0);
+		walk(&mut world, &mut walker, vector(3.0, 0.0, 0.0), 150, |_| {});
+		assert_eq!(walker.get_foot_position().y > 1.0, is_open, "비탈 {degree} {}", walker.get_foot_position().y);
+	}
+
+	// 발판: 옆과 위아래로 오가고 도는 발판 위에서 제자리에 있다.
+	let mut platform_world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	let platform = create_body(&mut platform_world, BodyType3D::Kinematic, vector(0.0, 2.0, 0.0), Box3D::make_box(2.0, 0.25, 2.0), &Options::default()).0;
+	let mut rider = create_character(1.0, 2.3, 0.0);
+	walk(&mut platform_world, &mut rider, Vector3::zero(), 5, |_| {});
+	for step in 1..=400 {
+		let time = step as f64 * STEP;
+		let position = vector(3.0 * PhysicsMath2D::compute_sine(time), 2.0 + 1.5 * PhysicsMath2D::compute_sine(time * 2.0), 0.0);
+		platform_world[platform].set_target_transform(position, PhysicsMath3D::compute_rotation(vector(0.0, 1.0, 0.0), time), STEP);
+		platform_world.step(STEP, 4);
+		rider.follow_ground(&mut platform_world, STEP);
+		rider.move_by(&mut platform_world, vector(0.0, -0.003, 0.0));
+		assert!(rider.is_grounded(), "발판 위 {step}");
+	}
+	let local = platform_world[platform].get_local_point(rider.get_foot_position());
+	check_near(&to_array(local), &[1.0, 0.25 + skin, 0.0], 0.005, "발판의 같은 자리");
 }
 
 //==============================================================================

@@ -5,6 +5,13 @@
 use crate::experimental::jsmath::{js_max, js_min};
 use std::f64::consts::PI;
 
+// 칸 한 변의 최소 길이.
+const MINIMUM_CELL_SIZE: f64 = 0.0001;
+// 길이로 받는 값의 한도.
+const MAXIMUM_LENGTH: f64 = 1000000.0;
+// 반지름이 차지할 수 있는 칸 수의 한도. (타일 둘레로 더 굽는 폭이 이만큼 는다)
+const MAXIMUM_RADIUS_CELLS: f64 = 256.0;
+
 /// 구역 값의 수. (0 부터 63 까지)
 pub const NAVIGATION3D_MAXIMUM_AREAS: usize = 64;
 
@@ -56,7 +63,7 @@ pub struct NavigationMeshSettings3D {
 	pub cell_size: f64,
 	/// 타일 한 변의 칸 수. (16 부터 256 까지)
 	pub tile_size: usize,
-	/// 에이전트의 반지름. (벽과 낭떠러지에서 이만큼 깎는다)
+	/// 에이전트의 반지름. (벽과 낭떠러지에서 이만큼 깎는다, 칸 256 개 폭까지)
 	pub agent_radius: f64,
 	/// 에이전트의 키. (머리 위가 이보다 낮으면 지나가지 못한다)
 	pub agent_height: f64,
@@ -106,22 +113,22 @@ impl NavigationMeshSettings3D {
 	}
 
 	//==============================================================================
-	/// 쓸 수 없는 값을 가까운 값으로 고친 설정. (원본의 clone)
+	/// 쓸 수 없는 값은 가까운 값으로, 수가 아닌 값은 처음 값으로 고친 설정. (원본의 clone)
 	//==============================================================================
 	pub(crate) fn to_usable(self) -> NavigationMeshSettings3D {
-		let mut settings = self;
-		if !(self.cell_size > 0.0) {
-			settings.cell_size = 0.2;
+		let mut settings = NavigationMeshSettings3D::new();
+		if self.cell_size > 0.0 {
+			settings.cell_size = limit_setting(self.cell_size, MINIMUM_CELL_SIZE, MAXIMUM_LENGTH, settings.cell_size);
 		}
 		settings.tile_size = self.tile_size.clamp(16, 256);
-		settings.agent_radius = js_max(0.0, self.agent_radius);
-		settings.agent_height = js_max(settings.cell_size * 0.5, self.agent_height);
-		settings.step_height = js_min(js_max(0.0, self.step_height), settings.agent_height * 0.9);
-		settings.slope_limit = js_min(js_max(0.0, self.slope_limit), 0.5 * PI);
-		settings.minimum_region_area = js_max(0.0, self.minimum_region_area);
-		settings.edge_maximum_error = js_max(0.0, self.edge_maximum_error);
-		settings.detail_sample_distance = js_max(0.0, self.detail_sample_distance);
-		settings.detail_maximum_error = js_max(0.0, self.detail_maximum_error);
+		settings.agent_radius = limit_setting(self.agent_radius, 0.0, settings.cell_size * MAXIMUM_RADIUS_CELLS, settings.agent_radius);
+		settings.agent_height = limit_setting(self.agent_height, settings.cell_size * 0.5, MAXIMUM_LENGTH, settings.agent_height);
+		settings.step_height = js_min(limit_setting(self.step_height, 0.0, MAXIMUM_LENGTH, settings.step_height), settings.agent_height * 0.9);
+		settings.slope_limit = limit_setting(self.slope_limit, 0.0, 0.5 * PI, settings.slope_limit);
+		settings.minimum_region_area = limit_setting(self.minimum_region_area, 0.0, MAXIMUM_LENGTH * MAXIMUM_LENGTH, settings.minimum_region_area);
+		settings.edge_maximum_error = limit_setting(self.edge_maximum_error, 0.0, MAXIMUM_LENGTH, settings.edge_maximum_error);
+		settings.detail_sample_distance = limit_setting(self.detail_sample_distance, 0.0, MAXIMUM_LENGTH, settings.detail_sample_distance);
+		settings.detail_maximum_error = limit_setting(self.detail_maximum_error, 0.0, MAXIMUM_LENGTH, settings.detail_maximum_error);
 		settings
 	}
 
@@ -131,4 +138,12 @@ impl NavigationMeshSettings3D {
 	pub(crate) fn get_border_size(&self) -> usize {
 		(self.agent_radius / self.cell_size - 0.000001).ceil() as usize + 3
 	}
+}
+
+//==============================================================================
+/// 설정 하나를 쓸 수 있는 범위로 맞추기. (수가 아니면 대신할 값)
+//==============================================================================
+fn limit_setting(value: f64, minimum: f64, maximum: f64, fallback: f64) -> f64 {
+	let usable = if value.is_nan() { fallback } else { value };
+	js_min(maximum, js_max(minimum, usable))
 }

@@ -142,7 +142,7 @@ pub(crate) fn read_header(reader: &mut NavigationByteReader3D) -> Option<Navigat
 	};
 	// 쓸 수 있는 값으로 고친 것과 다르면 틀린 자료다.
 	let usable = settings.to_usable();
-	if usable.tile_size as f64 != value_list[1] || usable.agent_height != settings.agent_height || usable.step_height != settings.step_height || usable.slope_limit != settings.slope_limit {
+	if usable.tile_size as f64 != value_list[1] || usable != settings {
 		return None;
 	}
 	Some(settings)

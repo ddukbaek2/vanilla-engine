@@ -8,6 +8,7 @@ use super::geometry3d::{create_box_hull, HeightFieldData3D, ShapeGeometry3D, Sha
 use super::hullbuilder3d::{compute_hull_mass, HullData3D};
 use super::narrowphase3d::{move_world_shape, set_world_shape_hull, WorldShape3D};
 use super::physicsid3d::{BodyId3D, ShapeId3D};
+use super::physicsmath3d::{is_usable_number, is_usable_rotation, is_usable_vector};
 use super::trianglecollision3d::{load_height_field_triangle, load_mesh_triangle, query_height_field_triangles, query_mesh_triangles, TriangleWork3D};
 use super::PhysicsUserData3D;
 use crate::base::vector3::Vector3;
@@ -373,6 +374,9 @@ impl Shape3D {
 	/// - `friction`: 마찰 계수. (0 이상)
 	//==============================================================================
 	pub fn set_friction(&mut self, friction: f64) {
+		if !is_usable_number(friction) {
+			return;
+		}
 		self.friction = js_max(friction, 0.0);
 	}
 
@@ -393,6 +397,9 @@ impl Shape3D {
 	/// - `restitution`: 반발 계수. (0 이상, 1 이면 튄 속력을 거의 그대로 돌려준다)
 	//==============================================================================
 	pub fn set_restitution(&mut self, restitution: f64) {
+		if !is_usable_number(restitution) {
+			return;
+		}
 		self.restitution = js_max(restitution, 0.0);
 	}
 
@@ -435,6 +442,9 @@ impl Shape3D {
 	/// ```
 	//==============================================================================
 	pub fn set_rolling_resistance(&mut self, rolling_resistance: f64) {
+		if !is_usable_number(rolling_resistance) {
+			return;
+		}
 		self.rolling_resistance = js_max(0.0, rolling_resistance);
 	}
 
@@ -538,13 +548,13 @@ impl Shape3D {
 pub(crate) fn set_shape_geometry(data: &mut Shape3D, geometry: &ShapeGeometry3D) -> bool {
 	match geometry {
 		ShapeGeometry3D::Sphere(sphere) => {
-			if !(sphere.radius > 0.0) {
+			if !(sphere.radius > 0.0) || !is_usable_number(sphere.radius) || !is_usable_vector(sphere.center) {
 				return false;
 			}
 			set_round_geometry(data, ShapeType3D::Sphere, sphere.center, sphere.center, sphere.radius);
 		}
 		ShapeGeometry3D::Capsule(capsule) => {
-			if !(capsule.radius > 0.0) {
+			if !(capsule.radius > 0.0) || !is_usable_number(capsule.radius) || !is_usable_vector(capsule.center1) || !is_usable_vector(capsule.center2) {
 				return false;
 			}
 			let shape_type = if capsule.center1 == capsule.center2 {
@@ -557,6 +567,9 @@ pub(crate) fn set_shape_geometry(data: &mut Shape3D, geometry: &ShapeGeometry3D)
 		}
 		ShapeGeometry3D::Box(geometry_box) => {
 			if !(geometry_box.half_width > 0.0) || !(geometry_box.half_height > 0.0) || !(geometry_box.half_depth > 0.0) {
+				return false;
+			}
+			if !is_usable_number(geometry_box.half_width) || !is_usable_number(geometry_box.half_height) || !is_usable_number(geometry_box.half_depth) || !is_usable_vector(geometry_box.center) || !is_usable_rotation(geometry_box.rotation) {
 				return false;
 			}
 			data.shape_type = ShapeType3D::Box;

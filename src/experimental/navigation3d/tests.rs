@@ -334,6 +334,181 @@ fn run_crowd_scene(line_list: &mut Vec<String>) {
 }
 
 //==============================================================================
+/// 맵에 놓은 모양을 물리 월드와 굽는 원본에 같이 넣기.
+//==============================================================================
+fn place_shape(world: &mut PhysicsWorld3D, source: &mut NavigationMeshSource3D, geometry: impl Into<ShapeGeometry3D>, position: Vector3, rotation: Quaternion) -> u32 {
+	let geometry = geometry.into();
+	let mut definition = BodyDefinition3D::new();
+	definition.position = position;
+	definition.rotation = rotation;
+	let body_id = world.create_body(&definition);
+	world.create_shape(body_id, &ShapeDefinition3D::new(), geometry.clone());
+	source.add_shape(geometry, position, rotation, WALKABLE)
+}
+
+//==============================================================================
+/// 지형과 상자 계단과 메시 비탈과 바위로 된 맵. 물리 월드와 굽는 원본에 같은 모양을 넣고, 캐릭터 둘이 높은 바닥까지 걸어간다.
+//==============================================================================
+fn run_map_scene(line_list: &mut Vec<String>) {
+	let mut random = Random(451);
+	let mut terrain_data = TerrainData::create(&TerrainDataOptions { resolution: 65, width: 48.0, depth: 48.0, ..TerrainDataOptions::default() }).expect("지형");
+	terrain_data.add_height_noise(&create_brush(24.0, 24.0, 100.0, 1.6, 0.0), 9.0, 5);
+	for row in 0..65_usize {
+		for column in 0..65_usize {
+			// 가운데는 평평하게 둔다.
+			let distance = column.abs_diff(32).max(row.abs_diff(32)) as f64 * 0.75;
+			let share = ((distance - 9.0) / 6.0).clamp(0.0, 1.0);
+			let height = f64::from(terrain_data.get_height(column, row)) * share;
+			terrain_data.set_height(column, row, height);
+		}
+	}
+	let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	let mut source = NavigationMeshSource3D::new();
+	let identity = Quaternion::identity();
+	place_shape(&mut world, &mut source, HeightField3D::create_from_terrain(&terrain_data), vector(-24.0, 0.0, -24.0), identity);
+	place_shape(&mut world, &mut source, Box3D::make_box(3.0, 1.0, 3.0), vector(0.0, 1.0, 0.0), identity);
+	for index in 0..8 {
+		let half_height = 0.125 * (index as f64 + 1.0);
+		place_shape(&mut world, &mut source, Box3D::make_box(0.2, half_height, 1.2), vector(-6.0 + index as f64 * 0.4, half_height, 0.0), identity);
+	}
+	let ramp = TriangleMesh3D::create(&[0.0, 2.0, -1.2, 0.0, 2.0, 1.2, 4.0, 0.0, 1.2, 4.0, 0.0, -1.2], &[0, 1, 2, 0, 2, 3], true).expect("비탈");
+	place_shape(&mut world, &mut source, ramp, vector(3.0, 0.0, 0.0), identity);
+	for _ in 0..14 {
+		let mut point_list = Vec::new();
+		for _ in 0..14 {
+			let x = random.next() * 2.4 - 1.2;
+			let y = random.next() * 2.0 - 0.6;
+			let z = random.next() * 2.4 - 1.2;
+			point_list.push(vector(x, y, z));
+		}
+		let x = random.next() * 40.0 - 20.0;
+		let z = random.next() * 40.0 - 20.0;
+		if x.abs() > 8.0 || z.abs() > 5.0 {
+			let hull = ConvexHull3D::make_hull(&point_list, 16).expect("다면체");
+			let height = terrain_data.read_height(x + 24.0, z + 24.0);
+			place_shape(&mut world, &mut source, hull, vector(x, height, z), turn(random.next() * 3.0));
+		}
+	}
+	let crate_id = place_shape(&mut world, &mut source, Box3D::make_box(1.0, 1.0, 1.0), vector(-8.0, 1.0, 6.0), identity);
+	let mut mesh = NavigationMesh3D::build(&NavigationMeshSettings3D::new(), &source);
+	write_mesh(line_list, "map", &mesh);
+	write_queries(line_list, "map", &mesh, &mut random, &NavigationQueryFilter3D::new(), 20.0, 16);
+
+	let mut crowd = NavigationCrowd3D::new();
+	let mut walker_list = Vec::new();
+	for (x, z) in [(-18.0, 14.0), (17.0, -12.0)] {
+		let mut definition = NavigationAgentDefinition3D::new();
+		definition.position = vector(x, terrain_data.read_height(x + 24.0, z + 24.0), z);
+		definition.is_moved_externally = true;
+		let agent_id = crowd.add_agent(&definition);
+		crowd.get_agent_mut(agent_id).expect("에이전트").set_target(vector(0.0, 2.0, if x < 0.0 { 1.5 } else { -1.5 }));
+		let mut controller = CharacterController3D::new(definition.radius, definition.height);
+		controller.set_foot_position(definition.position);
+		walker_list.push((agent_id, controller));
+	}
+	for step in 0..900 {
+		crowd.update(&mesh, STEP);
+		for (agent_id, controller) in &mut walker_list {
+			let agent = crowd.get_agent_mut(*agent_id).expect("에이전트");
+			let velocity = agent.get_velocity();
+			controller.move_by(&mut world, vector(velocity.x * STEP, -0.08, velocity.z * STEP));
+			agent.set_position(controller.get_foot_position());
+			if step % 60 == 59 {
+				line_list.push(format!("walk {step} {} {} {}", agent.get_state() as u32, u32::from(controller.is_grounded()), vector_bits(controller.get_foot_position())));
+			}
+		}
+	}
+
+	// 상자를 옮기고 닿은 타일만 다시 굽는다. 새로 구운 것과 같다.
+	source.take_changed_bounds();
+	source.set_transform(crate_id, vector(-13.0, 1.0, -4.0), turn(0.4));
+	let mut builder = NavigationMeshBuilder3D::new(&mesh, &source.take_changed_bounds());
+	while !builder.step(&mut mesh, &source, 5) {
+		// 끝까지.
+	}
+	let fresh_mesh = NavigationMesh3D::build(&NavigationMeshSettings3D::new(), &source);
+	line_list.push(format!("map again {} {} {}", builder.get_tile_count(), compute_hash(&mesh.to_bytes()), compute_hash(&fresh_mesh.to_bytes())));
+	let loaded_mesh = NavigationMesh3D::from_bytes(&mesh.to_bytes()).expect("읽기");
+	let path = loaded_mesh.find_path(vector(-18.0, 0.0, 14.0), vector(0.0, 2.0, 0.0), &NavigationQueryFilter3D::new());
+	let point_list: Vec<String> = path.points.iter().map(|point| format!("{} {}", vector_bits(point.position), point.link_id)).collect();
+	line_list.push(format!("map loaded {} {} {} {}", path.status as u32, path.polygons.len(), to_bits(path.cost), point_list.join(" | ")));
+}
+
+//==============================================================================
+/// 쓸 수 없는 값: 받지 않은 것과 고친 설정과 그 뒤의 상태가 같다.
+//==============================================================================
+fn run_broken_scene(line_list: &mut Vec<String>) {
+	let filter = NavigationQueryFilter3D::new();
+	let mut crowd = NavigationCrowd3D::new();
+	let identity = Quaternion::identity();
+	for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, 1e15, 1e9] {
+		let mut source = NavigationMeshSource3D::new();
+		let floor_id = source.add_shape(Box3D::make_box(6.0, 0.5, 6.0), vector(0.0, -0.5, 0.0), identity, WALKABLE);
+		let id_list = [
+			source.add_shape(Box3D::make_box(1.0, 1.0, 1.0), vector(value, 0.0, 0.0), identity, WALKABLE),
+			source.add_shape(Box3D::make_box(1.0, value, 1.0), vector(3.0, 0.0, 3.0), identity, WALKABLE),
+			source.add_shape(Sphere3D::create(vector(0.0, value, 0.0), 1.0), vector(3.0, 0.0, 3.0), identity, WALKABLE),
+			source.add_triangles(&[0.0, 0.0, 0.0, 0.0, value, 1.0, 1.0, 0.0, 0.0], &[0, 1, 2], WALKABLE),
+			source.add_area_volume(&Box3D::make_box(1.0, 1.0, 1.0), vector(0.0, value, 0.0), identity, 4),
+			u32::from(source.set_transform(floor_id, vector(0.0, value, 0.0), identity)),
+		];
+		source.set_transform(floor_id, vector(0.0, -0.5, 0.0), identity);
+		let mut mesh = NavigationMesh3D::build(&NavigationMeshSettings3D::new(), &source);
+		let id_text: Vec<String> = id_list.iter().map(u32::to_string).collect();
+		line_list.push(format!("broken source {} {} {}", id_text.join(" "), mesh.get_tile_count(), compute_hash(&mesh.to_bytes())));
+
+		let mut settings = NavigationMeshSettings3D::new();
+		settings.agent_radius = value;
+		settings.agent_height = value;
+		settings.step_height = value;
+		settings.slope_limit = value;
+		settings.minimum_region_area = value;
+		settings.edge_maximum_error = value;
+		settings.detail_sample_distance = value;
+		settings.detail_maximum_error = value;
+		let settings_bytes = NavigationMesh3D::new(&settings).to_bytes();
+		settings.cell_size = value;
+		line_list.push(format!("broken settings {} {} {}", compute_hash(&settings_bytes), compute_hash(&NavigationMesh3D::new(&settings).to_bytes()), u32::from(NavigationMesh3D::from_bytes(&settings_bytes).is_some())));
+
+		let start = mesh.find_nearest_point(vector(1.0, 0.0, 1.0), &filter).expect("바닥");
+		let ray = mesh.raycast(&start, vector(value, 0.0, 0.0), &filter).map_or("-".to_string(), |ray| to_bits(ray.fraction));
+		let write_point = |point: Option<NavigationPoint3D>| point.map_or("-".to_string(), |point| vector_bits(point.position));
+		let slide = write_point(mesh.move_along_surface(&start, vector(value, 0.0, 0.0), &filter));
+		let spot = write_point(mesh.find_random_point(value, value, &filter));
+		let near = write_point(mesh.find_nearest_point(vector(value, 0.0, 0.0), &filter));
+		line_list.push(format!("broken query {ray} {slide} {spot} {near}"));
+		let link = NavigationLinkDefinition3D::new(vector(-4.0, 0.0, 0.0), vector(value, 0.0, 0.0));
+		let mut cost = NavigationLinkDefinition3D::new(vector(-4.0, 0.0, 0.0), vector(4.0, 0.0, 0.0));
+		cost.cost = value;
+		cost.search_radius = value;
+		let link_id = mesh.add_link(&link);
+		line_list.push(format!("broken link {link_id} {}", mesh.add_link(&cost)));
+
+		let mut definition = NavigationAgentDefinition3D::new();
+		definition.position = vector(value, 0.0, 0.0);
+		definition.radius = value;
+		definition.maximum_speed = value;
+		definition.maximum_acceleration = value;
+		definition.neighbor_distance = value;
+		definition.time_horizon = value;
+		let agent_id = crowd.add_agent(&definition);
+		let agent = crowd.get_agent_mut(agent_id).expect("에이전트");
+		agent.set_target(vector(value, 0.0, value));
+		agent.set_maximum_speed(value);
+		let healthy_id = crowd.add_agent(&NavigationAgentDefinition3D::new());
+		crowd.get_agent_mut(healthy_id).expect("에이전트").set_target(vector(3.0, 0.0, 2.0));
+		for step in 0..90 {
+			crowd.update(&mesh, if step == 4 { value } else { STEP });
+		}
+		let agent = crowd.get_agent(agent_id).expect("에이전트");
+		let healthy = crowd.get_agent(healthy_id).expect("에이전트");
+		line_list.push(format!("broken crowd {} {} {} {}", agent.get_state() as u32, vector_bits(agent.get_position()), healthy.get_state() as u32, vector_bits(healthy.get_position())));
+		crowd.remove_agent(agent_id);
+		crowd.remove_agent(healthy_id);
+	}
+}
+
+//==============================================================================
 /// 원본이 쓴 덤프와 비트까지 같다.
 //==============================================================================
 #[test]
@@ -342,6 +517,8 @@ fn comparison3d_matches_vanilla_js() {
 	run_hill_scene(&mut line_list);
 	run_tower_scene(&mut line_list);
 	run_crowd_scene(&mut line_list);
+	run_map_scene(&mut line_list);
+	run_broken_scene(&mut line_list);
 	let expected_text = include_str!("comparison.txt");
 	for (line_index, (expected_line, actual_line)) in expected_text.lines().zip(&line_list).enumerate() {
 		assert_eq!(actual_line, expected_line, "{} 줄", line_index + 1);
@@ -1283,6 +1460,82 @@ fn crowdcontroller() {
 		assert!((position.x - 8.5).hypot(position.z - (index as f64 * 1.2 + 2.0)) < 0.5, "컨트롤러 {index} 도착: {} {}", position.x, position.z);
 		assert_eq!(crowd.get_agent(*agent_id).expect("에이전트").get_state(), NavigationAgentState3D::Arrived);
 	}
+}
+
+//==============================================================================
+/// 넓게 흩어진 맵과 한도: 덩이마다 닿는 타일만 보고, 너무 넓으면 아무것도 굽지 않는다.
+//==============================================================================
+#[test]
+fn buildlimit() {
+	let settings = NavigationMeshSettings3D::new();
+	let mut far = NavigationMeshSource3D::new();
+	add_floor(&mut far, 5.0);
+	add_plain(&mut far, Box3D::make_box(5.0, 0.5, 5.0), vector(100000.0, -0.5, 100000.0));
+	assert_eq!(far.get_build_bounds().len(), 2, "덩이의 상자 수");
+	let mut empty = NavigationMesh3D::new(&settings);
+	let far_builder = NavigationMeshBuilder3D::new(&empty, &far.get_build_bounds());
+	assert!(far_builder.get_tile_count() < 40 && !far_builder.is_tile_limit_exceeded(), "먼 섬의 타일 {}", far_builder.get_tile_count());
+	assert!(NavigationMesh3D::build(&settings, &far).get_polygon_count() >= 2, "먼 섬도 구움");
+	assert!(NavigationMeshBuilder3D::new(&empty, &[far.get_bounds().expect("상자")]).is_tile_limit_exceeded(), "상자 하나로는 한도를 넘음");
+
+	let mut huge = NavigationMeshSource3D::new();
+	huge.add_triangles(&[-1e8, 0.0, -1e8, -1e8, 0.0, 1e8, 1e8, 0.0, 1e8], &[0, 1, 2], WALKABLE);
+	let mut huge_builder = NavigationMeshBuilder3D::new(&empty, &huge.get_build_bounds());
+	assert!(huge_builder.is_tile_limit_exceeded(), "너무 넓은 땅");
+	assert_eq!(huge_builder.get_tile_count(), 0, "굽지 않음");
+	assert!(huge_builder.step(&mut empty, &huge, 1), "바로 끝남");
+	assert_eq!(NavigationMesh3D::build(&settings, &huge).get_tile_count(), 0, "빈 메시");
+	assert!(!empty.build_tile(&far, 1048576, 0), "자리 밖의 타일");
+}
+
+//==============================================================================
+/// 깨진 저장 자료: 어디를 바꾸고 잘라도 멈추지 않고, 받아들인 것은 묻고 굽고 다시 저장할 수 있다.
+//==============================================================================
+#[test]
+fn brokenbytes() {
+	let mut source = NavigationMeshSource3D::new();
+	add_floor(&mut source, 9.0);
+	add_plain(&mut source, Box3D::make_box(1.0, 1.0, 3.0), vector(0.0, 1.0, 0.0));
+	let mut mesh = NavigationMesh3D::build(&NavigationMeshSettings3D::new(), &source);
+	mesh.add_link(&NavigationLinkDefinition3D::new(vector(-3.0, 0.0, 0.0), vector(3.0, 0.0, 0.0)));
+	let bytes = mesh.to_bytes();
+	let mut random = Random(7);
+	let filter = NavigationQueryFilter3D::new();
+	let mut hash = 2166136261u32;
+	let mut accepted_count = 0;
+	for round in 0..3000 {
+		let is_cut = random.next() < 0.1;
+		let length = if is_cut { (random.next() * bytes.len() as f64) as usize } else { bytes.len() };
+		let mut copy = bytes[..length].to_vec();
+		let change_count = 1 + (random.next() * 3.0) as usize;
+		for _ in 0..change_count {
+			if copy.is_empty() {
+				break;
+			}
+			let range = if random.next() < 0.5 { copy.len() } else { copy.len().min(260) };
+			let place = (random.next() * range as f64) as usize;
+			copy[place] = (random.next() * 256.0) as u8;
+		}
+		let loaded = NavigationMesh3D::from_bytes(&copy);
+		hash = (hash ^ u32::from(loaded.is_some())).wrapping_mul(16777619);
+		let Some(mut loaded) = loaded else {
+			continue;
+		};
+		accepted_count += 1;
+		let path = loaded.find_path(vector(-5.0, 0.0, 1.0), vector(5.0, 0.0, -1.0), &filter);
+		loaded.sample_path(&path, 0.5);
+		if let Some(point) = loaded.find_nearest_point(vector(1.5, 0.0, 1.0), &filter) {
+			loaded.raycast(&point, vector(9.0, 0.0, 9.0), &filter);
+			loaded.move_along_surface(&point, vector(-9.0, 0.0, -9.0), &filter);
+			loaded.find_closest_edge(&point, 5.0, &filter);
+		}
+		loaded.find_random_point(0.5, 0.5, &filter);
+		assert!(NavigationMesh3D::from_bytes(&loaded.to_bytes()).is_some(), "받아들인 것은 다시 읽는다 {round}");
+		if round % 8 == 0 {
+			loaded.build_tile(&source, 0, 0);
+		}
+	}
+	assert_eq!((accepted_count, hash), (703, 1888130466), "두 엔진이 같은 것을 받아들임");
 }
 
 //==============================================================================

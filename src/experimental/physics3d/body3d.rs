@@ -5,7 +5,7 @@
 //! - 원본과 다른 점: 사용자 값은 PhysicsUserData3D(Rc<dyn Any>, 견줌은 같은 값을 가리키는지)다.
 //==============================================================================
 use super::physicsid3d::{BodyId3D, ShapeId3D};
-use super::physicsmath3d::{invert_symmetric, rotate_symmetric, write_rotation_matrix, InertiaTensor3D};
+use super::physicsmath3d::{invert_symmetric, is_usable_number, is_usable_rotation, is_usable_vector, rotate_symmetric, write_rotation_matrix, InertiaTensor3D};
 use super::PhysicsUserData3D;
 use crate::base::quaternion::Quaternion;
 use crate::base::vector3::Vector3;
@@ -348,6 +348,9 @@ impl Body3D {
 	/// - `rotation`: 새 돌림. (길이를 맞춰 넣는다)
 	//==============================================================================
 	pub fn set_transform(&mut self, position: Vector3, rotation: Quaternion) {
+		if !is_usable_vector(position) || !is_usable_rotation(rotation) {
+			return;
+		}
 		set_body_rotation(self, rotation.x, rotation.y, rotation.z, rotation.w);
 		self.position_x = position.x;
 		self.position_y = position.y;
@@ -373,7 +376,7 @@ impl Body3D {
 	/// - `time_step`: 다음 걸음의 시간. (초)
 	//==============================================================================
 	pub fn set_target_transform(&mut self, position: Vector3, rotation: Quaternion, time_step: f64) {
-		if self.body_type == BodyType3D::Static || !(time_step > 0.0) {
+		if self.body_type == BodyType3D::Static || !(time_step > 0.0) || !is_usable_number(1.0 / time_step) || !is_usable_vector(position) || !is_usable_rotation(rotation) {
 			return;
 		}
 		let mut matrix = [0.0; 9];
@@ -433,6 +436,9 @@ impl Body3D {
 	/// - `linear_velocity`: 질량 중심의 새 속도.
 	//==============================================================================
 	pub fn set_linear_velocity(&mut self, linear_velocity: Vector3) {
+		if !is_usable_vector(linear_velocity) {
+			return;
+		}
 		if self.body_type == BodyType3D::Static {
 			return;
 		}
@@ -462,6 +468,9 @@ impl Body3D {
 	/// - `angular_velocity`: 새 각속도. (월드, 초당 라디안)
 	//==============================================================================
 	pub fn set_angular_velocity(&mut self, angular_velocity: Vector3) {
+		if !is_usable_vector(angular_velocity) {
+			return;
+		}
 		if self.body_type == BodyType3D::Static {
 			return;
 		}
@@ -514,6 +523,9 @@ impl Body3D {
 	/// - `wake`: 몸을 깨울지.
 	//==============================================================================
 	pub fn apply_force(&mut self, force: Vector3, world_point: Vector3, wake: bool) {
+		if !is_usable_vector(force) || !is_usable_vector(world_point) {
+			return;
+		}
 		let is_applied = self.prepare_apply(wake);
 		if !is_applied {
 			return;
@@ -537,6 +549,9 @@ impl Body3D {
 	/// - `wake`: 몸을 깨울지.
 	//==============================================================================
 	pub fn apply_force_to_center(&mut self, force: Vector3, wake: bool) {
+		if !is_usable_vector(force) {
+			return;
+		}
 		let is_applied = self.prepare_apply(wake);
 		if !is_applied {
 			return;
@@ -554,6 +569,9 @@ impl Body3D {
 	/// - `wake`: 몸을 깨울지.
 	//==============================================================================
 	pub fn apply_torque(&mut self, torque: Vector3, wake: bool) {
+		if !is_usable_vector(torque) {
+			return;
+		}
 		let is_applied = self.prepare_apply(wake);
 		if !is_applied {
 			return;
@@ -572,6 +590,9 @@ impl Body3D {
 	/// - `wake`: 몸을 깨울지.
 	//==============================================================================
 	pub fn apply_linear_impulse(&mut self, impulse: Vector3, world_point: Vector3, wake: bool) {
+		if !is_usable_vector(impulse) || !is_usable_vector(world_point) {
+			return;
+		}
 		let is_applied = self.prepare_apply(wake);
 		if !is_applied {
 			return;
@@ -594,6 +615,9 @@ impl Body3D {
 	/// - `wake`: 몸을 깨울지.
 	//==============================================================================
 	pub fn apply_linear_impulse_to_center(&mut self, impulse: Vector3, wake: bool) {
+		if !is_usable_vector(impulse) {
+			return;
+		}
 		let is_applied = self.prepare_apply(wake);
 		if !is_applied {
 			return;
@@ -612,6 +636,9 @@ impl Body3D {
 	/// - `wake`: 몸을 깨울지.
 	//==============================================================================
 	pub fn apply_angular_impulse(&mut self, impulse: Vector3, wake: bool) {
+		if !is_usable_vector(impulse) {
+			return;
+		}
 		let is_applied = self.prepare_apply(wake);
 		if !is_applied {
 			return;
@@ -676,6 +703,9 @@ impl Body3D {
 	/// - `linear_damping`: 선속도 감쇠. (0 이상)
 	//==============================================================================
 	pub fn set_linear_damping(&mut self, linear_damping: f64) {
+		if linear_damping.is_nan() {
+			return;
+		}
 		self.linear_damping = js_max(0.0, linear_damping);
 	}
 
@@ -696,6 +726,9 @@ impl Body3D {
 	/// - `angular_damping`: 각속도 감쇠. (0 이상)
 	//==============================================================================
 	pub fn set_angular_damping(&mut self, angular_damping: f64) {
+		if angular_damping.is_nan() {
+			return;
+		}
 		self.angular_damping = js_max(0.0, angular_damping);
 	}
 
@@ -716,6 +749,9 @@ impl Body3D {
 	/// - `gravity_scale`: 중력 배율.
 	//==============================================================================
 	pub fn set_gravity_scale(&mut self, gravity_scale: f64) {
+		if !is_usable_number(gravity_scale) {
+			return;
+		}
 		self.gravity_scale = gravity_scale;
 	}
 
@@ -1057,7 +1093,7 @@ pub(crate) fn update_world_inertia(data: &mut Body3D) {
 //==============================================================================
 pub(crate) fn set_body_rotation(data: &mut Body3D, x: f64, y: f64, z: f64, w: f64) {
 	let length = (x * x + y * y + z * z + w * w).sqrt();
-	if !(length > 0.0) {
+	if !(length > 0.0) || !is_usable_number(length) {
 		data.rotation_x = 0.0;
 		data.rotation_y = 0.0;
 		data.rotation_z = 0.0;

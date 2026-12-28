@@ -14,7 +14,19 @@ use super::navigationtilebuilder3d::{NavigationTileWork3D, DIRECTION_X, DIRECTIO
 use crate::base::vector3::Vector3;
 use crate::experimental::jsmath::{js_max, js_min};
 use crate::experimental::spatial::aabb3d::AABB3D;
-use std::collections::{BTreeSet, HashMap};
+use crate::experimental::physics3d::physicsmath3d::{is_usable_number, is_usable_vector};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+// 타일 자리의 한도. (원점에서 이만큼)
+const TILE_RANGE: i32 = 1048576;
+// 한 번에 구울 타일의 한도. (타일 칸의 수)
+const MAXIMUM_BUILD_TILE_COUNT: usize = SLOT_RANGE as usize;
+// 구울 타일을 모으며 볼 자리의 한도. (상자들이 겹쳐도 이만큼까지만 본다)
+const MAXIMUM_BUILD_VISIT_COUNT: usize = MAXIMUM_BUILD_TILE_COUNT * 16;
+// 길의 한 토막을 나누는 점의 한도.
+const MAXIMUM_SAMPLE_COUNT: usize = 65536;
+// 읽을 수 있는 다음 이음 번호의 한도.
+const MAXIMUM_LINK_ID: u32 = 2147483647;
 
 //==============================================================================
 /// 건너뛰는 이음의 정의. (뛰어내리기, 사다리, 순간 이동)
@@ -183,11 +195,9 @@ impl NavigationMesh3D {
 	//==============================================================================
 	pub fn build(settings: &NavigationMeshSettings3D, source: &NavigationMeshSource3D) -> NavigationMesh3D {
 		let mut mesh = NavigationMesh3D::new(settings);
-		if let Some(bounds) = source.get_bounds() {
-			let mut builder = NavigationMeshBuilder3D::new(&mesh, &[bounds]);
-			while !builder.step(&mut mesh, source, 1024) {
-				// 끝까지.
-			}
+		let mut builder = NavigationMeshBuilder3D::new(&mesh, &source.get_build_bounds());
+		while !builder.step(&mut mesh, source, 1024) {
+			// 끝까지.
 		}
 		mesh
 	}
@@ -207,13 +217,17 @@ impl NavigationMesh3D {
 		mesh.settings = read_header(&mut reader)?;
 		let next_link_id = reader.read_u32()?;
 		let link_count = reader.read_u32()?;
+		if next_link_id == 0 || next_link_id > MAXIMUM_LINK_ID {
+			return None;
+		}
 		let mut link_list = Vec::new();
+		let mut known_ids = HashSet::new();
 		for _ in 0..link_count {
 			let id = reader.read_u32()?;
 			let start = Vector3::create(reader.read_f64()?, reader.read_f64()?, reader.read_f64()?);
 			let end = Vector3::create(reader.read_f64()?, reader.read_f64()?, reader.read_f64()?);
 			let flags = reader.read_u8()?;
-			link_list.push(NavigationLinkEntry3D {
+			let entry = NavigationLinkEntry3D {
 				id,
 				start,
 				end,
@@ -224,11 +238,22 @@ impl NavigationMesh3D {
 				search_radius: reader.read_f64()?,
 				start_point: None,
 				end_point: None,
-			});
+			};
+			// 셈할 수 없는 값, 겹치거나 아직 주지 않은 번호는 틀린 자료다.
+			if !is_usable_vector(entry.start) || !is_usable_vector(entry.end) || !is_usable_number(entry.cost) || !is_usable_number(entry.search_radius) || entry.search_radius < 0.0 {
+				return None;
+			}
+			if entry.id == 0 || entry.id >= next_link_id || !known_ids.insert(entry.id) {
+				return None;
+			}
+			link_list.push(entry);
 		}
 		let tile_count = reader.read_u32()?;
 		for _ in 0..tile_count {
 			let data = read_tile(&mut reader, &mesh.settings)?;
+			if mesh.get_tile_at(data.x, data.z).is_some() {
+				return None;
+			}
 			mesh.install_tile(data.x, data.z, Some(data));
 		}
 		if reader.get_remaining() != 0 {
@@ -323,6 +348,9 @@ impl NavigationMesh3D {
 	/// 면이 있으면 true.
 	//==============================================================================
 	pub fn build_tile(&mut self, source: &NavigationMeshSource3D, tile_x: i32, tile_z: i32) -> bool {
+		if tile_x.unsigned_abs() >= TILE_RANGE as u32 || tile_z.unsigned_abs() >= TILE_RANGE as u32 {
+			return false;
+		}
 		let mut work = NavigationTileWork3D::new(&self.settings, tile_x, tile_z);
 		while !work.step(source) {
 			// 끝까지.
@@ -360,6 +388,9 @@ impl NavigationMesh3D {
 	/// 이음의 번호. (1 부터)
 	//==============================================================================
 	pub fn add_link(&mut self, definition: &NavigationLinkDefinition3D) -> u32 {
+		if !is_usable_vector(definition.start) || !is_usable_vector(definition.end) || !is_usable_number(definition.cost) || !is_usable_number(definition.search_radius) {
+			return 0;
+		}
 		let id = self.next_link_id;
 		let mut entry = NavigationLinkEntry3D {
 			id,
@@ -581,7 +612,7 @@ impl NavigationMesh3D {
 			let next = path.points[index + 1].position;
 			let offset_x = next.x - point.position.x;
 			let offset_z = next.z - point.position.z;
-			let count = ((offset_x * offset_x + offset_z * offset_z).sqrt() / spacing).ceil() as usize;
+			let count = MAXIMUM_SAMPLE_COUNT.min(((offset_x * offset_x + offset_z * offset_z).sqrt() / spacing).ceil() as usize);
 			let start = NavigationPoint3D {
 				position: point.position,
 				polygon: point.polygon,
@@ -615,6 +646,9 @@ impl NavigationMesh3D {
 	/// 결과. (번호가 무효면 None)
 	//==============================================================================
 	pub fn raycast(&self, start_point: &NavigationPoint3D, end: Vector3, filter: &NavigationQueryFilter3D) -> Option<NavigationRaycastResult3D> {
+		if !is_usable_vector(start_point.position) || !is_usable_vector(end) {
+			return None;
+		}
 		if !self.is_polygon_valid(start_point.polygon) {
 			return None;
 		}
@@ -644,6 +678,9 @@ impl NavigationMesh3D {
 	/// 옮긴 자리. (번호가 무효면 None)
 	//==============================================================================
 	pub fn move_along_surface(&self, start_point: &NavigationPoint3D, target: Vector3, filter: &NavigationQueryFilter3D) -> Option<NavigationPoint3D> {
+		if !is_usable_vector(start_point.position) || !is_usable_vector(target) {
+			return None;
+		}
 		if !self.is_polygon_valid(start_point.polygon) {
 			return None;
 		}
@@ -666,6 +703,9 @@ impl NavigationMesh3D {
 	/// 벽의 자리. (거리 안에 없거나 번호가 무효면 None)
 	//==============================================================================
 	pub fn find_closest_edge(&self, point: &NavigationPoint3D, maximum_distance: f64, filter: &NavigationQueryFilter3D) -> Option<NavigationEdgeResult3D> {
+		if !is_usable_vector(point.position) {
+			return None;
+		}
 		if !self.is_polygon_valid(point.polygon) {
 			return None;
 		}
@@ -712,9 +752,12 @@ impl NavigationMesh3D {
 	//==============================================================================
 	pub fn find_random_point(&self, first_random: f64, second_random: f64, filter: &NavigationQueryFilter3D) -> Option<NavigationPoint3D> {
 		let tile_list = self.get_sorted_tiles();
+		let first_amount = if first_random > 0.0 { js_min(1.0, first_random) } else { 0.0 };
+		let second_amount = if second_random > 0.0 { js_min(1.0, second_random) } else { 0.0 };
 		let mut total = 0.0;
+		let mut candidate_count = 0;
 		for pass in 0..2 {
-			let mut remaining = first_random * total;
+			let mut remaining = first_amount * total;
 			for tile in &tile_list {
 				for polygon in 0..tile.data.polygon_count {
 					if filter.is_area_blocked(tile.data.polygon_areas[polygon]) {
@@ -727,16 +770,23 @@ impl NavigationMesh3D {
 						let area = (second[0] - origin[0]) * (third[2] - origin[2]) - (second[2] - origin[2]) * (third[0] - origin[0]);
 						if pass == 0 {
 							total += area;
+							candidate_count += usize::from(area > 0.0);
 							continue;
 						}
-						if remaining >= area {
+						if !(area > 0.0) {
+							continue;
+						}
+						// 난수가 1 이거나 뺄셈의 끝수가 남으면 마지막 삼각형의 끝이다.
+						candidate_count -= 1;
+						if remaining >= area && candidate_count > 0 {
 							remaining -= area;
 							continue;
 						}
+						remaining = js_min(remaining, area);
 						// 삼각형 안의 고른 자리. (첫 난수의 나머지와 둘째 난수)
 						let spread = (remaining / area).sqrt();
-						let weight2 = spread * (1.0 - second_random);
-						let weight3 = spread * second_random;
+						let weight2 = spread * (1.0 - second_amount);
+						let weight3 = spread * second_amount;
 						let x = origin[0] + (second[0] - origin[0]) * weight2 + (third[0] - origin[0]) * weight3;
 						let z = origin[2] + (second[2] - origin[2]) * weight2 + (third[2] - origin[2]) * weight3;
 						return Some(NavigationPoint3D {
@@ -999,6 +1049,8 @@ pub struct NavigationMeshBuilder3D {
 	/// 구울 타일. (z, x 차례)
 	tile_list: Vec<(i32, i32)>,
 	tile_index: usize,
+	// 구울 타일이 한도를 넘었는지.
+	tile_limit_exceeded: bool,
 	work: Option<NavigationTileWork3D>,
 }
 
@@ -1018,18 +1070,40 @@ impl NavigationMeshBuilder3D {
 		let tile_length = settings.tile_size as f64 * settings.cell_size;
 		let margin = settings.get_border_size() as f64 * settings.cell_size;
 		let mut place_set = BTreeSet::new();
+		let mut visit_count = 0;
+		let mut tile_limit_exceeded = false;
 		for bounds in bounds_list {
-			let last_x = ((bounds.max_x + margin) / tile_length).floor() as i32;
-			let last_z = ((bounds.max_z + margin) / tile_length).floor() as i32;
-			for tile_z in ((bounds.min_z - margin) / tile_length).floor() as i32..=last_z {
-				for tile_x in ((bounds.min_x - margin) / tile_length).floor() as i32..=last_x {
+			let limit = (TILE_RANGE - 1) as f64;
+			let first_x = js_max(-limit, ((bounds.min_x - margin) / tile_length).floor());
+			let first_z = js_max(-limit, ((bounds.min_z - margin) / tile_length).floor());
+			let last_x = js_min(limit, ((bounds.max_x + margin) / tile_length).floor());
+			let last_z = js_min(limit, ((bounds.max_z + margin) / tile_length).floor());
+			if !(first_x <= last_x) || !(first_z <= last_z) {
+				continue;
+			}
+			let range_count = (last_x - first_x + 1.0) as usize * (last_z - first_z + 1.0) as usize;
+			visit_count += range_count;
+			if range_count > MAXIMUM_BUILD_TILE_COUNT || visit_count > MAXIMUM_BUILD_VISIT_COUNT {
+				tile_limit_exceeded = true;
+				break;
+			}
+			for tile_z in first_z as i32..=last_z as i32 {
+				for tile_x in first_x as i32..=last_x as i32 {
 					place_set.insert((tile_z, tile_x));
 				}
 			}
+			if place_set.len() > MAXIMUM_BUILD_TILE_COUNT {
+				tile_limit_exceeded = true;
+				break;
+			}
+		}
+		if tile_limit_exceeded {
+			place_set.clear();
 		}
 		NavigationMeshBuilder3D {
 			tile_list: place_set.into_iter().collect(),
 			tile_index: 0,
+			tile_limit_exceeded,
 			work: None,
 		}
 	}
@@ -1064,6 +1138,26 @@ impl NavigationMeshBuilder3D {
 			}
 		}
 		self.tile_index >= self.tile_list.len()
+	}
+
+	//==============================================================================
+	/// 구울 타일 수 반환.
+	///
+	/// # 돌려줌
+	/// 타일 수. (한도를 넘었으면 0)
+	//==============================================================================
+	pub fn get_tile_count(&self) -> usize {
+		self.tile_list.len()
+	}
+
+	//==============================================================================
+	/// 구울 타일이 한도를 넘었는지. (넘으면 아무것도 굽지 않는다)
+	///
+	/// # 돌려줌
+	/// 넘었으면 참.
+	//==============================================================================
+	pub fn is_tile_limit_exceeded(&self) -> bool {
+		self.tile_limit_exceeded
 	}
 
 	//==============================================================================

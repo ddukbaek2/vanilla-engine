@@ -375,3 +375,58 @@ pub(crate) fn invert_symmetric(source: &[f64], target: &mut [f64]) -> bool {
 	target[5] = (xy * xz - xx * yz) * inverse_determinant;
 	true
 }
+
+//==============================================================================
+/// 셈에 넣어도 되는 수의 한도. (제곱하고 곱해도 넘치지 않는 크기)
+//==============================================================================
+const MAXIMUM_USABLE_NUMBER: f64 = 1000000000000000.0;
+
+//==============================================================================
+/// 셈에 넣어도 되는 수인지. (NaN, 무한, 한도보다 큰 수가 아닌지)
+//==============================================================================
+#[inline]
+pub(crate) fn is_usable_number(value: f64) -> bool {
+	value >= -MAXIMUM_USABLE_NUMBER && value <= MAXIMUM_USABLE_NUMBER
+}
+
+//==============================================================================
+/// 셈에 넣어도 되는 벡터인지.
+//==============================================================================
+#[inline]
+pub(crate) fn is_usable_vector(vector: Vector3) -> bool {
+	is_usable_number(vector.x) && is_usable_number(vector.y) && is_usable_number(vector.z)
+}
+
+//==============================================================================
+/// 셈에 넣어도 되는 돌림인지. (길이가 0 이어도 받는다)
+//==============================================================================
+#[inline]
+pub(crate) fn is_usable_rotation(rotation: Quaternion) -> bool {
+	is_usable_number(rotation.x) && is_usable_number(rotation.y) && is_usable_number(rotation.z) && is_usable_number(rotation.w)
+}
+
+//==============================================================================
+/// 셈에 넣어도 되는 수면 그대로, 아니면 대신할 수.
+//==============================================================================
+#[inline]
+pub(crate) fn choose_usable_number(value: f64, fallback: f64) -> f64 {
+	if is_usable_number(value) {
+		value
+	}
+	else {
+		fallback
+	}
+}
+
+//==============================================================================
+/// NaN 이 아니면 그대로, NaN 이면 대신할 수. (무한이어도 되는 한도 값에)
+//==============================================================================
+#[inline]
+pub(crate) fn choose_number(value: f64, fallback: f64) -> f64 {
+	if value.is_nan() {
+		fallback
+	}
+	else {
+		value
+	}
+}
