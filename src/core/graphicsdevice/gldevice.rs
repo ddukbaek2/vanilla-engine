@@ -16,7 +16,7 @@
 //! - sRGB 색 판에 그리면 셰이더가 낸 선형 값을 sRGB 로 바꿔 담는다. WebGL2 는 늘 그렇고 데스크탑 GL 은 FRAMEBUFFER_SRGB 를 켜야 한다. 장치가 지은 sRGB 판이 그리기에 묶이는 동안만 켠다. (follow_drawn_target)
 //!   창과 다른 판에서는 끈 채라, 창이 sRGB 를 받는 기계에서도 화면의 색이 바뀌지 않는다. 게임이 GL 로 지은 판은 장치가 모르고, 게임이 스스로 켜 둔 FRAMEBUFFER_SRGB 는 건드리지 않는다.
 //! - GPU 시간 재기는 시간 질의(TIME_ELAPSED)다. 질의를 돌려 쓰는 것은 부르는 쪽(프레임 프로파일러)이 한다.
-//! - 프로그램의 글은 GLSL ES 3.00 으로 받는다. 데스크탑은 머리만 #version 330 core 로 바꿔 컴파일한다. (precision 한정자는 GLSL 1.30 부터 의미 없이 받아 주므로 본문은 그대로 둔다)
+//! - 프로그램의 글은 GLSL ES 3.00 으로 받는다. 데스크탑은 머리만 #version 330 core 로 바꿔 컴파일한다. (샘플러의 기본 정밀도 줄은 데스크탑에서 뜻이 없고 받지 않는 드라이버가 있어 빼고, 나머지 본문은 그대로 둔다)
 //!   바로 짓기는 컴파일과 링크마다 결과를 물어 기다린다. 맡기기는 링크까지 묻지 않고 걸고, 셰이더 손잡이를 프로그램의 표에 든 채 finish_program 에서 결과를 묻는다. 쓰는 중인 프로그램을 지우기 전에 푸는 것은 부르는 쪽이 한다. (GL 은 다른 프로그램을 쓸 때까지 지우기를 미룬다)
 //! - 유니폼은 GlContext 의 uniform_* 가 GL 함수를 바로 부른다. (그리기마다 여러 번 도는 길이다) write_uniform 은 장치를 거쳐 쓰는 길이고, 프로그램을 쓰게 한 뒤 그대로 둔다. 이미 쓰는 중이면 write_used_uniform 이다.
 //! - 프레임, 패스, 파이프라인, 그리기는 gldevice/glpass.rs 의 명시 길이다. 앞단은 아직 GlContext 의 GL 함수로 그리고, 앞단이 정점 묶음과 유니폼 버퍼를 고를 때 쓰는 이 장치의 함수(bind_vertex_input, bind_uniform_buffer, write_constant_attribute)는 명시 길의 기억을 거치지 않고 GL 을 늘 부른다.
@@ -656,13 +656,35 @@ struct GlRenderTargetTable {
 }
 
 //==============================================================================
-/// GLSL ES 3.00 의 글을 이 GL 이 받는 글로 바꾸기. (데스크탑은 머리만 GLSL 3.30 으로, 웹은 그대로)
+/// GLSL ES 3.00 의 글을 이 GL 이 받는 글로 바꾸기. (데스크탑은 머리를 GLSL 3.30 으로 바꾸고 샘플러의 기본 정밀도 줄을 뺀다, 웹은 그대로)
+/// - precision highp sampler2DShadow; 같은 줄에서 컴파일을 멈추는 데스크탑 드라이버가 있다. 오류의 줄 번호가 맞게 줄바꿈은 남긴다.
 //==============================================================================
 fn read_opengl_source(source: &str) -> Cow<'_, str> {
 	if cfg!(target_arch = "wasm32") {
 		return Cow::Borrowed(source);
 	}
-	Cow::Owned(source.replacen("#version 300 es", "#version 330 core", 1))
+	let desktop_source = source.replacen("#version 300 es", "#version 330 core", 1);
+	Cow::Owned(desktop_source.split_inclusive('\n').map(|line| {
+		if is_sampler_precision(line) {
+			return if line.ends_with('\n') { "\n" } else { "" };
+		}
+		line
+	}).collect())
+}
+
+//==============================================================================
+/// 샘플러의 기본 정밀도만 적은 줄인지 여부. (precision highp sampler2DShadow;)
+//==============================================================================
+fn is_sampler_precision(line: &str) -> bool {
+	let statement = line.split("//").next().unwrap_or(line).trim();
+	let Some(statement) = statement.strip_suffix(';') else {
+		return false;
+	};
+	let mut word_list = statement.split_whitespace();
+	word_list.next() == Some("precision")
+		&& matches!(word_list.next(), Some("highp" | "mediump" | "lowp"))
+		&& word_list.next().is_some_and(|name| name.trim_start_matches(['i', 'u']).starts_with("sampler"))
+		&& word_list.next().is_none()
 }
 
 //==============================================================================
@@ -3564,5 +3586,15 @@ mod tests {
 		assert!(!gl.read_format_support(TextureFormat::R8Uint).is_filtered);
 		// 색으로 푸는 형식이 없는 꼴은 색으로 읽지 못한다.
 		assert!(!gl.read_format_support(TextureFormat::Compressed(CompressedTextureFormat::Bc5, ColorSpace::Linear)).is_sampled);
+	}
+
+	//==============================================================================
+	/// 데스크탑의 글에 샘플러의 기본 정밀도 줄이 남지 않고, 줄 번호와 나머지는 그대로다.
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	#[test]
+	fn desktop_sources_drop_sampler_precision() {
+		let source = "#version 300 es\nprecision highp float;\nprecision highp sampler2DShadow;\r\n\tprecision mediump usampler2D; // 정수\nprecision highp int;\nuniform highp sampler2D colorMap;\nprecision highp sampler3D;";
+		assert_eq!(super::read_opengl_source(source), "#version 330 core\nprecision highp float;\n\n\nprecision highp int;\nuniform highp sampler2D colorMap;\n");
 	}
 }
