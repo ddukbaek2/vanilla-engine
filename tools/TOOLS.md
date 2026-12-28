@@ -171,7 +171,7 @@ cargo run --release -p vanilla-engine-shaderbaker -- inspect <꾸러미> [이름
 - metallib 는 애플의 Metal 컴파일러(xcrun metal)로 MSL 을 미리 컴파일한 것이다. 맥의 게임이 설치하고 처음 켤 때 MSL 을 컴파일하는 시간이 없어진다. `--target` 을 주지 않으면 그 컴파일러가 있는 기계에서만 저절로 굽고, 고르면 있어야 한다. 까는 법은 Xcode 와 `xcodebuild -downloadComponent MetalToolchain` 이다. MSL 도 늘 함께 실려, 읽지 못하는 맥에서는 글로 짓는다. 맥 11 부터 읽게 짓는다. 컴파일러는 저장소에도 꾸러미에도 넣지 않는다. 확인한 판은 32023.922 다.
 - DXIL 은 마이크로소프트의 DirectX Shader Compiler(dxc)가 짓는다. 그래서 `--target` 에 dxil 이 있을 때만(주지 않으면 있다) dxc 가 PATH 에 있어야 한다. 윈도우는 `winget install Microsoft.DirectX.ShaderCompiler`, 맥은 LunarG 의 Vulkan SDK(https://vulkan.lunarg.com/sdk/home), 리눅스는 그 SDK 나 https://github.com/microsoft/DirectXShaderCompiler/releases 의 linux_dxc 묶음이다. 확인한 판은 맥의 1.10.0.5607 이다. 1.8.2505 부터의 판은 스스로 검증하고 해시를 넣는다. 해시가 없는 DXIL 은 윈도우가 받지 않으므로, 그런 것을 내는 dxc 면 까닭을 말하고 굽지 않는다.
 - 이 프로그램들은 엔진과 게임에 실리지 않는다. 라이선스: dxc 는 LLVM 의 University of Illinois/NCSA 다. glslang 은 부분마다 BSD(3 절, 2 절), MIT, Apache 2.0, Bison 예외가 붙은 GPL 3 이고 전처리기에는 NVIDIA 의 조건이 더 있다. SPIRV-Cross 와 SPIRV-Tools 는 Apache 2.0 이다. 도구가 낸 MSL 에는 SPIRV-Cross 가 넣는 짧은 도움 함수(spvUnsafeArray 같은 것)가 들 수 있다.
-- 같은 글이면 몇 번을, 몇 스레드로 구워도 바이트까지 같은 꾸러미가 나온다. (시각과 경로를 넣지 않는다) --merge 는 앞 꾸러미의 짝과 표적을 합치고, 도구와 glslang 의 판이 같은 짝은 다시 굽지 않는다. (DXIL 을 청했으면 dxc 의, metallib 를 청했으면 metal 의 판도 본다) spirv-cross 는 제 판을 말하지 않으므로, 그것만 올렸을 때는 --merge 없이 처음부터 굽는다.
+- 같은 글이면 몇 번을, 몇 스레드로 구워도 바이트까지 같은 꾸러미가 나온다. (시각과 경로를 넣지 않는다) --merge 는 앞 꾸러미의 짝과 표적을 합치고, 도구와 glslang 의 판이 같은 짝은 다시 굽지 않는다. (DXIL 을 청했으면 dxc 의, metallib 를 청했으면 metal 의 판도 본다) spirv-cross 는 제 판을 말하지 않으므로, 그것만 올렸을 때는 --merge 없이 처음부터 굽는다. 도구의 판이 다른 꾸러미를 합치면 글 폴더에 있는 짝만 다시 구워지고 나머지는 옛 판으로 구운 채 남는다. 꾸러미에는 지금 판 하나만 적히므로, 그런 짝이 있으면 몇 개인지 표준 오류에 알린다. 그때는 글 폴더를 모두 주고 --merge 없이 새로 굽는다.
 - DirectX 12 에 없는 것 둘은 짝에 덧붙인 셰이더(변형)로 푼다. 그래픽 장치가 정점 꼴과 도형을 보고 고른다.
   - 16 비트 정수를 실수로 읽는 정점 속성: `vertexJoints` 라는 이름의 실수 속성(엔진의 스킨 메시가 관절 번호를 넣는 이름)을 읽는 정점 셰이더마다 그 속성을 정수로 받는 것을 하나 더 짓는다. 게임이 다른 이름의 속성도 그렇게 넣으면 `--integer-attribute <이름>` 으로 더한다.
   - 점: gl_PointSize 를 쓰는 셰이더마다 점을 사각형으로 펼치는 것을 하나 더 짓는다. 크기와 자르기와 gl_PointCoord 는 OpenGL ES 3.0 과 같다.
@@ -190,7 +190,7 @@ cargo build --release --example toonshading --example oldface --example ancientm
 tools/bakedemoshaders.sh target/release/examples . out/shaders metallib                          # 맥: 데모마다 셰이더 꾸러미 하나
 tools/packagedemos.sh <판> macos-universal <실행 파일 폴더> . out out/shaders
 ```
-- 맥의 데모는 Metal, 윈도우의 데모는 DirectX 12 로 그리므로 꾸러미가 꼭 든다. bakedemoshaders.sh 가 데모를 숨긴 창에서 OpenGL 로 돌리며 화면을 모두 지나가고, 그때 적힌 셰이더와 파이프라인을 `<데모>.shaderpack` 으로 굽는다. 적은 것은 남겨 두어 표적을 바꿔 다시 구울 때(`dxil`) 데모를 다시 돌리지 않는다.
+- 맥의 데모는 Metal, 윈도우의 데모는 DirectX 12 로 그리므로 꾸러미가 꼭 든다. bakedemoshaders.sh 가 데모를 숨긴 창에서 OpenGL 로 돌리며 화면을 모두 지나가고, 그때 적힌 셰이더와 파이프라인을 `<데모>.shaderpack` 으로 굽는다. 적은 것은 남겨 두어 표적을 바꿔 다시 구울 때(`dxil`) 데모를 다시 돌리지 않는다. 데모의 실행 파일이 바뀌면 그 데모의 적은 것을 지우고 다시 돌린다.
 - 데모에 화면이나 효과를 더하면 bakedemoshaders.sh 의 목록도 맞춘다. 두 데모(spriteeffects, particleeffects)는 환경 변수 `VANILLA_EXAMPLE_TOUR=<프레임>` 으로 모드를 저절로 넘긴다.
 - 맥의 유니버설 묶음은 arm64 와 x86_64 로 지은 것을 lipo 로 합친다. 꾸러미는 하나를 같이 쓴다. 윈도우와 리눅스의 실행 파일은 워크플로 '데모 바이너리' 가 짓는다. 윈도우의 꾸러미는 맥에서 표적 `dxil` 로 구운 것을 tar.gz 하나로 묶어 그 주소와 해시를 워크플로에 준다. (러너에는 GPU 가 없다) 리눅스는 OpenGL 로 그려 꾸러미가 없다.
 

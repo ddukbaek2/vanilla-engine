@@ -9,11 +9,13 @@
 //! - 출시하는 게임의 꾸러미가 있는 자리는 find_installed 가 정한다. (환경 변수 `VANILLA_SHADER_PACK=<파일>`, 실행 파일의 폴더, 맥 앱 묶음의 Resources, 지금 폴더) 폴더마다 실행 파일과 이름이 같은 꾸러미를 먼저 본다. 프로그램 여럿이 한 폴더에 있어도 저마다 제 것만 싣는다.
 //==============================================================================
 use super::record::write_program_sources;
-use super::{read_sha256, write_hash_text, write_pair_file_name, ShaderPack, ShaderPackPair, ShaderTarget, SourceHash, UNBUILT_USE};
+use super::{read_sha256, run_with_time_limit, write_hash_text, write_pair_file_name, ShaderPack, ShaderPackPair, ShaderTarget, SourceHash, UNBUILT_USE};
 use std::path::{Path, PathBuf};
 
 /// 게임과 함께 싣는 꾸러미의 파일 이름.
 const INSTALLED_PACK_NAME: &str = "shaders.shaderpack";
+/// 도구가 짝 하나를 굽는 시간의 한도. (도구가 부르는 프로그램 하나의 한도인 2 분보다 길어, 서면 도구가 먼저 어느 프로그램인지 말한다)
+const BAKE_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 //==============================================================================
 /// 백엔드 하나가 쓰는 꾸러미의 모음.
@@ -261,7 +263,9 @@ impl ShaderPackLibrary {
 		let bake_index = BAKE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let mut source_folder = cache_path.with_extension(format!("{}.{}.source", std::process::id(), bake_index));
 		write_program_sources(&source_folder, label, vertex_source, fragment_source)?;
-		let output = std::process::Command::new(baker_path).arg(&source_folder).arg("--output").arg(cache_path).args(["--target", self.target.get_name(), "--quiet"]).output().map_err(|error| format!("VANILLA_SHADER_BAKER 의 {} 을 부르지 못했다. ({})", baker_path.display(), error))?;
+		let mut command = std::process::Command::new(baker_path);
+		command.arg(&source_folder).arg("--output").arg(cache_path).args(["--target", self.target.get_name(), "--quiet"]);
+		let output = run_with_time_limit(&mut command, BAKE_TIME_LIMIT).map_err(|error| format!("VANILLA_SHADER_BAKER 의 {} 을 부르지 못했다. ({})", baker_path.display(), error))?;
 		if !output.status.success() {
 			let kept_folder = cache_path.with_extension("source");
 			let _ = std::fs::remove_dir_all(&kept_folder);

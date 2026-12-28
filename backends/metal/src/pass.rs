@@ -540,13 +540,17 @@ impl DeviceState {
 
 	//==============================================================================
 	/// 닫는 화면의 명령 묶음을 끝내지 않고 넘겨 두기. (프레임의 마지막 그리기면 표본과 깊이를 남기지 않는다)
+	/// - 명령 묶음이 이미 끊겼어도(GPU 시간 재기를 닫거나 명령을 내면) 그린 패스면 풀었는지를 적는다. 적지 않으면 앞 프레임의 것이 남아 풀지 않은 그림이 나간다.
 	//==============================================================================
 	fn hold_screen_encoder(&mut self) {
+		if !self.pass.is_started {
+			return;
+		}
+		let is_resolved = self.pass.resolve_set.color_mask & 1 != 0;
+		self.screen_resolves.close_pass(is_resolved);
 		let Some(encoder) = self.pass.encoder.take() else {
 			return;
 		};
-		let is_resolved = self.pass.resolve_set.color_mask & 1 != 0;
-		self.screen_resolves.close_pass(is_resolved);
 		let read_action = |pass_attachment: &Option<PassAttachment>| pass_attachment.as_ref().is_some_and(|pass_attachment| pass_attachment.store_action == StoreAction::Store);
 		let store_actions = [read_store_action(read_action(&self.pass.color_list[0]), is_resolved), read_store_action(read_action(&self.pass.depth), false), read_store_action(self.pass.stencil_actions.1 == StoreAction::Store, false)];
 		self.commands.hold_screen_tail(ScreenTail { encoder, is_resolved, store_actions });

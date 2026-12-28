@@ -19,7 +19,7 @@ use crate::commands::CommandStream;
 use crate::drawabletaker::DrawableTaker;
 use crate::memory::MetalDeviceObject;
 use crate::pipeline::MetalPipeline;
-use crate::program::{raise_frame_thread, BuildSlot, MetalLibrary, MetalShaders};
+use crate::program::{raise_frame_thread, BuildSlot, MetalLibrary};
 use crate::texture::{MetalTexture, TargetAttachment};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
@@ -32,7 +32,7 @@ use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer, CATransaction};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use vanilla_backendshared::{log_build, BuildResult};
+use vanilla_backendshared::BuildResult;
 
 /// 드로어블.
 type MetalDrawable = Retained<ProtocolObject<dyn CAMetalDrawable>>;
@@ -88,7 +88,7 @@ fn build_present_pipeline(device: &MetalDeviceObject, library: &MetalLibrary) ->
 pub(crate) struct WindowOutput {
 	view: Retained<NSView>,
 	layer: Retained<CAMetalLayer>,
-	/// 화면을 넘길 파이프라인. (장치를 지을 때 일꾼에게 맡기고, 처음 넘길 때 쓴다)
+	/// 화면을 넘길 파이프라인. (장치를 지을 때 다 짓는다, 짓지 못하면 장치도 짓지 못한다)
 	pipeline: Arc<BuildSlot<MetalPipeline>>,
 	use_vertical_sync: bool,
 	/// 레이어에 적어 둔 크기. (물리 픽셀)
@@ -160,7 +160,7 @@ impl WindowOutput {
 	}
 
 	//==============================================================================
-	/// 화면을 넘길 파이프라인의 자리. (일꾼에게 맡길 때)
+	/// 화면을 넘길 파이프라인의 자리. (일꾼에게 맡기고 다 짓기를 기다릴 때)
 	//==============================================================================
 	pub(crate) fn get_pipeline_slot(&self) -> &Arc<BuildSlot<MetalPipeline>> {
 		&self.pipeline
@@ -252,12 +252,7 @@ impl WindowOutput {
 		let command_buffer = commands.open_main();
 		let encoder = command_buffer.renderCommandEncoderWithDescriptor(&descriptor).expect("열린 명령 버퍼는 그리기 명령을 받는다");
 		encoder.setLabel(Some(&NSString::from_str("vanilla-engine 화면 넘기기")));
-		let start_instant = Instant::now();
-		let is_ready = self.pipeline.is_finished();
-		encoder.setRenderPipelineState(&self.pipeline.wait().unwrap_or_else(|error| panic!("{}", error)));
-		if !is_ready {
-			log_build::<MetalShaders>("네모", "presentFragment", start_instant);
-		}
+		encoder.setRenderPipelineState(&self.pipeline.wait().expect("장치를 지을 때 지었다"));
 		// SAFETY: 셰이더는 0 번 텍스처만 읽고 정점은 번호로만 셈한다.
 		unsafe {
 			encoder.setFragmentTexture_atIndex(Some(&screen.texture), 0);

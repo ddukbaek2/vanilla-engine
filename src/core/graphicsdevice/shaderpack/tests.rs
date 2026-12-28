@@ -514,6 +514,25 @@ fn library_finds_pairs_by_source() {
 }
 
 //==============================================================================
+/// 바깥 프로그램은 끝 코드와 두 출력을 주고, 서면 한도에서 끝내고 어느 프로그램인지 말한다. 띄운 것이 출력을 쥐고 남아도 서지 않는다.
+//==============================================================================
+#[cfg(unix)]
+#[test]
+fn outside_programs_stop_at_the_time_limit() {
+	let run = |script: &str, time_limit: Duration| run_with_time_limit(Command::new("sh").args(["-c", script]), time_limit);
+	// 관 하나의 자리(64 KB)보다 많이 적어도 서지 않는다.
+	let output = run("head -c 200000 /dev/zero; head -c 200000 /dev/zero >&2; exit 3", Duration::from_secs(60)).expect("부르기");
+	assert_eq!((output.status.code(), output.stdout.len(), output.stderr.len()), (Some(3), 200_000, 200_000));
+	for script in ["exec sleep 20", "sleep 20 & exit 0", "exec sleep 20 > /dev/null 2>&1"] {
+		let start_instant = Instant::now();
+		let error = run(script, Duration::from_millis(200)).expect_err("선 프로그램");
+		assert!(error.kind() == std::io::ErrorKind::TimedOut && error.to_string().contains("sh 이 0.2 초"), "{}", error);
+		assert!(start_instant.elapsed() < Duration::from_secs(10), "{}", script);
+	}
+	assert_eq!(run_with_time_limit(&mut Command::new("없는/프로그램"), Duration::from_secs(1)).expect_err("없는 것").kind(), std::io::ErrorKind::NotFound);
+}
+
+//==============================================================================
 /// 깔아 둔 굽는 도구는 그것이 부르는 프로그램까지 다 있을 때만 쓴다.
 //==============================================================================
 #[test]

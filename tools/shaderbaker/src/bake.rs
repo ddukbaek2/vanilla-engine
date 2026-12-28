@@ -573,6 +573,47 @@ pub fn remove_baked_pairs(pack: &ShaderPack, tool: &str, option: &BakeOption, pa
 }
 
 //==============================================================================
+/// 앞 꾸러미에서 그대로 남지만 다른 판의 도구로 구운 짝의 수. (꾸러미에는 판이 하나만 적히므로, 합친 뒤에는 이 도구의 것으로 보인다)
+/// - 지금 도구의 판만 본다. dxc 와 metal 의 판은 이번에 쓴 때만 견준다.
+///
+/// # 인자
+/// - `pack`: 앞서 구운 꾸러미.
+/// - `tool`: 지금 도구의 판. (Toolchain::write_version_text)
+/// - `pair_list`: 새로 구운 짝. (merge_pack 으로 합치기 앞의 것)
+///
+/// # 돌려줌
+/// 짝의 수. (표적 하나라도 앞의 것이 남으면 센다) 앞 꾸러미가 깨졌으면 까닭.
+//==============================================================================
+pub fn count_stale_pairs(pack: &ShaderPack, tool: &str, pair_list: &[ShaderPackPair]) -> Result<usize, String> {
+	let (merged_tool, current_tool) = (split_tool_text(pack.get_tool()), split_tool_text(tool));
+	let is_stale_target = |target: &ShaderTarget| {
+		merged_tool.base != current_tool.base
+			|| match target {
+				ShaderTarget::Dxil => current_tool.dxc.is_some() && merged_tool.dxc != current_tool.dxc,
+				ShaderTarget::Metallib => current_tool.metal.is_some() && merged_tool.metal != current_tool.metal,
+				_ => false,
+			}
+	};
+	let baked_table: HashMap<[SourceHash; 2], &ShaderPackPair> = pair_list.iter().map(|pair| ([pair.vertex_hash, pair.fragment_hash], pair)).collect();
+	let mut stale_count = 0;
+	for entry in pack.list_entries() {
+		let baked_pair = baked_table.get(&[entry.vertex_hash, entry.fragment_hash]);
+		let is_kept = |target: &&ShaderTarget| baked_pair.is_none_or(|pair| pair.code_list.iter().all(|code| code.target != **target));
+		if !entry.target_list.iter().filter(is_kept).any(is_stale_target) {
+			continue;
+		}
+		// 되비추기 자료가 다르면 앞의 표적은 남지 않는다. (merge_pack)
+		if let Some(pair) = baked_pair {
+			if pack.read_reflection(entry)? != pair.reflection {
+				continue;
+			}
+		}
+		stale_count += 1;
+	}
+	Ok(stale_count)
+}
+
+//==============================================================================
 /// 짝의 한 표적(DXIL 이나 SPIR-V)이 지금 이름들로 지을 정수 속성의 변형을 그대로 가졌는지.
 //==============================================================================
 fn has_integer_variant(pair: &ShaderPackPair, target: ShaderTarget, name_list: &[String]) -> bool {

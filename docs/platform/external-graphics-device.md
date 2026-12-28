@@ -130,6 +130,7 @@ impl ShaderBackend for MyShaders {
 | `find_uniform`, `write_uniform`, `find_attribute` | `Program` 의 같은 이름의 함수. `write_uniform` 이 참을 주면 텍스처를 다시 건다 |
 | `prepare_pipeline`, `set_pipeline` | `ShaderBuilder::prepare_pipeline`, `open_pipeline` 이 준 자리를 `wait` |
 | 그리기 앞 | 단계마다 `LooseBlock::find_slice` 로 올린 자리를 건다 |
+| 프레임을 닫을 때 | 올린 자리가 큰 덩어리를 붙들면 `SlotTable::iter_mut` 의 프로그램마다 `Program::release_uploads`. 쉬는 프로그램이 덩어리를 쥐고 남지 않는다 |
 | 장치를 버릴 때 | 짓는 일이 장치를 붙들고 있으면 안 되는 API 는 `WorkerPool::stop` |
 
 꾸러미에 적힌 것과 그릴 때 고른 것이 같은 꼴이 되게 한다. 두 길 모두 `reduce_state` 로 뜻이 없는 상태를 지우고, 속성은 `match_attributes` 로 맞댄다. (꾸러미의 것은 `list_baked_attributes`, 그릴 때의 것은 `Program::attribute_list`) 꼴에 손잡이의 번호를 넣지 않는다. 꼴이 다르면 미리 지은 것을 두고 그릴 때 또 짓는다.
@@ -331,7 +332,7 @@ library.add_pack(ShaderPack::open(std::path::Path::new("game.shaderpack"))?);
 Metal 과 DirectX 12 는 파이프라인을 처음 쓸 때 드라이버가 셰이더를 GPU 의 말로 컴파일한다. 그리는 순간에 하면 그 프레임이 선다. 그래서 개발할 때 쓰인 파이프라인을 적어 두고, 게임이 켜질 때 뒤에서 미리 짓는다.
 
 1. 적기: `VANILLA_SHADER_RECORD_PATH` 를 주면 앞단이 `set_pipeline` 을 부를 때마다 처음 보는 꼴을 파일 하나로 적는다. 앞단이 있는 길에서만 적히므로, 데스크탑에서 적기를 켜면 OpenGL 을 고른 때도 `opengl-explicit` 으로 돈다. 그 길은 그림이 OpenGL 을 바로 부른 것과 바이트까지 같고, 파이프라인을 아는 유일한 OpenGL 의 길이다.
-2. 싣기: `shaderbaker` 가 셰이더의 짝마다 목록으로 꾸러미에 넣는다. 새로 적은 파이프라인만 늘었으면 `--merge` 로 셰이더를 다시 굽지 않고 더한다.
+2. 싣기: `shaderbaker` 가 셰이더의 짝마다 목록으로 꾸러미에 넣는다. 새로 적은 파이프라인만 늘었으면 `--merge` 로 셰이더를 다시 굽지 않고 더한다. 도구의 판을 올렸으면 `--merge` 없이 새로 굽는다.
 3. 짓기: 백엔드가 `ShaderPackPair::pipelines` 를 받아 뒤 스레드에서 짓는다.
 
 `ShaderPipeline` 에는 손잡이가 없다. 정점 속성은 구운 자리로, 판은 형식으로 적혀 있어 다른 실행과 다른 기계와 다른 백엔드에서 그대로 쓴다. 백엔드가 맞출 것은 셋이다.

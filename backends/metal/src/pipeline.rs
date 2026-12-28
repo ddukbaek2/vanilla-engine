@@ -270,6 +270,26 @@ pub(crate) fn describe_packed_pipeline(shader: &BuiltShader, pipeline: &ShaderPi
 	describe_pipeline(shader, vertex_input, &reduce_state(&pipeline.state, reflection, &target), &target, pipeline.is_screen)
 }
 
+//==============================================================================
+/// 미리 지을 서술자를 그릴 때의 것으로 맞추기. (DeviceState::select_pipeline 과 같은 규칙)
+/// - 깊이 없는 판에 깊이를 쓰는 셰이더로 그리면 버리는 깊이 판이 붙고, 깊이 시험은 켜지 않는다.
+/// - 깊이 판 없이 지으면 짓지 못할 뿐 아니라, Metal 이 그 실패를 기억해 그릴 때의 맞는 꼴도 짓지 못한다. (맥 27, M2 Pro 에서 확인)
+///
+/// # 인자
+/// - `descriptor`: 파이프라인.
+/// - `shader`: 셰이더.
+//==============================================================================
+fn fit_descriptor(descriptor: &PipelineDescriptor, shader: &BuiltShader) -> PipelineDescriptor {
+	let mut descriptor = *descriptor;
+	if descriptor.target.depth_stencil.is_none() {
+		descriptor.state.depth = None;
+		if shader.reflection.features.writes_fragment_depth {
+			descriptor.target.depth_stencil = Some(PLACEHOLDER_DEPTH_FORMAT);
+		}
+	}
+	descriptor
+}
+
 impl PipelineShape {
 	//==============================================================================
 	/// 판의 꼴.
@@ -324,9 +344,11 @@ impl PipelineCache {
 	//==============================================================================
 	pub(crate) fn prepare(&mut self, descriptor: &PipelineDescriptor, label: &str, program: &Program, layout: &VertexLayout, screen_target: &TargetSignature) {
 		let shader = &program.shader;
+		let is_screen_target = descriptor.target == *screen_target;
+		let descriptor = fit_descriptor(descriptor, shader);
 		for is_screen in [false, true] {
-			let is_needed = !is_screen || shader.code[FRAGMENT_STAGE].screen_function.is_some() && descriptor.target == *screen_target;
-			if is_needed && !self.selected_table.contains_key(&(*descriptor, is_screen)) {
+			let is_needed = !is_screen || shader.code[FRAGMENT_STAGE].screen_function.is_some() && is_screen_target;
+			if is_needed && !self.selected_table.contains_key(&(descriptor, is_screen)) {
 				let state = reduce_state(&descriptor.state, &shader.reflection, &descriptor.target);
 				self.builder.prepare_pipeline(label, shader, describe_pipeline(shader, plan_program_input(program, layout), &state, &descriptor.target, is_screen));
 			}
