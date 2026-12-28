@@ -393,7 +393,7 @@ jobs:
       CLOCK_EXAMPLES: asyncawait
       LOST_EXAMPLE: effectgallery
       PLANE_EXAMPLES: quickstart,glyphparity,nodebasics,textshaping,textnodeextras,inputgallery,uigallery,uigallery2,uiscenelayout,engineextras,devtoolsshowcase,windowshowcase,panelayout,blendmodes,effectgallery,misctour,cameratour,scenedocument,asyncawait,loadingshowcase,timelineshowcase,tilemapshowcase,skeleton2d,physics2d
-      SPACE_EXAMPLES: toonstyle,toonmaterial,toonfx,toonpost,toonshowcase,toonview,scene3d,toonshading,modelviewer,ancientmountain,neonhorizon,oldface,foliage
+      SPACE_EXAMPLES: toonstyle,toonmaterial,toonfx,toonpost,toonshowcase,toonview,scene3d,toonshading,modelviewer,ancientmountain,neonhorizon,oldface,foliage,navigation3d,scenewalk
     defaults:
       run:
         shell: bash
