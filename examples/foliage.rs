@@ -271,6 +271,7 @@ fn create_foliage_data(terrain_data: &TerrainData) -> FoliageData {
 	flower.surface_align = 0.5;
 	for settings in [&mut short_grass, &mut tall_grass, &mut flower] {
 		settings.fade_ratio = 0.3;
+		settings.is_density_scaled = true;
 	}
 	let mut rock = FoliageType::new("Rock");
 	rock.levels = vec![FoliageLevel::new("", 140.0)];
