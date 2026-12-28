@@ -337,13 +337,40 @@ const FOLIAGE_LEVEL_TABLE: SceneTable = &[
 	("model", File), ("mesh", Table(FOLIAGE_MESH_TABLE)), ("material", Text),
 ];
 const FOLIAGE_TABLE: SceneTable = &[
-	("file", File), ("surface", Text), ("wind", Table(&[("direction", Number), ("strength", Number), ("speed", Number)])), ("types", List(&Table(&[("levels", List(&Table(FOLIAGE_LEVEL_TABLE)))]))),
+	("file", File), ("surface", Text), ("wind", Table(&[("direction", Number), ("strength", Number), ("speed", Number)])), ("types", List(&Table(&[("levels", List(&Table(FOLIAGE_LEVEL_TABLE))), ("collider", Table(FOLIAGE_COLLIDER_TABLE))]))),
 ];
+/// 충돌 모양. (유니티의 Collider 자리, 적은 물체만 충돌을 만든다. 종류의 이름은 ShapeType3D 와 같고 none 은 값을 둔 채 끈다)
+const COLLIDER_TABLE: SceneTable = &[
+	("type", Choice(&["box", "sphere", "capsule", "convexHull", "triangleMesh", "heightField", "none"])), ("center", Vector(3)), ("size", Vector(3)), ("radius", Number), ("height", Number), ("axis", Choice(&["x", "y", "z"])), ("maximumVertices", Number), ("isDoubleSided", Boolean),
+	("friction", Number), ("restitution", Number), ("categoryBits", Number), ("maskBits", Number), ("groupIndex", Number), ("isSensor", Boolean),
+];
+/// 심은 것의 충돌 모양. (종류마다 하나, 뿌리에서 선 상자나 공이나 캡슐)
+const FOLIAGE_COLLIDER_TABLE: SceneTable = &[
+	("type", Choice(&["box", "sphere", "capsule", "none"])), ("center", Vector(3)), ("size", Vector(3)), ("radius", Number), ("height", Number),
+	("friction", Number), ("restitution", Number), ("categoryBits", Number), ("maskBits", Number), ("groupIndex", Number), ("isSensor", Boolean),
+];
+/// 물체의 길 찾기. (구역과 빼기)
+const OBJECT_NAVIGATION_TABLE: SceneTable = &[
+	("area", Number), ("isIgnored", Boolean),
+];
+/// 물체의 구역 상자.
+const NAVIGATION_VOLUME_TABLE: SceneTable = &[
+	("center", Vector(3)), ("size", Vector(3)), ("area", Number),
+];
+/// 씬의 길 찾기. (구운 파일, 굽는 설정, 구역)
+const NAVIGATION_TABLE: SceneTable = &[
+	("file", File), ("sourceHash", Text), ("agentRadius", Number), ("agentHeight", Number), ("stepHeight", Number), ("slopeLimit", Number), ("cellSize", Number), ("tileSize", Number),
+	("minimumRegionArea", Number), ("edgeMaximumError", Number), ("detailSampleDistance", Number), ("detailMaximumError", Number),
+	("areas", List(&Table(&[("index", Number), ("name", Text), ("cost", Number), ("isBlocked", Boolean)]))),
+];
+/// 구역 값의 수. (NAVIGATION3D_MAXIMUM_AREAS 와 같다, 이 층은 길 찾기를 모른다)
+const NAVIGATION_AREA_COUNT: usize = 64;
 /// 물체.
 const OBJECT_TABLE: SceneTable = &[
 	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("terrain", Table(TERRAIN_TABLE)), ("foliage", Table(FOLIAGE_TABLE)), ("model", File), ("isMtoonFollowed", Boolean), ("mesh", Table(MESH_TABLE)),
 	("fit", Table(&[("size", Number), ("axis", Choice(&["largest", "height"]))])), ("material", Text), ("drawableMaterials", List(&Table(&[("drawable", Drawable), ("material", Text), ("isVisible", Boolean)]))),
 	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
+	("collider", Table(COLLIDER_TABLE)), ("navigation", Table(OBJECT_NAVIGATION_TABLE)), ("navigationVolume", Table(NAVIGATION_VOLUME_TABLE)),
 ];
 /// 프리팹을 놓은 물체가 함께 적지 못하는 칸. (안의 물체는 원본 파일이 정한다)
 const PREFAB_EXCLUDED_NAME_LIST: [&str; 12] = ["terrain", "foliage", "model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "drawOptions", "isSlot"];
@@ -357,6 +384,7 @@ pub(crate) const SCENE_TABLE: SceneTable = &[
 	("environment", Table(ENVIRONMENT_TABLE)), ("fog", Table(FOG_TABLE)), ("shadow", Table(SHADOW_TABLE)), ("toon", Table(TOON_TABLE)), ("postProcess", Table(POST_PROCESS_TABLE)),
 	("screenOutline", Table(SCREEN_OUTLINE_TABLE)), ("hairShadow", Table(HAIR_SHADOW_TABLE)), ("lightmap", File), ("lightProbes", File), ("reflectionProbes", List(&Table(REFLECTION_PROBE_TABLE))),
 	("materials", List(&Material)), ("objects", List(&Table(OBJECT_TABLE))),
+	("navigation", Table(NAVIGATION_TABLE)),
 ];
 /// 텍스처를 객체로 적은 꼴.
 const TEXTURE_TABLE: SceneTable = &[
@@ -537,10 +565,151 @@ pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), Strin
 	if let Some(terrain) = object.get("terrain").filter(|terrain| terrain.is_object()) {
 		check_scene_terrain(object, terrain, path)?;
 	}
-	match object.get("foliage").filter(|foliage| foliage.is_object()) {
-		Some(foliage) => check_scene_foliage(object, foliage, path),
-		None => Ok(()),
+	if let Some(foliage) = object.get("foliage").filter(|foliage| foliage.is_object()) {
+		check_scene_foliage(object, foliage, path)?;
 	}
+	check_scene_collider(object, path)?;
+	check_scene_object_navigation(object, path)
+}
+
+//==============================================================================
+/// 물체의 충돌 칸 살피기. (모양이 되는 물체인지, 값의 범위)
+//==============================================================================
+fn check_scene_collider(object: &Value, path: &str) -> Result<(), String> {
+	let Some(collider) = object.get("collider").filter(|collider| collider.is_object()) else {
+		return Ok(());
+	};
+	let collider_path = format!("{}.collider", path);
+	let collider_type = collider.get("type").and_then(Value::as_str).unwrap_or("");
+	let fail = |reason: &str| Err(format!("Scene3D: {} 을(를) 쓸 수 없다. {}", collider_path, reason));
+	let is_table = |name: &str| object.get(name).is_some_and(Value::is_object);
+	check_collider_values(collider, &collider_path)?;
+	check_range(collider, "maximumVertices", &collider_path, &|value| value.fract() == 0.0 && (4.0..=64.0).contains(&value), "4 ~ 64 의 정수")?;
+	if collider_type == "none" {
+		return Ok(());
+	}
+	if object.get("prefab").is_some_and(Value::is_string) {
+		return fail("프리팹을 놓은 물체에는 type 이 none 인 것(안의 충돌을 모두 끄기)만 적는다. 모양은 원본 파일이 정한다.");
+	}
+	if is_table("foliage") {
+		return fail("뿌리기의 충돌은 foliage.types 의 종류마다 collider 로 적는다.");
+	}
+	if is_table("terrain") {
+		if !collider_type.is_empty() && collider_type != "heightField" {
+			return fail("지형의 충돌은 heightField 뿐이다.");
+		}
+		return Ok(());
+	}
+	if collider_type == "heightField" {
+		return fail("heightField 는 terrain 이 있는 물체에만 적는다.");
+	}
+	if object.get("model").is_some_and(Value::is_string) || is_table("mesh") || object.get("isSlot").and_then(Value::as_bool) == Some(true) {
+		return Ok(());
+	}
+	// 모형도 도형도 없는 물체. (모양을 잴 것이 없어 크기를 모두 적어야 한다)
+	if !is_collider_sized(collider, collider_type) {
+		return fail("모형도 도형도 없는 물체에는 size 를 적은 box, radius 를 적은 sphere, radius 와 height 를 적은 capsule 만 된다.");
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 모형을 재지 않고 지을 만큼 크기를 적었는지. (상자, 공, 캡슐)
+//==============================================================================
+fn is_collider_sized(collider: &Value, collider_type: &str) -> bool {
+	let is_number = |name: &str| collider.get(name).is_some_and(Value::is_number);
+	match collider_type {
+		"box" => collider.get("size").is_some_and(Value::is_array),
+		"sphere" => is_number("radius"),
+		"capsule" => is_number("radius") && is_number("height"),
+		_ => false,
+	}
+}
+
+//==============================================================================
+/// 세 수가 모두 0 보다 큰지 살피기.
+//==============================================================================
+fn check_size(record: &Value, record_path: &str) -> Result<(), String> {
+	match record.get("size").and_then(Value::as_array) {
+		Some(values) if !values.iter().all(|value| value.as_f64().is_some_and(|value| value > 0.0)) => Err(create_invalid_error(&format!("{}.size", record_path), "0 보다 큰 수 3 개의 배열")),
+		_ => Ok(()),
+	}
+}
+
+//==============================================================================
+/// 충돌 칸의 값의 범위 살피기. (물체와 심은 것이 같이 쓴다)
+//==============================================================================
+fn check_collider_values(collider: &Value, path: &str) -> Result<(), String> {
+	let is_bits = |value: f64| value.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&value);
+	check_size(collider, path)?;
+	check_range(collider, "radius", path, &|value| value > 0.0, "0 보다 큰 수")?;
+	check_range(collider, "height", path, &|value| value > 0.0, "0 보다 큰 수")?;
+	check_range(collider, "friction", path, &|value| value >= 0.0, "0 이상의 수")?;
+	check_range(collider, "restitution", path, &|value| value >= 0.0, "0 이상의 수")?;
+	check_range(collider, "categoryBits", path, &is_bits, "0 ~ 4294967295 의 정수")?;
+	check_range(collider, "maskBits", path, &is_bits, "0 ~ 4294967295 의 정수")?;
+	check_range(collider, "groupIndex", path, &|value| value.fract() == 0.0 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value), "32 비트 정수")
+}
+
+//==============================================================================
+/// 심은 것의 충돌 칸 살피기. (뿌리기의 그림은 잎까지 커서 크기를 저절로 재지 않는다)
+//==============================================================================
+fn check_foliage_collider(collider: &Value, path: &str) -> Result<(), String> {
+	let collider_type = collider.get("type").and_then(Value::as_str).unwrap_or("");
+	check_collider_values(collider, path)?;
+	if collider_type != "none" && !is_collider_sized(collider, collider_type) {
+		return Err(create_invalid_error(path, "size 를 적은 box, radius 를 적은 sphere, radius 와 height 를 적은 capsule, none 가운데 하나"));
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 물체의 길 찾기 칸 살피기. (구역과 구역 상자)
+//==============================================================================
+fn check_scene_object_navigation(object: &Value, path: &str) -> Result<(), String> {
+	let is_area = |value: f64| value.fract() == 0.0 && (0.0..NAVIGATION_AREA_COUNT as f64).contains(&value);
+	let area_text = format!("0 ~ {} 의 정수", NAVIGATION_AREA_COUNT - 1);
+	if let Some(navigation) = object.get("navigation") {
+		check_range(navigation, "area", &format!("{}.navigation", path), &is_area, &area_text)?;
+	}
+	if let Some(volume) = object.get("navigationVolume").filter(|volume| volume.is_object()) {
+		let volume_path = format!("{}.navigationVolume", path);
+		if !volume.get("size").is_some_and(Value::is_array) {
+			return Err(create_invalid_error(&format!("{}.size", volume_path), "0 보다 큰 수 3 개의 배열"));
+		}
+		check_size(volume, &volume_path)?;
+		check_range(volume, "area", &volume_path, &is_area, &area_text)?;
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 씬의 길 찾기 칸 살피기. (굽는 설정의 범위, 구역의 번호와 비용)
+///
+/// # 인자
+/// - `navigation`: 맨 위의 navigation. (적지 않았으면 Null)
+//==============================================================================
+pub(crate) fn check_scene_navigation(navigation: &Value) -> Result<(), String> {
+	check_scene_value(navigation, Table(NAVIGATION_TABLE), "navigation")?;
+	for name in ["agentHeight", "cellSize"] {
+		check_range(navigation, name, "navigation", &|value| value > 0.0, "0 보다 큰 수")?;
+	}
+	for name in ["agentRadius", "stepHeight", "minimumRegionArea", "edgeMaximumError", "detailSampleDistance", "detailMaximumError"] {
+		check_range(navigation, name, "navigation", &|value| value >= 0.0, "0 이상의 수")?;
+	}
+	check_range(navigation, "slopeLimit", "navigation", &|value| (0.0..=std::f64::consts::FRAC_PI_2).contains(&value), "0 ~ 1.5707963267948966 의 라디안")?;
+	check_range(navigation, "tileSize", "navigation", &|value| value.fract() == 0.0 && (16.0..=256.0).contains(&value), "16 ~ 256 의 정수")?;
+	let mut index_set: HashSet<u64> = HashSet::new();
+	for (position, area) in navigation.get("areas").and_then(Value::as_array).into_iter().flatten().enumerate() {
+		let area_path = format!("navigation.areas[{}]", position);
+		let index = area.get("index").and_then(Value::as_f64).filter(|index| index.fract() == 0.0 && (1.0..NAVIGATION_AREA_COUNT as f64).contains(index));
+		let index = index.ok_or_else(|| create_invalid_error(&format!("{}.index", area_path), &format!("1 ~ {} 의 정수", NAVIGATION_AREA_COUNT - 1)))? as u64;
+		if !index_set.insert(index) {
+			return Err(format!("Scene3D: navigation.areas 에 구역 {} 이(가) 겹친다.", index));
+		}
+		check_range(area, "cost", &area_path, &|value| value > 0.0, "0 보다 큰 수")?;
+	}
+	Ok(())
 }
 
 //==============================================================================
@@ -625,6 +794,9 @@ fn check_scene_foliage(object: &Value, foliage: &Value, path: &str) -> Result<()
 		let type_path = format!("{}.types[{}]", foliage_path, type_index);
 		if !foliage_type.is_object() {
 			return Err(create_invalid_error(&type_path, "객체"));
+		}
+		if let Some(collider) = foliage_type.get("collider").filter(|collider| collider.is_object()) {
+			check_foliage_collider(collider, &format!("{}.collider", type_path))?;
 		}
 		let levels = read_foliage_levels(foliage_type);
 		if levels.len() > FOLIAGE_MAXIMUM_LEVELS {
@@ -808,6 +980,7 @@ pub(crate) fn parse_scene_text(json_text: &str) -> Result<Map<String, Value>, St
 	for section in SceneSection3D::ALL {
 		check_scene_section(section, data.get(section.get_name()).unwrap_or(&Value::Null))?;
 	}
+	check_scene_navigation(data.get("navigation").unwrap_or(&Value::Null))?;
 	let camera_list = read_scene_list(&data, "cameras");
 	check_names(camera_list, "cameras")?;
 	if let Some(active_name) = data.get("activeCamera").and_then(Value::as_str) {

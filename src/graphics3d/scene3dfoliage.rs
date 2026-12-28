@@ -154,6 +154,23 @@ pub(crate) fn read_model_triangles(model: &SkinnedModel, elements: &[f32; 16]) -
 }
 
 //==============================================================================
+/// 모형의 꼭짓점과 세모를 하나로 잇기. (지금 자세, 모형 좌표, 충돌 모양을 지을 때, 자리는 원본처럼 f32)
+//==============================================================================
+pub(crate) fn read_model_vertices(model: &SkinnedModel) -> (Vec<f32>, Vec<u32>) {
+	let skin_list = model.get_skin_list();
+	let mut vertex_positions: Vec<f32> = Vec::new();
+	let mut vertex_indices: Vec<u32> = Vec::new();
+	for drawable in model.get_drawable_list() {
+		let description = &drawable.mesh_description;
+		let (positions, _) = bake_vertices(description, skin_list.get(description.skin_index).map_or(&[], |skin| skin.joint_matrix_array.as_slice()));
+		let first_vertex = (vertex_positions.len() / 3) as u32;
+		vertex_indices.extend(read_triangle_indices(description).into_iter().map(|index| first_vertex + index));
+		vertex_positions.extend(positions.iter().map(|value| *value as f32));
+	}
+	(vertex_positions, vertex_indices)
+}
+
+//==============================================================================
 /// 꼭짓점을 행렬로 옮겨 세모마다 이어 담기.
 //==============================================================================
 pub(crate) fn transform_triangles(positions: &[f64], indices: &[u32], elements: &[f32; 16]) -> Vec<f64> {
