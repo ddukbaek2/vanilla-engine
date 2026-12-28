@@ -19,6 +19,9 @@
 //! - 16. 지형: 씬 파일의 지형이 Terrain3D 로 손수 지은 것과 바이트까지 같다. 값과 그림과 재질을 고친 화면이 처음부터 그렇게 적은 것과 같다. 붓으로 고친 것, 높이 읽기, 상자, 부모의 회전, 프리팹의 경로, 저장, 틀린 파일.
 //! - 18. 뿌리기: 씬 파일의 풀과 모형이 Foliage3D 로 손수 지은 것과 바이트까지 같다. 고친 화면이 처음부터 그렇게 적은 것과 같다. 게임 중에 심고 지운 것, 지형을 고친 뒤 붙이기, 모형과 도형 위에 심기, 이름 바꾸기, 프리팹, 저장, 틀린 파일.
 //! - 17. VRM 의 툰 재질: isMtoonFollowed 를 켠 화면이 MtoonMaterialSet 으로 손수 그린 것과 같다. 끈 화면은 적지 않은 것과 같고, 적은 재질이 먼저다.
+//! - 19. 물체에 단 빛과 달린 카메라와 반사 프로브: 부모를 따라간 화면이 월드 값으로 적은 것과 바이트까지 같다. 숨기기, 프리팹마다 하나씩, 이름 바꾸기, 빼기, 카메라 맞추기, 저장, 틀린 값.
+//! - 20. 광선 고르기: 원본과 함께 읽는 자료(tests/assets/sceneraycast.json, 원본 tests/graphics3d/sceneraycastchrome.test.mjs 가 짓는다)의 광선이 적힌 물체와 자리와 노멀을 맞힌다. 클립의 자세, 지형, 심은 것, 프리팹, 숨긴 것, 거르기.
+//! - 21. 클립의 되풀이 끄기: 끝 자세로 멈추고, 시각을 비우면 다시 돌고, 적지 않은 것은 되감아 돈다.
 //! - 받는 동안의 일과 9. 컨텍스트 잃음은 크레이트 안의 것을 써야 해서 src/graphics3d/scene3dtests.rs 다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test scene3d
@@ -31,7 +34,7 @@ use vanilla::core::graphic::GlFramebuffer;
 use vanilla::graphics3d::litmaterial::decode_image_bytes;
 use vanilla::{
 	create_box_geometry, create_cross_plane_arrays, create_grass_tuft_arrays, create_sphere_geometry, Camera3D, ColorSpace, CrossPlaneOptions, DrawQueue3D, Engine, EngineConfiguration, EnvironmentMap, EnvironmentMapOptions, Foliage3D, FoliageBrush, FoliageData, FoliageLevel, FoliagePart, FoliageType, FoliageWind, GlContext, Graphic, GpuMemoryKind, GrassTuftOptions, LightmapBake, LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, MtoonMaterialSet, NodeId, OutlineWidthUnit, Pivot, PostProcessStack, PostProcessStackOptions,
-	ProceduralSky, Quaternion, QualityItem, Rect, Scene, Scene3D, Scene3DOptions, SceneBase, SceneObject3D, SceneSection3D, ScreenOutline, ScreenOutlineOptions, ShadowAtlas, ShadowFilter, ShadowMap, SkinnedModel, Terrain3D, Terrain3DOptions, TerrainBrush, TerrainData, TerrainDataOptions, TerrainLayer, TerrainLayerImage, TerrainLayerSet, TerrainLayerSetOptions, TerrainMaterial, TerrainMaterialOptions, TerrainToonMaterial, TerrainToonMaterialOptions, ToneMapping, ToonDrawOptions, ToonGeometry, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer,
+	ProceduralSky, Quaternion, QualityItem, Rect, Scene, Scene3D, Scene3DOptions, SceneBase, SceneObject3D, SceneRaycastOptions3D, SceneSection3D, ScreenOutline, ScreenOutlineOptions, ShadowAtlas, ShadowFilter, ShadowMap, SkinnedModel, Terrain3D, Terrain3DOptions, TerrainBrush, TerrainData, TerrainDataOptions, TerrainLayer, TerrainLayerImage, TerrainLayerSet, TerrainLayerSetOptions, TerrainMaterial, TerrainMaterialOptions, TerrainToonMaterial, TerrainToonMaterialOptions, ToneMapping, ToonDrawOptions, ToonGeometry, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer,
 	ToonMeshArrays, ToonRendererOptions, ToonShade, ToonView3D, Vector2, Vector3,
 };
 
@@ -1798,6 +1801,187 @@ fn check_mtoon(target: &Target) {
 }
 
 //==============================================================================
+/// 19. 물체에 단 빛과 달린 카메라와 반사 프로브. (빛과 카메라와 프로브의 월드 값은 손으로 셈했다)
+//==============================================================================
+fn check_lamped(target: &Target) {
+	let gl = target.gl;
+	let base_light = json!({ "sunColor": [0.1, 0.1, 0.1], "skyColor": [0.02, 0.02, 0.03], "groundColor": [0, 0, 0] });
+	let merge = |value: &Value, extra: Value| -> Value {
+		let mut merged = value.clone();
+		extra.as_object().expect("객체").iter().for_each(|(name, value)| merged[name] = value.clone());
+		merged
+	};
+	let create_data = |extra: Value, objects: Value| -> Value {
+		let mut object_list = vec![json!({ "name": "ground", "mesh": { "type": "plane", "width": 12, "depth": 12 } }), json!({ "name": "ball", "mesh": { "type": "sphere", "radius": 0.5 }, "material": "mirror", "position": [0, 0.5, 1] })];
+		object_list.extend(objects.as_array().expect("목록").iter().cloned());
+		merge(&json!({ "kind": "scene3d", "version": 1, "light": base_light, "shadow": { "atlas": { "resolution": 512 } }, "materials": [{ "name": "mirror", "metallicFactor": 1, "roughnessFactor": 0.1 }], "objects": object_list }), extra)
+	};
+	let lamp = json!({ "color": [1, 0.6, 0.2], "intensity": 3, "range": 6 });
+	let spot = json!({ "color": [0.3, 0.5, 1], "intensity": 8, "range": 8, "innerConeAngle": 0.2, "outerConeAngle": 0.6, "castsShadow": true });
+	let quarter = std::f64::consts::FRAC_1_SQRT_2;
+	let data = create_data(json!({
+		"cameras": [{ "name": "main", "parent": "cart", "eyePosition": [0, 1.5, -3], "targetPosition": [0, 0, 0] }],
+		"reflectionProbes": [{ "name": "room", "parent": "cart", "position": [0, 0.5, 0], "minimum": [-6, -1.5, -6], "maximum": [6, 4.5, 6] }],
+	}), json!([
+		{ "name": "cart", "rotation": [0, 1, 0, 0], "scale": [2, 2, 2] }, { "name": "lantern", "parent": "cart", "position": [1, 0.5, 0], "light": merge(&lamp, json!({ "type": "point" })) },
+		{ "name": "beam", "parent": "cart", "position": [0, 2, 0], "rotation": [-quarter, 0, 0, quarter], "light": merge(&spot, json!({ "type": "spot" })) },
+	]));
+	let create_written = |offset: f64| create_data(json!({
+		"light": merge(&base_light, json!({ "pointLights": [merge(&lamp, json!({ "position": [offset - 2.0, 1, 0] })), merge(&spot, json!({ "position": [offset, 4, 0], "direction": [0, -1, 0] }))] })),
+		"cameras": [{ "name": "main", "eyePosition": [offset, 3, 6], "targetPosition": [offset, 0, 0] }],
+		"reflectionProbes": [{ "name": "room", "position": [offset, 1, 0], "minimum": [offset - 6.0, -1, -6], "maximum": [offset + 6.0, 5, 6] }],
+	}), json!([]));
+	let draw_written = |data: &Value| {
+		let scene = create_scene(gl, data);
+		let pixels = target.draw_scene(&scene);
+		scene.destroy(gl);
+		pixels
+	};
+	let read_lights = |scene: &Scene3D| scene.get_renderer().expect("렌더러").borrow().get_light_set().get_light_environment().get_point_lights().to_vec();
+	let scene = create_scene(gl, &data);
+	let pixels = target.draw_scene(&scene);
+	check(count_differences(&pixels, &draw_written(&merge(&create_written(0.0), json!({ "light": base_light })))) > 5000, "물체에 단 빛이 비춘다");
+	assert_eq!(count_differences(&pixels, &draw_written(&create_written(0.0))), 0, "달린 것과 월드 값의 다른 화소");
+	let cart = scene.find_object("cart").expect("물체");
+	cart.set_settings(gl, json!({ "position": [1, 0, 0] })).expect("자리");
+	let moved_pixels = target.draw_scene(&scene);
+	assert_eq!(count_differences(&moved_pixels, &draw_written(&create_written(1.0))), 0, "부모를 옮긴 화면의 다른 화소");
+	let copy = open_scene(gl, &scene.to_json_text());
+	assert_eq!(count_differences(&moved_pixels, &target.draw_scene(&copy)), 0, "저장한 화면의 다른 화소");
+	copy.destroy(gl);
+	// 숨기면 꺼지고, light 구역을 고쳐도 남고, 값을 고치면 바로 걸린다.
+	let read_intensities = |scene: &Scene3D| read_lights(scene).iter().map(|light| light.intensity).collect::<Vec<f64>>();
+	cart.set_settings(gl, json!({ "isVisible": false })).expect("숨기기");
+	assert_eq!(read_intensities(&scene), [0.0; 0], "숨긴 빛");
+	cart.set_settings(gl, json!({ "isVisible": null })).expect("보이기");
+	scene.set_settings(gl, SceneSection3D::Light, json!({ "pointLights": [{ "position": [0, 9, 0], "intensity": 0 }] })).expect("빛");
+	assert_eq!(read_intensities(&scene), [0.0, 3.0, 8.0], "구역의 빛이 앞");
+	scene.set_settings(gl, SceneSection3D::Light, json!({ "pointLights": null })).expect("빛");
+	let lantern = scene.find_object("lantern").expect("물체");
+	lantern.set_settings(gl, json!({ "light": { "intensity": 5 } })).expect("세기");
+	assert_eq!(read_intensities(&scene), [5.0, 8.0], "고친 세기");
+	lantern.set_settings(gl, json!({ "light": { "intensity": 3 } })).expect("세기");
+	scene.rename_object("cart", "wagon").expect("이름");
+	assert_eq!(json!([scene.get_camera_settings("main").expect("카메라")["parent"], scene.get_settings(SceneSection3D::ReflectionProbes).expect("프로브")[0]["parent"], lantern.get_settings()["parent"]]), json!(["wagon", "wagon", "wagon"]), "따라 바뀐 이름");
+	assert_eq!(count_differences(&moved_pixels, &target.draw_scene(&scene)), 0, "되돌리고 이름을 바꾼 화면의 다른 화소");
+	// 카메라 맞추기는 부모의 좌표로 적는다.
+	scene.fit_camera(Some("ball"), 1.2).expect("맞추기");
+	target.draw_scene(&scene);
+	let target_position = scene.get_camera().get_target_position();
+	let written_position = scene.get_camera_settings("main").expect("카메라")["targetPosition"].clone();
+	for (value, expected) in [target_position.x, target_position.y, target_position.z].into_iter().chain(written_position.as_array().expect("자리").iter().filter_map(Value::as_f64)).zip([0.0, 0.5, 1.0, 0.5, 0.25, -0.5]) {
+		check((value - expected).abs() < 0.0001, &format!("맞춘 자리 {} (기대 {})", value, expected));
+	}
+	// 빼면 달린 것도 빠진다.
+	scene.remove_object(gl, "wagon");
+	check(scene.get_object_name_list() == ["ground", "ball"] && scene.get_camera_settings("main").is_none() && scene.get_settings(SceneSection3D::ReflectionProbes).is_none() && read_lights(&scene).is_empty(), "빠진 것");
+	scene.destroy(gl);
+	// 프리팹마다 하나씩.
+	let prefab_text = json!({ "kind": "scene3d", "version": 1, "objects": [{ "name": "pole", "mesh": { "type": "box" } }, { "name": "bulb", "parent": "pole", "position": [0, 1, 0], "light": lamp }] }).to_string();
+	let prefab_data = create_data(json!({}), json!([{ "name": "left", "prefab": "lamp.scene3d.json", "position": [-2, 0, 0] }, { "name": "right", "prefab": "lamp.scene3d.json", "position": [2, 0, 0] }]));
+	let prefab_scene = Scene3D::create_from_files(gl, &prefab_data.to_string(), move |_| Ok(prefab_text.clone().into_bytes())).expect("씬");
+	assert_eq!(read_lights(&prefab_scene).iter().map(|light| light.position).collect::<Vec<[f64; 3]>>(), [[-2.0, 1.0, 0.0], [2.0, 1.0, 0.0]], "프리팹마다의 빛");
+	assert_eq!(prefab_scene.find_object("right/bulb").expect("물체").get_settings()["light"]["intensity"], 3, "이름으로 찾은 빛");
+	for (result, message) in [
+		(prefab_scene.set_camera_settings("a", json!({ "parent": "nothing" })), "부모 \"nothing\""), (prefab_scene.set_camera_settings("a", json!({ "parent": "left/bulb" })), "부모 \"left/bulb\""),
+		(prefab_scene.set_settings(gl, SceneSection3D::ReflectionProbes, json!([{ "parent": "nothing" }])).map(|_| ()), "부모 \"nothing\""),
+		(prefab_scene.find_object("ball").expect("물체").set_settings(gl, json!({ "light": { "type": "area" } })).map(|_| ()), "light.type"),
+	] {
+		let error_message = result.expect_err(message);
+		check(error_message.contains(message), &error_message);
+	}
+	prefab_scene.destroy(gl);
+	assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR, "GL 오류");
+}
+
+//==============================================================================
+/// 20. 광선 고르기. (두 엔진 공통 자료)
+//==============================================================================
+fn check_raycast(target: &Target) {
+	let gl = target.gl;
+	let fixture: Value = serde_json::from_str(&read_text("tests/assets/sceneraycast.json")).expect("자료");
+	let mut scene_data = fixture["scene"].clone();
+	(scene_data["kind"], scene_data["version"]) = (json!("scene3d"), json!(1));
+	let prefab_text = fixture["prefab"].to_string();
+	let scene = Scene3D::create_from_files(gl, &scene_data.to_string(), move |path| match path {
+		"post.scene3d.json" => Ok(prefab_text.clone().into_bytes()),
+		"field.terrain" => read_file("tests/assets/terraindata.bin"),
+		"field.foliage" => read_file("tests/assets/foliagedata.bin"),
+		_ => read_file(FOX_PATH),
+	}).expect("씬");
+	let read_point = |value: &Value| -> [f64; 3] { std::array::from_fn(|axis| value[axis].as_f64().expect("수")) };
+	let rays = fixture["rays"].as_array().expect("광선");
+	let hits = fixture["hits"].as_array().expect("맞은 것");
+	check(rays.len() == hits.len() && hits.iter().filter(|hit| !hit.is_null()).count() > 150, "공통 자료의 수");
+	for (index, (ray, expected)) in rays.iter().zip(hits).enumerate() {
+		let ignored_name = ray["ignoredObject"].as_str().unwrap_or("").to_string();
+		let is_target = |object: &SceneObject3D, _: Option<&SceneObject3D>| object.get_name() != ignored_name;
+		let mut options = SceneRaycastOptions3D::default();
+		options.includes_hidden = ray["includesHidden"] == true;
+		options.filter = Some(&is_target);
+		let hit = scene.raycast(gl, Vector3::from(read_point(&ray["origin"])), Vector3::from(read_point(&ray["direction"])), ray["maximumDistance"].as_f64().unwrap_or(f64::INFINITY), &options);
+		let Some(hit) = hit else {
+			check(expected.is_null(), &format!("공통 자료 {} 가 맞지 않았다: {}", index, expected));
+			continue;
+		};
+		check(!expected.is_null(), &format!("공통 자료 {} 가 맞았다: {:?}", index, hit));
+		assert_eq!(json!([hit.object.get_name(), hit.prefab_object.as_ref().map(|object| object.get_name().to_string()), hit.foliage_instance_id]), json!([expected[0], expected[1], expected[5]]), "공통 자료 {}", index);
+		let values = [hit.distance, hit.position.x, hit.position.y, hit.position.z, hit.normal.x, hit.normal.y, hit.normal.z];
+		let expected_values = std::iter::once(expected[2].as_f64().expect("거리")).chain(read_point(&expected[3])).chain(read_point(&expected[4]));
+		for (value, expected_value) in values.into_iter().zip(expected_values) {
+			check((value - expected_value).abs() < 0.002, &format!("공통 자료 {}: {:?} (기대 {})", index, hit, expected));
+		}
+	}
+	check(scene.raycast(gl, Vector3::create(0.0, 50.0, 0.0), Vector3::default(), f64::INFINITY, &SceneRaycastOptions3D::default()).is_none(), "0 인 방향");
+	scene.destroy(gl);
+	// 물체 수천 개.
+	let mesh_list = [json!({ "type": "box" }), json!({ "type": "sphere", "radius": 0.5, "widthSegments": 48, "heightSegments": 32 }), json!({ "type": "torus" })];
+	let objects: Vec<Value> = (0..5000).map(|index| json!({ "name": format!("object{}", index), "mesh": mesh_list[index % 3], "position": [index % 71 * 2, index / 71 % 7 * 2, index / 497 * 2] })).collect();
+	let crowded_scene = create_scene(gl, &json!({ "kind": "scene3d", "version": 1, "objects": objects }));
+	let options = SceneRaycastOptions3D::default();
+	let cast = |index: usize| crowded_scene.raycast(gl, Vector3::create(-5.0, (index % 20) as f64, -5.0), Vector3::create(1.0, 0.0, index as f64 / 400.0), f64::INFINITY, &options).is_some();
+	cast(0);
+	let start = std::time::Instant::now();
+	let hit_count = (0..400).filter(|index| cast(*index)).count();
+	println!("물체 5000 개에 광선 하나: {:.3} ms (맞은 것 {} / 400)", start.elapsed().as_secs_f64() * 1000.0 / 400.0, hit_count);
+	assert_eq!(hit_count, 133, "원본과 같은 수");
+	crowded_scene.destroy(gl);
+}
+
+//==============================================================================
+/// 21. 클립의 되풀이 끄기.
+//==============================================================================
+fn check_animation_loop(target: &Target) {
+	let gl = target.gl;
+	let create_object = |name: &str, x: f64, animation: Value| json!({ "name": name, "model": FOX_PATH, "position": [x, 0, 0], "animation": animation });
+	let scene = create_scene(gl, &json!({ "kind": "scene3d", "version": 1, "objects": [
+		create_object("once", 0.0, json!({ "clip": "Run", "isLoop": false })),
+		create_object("looped", 200.0, json!({ "clip": "Run" })),
+		create_object("backward", 400.0, json!({ "clip": "Run", "isLoop": false, "timeScale": -1, "time": 0.3 })),
+	] }));
+	let [once, looped, backward] = ["once", "looped", "backward"].map(|name| scene.find_object(name).expect("물체"));
+	let duration = {
+		let bytes = read_file(FOX_PATH).expect("모형");
+		let (json, binary_buffer) = SkinnedModel::read_glb_chunks(&bytes).expect("GLB");
+		let mut model = SkinnedModel::create_without_shader_program();
+		model.interpret_content(&json, &binary_buffer).expect("모형");
+		let duration = model.get_animation_list().iter().find(|animation| animation.name == "Run").expect("클립").duration;
+		duration
+	};
+	scene.update(duration + 0.2);
+	check(once.get_animation_time() == duration, "되풀이를 끈 클립은 끝에서 멈춘다");
+	check((looped.get_animation_time() - duration - 0.2).abs() < 1e-9 && backward.get_animation_time() == 0.0, "적지 않으면 되감아 돌고, 거꾸로 도는 것은 처음에서 멈춘다");
+	once.set_settings(gl, json!({ "animation": { "time": null } })).expect("고치기");
+	check(once.get_animation_time() == 0.0, "시각을 비우면 처음부터");
+	scene.update(0.1);
+	check((once.get_animation_time() - 0.1).abs() < 1e-9, "다시 돈다");
+	once.set_settings(gl, json!({ "animation": { "isLoop": null } })).expect("고치기");
+	scene.update(duration);
+	check(once.get_animation_time() > duration, "다시 되풀이한다");
+	scene.destroy(gl);
+}
+
+//==============================================================================
 /// 시험 돌리기. (숨긴 창의 GL 컨텍스트는 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다)
 //==============================================================================
 fn main() {
@@ -1831,6 +2015,9 @@ fn main() {
 		check_terrained(&target);
 		check_planted(&target);
 		check_mtoon(&target);
+		check_lamped(&target);
+		check_raycast(&target);
+		check_animation_loop(&target);
 	}
 	check_attached(engine);
 	println!("3D 씬 시험 통과");

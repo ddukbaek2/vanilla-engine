@@ -4,6 +4,7 @@
 //! - 올리기: 보이는 칸의 목록이나 칸의 내용이 바뀐 단계만, 바뀐 칸부터 뒤로 다시 올린다. 카메라가 멈춰 있으면 아무것도 올리지 않는다.
 //! - 단계: set_type_levels 가 종류의 단계마다 메시와 재질을 준다. 거리는 FoliageData 의 단계 end_distance 이고 엔진 전역 LOD 배율(Engine::set_lod_bias)이 곱해진다.
 //!   단계 사이와 끝 거리에서는 fade_ratio 만큼의 폭에서 엇갈린 디더로 바뀐다. (LodGroup 의 교차 페이드와 같은 디더, 그림자와 선의 판도 같이)
+//! - 밀도 배율: is_density_scaled 를 켠 종류는 엔진 전역 밀도 배율(Engine::set_foliage_density_scale)만큼만 올려 그린다. 빠지는 것은 심은 자리로 정해져 카메라가 움직여도 같다.
 //! - 그림자: 종류의 shadow_distance 안의 것만, 화면 밖의 칸도 드리운다. 그리기 줄에는 그림자만 드리우는 항목으로 따로 담는다. (is_shadow_only)
 //! - 점광: 장면의 점광과 스포트라이트가 여덟보다 많으면 칸마다 그 칸에 닿는 센 여덟을 고른다. 그리기 수는 늘지 않는다. (LightEnvironment 의 설명)
 //!   한 칸에 닿는 빛이 여덟보다 많으면 FoliageData 의 cell_size 를 줄인다.
@@ -13,6 +14,7 @@
 //! - 칸은 update 에 준 카메라로 고른다. 반사 프로브나 거울처럼 다른 카메라로 그리는 것에는 그 칸만 보인다.
 //! - 원본과 다른 것: GL 컨텍스트와 렌더러를 함수마다 받는다. 메시와 재질은 Rc 로 나눠 쥔다. (메시는 부른 쪽이 지운다) 부분은 구조체(FoliagePart)이고 원본의 material 칸은 툰 재질(material)과 셰이더를 든 재질(mesh_material)로 나뉜다.
 //==============================================================================
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -23,7 +25,7 @@ use crate::core::engine::Engine;
 use crate::core::glcontext::GlContext;
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::drawqueue3d::DrawQueue3D;
-use crate::graphics3d::foliagedata::{read_foliage_rotation, FoliageCell, FoliageData, FoliageType, FOLIAGE_VALUE_COUNT};
+use crate::graphics3d::foliagedata::{read_density_threshold, read_foliage_rotation, FoliageCell, FoliageData, FoliageType, FOLIAGE_VALUE_COUNT};
 use crate::graphics3d::materialbase::MeshMaterial;
 use crate::graphics3d::pointlightlist::{PointLightCell, PointLightCells};
 use crate::graphics3d::renderer3d::{extract_frustum_planes, InstanceLayout3D, Renderer3D, ToonInstanceBounds, ToonInstanceBuffer, ToonMesh};
@@ -370,6 +372,16 @@ pub struct FoliageRaycastHit {
 }
 
 //==============================================================================
+/// 광선이 경계 구에 닿은 심은 것. (elements 는 심은 좌표의 모형 행렬)
+//==============================================================================
+pub(crate) struct FoliageRayInstance {
+	pub(crate) id: u32,
+	pub(crate) type_index: usize,
+	pub(crate) distance: f64,
+	pub(crate) elements: [f64; 16],
+}
+
+//==============================================================================
 /// 단계 하나의 인스턴스 자리. (버퍼는 처음 보일 때 짓는다)
 //==============================================================================
 #[derive(Default)]
@@ -530,6 +542,19 @@ struct FoliageTypeSlots {
 	reach: f64,
 	/// 가장 고운 단계의 높이.
 	height: f64,
+	/// 밀도 배율로 솎은 칸들. (배율이 1 이면 None)
+	thinning: Option<FoliageThinning>,
+}
+
+//==============================================================================
+/// 밀도 배율로 솎은 칸들. (자료나 배율이 바뀐 때만 다시 솎는다)
+//==============================================================================
+struct FoliageThinning {
+	density_scale: f64,
+	/// 솎은 때의 자료의 차례 번호.
+	generation: Option<u64>,
+	/// 솎은 칸. (열쇠의 차례, 솎아서 빈 칸도 든다)
+	cells: BTreeMap<i64, FoliageCell>,
 }
 
 //==============================================================================
@@ -545,7 +570,62 @@ struct FoliageView {
 	wind_phases: [f64; 4],
 }
 
+//==============================================================================
+/// 종류가 받는 밀도 배율. (받지 않는 종류와 엔진이 없는 곳은 1)
+//==============================================================================
+fn read_density_scale(settings: &FoliageType) -> f64 {
+	if !settings.is_density_scaled {
+		return 1.0;
+	}
+	Engine::get_engine().map_or(1.0, |engine| engine.get_foliage_density_scale())
+}
+
+//==============================================================================
+/// 칸 하나 솎기. (경계는 자료의 칸 것 그대로)
+//==============================================================================
+fn create_thinned_cell(cell: &FoliageCell, density_scale: f64) -> FoliageCell {
+	let mut thinned_cell = FoliageCell { ids: Vec::new(), values: Vec::new(), ..*cell };
+	for (index, id) in cell.ids.iter().enumerate() {
+		let values = cell.read_values(index);
+		if read_density_threshold(values) < density_scale {
+			thinned_cell.ids.push(*id);
+			thinned_cell.values.extend_from_slice(values);
+		}
+	}
+	thinned_cell
+}
+
 impl FoliageTypeSlots {
+	//==============================================================================
+	/// 담은 칸 모두 잊기.
+	//==============================================================================
+	fn forget(&mut self) {
+		for level in &mut self.levels {
+			level.view.forget();
+			level.shadow.forget();
+		}
+	}
+
+	//==============================================================================
+	/// 밀도 배율대로 솎기. (배율이 달라졌으면 담은 칸도 잊는다)
+	//==============================================================================
+	fn refresh_thinning(&mut self, foliage_data: &FoliageData, type_index: usize, density_scale: f64) {
+		if self.thinning.as_ref().map_or(1.0, |thinning| thinning.density_scale) != density_scale {
+			self.thinning = (density_scale < 1.0).then(|| FoliageThinning { density_scale, generation: None, cells: BTreeMap::new() });
+			self.forget();
+		}
+		let Some(thinning) = self.thinning.as_mut().filter(|thinning| thinning.generation != Some(foliage_data.get_generation())) else {
+			return;
+		};
+		thinning.generation = Some(foliage_data.get_generation());
+		let mut previous_cells = std::mem::take(&mut thinning.cells);
+		for (key, cell) in foliage_data.read_type_cells(type_index) {
+			// 내용이 그대로인 칸은 앞에 솎은 것을 쓴다.
+			let thinned_cell = previous_cells.remove(key).filter(|thinned_cell| thinned_cell.generation == cell.generation).unwrap_or_else(|| create_thinned_cell(cell, density_scale));
+			thinning.cells.insert(*key, thinned_cell);
+		}
+	}
+
 	//==============================================================================
 	/// 종류 하나의 칸 고르고 올리기.
 	///
@@ -560,6 +640,10 @@ impl FoliageTypeSlots {
 		let shadow_step = shadow_distance / SHADOW_EYE_STEP_COUNT;
 		let shadow_eye = if shadow_step > 0.0 { view.eye.map(|value| (value / shadow_step + 0.5).floor() * shadow_step) } else { view.eye };
 		let mut uploaded_count = 0;
+		if let Some(settings) = settings {
+			self.refresh_thinning(foliage_data, type_index, read_density_scale(settings));
+		}
+		let thinning = self.thinning.take(); // 올리지 못하고 나가면 다음에 새로 솎아 모두 올린다.
 		for level_index in 0..self.levels.len() {
 			let level = &mut self.levels[level_index];
 			let Some(settings) = settings.filter(|settings| level_index < settings.levels.len() && !level.parts.is_empty()) else {
@@ -574,7 +658,8 @@ impl FoliageTypeSlots {
 			let is_shadowed = shadow_end_distance > start_distance - start_width && shadow_end_distance > 0.0 && level.parts.iter().any(|part| part.options.casts_shadow);
 			let mut view_cells: Vec<(i64, &FoliageCell)> = Vec::new();
 			let mut shadow_cells: Vec<(i64, &FoliageCell)> = Vec::new();
-			for (key, cell) in foliage_data.read_type_cells(type_index) {
+			let cells = thinning.as_ref().map_or_else(|| foliage_data.read_type_cells(type_index), |thinning| &thinning.cells);
+			for (key, cell) in cells.iter().filter(|(_, cell)| !cell.ids.is_empty()) {
 				let is_in_range = |eye: [f64; 3], end_distance: f64| {
 					let (nearest, farthest) = read_cell_distances(eye, cell);
 					nearest * view.distance_scale < end_distance && farthest * view.distance_scale > start_distance - start_width
@@ -599,6 +684,7 @@ impl FoliageTypeSlots {
 			}
 			level.view.write_light_cells(&view_cells, self.reach + self.reach * wind_influence);
 		}
+		self.thinning = thinning;
 		Ok(uploaded_count)
 	}
 
@@ -718,7 +804,7 @@ impl Foliage3D {
 			}
 		}
 		let levels = levels.into_iter().map(|parts| FoliageLevelSlots { parts, view: FoliageSlot::default(), shadow: FoliageSlot::default() }).collect();
-		self.type_list[type_index] = Some(FoliageTypeSlots { levels, reach, height });
+		self.type_list[type_index] = Some(FoliageTypeSlots { levels, reach, height, thinning: None });
 	}
 
 	//==============================================================================
@@ -789,9 +875,9 @@ impl Foliage3D {
 		let planes = extract_frustum_planes(&camera.get_view_projection_matrix()).map(|plane| [plane[0], plane[1], plane[2], plane[3] + plane[0] * position[0] + plane[1] * position[1] + plane[2] * position[2]]);
 		if self.data_identity != Some(foliage_data.get_identity()) {
 			self.data_identity = Some(foliage_data.get_identity());
-			for level in self.type_list.iter_mut().flatten().flat_map(|foliage_type| foliage_type.levels.iter_mut()) {
-				level.view.forget();
-				level.shadow.forget();
+			for foliage_type in self.type_list.iter_mut().flatten() {
+				foliage_type.thinning = None;
+				foliage_type.forget();
 			}
 		}
 		let view = FoliageView {
@@ -879,9 +965,23 @@ impl Foliage3D {
 	/// ```
 	//==============================================================================
 	pub fn raycast(&self, foliage_data: &FoliageData, origin: Vector3, direction: Vector3, maximum_distance: f64) -> Option<FoliageRaycastHit> {
+		let mut nearest: Option<FoliageRayInstance> = None;
+		for instance in self.read_ray_instances(foliage_data, origin, direction, maximum_distance) {
+			if nearest.as_ref().is_none_or(|nearest| instance.distance < nearest.distance) {
+				nearest = Some(instance);
+			}
+		}
+		nearest.map(|instance| FoliageRaycastHit { id: instance.id, type_index: instance.type_index, distance: instance.distance })
+	}
+
+	//==============================================================================
+	/// 월드의 광선이 경계 구에 닿는 심은 것 모두. (raycast 와 Scene3D 의 광선이 함께 쓴다, 차례는 정하지 않는다)
+	//==============================================================================
+	pub(crate) fn read_ray_instances(&self, foliage_data: &FoliageData, origin: Vector3, direction: Vector3, maximum_distance: f64) -> Vec<FoliageRayInstance> {
+		let mut instance_list = Vec::new();
 		let length = hypot_list(&[direction.x, direction.y, direction.z]);
 		if !(length > 0.0) {
-			return None;
+			return instance_list;
 		}
 		let ray = [direction.x / length, direction.y / length, direction.z / length];
 		let start = [origin.x - self.position[0], origin.y - self.position[1], origin.z - self.position[2]];
@@ -896,37 +996,39 @@ impl Foliage3D {
 			}
 			if along > 0.0 || discriminant < 0.0 { f64::INFINITY } else { -along - discriminant.sqrt() }
 		};
-		let mut nearest = None;
-		let mut nearest_distance = maximum_distance;
 		for (type_index, foliage_type) in self.type_list.iter().enumerate() {
 			let Some((foliage_type, level)) = foliage_type.as_ref().and_then(|foliage_type| foliage_type.levels.first().map(|level| (foliage_type, level))) else {
 				continue;
 			};
-			if foliage_data.get_type(type_index).is_none() {
+			let Some(settings) = foliage_data.get_type(type_index) else {
 				continue;
-			}
+			};
+			let density_scale = read_density_scale(settings);
 			for cell in foliage_data.read_type_cells(type_index).values() {
 				let cell_bounds = read_cell_bounds(std::iter::once(cell));
-				if read_sphere_distance(cell_bounds.center, cell_bounds.radius + cell_bounds.scale * foliage_type.reach) > nearest_distance {
+				if read_sphere_distance(cell_bounds.center, cell_bounds.radius + cell_bounds.scale * foliage_type.reach) > maximum_distance {
 					continue;
 				}
 				for (index, id) in cell.ids.iter().enumerate() {
 					let values = cell.read_values(index);
+					if density_scale < 1.0 && read_density_threshold(values) >= density_scale {
+						continue; // 밀도 배율로 그리지 않는 것.
+					}
 					let elements = create_instance_matrix(values).elements.map(f64::from);
 					let scale = f64::from(values[3].max(values[7]));
+					let mut nearest_distance = f64::INFINITY;
 					for part in &level.parts {
 						let (mesh_center, mesh_radius) = part.mesh.get_bounding_sphere();
 						let center = std::array::from_fn(|axis| elements[axis] * mesh_center[0] + elements[4 + axis] * mesh_center[1] + elements[8 + axis] * mesh_center[2] + elements[12 + axis]);
-						let distance = read_sphere_distance(center, mesh_radius * scale);
-						if distance < nearest_distance {
-							nearest_distance = distance;
-							nearest = Some(FoliageRaycastHit { id: *id, type_index, distance });
-						}
+						nearest_distance = nearest_distance.min(read_sphere_distance(center, mesh_radius * scale));
+					}
+					if nearest_distance < maximum_distance {
+						instance_list.push(FoliageRayInstance { id: *id, type_index, distance: nearest_distance, elements });
 					}
 				}
 			}
 		}
-		nearest
+		instance_list
 	}
 
 	//==============================================================================
@@ -1282,6 +1384,61 @@ mod gltests {
 		let row = ((root_y * 0.5 + 0.5) * f64::from(HEIGHT)) as usize * WIDTH as usize * 4;
 		let row_range = row..row + WIDTH as usize * 4;
 		assert!(count_different(&still_pixels[row_range.clone()], &wind_pixels[row_range], 40) <= 3, "뿌리는 그대로");
+	}
+
+	/// 전역 밀도 배율은 받는 종류만 솎고, 남은 것만 심은 자료와 화면이 바이트까지 같다.
+	#[test]
+	fn density_scale_draws_only_the_kept_instances() {
+		let engine = Engine::new(crate::EngineConfiguration::new());
+		let context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트");
+		crate::core::glstatecache::attach(&context);
+		let gl: &GlContext = &context;
+		let screen = Screen::new(gl, WIDTH, HEIGHT);
+		let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+		let tuft_mesh = Rc::new(renderer.create_mesh(gl, &create_grass_tuft_arrays(&GrassTuftOptions::default())).unwrap());
+		let rock_mesh = create_rock_mesh(gl, &renderer);
+		let mut foliage_data = FoliageData::create(16.0).unwrap();
+		let mut grass = FoliageType::new("grass");
+		(grass.levels, grass.density, grass.shadow_distance) = (vec![FoliageLevel::new("", 400.0)], 0.35, 30.0);
+		foliage_data.add_type(&grass);
+		let mut tree = FoliageType::new("tree");
+		(tree.levels, tree.density) = (vec![FoliageLevel::new("", 400.0)], 0.02);
+		foliage_data.add_type(&tree);
+		for type_index in 0..2 {
+			let mut brush = FoliageBrush::new(0.0, 0.0, 80.0);
+			brush.seed = 5 + type_index as u32;
+			foliage_data.scatter(type_index, &brush, &|_: f64, _: f64| Some(FoliageSurfacePoint::new(0.0, Vector3::up()))).unwrap();
+		}
+		let mut foliage = Foliage3D::new();
+		foliage.set_type_levels(gl, 0, Some(vec![vec![FoliagePart::new(tuft_mesh)]]));
+		foliage.set_type_levels(gl, 1, Some(vec![vec![FoliagePart::new(rock_mesh)]]));
+		let camera = create_camera([0.0, 5.0, 0.0], [0.0, 4.0, -40.0]);
+		let mut draw = |foliage: &mut Foliage3D, foliage_data: &FoliageData| {
+			foliage.update(gl, &renderer, foliage_data, &camera).unwrap();
+			let mut draw_queue = DrawQueue3D::new();
+			foliage.add_to_draw_queue(&mut draw_queue);
+			(screen.draw(&mut renderer, &camera, &draw_queue), foliage.get_statistics())
+		};
+		let (plain_pixels, plain_statistics) = draw(&mut foliage, &foliage_data);
+		engine.set_foliage_density_scale(0.5);
+		assert_eq!(count_different(&plain_pixels, &draw(&mut foliage, &foliage_data).0, 0), 0, "받지 않는 종류는 그대로");
+		grass.is_density_scaled = true;
+		foliage_data.set_type(0, &grass);
+		let (half_pixels, half_statistics) = draw(&mut foliage, &foliage_data);
+		assert!(half_statistics.instance_count < plain_statistics.instance_count * 65 / 100 && half_statistics.shadow_instance_count < plain_statistics.shadow_instance_count, "{half_statistics:?} / {plain_statistics:?}");
+		assert_eq!(draw(&mut foliage, &foliage_data).1.uploaded_instance_count, 0, "배율이 그대로면 다시 올리지 않는다");
+		let mut kept_data = FoliageData::create_from_bytes(&foliage_data.write_bytes()).unwrap();
+		let dropped_ids: Vec<u32> = kept_data.read_type_cells(0).values().flat_map(|cell| (0..cell.ids.len()).filter(|index| read_density_threshold(cell.read_values(*index)) >= 0.5).map(|index| cell.ids[index])).collect();
+		let dropped_position = kept_data.get_instance(dropped_ids[0]).unwrap().position;
+		kept_data.remove_instances(&dropped_ids).unwrap();
+		engine.set_foliage_density_scale(1.0);
+		assert_eq!(count_different(&half_pixels, &draw(&mut foliage, &kept_data).0, 0), 0, "남은 것만 심은 자료와 같다");
+		assert_eq!(count_different(&plain_pixels, &draw(&mut foliage, &foliage_data).0, 0), 0, "배율 1 은 그대로");
+		let cast_down = |foliage: &Foliage3D| foliage.raycast(&foliage_data, Vector3::create(dropped_position.x, 100.0, dropped_position.z), Vector3::create(0.0, -1.0, 0.0), f64::INFINITY).map(|hit| hit.type_index);
+		assert_eq!(cast_down(&foliage), Some(0));
+		engine.set_foliage_density_scale(0.0);
+		assert_ne!(cast_down(&foliage), Some(0), "그리지 않는 것은 광선도 지나간다");
+		foliage.destroy(gl);
 	}
 
 	#[test]

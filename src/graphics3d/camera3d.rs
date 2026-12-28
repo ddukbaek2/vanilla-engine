@@ -23,6 +23,7 @@ use std::cell::Cell;
 
 use crate::base::matrix4::Matrix4;
 use crate::base::rect::Rect;
+use crate::base::trigonometry::hypot_list;
 use crate::base::vector2::Vector2;
 use crate::base::vector3::Vector3;
 use crate::graphics3d::camerashake::create_offset_view_matrix;
@@ -56,6 +57,28 @@ pub struct ProjectedPoint {
 	pub depth: f64,
 	/// 눈의 면보다 앞인지. (깊이가 0.0001 이상이고 클립 w 가 0 이 아니면 true)
 	pub is_in_front: bool,
+}
+
+//==============================================================================
+/// 화면의 자리에서 나간 시선. (Camera3D::unproject_to_ray 가 준다)
+///
+/// # 예제
+/// 시선 위의 점
+/// ```rust
+/// use vanilla::{Vector3, ViewRay};
+///
+/// fn read_point(ray: &ViewRay, distance: f64) -> Vector3 {
+/// 	ray.origin + ray.direction * distance
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ViewRay {
+	/// 월드의 시작 자리. (가까운 면 위)
+	pub origin: Vector3,
+	/// 길이 1 의 방향.
+	pub direction: Vector3,
 }
 
 //==============================================================================
@@ -737,6 +760,44 @@ impl Camera3D {
 			return None;
 		}
 		Some(Vector3::create(near.x + (far.x - near.x) * ratio, plane_height, near.z + (far.z - near.z) * ratio))
+	}
+
+	//==============================================================================
+	/// view_rect 안의 자리에서 나간 시선. (클릭하고 터치한 자리로 3D 물체를 고를 때 Scene3D::raycast 에 준다)
+	/// - 시작은 가까운 면 위의 점이다. 원근이면 눈에서 퍼지고, 직교면 서로 나란하다.
+	///
+	/// # 인자
+	/// - `view_position`: 시선이 나가는 자리. (view_rect 와 같은 좌표)
+	/// - `view_rect`: 3D 를 그리는 사각형.
+	///
+	/// # 돌려줌
+	/// 월드의 시작 자리와 길이 1 의 방향. (view_rect 크기가 0 이하거나 뒤집을 수 없는 행렬이면 None)
+	///
+	/// # 예제
+	/// 화면 가운데로 나간 시선
+	/// ```rust
+	/// use vanilla::{Camera3D, Rect, Vector2, Vector3};
+	///
+	/// let mut camera = Camera3D::new();
+	/// camera.look_at(Vector3::create(0.0, 0.0, 10.0), Vector3::create(0.0, 0.0, 0.0), Vector3::up());
+	/// let ray = camera.unproject_to_ray(Vector2::create(320.0, 180.0), Rect::create(0.0, 0.0, 640.0, 360.0)).unwrap();
+	/// assert!((ray.direction.z + 1.0).abs() < 0.001);
+	/// assert!(ray.origin.z < 10.0);
+	/// ```
+	//==============================================================================
+	pub fn unproject_to_ray(&self, view_position: Vector2, view_rect: Rect) -> Option<ViewRay> {
+		if !(view_rect.size.x > 0.0) || !(view_rect.size.y > 0.0) {
+			return None;
+		}
+		let normalized_x = (view_position.x - view_rect.position.x) / view_rect.size.x * 2.0 - 1.0;
+		let normalized_y = 1.0 - (view_position.y - view_rect.position.y) / view_rect.size.y * 2.0;
+		let inverse_matrix = self.read_matrices().inverse_view_projection_matrix;
+		let near_point = inverse_matrix.transform_point(normalized_x, normalized_y, -1.0);
+		let far_point = inverse_matrix.transform_point(normalized_x, normalized_y, 1.0);
+		let origin = Vector3::create(near_point.x / near_point.w, near_point.y / near_point.w, near_point.z / near_point.w);
+		let [x, y, z] = [far_point.x / far_point.w - origin.x, far_point.y / far_point.w - origin.y, far_point.z / far_point.w - origin.z];
+		let length = hypot_list(&[x, y, z]);
+		(length > 0.0 && length < f64::INFINITY).then(|| ViewRay { origin, direction: Vector3::create(x / length, y / length, z / length) })
 	}
 }
 

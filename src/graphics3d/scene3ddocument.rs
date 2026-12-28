@@ -168,7 +168,7 @@ const MATERIAL_TYPE_LIST: &[&str] = &["lit", "toon", "unlit", "skin"];
 /// 카메라. (Camera3D, 각은 라디안이고 fieldOfView 는 세로 시야각이다)
 const CAMERA_TABLE: SceneTable = &[
 	("name", Text), ("isOrthographic", Boolean), ("fieldOfView", Number), ("orthographicHeight", Number), ("nearDistance", Number), ("farDistance", Number), ("eyePosition", Vector(3)), ("targetPosition", Vector(3)),
-	("upDirection", Vector(3)), ("fit", Table(&[("object", Text), ("margin", Number)])),
+	("upDirection", Vector(3)), ("parent", Text), ("fit", Table(&[("object", Text), ("margin", Number)])),
 ];
 /// 장면 빛. (LightEnvironment 의 해, 채움 빛, 바탕빛, 점광과 스포트라이트)
 const POINT_LIGHT_TABLE: SceneTable = &[
@@ -239,7 +239,7 @@ const HAIR_SHADOW_TABLE: SceneTable = &[
 ];
 /// 반사 프로브. (ReflectionProbe 의 값, faceFiles 를 주면 찍지 않고 그 그림으로 채운다)
 const REFLECTION_PROBE_TABLE: SceneTable = &[
-	("name", Text), ("position", Vector(3)), ("minimum", Vector(3)), ("maximum", Vector(3)), ("blendDistance", Number), ("priority", Number), ("intensity", Number), ("isBoxProjected", Boolean),
+	("name", Text), ("parent", Text), ("position", Vector(3)), ("minimum", Vector(3)), ("maximum", Vector(3)), ("blendDistance", Number), ("priority", Number), ("intensity", Number), ("isBoxProjected", Boolean),
 	("projectionMinimum", Vector(3)), ("projectionMaximum", Vector(3)), ("nearDistance", Number), ("farDistance", Number), ("refresh", Choice(&["once", "manual", "continuous"])), ("faceFiles", List(&File)),
 ];
 /// 재질 상태. (MaterialBase, 모든 재질)
@@ -339,18 +339,24 @@ const FOLIAGE_LEVEL_TABLE: SceneTable = &[
 const FOLIAGE_TABLE: SceneTable = &[
 	("file", File), ("surface", Text), ("wind", Table(&[("direction", Number), ("strength", Number), ("speed", Number)])), ("types", List(&Table(&[("levels", List(&Table(FOLIAGE_LEVEL_TABLE)))]))),
 ];
+/// 물체에 단 점광이나 스포트라이트. (자리는 물체의 자리, 스포트라이트는 물체의 -Z 쪽을 비춘다, glTF 의 KHR_lights_punctual 과 같은 뜻)
+const OBJECT_LIGHT_TABLE: SceneTable = &[
+	("type", Choice(&["point", "spot"])), ("color", Vector(3)), ("intensity", Number), ("range", Number), ("decay", Number), ("rangeExponent", Number), ("wrap", Number),
+	("innerConeAngle", Number), ("outerConeAngle", Number), ("bakeMode", Choice(BAKE_MODE_LIST)), ("castsShadow", Boolean), ("shadowNear", Number),
+];
 /// 물체.
 const OBJECT_TABLE: SceneTable = &[
 	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("terrain", Table(TERRAIN_TABLE)), ("foliage", Table(FOLIAGE_TABLE)), ("model", File), ("isMtoonFollowed", Boolean), ("mesh", Table(MESH_TABLE)),
 	("fit", Table(&[("size", Number), ("axis", Choice(&["largest", "height"]))])), ("material", Text), ("drawableMaterials", List(&Table(&[("drawable", Drawable), ("material", Text), ("isVisible", Boolean)]))),
-	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
+	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean), ("isLoop", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
+	("light", Table(OBJECT_LIGHT_TABLE)),
 ];
 /// 프리팹을 놓은 물체가 함께 적지 못하는 칸. (안의 물체는 원본 파일이 정한다)
-const PREFAB_EXCLUDED_NAME_LIST: [&str; 12] = ["terrain", "foliage", "model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "drawOptions", "isSlot"];
+const PREFAB_EXCLUDED_NAME_LIST: [&str; 13] = ["terrain", "foliage", "model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "drawOptions", "isSlot", "light"];
 /// 지형인 물체가 함께 적지 못하는 칸. (모양과 재질은 terrain 이 정한다)
-const TERRAIN_EXCLUDED_NAME_LIST: [&str; 10] = ["foliage", "model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "isSlot"];
+const TERRAIN_EXCLUDED_NAME_LIST: [&str; 11] = ["foliage", "model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "isSlot", "light"];
 /// 뿌리기인 물체가 함께 적지 못하는 칸. (모양과 재질은 foliage 가 정한다)
-const FOLIAGE_EXCLUDED_NAME_LIST: [&str; 9] = ["model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "isSlot"];
+const FOLIAGE_EXCLUDED_NAME_LIST: [&str; 10] = ["model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "isSlot", "light"];
 /// 맨 위. (materials 는 type 마다 표가 달라 따로 살핀다)
 pub(crate) const SCENE_TABLE: SceneTable = &[
 	("kind", Text), ("version", Number), ("name", Text), ("colorSpace", Choice(COLOR_SPACE_LIST)), ("activeCamera", Text), ("cameras", List(&Table(CAMERA_TABLE))), ("light", Table(LIGHT_TABLE)),
@@ -775,6 +781,23 @@ pub(crate) fn check_scene_parents<'v>(object_list: &[&'v Value], find_object: im
 }
 
 //==============================================================================
+/// 카메라와 반사 프로브가 달린 물체 살피기. (없는 물체면 Err)
+///
+/// # 인자
+/// - `list`: 카메라나 반사 프로브의 목록.
+/// - `list_name`: 알림 글에 쓸 목록의 이름.
+/// - `has_object`: (이름) → 그 물체가 있으면 true.
+//==============================================================================
+pub(crate) fn check_scene_attachments(list: &[Value], list_name: &str, has_object: impl Fn(&str) -> bool) -> Result<(), String> {
+	for (index, item) in list.iter().enumerate() {
+		if let Some(parent_name) = item.get("parent").and_then(Value::as_str).filter(|parent_name| !has_object(parent_name)) {
+			return Err(format!("Scene3D: {}[{}] 의 부모 \"{}\" 이(가) objects 에 없다.", list_name, index, parent_name));
+		}
+	}
+	Ok(())
+}
+
+//==============================================================================
 /// 문서의 목록 읽기. (없으면 빈 목록)
 //==============================================================================
 pub(crate) fn read_scene_list<'v>(data: &'v Map<String, Value>, name: &str) -> &'v [Value] {
@@ -830,6 +853,9 @@ pub(crate) fn parse_scene_text(json_text: &str) -> Result<Map<String, Value>, St
 	}
 	let object_table: HashMap<&str, &Value> = object_list.iter().map(|object| (read_scene_name(object), object)).collect();
 	check_scene_parents(&object_list.iter().collect::<Vec<&Value>>(), |name| object_table.get(name).copied())?;
+	for list_name in ["cameras", "reflectionProbes"] {
+		check_scene_attachments(read_scene_list(&data, list_name), list_name, |name| object_table.contains_key(name))?;
+	}
 	Ok(data)
 }
 

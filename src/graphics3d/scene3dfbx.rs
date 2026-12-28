@@ -10,6 +10,7 @@ use crate::base::matrix4::Matrix4;
 use crate::graphics3d::fbxloader::{FbxCluster, FbxLoader, FbxNode, FbxNodeRecord, FbxSceneData, FbxSkinDeformer, FbxTexture, FbxVideo};
 use crate::graphics3d::fbxpivot::FBX_PIVOT_NODE_NAME;
 use crate::graphics3d::fbxproperty::{find_property, read_fbx_object_name, read_number_property, read_vector_property};
+use crate::graphics3d::scene3d::SceneModelWarning3D;
 use crate::graphics3d::scene3ddocument::{is_absolute_path, join_scene_path, read_scene_directory};
 use crate::graphics3d::skinnedmodel::{create_quaternion_from_fbx_euler, AnimationPath, MORPH_TARGET_MAXIMUM};
 use serde_json::{json, Value};
@@ -78,8 +79,8 @@ pub(super) struct SceneFbx {
 	/// SkinnedModel::parse_fbx_content 에 줄 중간 표현.
 	pub(super) scene_data: FbxSceneData,
 	pub(super) missing_texture_list: Vec<MissingTexture>,
-	/// 알릴 글.
-	pub(super) warning_list: Vec<String>,
+	/// 다 읽지 못한 것.
+	pub(super) warning_list: Vec<SceneModelWarning3D>,
 }
 
 //==============================================================================
@@ -118,7 +119,7 @@ pub(super) fn read_scene_fbx(bytes: &[u8], file: &str) -> Result<SceneFbx, Strin
 	add_rigid_skins(&mut scene_data, &object_record_by_id);
 	add_root_node(&mut scene_data, &top_node_list);
 	if scene_data.skin_deformer_by_id.is_empty() {
-		warning_list.push(String::from("그릴 메시가 없다. (뼈대나 애니메이션만 든 FBX)"));
+		warning_list.push(create_warning("noMesh", Vec::new(), Vec::new()));
 	}
 	let mut missing_texture_list = Vec::new();
 	for texture_id in list_used_texture_ids(&scene_data) {
@@ -129,7 +130,7 @@ pub(super) fn read_scene_fbx(bytes: &[u8], file: &str) -> Result<SceneFbx, Strin
 		if let Some(video) = video.filter(|video| video.content_bytes.as_ref().is_some_and(|bytes| !bytes.is_empty())) {
 			if !video.content_bytes.as_ref().is_some_and(|bytes| is_readable_image(bytes)) {
 				video.content_bytes = None;
-				warning_list.push(compose_image_warning(&name));
+				warning_list.push(create_warning("textureUnreadable", vec![name], Vec::new()));
 			}
 			continue;
 		}
@@ -148,15 +149,15 @@ pub(super) fn read_scene_fbx(bytes: &[u8], file: &str) -> Result<SceneFbx, Strin
 }
 
 //==============================================================================
-/// 찾아 온 바깥 텍스처의 그림을 중간 표현에 넣기. (넣었으면 None, 찾지 못했거나 풀지 못하는 꼴이면 알릴 글)
+/// 찾아 온 바깥 텍스처의 그림을 중간 표현에 넣기. (넣었으면 None, 찾지 못했거나 풀지 못하는 꼴이면 알릴 것)
 //==============================================================================
-pub(super) fn write_scene_fbx_texture(scene_data: &mut FbxSceneData, missing_texture: &MissingTexture, bytes: Option<Rc<Vec<u8>>>) -> Option<String> {
+pub(super) fn write_scene_fbx_texture(scene_data: &mut FbxSceneData, missing_texture: &MissingTexture, bytes: Option<Rc<Vec<u8>>>) -> Option<SceneModelWarning3D> {
 	let MissingTexture { texture_id, name, path_list } = missing_texture;
 	let Some(bytes) = bytes else {
-		return Some(format!("텍스처 \"{}\" 이(가) 없다. (찾은 자리: {})", name, path_list.join(", ")));
+		return Some(create_warning("textureMissing", vec![name.clone()], path_list.clone()));
 	};
 	if !is_readable_image(&bytes) {
-		return Some(compose_image_warning(name));
+		return Some(create_warning("textureUnreadable", vec![name.clone()], Vec::new()));
 	}
 	scene_data.video_by_id.insert(*texture_id, FbxVideo { content_bytes: Some(bytes), filename: name.clone() });
 	if let Some(texture) = scene_data.texture_by_id.get_mut(*texture_id) {
@@ -241,29 +242,58 @@ fn is_readable_image(bytes: &[u8]) -> bool {
 }
 
 //==============================================================================
-/// 풀지 못하는 그림을 알릴 글.
+/// 다 읽지 못한 것 하나. (부르는 쪽이 제 언어로 적게 코드와 이름을 따로 두고, 글에는 이름을 다섯까지만 적는다)
 //==============================================================================
-fn compose_image_warning(name: &str) -> String {
-	format!("텍스처 \"{}\" 은(는) 읽지 못하는 꼴이다. (PNG, JPEG, WebP, GIF, BMP 를 읽는다)", name)
+fn create_warning(code: &str, name_list: Vec<String>, path_list: Vec<String>) -> SceneModelWarning3D {
+	let rest_text = if name_list.len() > WARNING_NAME_COUNT { format!(" (모두 {} 개)", name_list.len()) } else { String::new() };
+	let name_text = name_list.iter().take(WARNING_NAME_COUNT).map(|name| format!("\"{}\"", name)).collect::<Vec<_>>().join(", ") + &rest_text;
+	let text = match code {
+		"noMesh" => {
+			String::from("그릴 메시가 없다. (뼈대나 애니메이션만 든 FBX)")
+		}
+		"textureMissing" => {
+			format!("텍스처 {} 이(가) 없다. (찾은 자리: {})", name_text, path_list.join(", "))
+		}
+		"textureUnreadable" => {
+			format!("텍스처 {} 은(는) 읽지 못하는 꼴이다. (PNG, JPEG, WebP, GIF, BMP 를 읽는다)", name_text)
+		}
+		"leftHandedAxes" => {
+			String::from("왼손 좌표로 저장한 파일이다. 오른손 좌표로 읽어 좌우가 뒤집힌다")
+		}
+		"inBetweenShape" => {
+			format!("블렌드 셰이프 {} 의 사이 셰이프는 읽지 않는다. (마지막 셰이프만 쓴다)", name_text)
+		}
+		"unknownDeformer" => {
+			format!("디포머 {} 은(는) 읽지 않는 종류다", name_text)
+		}
+		"tooManyShapes" => {
+			format!("노드 {} 의 블렌드 셰이프는 앞의 {} 개만 그린다", name_text, MORPH_TARGET_MAXIMUM)
+		}
+		"sphericRotation" => {
+			format!("노드 {} 의 회전 차례 SphericXYZ 는 읽지 않는다. (XYZ 로 읽는다)", name_text)
+		}
+		_ => {
+			format!("노드 {} 의 InheritType 은 읽지 않는다. (부모의 크기를 부모의 축으로 그대로 물려받는다)", name_text)
+		}
+	};
+	SceneModelWarning3D { code: String::from(code), name_list, path_list, text }
 }
 
 //==============================================================================
-/// 되는 만큼만 읽은 것을 알릴 글. (읽지 않는 것의 종류마다 하나, 파일에 적힌 이름과 함께)
+/// 되는 만큼만 읽은 것. (읽지 않는 것의 종류마다 하나, 파일에 적힌 이름과 함께)
 //==============================================================================
-fn list_unread_parts(scene_data: &FbxSceneData, top_node_list: &[FbxNodeRecord], object_record_by_id: &HashMap<i64, &FbxNodeRecord>) -> Vec<String> {
+fn list_unread_parts(scene_data: &FbxSceneData, top_node_list: &[FbxNodeRecord], object_record_by_id: &HashMap<i64, &FbxNodeRecord>) -> Vec<SceneModelWarning3D> {
 	let mut warning_list = Vec::new();
 	let find_top_node = |name: &str| top_node_list.iter().find(|node| node.name == name);
 	let settings_record = find_top_node("GlobalSettings");
 	let right = cross_axes(read_axis(settings_record, "UpAxis", 1.0), read_axis(settings_record, "FrontAxis", 2.0));
 	let coord = read_axis(settings_record, "CoordAxis", 0.0);
 	if find_property(settings_record, "CoordAxis").is_some() && right.iter().zip(coord).map(|(left, right)| left * right).sum::<f64>() < 0.0 {
-		warning_list.push(String::from("왼손 좌표로 저장한 파일이다. 오른손 좌표로 읽어 좌우가 뒤집힌다"));
+		warning_list.push(create_warning("leftHandedAxes", Vec::new(), Vec::new()));
 	}
-	let mut add_warning = |name_list: Vec<String>, compose_warning: &dyn Fn(String) -> String| {
+	let mut add_warning = |code: &str, name_list: Vec<String>| {
 		if !name_list.is_empty() {
-			let rest_text = if name_list.len() > WARNING_NAME_COUNT { format!(" (모두 {} 개)", name_list.len()) } else { String::new() };
-			let name_text = name_list.iter().take(WARNING_NAME_COUNT).map(|name| format!("\"{}\"", name)).collect::<Vec<_>>().join(", ");
-			warning_list.push(compose_warning(name_text + &rest_text));
+			warning_list.push(create_warning(code, name_list, Vec::new()));
 		}
 	};
 
@@ -276,13 +306,13 @@ fn list_unread_parts(scene_data: &FbxSceneData, top_node_list: &[FbxNodeRecord],
 		}
 	}
 	let deformer_list: Vec<(i64, String, String)> = find_top_node("Objects").into_iter().flat_map(|node| &node.children).filter(|record| record.name == "Deformer").filter_map(|record| Some((record.get_object_id()?, read_fbx_object_name(&record.get_string_property(1)), record.get_string_property(2)))).collect();
-	add_warning(deformer_list.iter().filter(|(id, _, deformer_type)| deformer_type == "BlendShapeChannel" && shape_count_by_channel.get(id).is_some_and(|count| *count > 1)).map(|(_, name, _)| name.clone()).collect(), &|name_text| format!("블렌드 셰이프 {} 의 사이 셰이프는 읽지 않는다. (마지막 셰이프만 쓴다)", name_text));
-	add_warning(deformer_list.iter().filter(|(_, _, deformer_type)| !DEFORMER_TYPE_LIST.contains(&deformer_type.as_str())).map(|(_, name, deformer_type)| format!("{} ({})", name, deformer_type)).collect(), &|name_text| format!("디포머 {} 은(는) 읽지 않는 종류다", name_text));
-	add_warning(scene_data.node_list.iter().filter(|node| node.geometry_id.is_some_and(|geometry_id| scene_data.geometry_by_id.get_morph_targets(geometry_id).len() > MORPH_TARGET_MAXIMUM)).map(|node| node.name.clone()).collect(), &|name_text| format!("노드 {} 의 블렌드 셰이프는 앞의 {} 개만 그린다", name_text, MORPH_TARGET_MAXIMUM));
+	add_warning("inBetweenShape", deformer_list.iter().filter(|(id, _, deformer_type)| deformer_type == "BlendShapeChannel" && shape_count_by_channel.get(id).is_some_and(|count| *count > 1)).map(|(_, name, _)| name.clone()).collect());
+	add_warning("unknownDeformer", deformer_list.iter().filter(|(_, _, deformer_type)| !DEFORMER_TYPE_LIST.contains(&deformer_type.as_str())).map(|(_, name, deformer_type)| format!("{} ({})", name, deformer_type)).collect());
+	add_warning("tooManyShapes", scene_data.node_list.iter().filter(|node| node.geometry_id.is_some_and(|geometry_id| scene_data.geometry_by_id.get_morph_targets(geometry_id).len() > MORPH_TARGET_MAXIMUM)).map(|node| node.name.clone()).collect());
 
 	let model_list: Vec<(&FbxNode, Option<&FbxNodeRecord>)> = scene_data.node_list.iter().filter(|node| node.name != FBX_PIVOT_NODE_NAME).map(|node| (node, object_record_by_id.get(&node.id).copied())).collect();
-	add_warning(model_list.iter().filter(|(_, record)| read_number_property(*record, "RotationOrder", 0.0) == SPHERIC_ROTATION_ORDER).map(|(node, _)| node.name.clone()).collect(), &|name_text| format!("노드 {} 의 회전 차례 SphericXYZ 는 읽지 않는다. (XYZ 로 읽는다)", name_text));
-	add_warning(model_list.iter().filter(|(node, record)| is_scale_inherited_otherwise(scene_data, node, *record)).map(|(node, _)| node.name.clone()).collect(), &|name_text| format!("노드 {} 의 InheritType 은 읽지 않는다. (부모의 크기를 부모의 축으로 그대로 물려받는다)", name_text));
+	add_warning("sphericRotation", model_list.iter().filter(|(_, record)| read_number_property(*record, "RotationOrder", 0.0) == SPHERIC_ROTATION_ORDER).map(|(node, _)| node.name.clone()).collect());
+	add_warning("inheritType", model_list.iter().filter(|(node, record)| is_scale_inherited_otherwise(scene_data, node, *record)).map(|(node, _)| node.name.clone()).collect());
 	warning_list
 }
 
@@ -618,8 +648,8 @@ pub(super) mod tests {
 		assert_eq!(fbx.missing_texture_list.len(), 1);
 		let missing_texture = fbx.missing_texture_list.remove(0);
 		assert_eq!((missing_texture.name.as_str(), missing_texture.path_list.as_slice()), ("pattern.png", ["models/textures/pattern.png", "models/pattern.png"].map(String::from).as_slice()));
-		assert!(write_scene_fbx_texture(&mut fbx.scene_data, &missing_texture, None).expect("알림").contains("models/textures/pattern.png, models/pattern.png"));
-		assert!(write_scene_fbx_texture(&mut fbx.scene_data, &missing_texture, Some(Rc::new(vec![0; 18]))).expect("알림").contains("pattern.png"));
+		assert!(write_scene_fbx_texture(&mut fbx.scene_data, &missing_texture, None).expect("알림").text.contains("models/textures/pattern.png, models/pattern.png"));
+		assert!(write_scene_fbx_texture(&mut fbx.scene_data, &missing_texture, Some(Rc::new(vec![0; 18]))).expect("알림").text.contains("pattern.png"));
 		assert!(create_fbx_material_json(&fbx.scene_data).1.is_empty());
 		assert_eq!(write_scene_fbx_texture(&mut fbx.scene_data, &missing_texture, Some(Rc::new(create_pattern_png()))), None);
 		let (material_json, image_bytes_list) = create_fbx_material_json(&fbx.scene_data);
@@ -627,15 +657,16 @@ pub(super) mod tests {
 		let absolute_fbx = read_scene_fbx(&create_test_fbx(TestFbxOptions { image_relative_name: "D:\\art\\pattern.png", ..TestFbxOptions::default() }), "box.fbx").expect("FBX");
 		assert_eq!(absolute_fbx.missing_texture_list[0].path_list, ["pattern.png"], "다른 기계의 경로는 이름만 쓴다");
 		let empty_fbx = read_scene_fbx(&create_test_fbx(TestFbxOptions { has_mesh: false, ..TestFbxOptions::default() }), "box.fbx").expect("FBX");
-		assert!(empty_fbx.warning_list.len() == 1 && empty_fbx.warning_list[0].contains("그릴 메시가 없다"));
+		assert!(empty_fbx.warning_list.len() == 1 && empty_fbx.warning_list[0].code == "noMesh");
 	}
 
 	#[test]
 	fn parts_read_only_as_far_as_possible_are_named() {
 		let reference: Value = serde_json::from_str(include_str!("../../tests/assets/fbxrig/reference.json")).unwrap();
 		let warning_list = read_scene_fbx(include_bytes!("../../tests/assets/fbxrig/warning.fbx"), "model.fbx").unwrap().warning_list;
-		assert_eq!(json!(warning_list), reference["warnings"]);
+		let to_json = |warning: &SceneModelWarning3D| json!({ "code": warning.code, "nameList": warning.name_list, "pathList": warning.path_list, "text": warning.text });
+		assert_eq!(json!(warning_list.iter().map(to_json).collect::<Vec<_>>()), reference["warnings"]);
 		let warning_list = read_scene_fbx(include_bytes!("../../tests/assets/fbxrig/morph.fbx"), "model.fbx").unwrap().warning_list;
-		assert_eq!(warning_list, ["블렌드 셰이프 \"Blink\" 의 사이 셰이프는 읽지 않는다. (마지막 셰이프만 쓴다)"]);
+		assert_eq!(warning_list.iter().map(|warning| warning.to_string()).collect::<Vec<_>>(), ["블렌드 셰이프 \"Blink\" 의 사이 셰이프는 읽지 않는다. (마지막 셰이프만 쓴다)"]);
 	}
 }

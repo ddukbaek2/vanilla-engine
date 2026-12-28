@@ -351,8 +351,8 @@ fn fbx_models_stand_the_same_in_any_unit_and_axis() {
 	}
 	let (missing_pixels, missing_warning_list) = draw_model("missing/box.fbx", false);
 	assert!(count_differences(&pixels, &missing_pixels) > 200, "그림 없이 그린다");
-	assert!(missing_warning_list.len() == 1 && missing_warning_list[0].contains("missing/textures/pattern.png, missing/pattern.png"), "{:?}", missing_warning_list);
-	assert!(draw_model("targa/box.fbx", false).1.concat().contains("pattern.png"));
+	assert!(missing_warning_list.len() == 1 && missing_warning_list[0].text.contains("missing/textures/pattern.png, missing/pattern.png"), "{:?}", missing_warning_list);
+	assert!(draw_model("targa/box.fbx", false).1.iter().any(|warning| warning.code == "textureUnreadable" && warning.name_list == ["pattern.png"]));
 	assert_eq!(draw_model("empty.fbx", false).1.len(), 1);
 
 	// 읽지 못하면 거절하고 그대로.

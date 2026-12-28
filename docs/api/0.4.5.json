@@ -35718,6 +35718,68 @@
 						},
 						{
 							"kind": "method",
+							"name": "set_foliage_density_scale",
+							"signature": "pub fn set_foliage_density_scale(&self, foliage_density_scale: f64)",
+							"params": [
+								{
+									"name": "foliage_density_scale",
+									"type": "f64",
+									"description": {
+										"ko": "그리는 몫. (0 ~ 1, 기본 1)",
+										"en": "The share to draw. (0 to 1, 1 by default)"
+									}
+								}
+							],
+							"description": {
+								"ko": "전역 뿌리기 밀도 배율 설정. (원본 setFoliageDensityScale, 언리얼 foliage.DensityScale, 유니티 Terrain.detailObjectDensity, 실행 중에 바꿀 수 있다)\n- Foliage3D 가 밀도 배율을 받는 종류(FoliageType::is_density_scaled)에서 심은 것의 이만큼만 그린다. 받지 않는 종류는 그대로다. 심은 자료는 바뀌지 않는다.\n- 빠지는 것은 심은 자리로 정해져 카메라가 움직여도 바뀌지 않고, 배율을 올리면 그리던 것에 더해지기만 한다. 그림자와 광선에서도 함께 빠진다.\n- 0 과 1 사이로 자르고, 유한한 수가 아니면 1 로 둔다.",
+								"en": "Sets the global foliage density scale. (original setFoliageDensityScale, Unreal's foliage.DensityScale, Unity's Terrain.detailObjectDensity; can be changed at run time)\n- For types that follow the density scale (FoliageType::is_density_scaled), Foliage3D draws only this share of the instances. Types that do not follow it stay the same. The planted data does not change.\n- Which instances are left out is decided by where they are planted, so it does not change as the camera moves, and raising the scale only adds to what was drawn. They are left out of shadows and rays as well.\n- Clamped between 0 and 1, and set to 1 if it is not a finite number."
+							},
+							"since": "0.4.5",
+							"source": "src/core/engine.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "core/engine",
+								"class": "Engine",
+								"name": "setFoliageDensityScale"
+							},
+							"examples": [
+								{
+									"title": {
+										"ko": "낮은 품질에서 풀을 반만 그리기",
+										"en": "Drawing only half of the grass at low quality"
+									},
+									"code": "use vanilla::{Engine, EngineConfiguration};\n\nlet engine = Engine::new(EngineConfiguration::new());\nengine.set_foliage_density_scale(0.5);\nassert_eq!(engine.get_foliage_density_scale(), 0.5);\nengine.set_foliage_density_scale(3.0);\nassert_eq!(engine.get_foliage_density_scale(), 1.0);",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "method",
+							"name": "get_foliage_density_scale",
+							"signature": "pub fn get_foliage_density_scale(&self) -> f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "그리는 몫. (0 ~ 1, 기본 1)",
+									"en": "The share to draw. (0 to 1, 1 by default)"
+								}
+							},
+							"description": {
+								"ko": "전역 뿌리기 밀도 배율 반환. (원본 getFoliageDensityScale)",
+								"en": "Returns the global foliage density scale. (original getFoliageDensityScale)"
+							},
+							"since": "0.4.5",
+							"source": "src/core/engine.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "core/engine",
+								"class": "Engine",
+								"name": "getFoliageDensityScale"
+							}
+						},
+						{
+							"kind": "method",
 							"name": "get_time_manager",
 							"signature": "pub fn get_time_manager(&self) -> Ref<'_, TimeManager>",
 							"params": [],
@@ -150476,8 +150538,8 @@
 		{
 			"name": "graphics3d/scene3d",
 			"summary": {
-				"ko": "3D 씬. (.scene3d.json 하나로 카메라, 빛, 환경, 그림자, 툰, 후처리, 재질, 물체를 짓고 그리고 저장한다, 원본 src/graphics3d/scene3d.js, 유니티의 씬 파일, 언리얼의 레벨 자리)\n- 같은 씬 파일과 같은 모형 파일이면 어느 도구에서 열어도 같은 화면이다. 팀마다 뷰어를 따로 짓지 않고 씬 파일 하나를 나눠 쓴다.\n- 새 렌더러가 아니다. ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, SkinnedModel 을 문서대로 조립한다.\n  그래서 화면은 같은 값으로 손수 조립한 것과 바이트까지 같다.\n- 문서가 하나뿐인 원본이다. 고치는 함수는 모두 문서를 고치고 엔진 객체를 문서에 맞춘다. 그래서 to_json_text 가 곧 지금 상태이고, 읽고 저장하고 다시 읽으면 같은 화면이다.\n  엔진 객체(get_renderer, get_post_process_mut 같은 것)를 바로 고친 것은 문서에 담기지 않는다.\n- 읽기: load_from_url(애셋 경로나 주소, 손잡이) 와 load_from_url_async(엔진 작업에서 await), create_from_files(글, 파일 읽는 함수). 파일 경로는 씬 파일이 든 폴더에서의 자리다. 빈 씬은 new 로 짓는다.\n- 고치기: 구역은 set_settings(gl, SceneSection3D::X, 값), 카메라는 set_camera_settings, 재질은 set_material_settings, 물체는 add_object, remove_object, find_object 다. 값은 씬 파일의 칸 이름을 쓰는 serde_json::Value 다.\n  준 칸만 고치고 null 은 그 칸을 지워 처음 값으로 돌린다. 파일을 읽는 고침은 부른 차례대로 하나씩 한다.\n- 그리기: 프레임마다 update(흐른 시간) 와 draw(gl, ...). 엔진 씬 안에서는 attach_to_view(ToonView3D) 로 노드 사각형에 그린다.\n- 적지 않은 구역은 쓰지 않는다. (postProcess, screenOutline, shadow, fog, 환경의 sky 와 file) 빈 객체를 적으면 엔진의 처음 값으로 켠다.\n- 빈 자리(isSlot): 모형을 갈아 끼우라고 비워 둔 물체다. fit 을 적으면 모형의 기본 자세를 그 크기로 맞춰 바닥 가운데를 물체의 자리에 놓으므로, 센티미터로 만든 모형도 미터로 만든 모형도 같은 크기로 선다.\n- 프리팹(prefab): 다른 씬 파일의 물체들을 통째로 놓은 물체다. 같은 파일을 몇 번이든 놓고, 저장에는 그 경로만 남아 원본 파일이 바뀌면 모두 따라 바뀐다. (유니티의 프리팹)\n  놓은 자리마다 고치는 것은 그 물체의 자리와 보임, tag, userData 다. 안의 물체는 \"놓은 물체/안의 물체\" 이름으로 찾아 읽기만 한다. 파일 안의 프리팹도 읽고, 자신을 가리키는 고리는 알리고 막는다.\n  그 파일의 카메라와 빛과 환경 같은 구역은 읽지 않는다. 모형과 텍스처의 경로는 프리팹 파일의 폴더에서 푼다.\n- 지형(terrain): 높이와 레이어 무게는 지형 파일(TerrainData::write_bytes)에 있고, 레이어의 값과 그림과 재질의 갈래는 씬 파일에 적는다. 물체의 자리는 지형의 첫 점(모서리)이 놓이는 곳이다.\n  지형은 옮기기만 한다. rotation 이나 scale 을 적으면 알리고 막는다. 부모가 돌거나 커도 지형은 부모가 옮긴 자리에 곧게 제 크기로 놓이고, 지형에 딸린 물체도 그 자리에서 셈한다. (유니티의 Terrain 과 같다)\n  땅의 높이는 SceneObject3D::read_terrain_height, 붓으로 고친 것은 update_terrain_heights 와 update_terrain_weights 로 올린다.\n- 뿌리기(foliage): 심은 풀과 나무다. 심은 자리와 종류의 심는 값과 단계의 거리는 뿌리기 파일(FoliageData::write_bytes)에 있고, 종류마다 그릴 것(모형 파일이나 풀 다발과 엇갈린 판, 재질)과 바람과 심는 면은 씬 파일에 적는다.\n  types 와 levels 는 뿌리기 자료의 종류와 단계와 같은 차례다. 지형처럼 옮기기만 한다. 지형에 딸린 물체로 두면 지형과 같은 좌표로 심고 지형을 옮길 때 따라간다.\n  게임이 심고 지운 것은 update_foliage, 땅을 고친 뒤에는 snap_foliage 로 올린다.\n- 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.\n- 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.\n- VRM 의 툰 재질: isMtoonFollowed 를 켜면 모형 파일의 MToon 재질(1.0 과 0.x)로 그린다. 바깥선과 텍스처의 흐름까지 나온다. 물체나 드로어블에 재질을 적은 것은 그 재질이 먼저다. MToon 이 없는 파일이면 켜도 그대로다.\n- 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다.\n- 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.\n  재질을 적지 않은 모형은 파일의 재질(LitMaterial), 기본 도형은 흰 Lit 이다.\n- 반사 프로브: faceFiles 를 적지 않은 것은 그릴 때 장면을 찍고, 씬을 고치면 다시 찍는다. (클립이 움직인 것만으로는 다시 찍지 않는다, 움직이는 것까지 비추려면 refresh 를 continuous 로)\n- 색 공간: 씬 파일의 colorSpace 로 그린다. (적지 않으면 gamma) 엔진의 색 공간과 다르면 한 번 알린다. (엔진이 그리는 2D 와 다른 3D 는 이 씬의 값 그대로 맞게 나온다)\n- 품질 단계: 엔진이 있으면 파일에 적지 않은 품질 항목(그림자 해상도 같은 것)은 엔진의 품질 단계를 따른다. 어디서나 똑같아야 하는 값은 파일에 적는다.\n- 컨텍스트를 잃으면(웹) 되살아난 뒤 첫 그리기에서 문서와 파일로 다시 짓는다. (그동안 draw 는 아무것도 하지 않는다)\n- glTF 2.0 과 같은 뜻: 오른손 좌표와 +Y 위, 회전 쿼터니언 [x, y, z, w], 라디안, 선형 색, 세로 시야각, 스포트라이트의 안팎 각, 빛이 나아가는 쪽, Lit 재질의 인자.\n  다른 것: 이름이 겹치지 않아야 하고(부모와 재질을 이름으로 가리킨다), 카메라와 빛은 노드에 붙지 않는 월드 값이며, 바탕색의 알파는 opacity, 직교 카메라의 orthographicHeight 는 ymag 의 두 배다.\n  빛의 세기는 칸델라가 아니라 엔진의 배다. (light.isEnergyNormalized 를 켜면 바탕색을 π 로 나눠 칸델라와 같은 셈이 된다)\n- 원본과 다른 점: GL 을 쓰는 함수는 gl 을 받는다. 원본이 프로미스를 돌려주는 고침은 여기서 Result<SceneTask3D> 다. 꼴이 틀렸거나 그 자리에서 읽어 실패하면 바로 Err 이고(문서와 화면은 앞의 값으로 돌아간다),\n  웹처럼 파일을 받는 동안이면 아직 끝나지 않은 SceneTask3D 다. 받는 동안의 일은 draw 와 SceneTask3D 의 await 가 이어 간다.\n  Scene3D 와 SceneObject3D 는 원본의 참조처럼 나눠 드는 손잡이다. (clone 은 같은 씬을 가리킨다) 다 쓰면 destroy 를 부른다.",
-				"en": "3D scene. (builds, draws, and saves the camera, light, environment, shadows, toon, post-processing, materials, and objects from one .scene3d.json, the original src/graphics3d/scene3d.js, the place of a Unity scene file and an Unreal level)\n- The same scene file and the same model file give the same picture in any tool. Teams share one scene file instead of building a viewer each.\n- It is not a new renderer. It assembles ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, and SkinnedModel as the document says.\n  So the picture is byte for byte the same as one assembled by hand with the same values.\n- The document is the single source. Every function that changes something changes the document and makes the engine objects match it. So to_json_text is the current state, and reading, saving, and reading again gives the same picture.\n  Changes made directly to engine objects (such as get_renderer or get_post_process_mut) are not carried into the document.\n- Reading: load_from_url(asset path or url, handle) and load_from_url_async(await in an engine task), create_from_files(text, file reading function). File paths are seen from the folder that holds the scene file. An empty scene is built with new.\n- Changing: sections with set_settings(gl, SceneSection3D::X, values), cameras with set_camera_settings, materials with set_material_settings, objects with add_object, remove_object, and find_object. Values are serde_json::Value using the field names of the scene file.\n  Only the fields that are passed change, and null removes the field and returns it to the initial value. Changes that read files run one at a time in the order they were called.\n- Drawing: update(elapsed time) and draw(gl, ...) every frame. Inside an engine scene, attach_to_view(ToonView3D) draws in the rectangle of a node.\n- A section that is not written is not used. (postProcess, screenOutline, shadow, fog, the sky and file of the environment) Writing an empty object turns it on with the initial values of the engine.\n- Slot (isSlot): an object left empty so a model can be swapped in. With fit, the default pose of the model is sized to that size and the middle of its floor is placed at the position of the object, so a model made in centimeters and one made in meters stand at the same size.\n- Prefab (prefab): an object that places the objects of another scene file as a whole. The same file can be placed any number of times, only its path remains when saved, and when the original file changes they all change with it. (Unity prefab)\n  What you change per placement is the position, visibility, tag, and userData of that object. Inner objects are only found by the name \"placed object/inner object\" and read. Prefabs inside the file are read too, and a loop that points to itself is reported and blocked.\n  Sections of that file such as cameras, lights, and environment are not read. Paths of models and textures are resolved from the folder of the prefab file.\n- Terrain (terrain): heights and layer weights are in the terrain file (TerrainData::write_bytes), and the values, pictures, and material type of the layers are written in the scene file. The position of the object is where the first point (corner) of the terrain is placed.\n  A terrain can only be moved. Writing rotation or scale is reported and blocked. Even if the parent is rotated or scaled, the terrain is placed upright at its own size at the position the parent moved it to, and objects attached to the terrain are computed from that position too. (same as Unity Terrain)\n  Read the ground height with SceneObject3D::read_terrain_height, and upload what was edited with a brush with update_terrain_heights and update_terrain_weights.\n- Foliage (foliage): planted grass and trees. The placed positions, the placement settings of each type and the level distances are in the foliage file (FoliageData::write_bytes). What to draw for each type (a model file, a grass tuft or crossed planes, and materials), the wind and the surface to plant on are written in the scene file.\n  types and levels are in the same order as the types and levels of the foliage data. Like terrain, it can only be moved. As a child of the terrain, it is planted in the coordinates of the terrain and follows when the terrain moves.\n  After the game plants or erases, call update_foliage. After changing the ground, call snap_foliage.\n- Automatic fitting: the fit of a camera sets the distance and the target so the object is in view, and a shadow without extent is fitted to cover every caster. Both include the places reached while a clip runs, so they are not shaken by the time of a clip.\n- Model files: GLB (.glb, .vrm) and binary FBX (.fbx). For FBX, the units and axes in the file are resolved to meters and +Y up, and meshes without a skin are drawn too. External textures are looked up at the relative path seen from the model file and next to the model. One that is not found is left out and reported by get_model_warning_list.\n- VRM toon materials: with isMtoonFollowed on, it draws with the MToon materials of the model file (1.0 and 0.x). Outlines and texture scrolling come out too. A material written on the object or a drawable comes first. For a file without MToon, turning it on changes nothing.\n- Animation: a model without animation is in the default pose of the model file. When written, that clip advances by the time of update.\n- Materials: lit, toon, unlit, skin. With isMaterialFollowed on, it inherits the material of the model file (base image, normal map, emission, faces and alpha) and only the fields that are written cover it. Whatever model comes to a slot becomes toon with its own picture.\n  A model without a written material uses the material of the file (LitMaterial), and a primitive shape is a white Lit.\n- Reflection probes: one without faceFiles photographs the scene when drawing and photographs it again when the scene changes. (a moving clip alone does not photograph again, set refresh to continuous to reflect moving things)\n- Color space: it draws in the colorSpace of the scene file. (gamma when omitted) If it differs from the color space of the engine a notice is shown once. (a 3D scene that differs from the 2D that the engine draws comes out right with this scene's value as it is)\n- Quality levels: when there is an engine, quality items that the file does not state (such as the shadow resolution) follow the quality level of the engine. Values that must be the same everywhere are written in the file.\n- When the context is lost (web), they are rebuilt from the document and the files at the first draw after it comes back. (draw does nothing in between)\n- Same meaning as glTF 2.0: right handed coordinates with +Y up, rotation quaternions [x, y, z, w], radians, linear colors, vertical field of view, inner and outer angles of a spot light, the way the light travels, the parameters of the Lit material.\n  Different: names must not repeat (parents and materials are pointed to by name), cameras and lights are world values not attached to a node, the alpha of the background color is opacity, and orthographicHeight of an orthographic camera is twice ymag.\n  The light intensity is a multiplier of the engine, not candela. (with light.isEnergyNormalized on the background color is divided by π and it matches candela)\n- Differences from the original: functions that use GL take gl. A change for which the original returns a promise is Result<SceneTask3D> here. If the shape is wrong or reading fails on the spot, it is Err at once (the document and the picture return to the previous values),\n  and while files are being received as on the web, it is a SceneTask3D that has not finished yet. The work during receiving is carried on by draw and by await of SceneTask3D.\n  Scene3D and SceneObject3D are handles held in common like references of the original. (clone points to the same scene) Call destroy when done."
+				"ko": "3D 씬. (.scene3d.json 하나로 카메라, 빛, 환경, 그림자, 툰, 후처리, 재질, 물체를 짓고 그리고 저장한다, 원본 src/graphics3d/scene3d.js, 유니티의 씬 파일, 언리얼의 레벨 자리)\n- 같은 씬 파일과 같은 모형 파일이면 어느 도구에서 열어도 같은 화면이다. 팀마다 뷰어를 따로 짓지 않고 씬 파일 하나를 나눠 쓴다.\n- 새 렌더러가 아니다. ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, SkinnedModel 을 문서대로 조립한다.\n  그래서 화면은 같은 값으로 손수 조립한 것과 바이트까지 같다.\n- 문서가 하나뿐인 원본이다. 고치는 함수는 모두 문서를 고치고 엔진 객체를 문서에 맞춘다. 그래서 to_json_text 가 곧 지금 상태이고, 읽고 저장하고 다시 읽으면 같은 화면이다.\n  엔진 객체(get_renderer, get_post_process_mut 같은 것)를 바로 고친 것은 문서에 담기지 않는다.\n- 읽기: load_from_url(애셋 경로나 주소, 손잡이) 와 load_from_url_async(엔진 작업에서 await), create_from_files(글, 파일 읽는 함수). 파일 경로는 씬 파일이 든 폴더에서의 자리다. 빈 씬은 new 로 짓는다.\n- 고치기: 구역은 set_settings(gl, SceneSection3D::X, 값), 카메라는 set_camera_settings, 재질은 set_material_settings, 물체는 add_object, remove_object, find_object 다. 값은 씬 파일의 칸 이름을 쓰는 serde_json::Value 다.\n  준 칸만 고치고 null 은 그 칸을 지워 처음 값으로 돌린다. 파일을 읽는 고침은 부른 차례대로 하나씩 한다.\n- 그리기: 프레임마다 update(흐른 시간) 와 draw(gl, ...). 엔진 씬 안에서는 attach_to_view(ToonView3D) 로 노드 사각형에 그린다.\n- 적지 않은 구역은 쓰지 않는다. (postProcess, screenOutline, shadow, fog, 환경의 sky 와 file) 빈 객체를 적으면 엔진의 처음 값으로 켠다.\n- 빈 자리(isSlot): 모형을 갈아 끼우라고 비워 둔 물체다. fit 을 적으면 모형의 기본 자세를 그 크기로 맞춰 바닥 가운데를 물체의 자리에 놓으므로, 센티미터로 만든 모형도 미터로 만든 모형도 같은 크기로 선다.\n- 프리팹(prefab): 다른 씬 파일의 물체들을 통째로 놓은 물체다. 같은 파일을 몇 번이든 놓고, 저장에는 그 경로만 남아 원본 파일이 바뀌면 모두 따라 바뀐다. (유니티의 프리팹)\n  놓은 자리마다 고치는 것은 그 물체의 자리와 보임, tag, userData 다. 안의 물체는 \"놓은 물체/안의 물체\" 이름으로 찾아 읽기만 한다. 파일 안의 프리팹도 읽고, 자신을 가리키는 고리는 알리고 막는다.\n  그 파일의 카메라와 빛과 환경 같은 구역은 읽지 않는다. 모형과 텍스처의 경로는 프리팹 파일의 폴더에서 푼다.\n- 지형(terrain): 높이와 레이어 무게는 지형 파일(TerrainData::write_bytes)에 있고, 레이어의 값과 그림과 재질의 갈래는 씬 파일에 적는다. 물체의 자리는 지형의 첫 점(모서리)이 놓이는 곳이다.\n  지형은 옮기기만 한다. rotation 이나 scale 을 적으면 알리고 막는다. 부모가 돌거나 커도 지형은 부모가 옮긴 자리에 곧게 제 크기로 놓이고, 지형에 딸린 물체도 그 자리에서 셈한다. (유니티의 Terrain 과 같다)\n  땅의 높이는 SceneObject3D::read_terrain_height, 붓으로 고친 것은 update_terrain_heights 와 update_terrain_weights 로 올린다.\n- 뿌리기(foliage): 심은 풀과 나무다. 심은 자리와 종류의 심는 값과 단계의 거리는 뿌리기 파일(FoliageData::write_bytes)에 있고, 종류마다 그릴 것(모형 파일이나 풀 다발과 엇갈린 판, 재질)과 바람과 심는 면은 씬 파일에 적는다.\n  types 와 levels 는 뿌리기 자료의 종류와 단계와 같은 차례다. 지형처럼 옮기기만 한다. 지형에 딸린 물체로 두면 지형과 같은 좌표로 심고 지형을 옮길 때 따라간다.\n  게임이 심고 지운 것은 update_foliage, 땅을 고친 뒤에는 snap_foliage 로 올린다.\n- 물체에 단 빛(light): 점광(point)이나 스포트라이트(spot)다. 이름과 부모를 물체가 주므로 등불을 든 물체를 옮기면 빛이 따라가고, 숨기면 꺼지고, 프리팹 안에 두면 놓은 자리마다 하나씩 켜진다. (유니티의 Light 컴포넌트)\n  스포트라이트는 물체의 -Z 쪽을 비춘다. (glTF 의 KHR_lights_punctual) 물체의 크기는 빛의 범위를 바꾸지 않는다. 모형이나 도형이 있는 물체에도 단다.\n  light 구역의 pointLights 는 이름도 부모도 없는 월드의 빛이다. 둘을 함께 쓸 수 있고, 걸리는 차례는 pointLights 가 앞이다.\n- 카메라와 반사 프로브의 parent: 물체의 이름을 적으면 그 물체를 따라간다. 카메라의 세 자리는 부모의 좌표로 읽고, 반사 프로브는 옮기기만 한다. (상자는 돌거나 커지지 않는다, 유니티와 같다)\n- 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.\n- 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.\n- VRM 의 툰 재질: isMtoonFollowed 를 켜면 모형 파일의 MToon 재질(1.0 과 0.x)로 그린다. 바깥선과 텍스처의 흐름까지 나온다. 물체나 드로어블에 재질을 적은 것은 그 재질이 먼저다. MToon 이 없는 파일이면 켜도 그대로다.\n- 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다. isLoop 를 false 로 적으면 끝에서 그 자세로 멈춘다. (다시 돌리려면 time 을 0 으로 고친다)\n- 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.\n  재질을 적지 않은 모형은 파일의 재질(LitMaterial), 기본 도형은 흰 Lit 이다.\n- 반사 프로브: faceFiles 를 적지 않은 것은 그릴 때 장면을 찍고, 씬을 고치면 다시 찍는다. (클립이 움직인 것만으로는 다시 찍지 않는다, 움직이는 것까지 비추려면 refresh 를 continuous 로)\n- 색 공간: 씬 파일의 colorSpace 로 그린다. (적지 않으면 gamma) 엔진의 색 공간과 다르면 한 번 알린다. (엔진이 그리는 2D 와 다른 3D 는 이 씬의 값 그대로 맞게 나온다)\n- 품질 단계: 엔진이 있으면 파일에 적지 않은 품질 항목(그림자 해상도 같은 것)은 엔진의 품질 단계를 따른다. 어디서나 똑같아야 하는 값은 파일에 적는다.\n- 컨텍스트를 잃으면(웹) 되살아난 뒤 첫 그리기에서 문서와 파일로 다시 짓는다. (그동안 draw 는 아무것도 하지 않는다)\n- glTF 2.0 과 같은 뜻: 오른손 좌표와 +Y 위, 회전 쿼터니언 [x, y, z, w], 라디안, 선형 색, 세로 시야각, 스포트라이트의 안팎 각, 빛이 나아가는 쪽, Lit 재질의 인자.\n  다른 것: 이름이 겹치지 않아야 하고(부모와 재질을 이름으로 가리킨다), 카메라는 parent 를 적지 않으면 월드 값이며, 바탕색의 알파는 opacity, 직교 카메라의 orthographicHeight 는 ymag 의 두 배다.\n  빛의 세기는 칸델라가 아니라 엔진의 배다. (light.isEnergyNormalized 를 켜면 바탕색을 π 로 나눠 칸델라와 같은 셈이 된다)\n- 원본과 다른 점: GL 을 쓰는 함수는 gl 을 받는다. 원본이 프로미스를 돌려주는 고침은 여기서 Result<SceneTask3D> 다. 꼴이 틀렸거나 그 자리에서 읽어 실패하면 바로 Err 이고(문서와 화면은 앞의 값으로 돌아간다),\n  웹처럼 파일을 받는 동안이면 아직 끝나지 않은 SceneTask3D 다. 받는 동안의 일은 draw 와 SceneTask3D 의 await 가 이어 간다.\n  Scene3D 와 SceneObject3D 는 원본의 참조처럼 나눠 드는 손잡이다. (clone 은 같은 씬을 가리킨다) 다 쓰면 destroy 를 부른다.",
+				"en": "3D scene. (builds, draws, and saves the camera, light, environment, shadows, toon, post-processing, materials, and objects from one .scene3d.json, the original src/graphics3d/scene3d.js, the place of a Unity scene file and an Unreal level)\n- The same scene file and the same model file give the same picture in any tool. Teams share one scene file instead of building a viewer each.\n- It is not a new renderer. It assembles ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, and SkinnedModel as the document says.\n  So the picture is byte for byte the same as one assembled by hand with the same values.\n- The document is the single source. Every function that changes something changes the document and makes the engine objects match it. So to_json_text is the current state, and reading, saving, and reading again gives the same picture.\n  Changes made directly to engine objects (such as get_renderer or get_post_process_mut) are not carried into the document.\n- Reading: load_from_url(asset path or url, handle) and load_from_url_async(await in an engine task), create_from_files(text, file reading function). File paths are seen from the folder that holds the scene file. An empty scene is built with new.\n- Changing: sections with set_settings(gl, SceneSection3D::X, values), cameras with set_camera_settings, materials with set_material_settings, objects with add_object, remove_object, and find_object. Values are serde_json::Value using the field names of the scene file.\n  Only the fields that are passed change, and null removes the field and returns it to the initial value. Changes that read files run one at a time in the order they were called.\n- Drawing: update(elapsed time) and draw(gl, ...) every frame. Inside an engine scene, attach_to_view(ToonView3D) draws in the rectangle of a node.\n- A section that is not written is not used. (postProcess, screenOutline, shadow, fog, the sky and file of the environment) Writing an empty object turns it on with the initial values of the engine.\n- Slot (isSlot): an object left empty so a model can be swapped in. With fit, the default pose of the model is sized to that size and the middle of its floor is placed at the position of the object, so a model made in centimeters and one made in meters stand at the same size.\n- Prefab (prefab): an object that places the objects of another scene file as a whole. The same file can be placed any number of times, only its path remains when saved, and when the original file changes they all change with it. (Unity prefab)\n  What you change per placement is the position, visibility, tag, and userData of that object. Inner objects are only found by the name \"placed object/inner object\" and read. Prefabs inside the file are read too, and a loop that points to itself is reported and blocked.\n  Sections of that file such as cameras, lights, and environment are not read. Paths of models and textures are resolved from the folder of the prefab file.\n- Terrain (terrain): heights and layer weights are in the terrain file (TerrainData::write_bytes), and the values, pictures, and material type of the layers are written in the scene file. The position of the object is where the first point (corner) of the terrain is placed.\n  A terrain can only be moved. Writing rotation or scale is reported and blocked. Even if the parent is rotated or scaled, the terrain is placed upright at its own size at the position the parent moved it to, and objects attached to the terrain are computed from that position too. (same as Unity Terrain)\n  Read the ground height with SceneObject3D::read_terrain_height, and upload what was edited with a brush with update_terrain_heights and update_terrain_weights.\n- Foliage (foliage): planted grass and trees. The placed positions, the placement settings of each type and the level distances are in the foliage file (FoliageData::write_bytes). What to draw for each type (a model file, a grass tuft or crossed planes, and materials), the wind and the surface to plant on are written in the scene file.\n  types and levels are in the same order as the types and levels of the foliage data. Like terrain, it can only be moved. As a child of the terrain, it is planted in the coordinates of the terrain and follows when the terrain moves.\n  After the game plants or erases, call update_foliage. After changing the ground, call snap_foliage.\n- Light attached to an object (light): a point light (point) or a spotlight (spot). The object gives it its name and parent, so moving an object that holds a lamp moves the light, hiding it turns the light off, and inside a prefab one light turns on for each placement. (Unity's Light component)\n  A spotlight shines toward the object's -Z side. (glTF's KHR_lights_punctual) The object's scale does not change the light's range. A light can also be attached to an object that has a model or a shape.\n  pointLights in the light section are world lights without a name or a parent. Both can be used together, and pointLights are applied first.\n- parent of cameras and reflection probes: write the name of an object to follow that object. The three positions of a camera are read in the parent's coordinates, and a reflection probe only moves. (its box does not rotate or scale, the same as Unity)\n- Automatic fitting: the fit of a camera sets the distance and the target so the object is in view, and a shadow without extent is fitted to cover every caster. Both include the places reached while a clip runs, so they are not shaken by the time of a clip.\n- Model files: GLB (.glb, .vrm) and binary FBX (.fbx). For FBX, the units and axes in the file are resolved to meters and +Y up, and meshes without a skin are drawn too. External textures are looked up at the relative path seen from the model file and next to the model. One that is not found is left out and reported by get_model_warning_list.\n- VRM toon materials: with isMtoonFollowed on, it draws with the MToon materials of the model file (1.0 and 0.x). Outlines and texture scrolling come out too. A material written on the object or a drawable comes first. For a file without MToon, turning it on changes nothing.\n- Animation: a model without animation stays in the default pose of the model file. With it, the clip advances by the time given to update. Write isLoop as false to stop at the pose at the end. (to play it again, change time to 0)\n- Materials: lit, toon, unlit, skin. With isMaterialFollowed on, it inherits the material of the model file (base image, normal map, emission, faces and alpha) and only the fields that are written cover it. Whatever model comes to a slot becomes toon with its own picture.\n  A model without a written material uses the material of the file (LitMaterial), and a primitive shape is a white Lit.\n- Reflection probes: one without faceFiles photographs the scene when drawing and photographs it again when the scene changes. (a moving clip alone does not photograph again, set refresh to continuous to reflect moving things)\n- Color space: it draws in the colorSpace of the scene file. (gamma when omitted) If it differs from the color space of the engine a notice is shown once. (a 3D scene that differs from the 2D that the engine draws comes out right with this scene's value as it is)\n- Quality levels: when there is an engine, quality items that the file does not state (such as the shadow resolution) follow the quality level of the engine. Values that must be the same everywhere are written in the file.\n- When the context is lost (web), they are rebuilt from the document and the files at the first draw after it comes back. (draw does nothing in between)\n- Same meaning as glTF 2.0: right handed coordinates with +Y up, rotation quaternions [x, y, z, w], radians, linear colors, vertical field of view, inner and outer angles of a spot light, the way the light travels, the parameters of the Lit material.\n  Differences: names must not repeat (parents and materials are referenced by name), a camera uses world values unless it has a parent, the alpha of the base color is opacity, and orthographicHeight of an orthographic camera is twice ymag.\n  The light intensity is a multiplier of the engine, not candela. (with light.isEnergyNormalized on the background color is divided by π and it matches candela)\n- Differences from the original: functions that use GL take gl. A change for which the original returns a promise is Result<SceneTask3D> here. If the shape is wrong or reading fails on the spot, it is Err at once (the document and the picture return to the previous values),\n  and while files are being received as on the web, it is a SceneTask3D that has not finished yet. The work during receiving is carried on by draw and by await of SceneTask3D.\n  Scene3D and SceneObject3D are handles held in common like references of the original. (clone points to the same scene) Call destroy when done."
 			},
 			"examples": [
 				{
@@ -150578,6 +150640,324 @@
 								"en": "A scene in the linear color space that reads files from a folder"
 							},
 							"code": "use vanilla::{ColorSpace, Scene3DOptions};\n\nlet options = Scene3DOptions {\n\tname: String::from(\"Room\"),\n\tcolor_space: Some(ColorSpace::Linear),\n\tread_file: Some(Box::new(|path| std::fs::read(format!(\"assets/{}\", path)).map_err(|error| error.to_string()))),\n};\nassert_eq!(options.name, \"Room\");",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "SceneRaycastOptions3D",
+					"kind": "struct",
+					"summary": {
+						"ko": "Scene3D::raycast 의 거르기.",
+						"en": "The filter of Scene3D::raycast."
+					},
+					"traits": [
+						"Clone",
+						"Copy",
+						"Default"
+					],
+					"source": "src/graphics3d/scene3d.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "includes_hidden",
+							"signature": "pub includes_hidden: bool",
+							"params": [],
+							"returns": {
+								"type": "bool",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "숨긴 물체도 맞힐지. (기본 false)",
+								"en": "Whether to hit hidden objects too. (false by default)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "filter",
+							"signature": "pub filter: Option<&'a SceneRaycastFilter3D<'a>>",
+							"params": [],
+							"returns": {
+								"type": "Option<&'a SceneRaycastFilter3D<'a>>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "맞힐 물체면 true 를 주는 함수. (SceneRaycastHit3D 의 object 와 prefab_object 를 받는다, None 이면 모두)",
+								"en": "A function that returns true for objects that may be hit. (receives object and prefab_object of SceneRaycastHit3D; None means all)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "숨긴 물체까지 보되 제 몸은 빼기",
+								"en": "Including hidden objects but leaving out your own body"
+							},
+							"code": "use vanilla::{SceneObject3D, SceneRaycastOptions3D};\n\nlet is_target = |object: &SceneObject3D, _prefab_object: Option<&SceneObject3D>| object.get_name() != \"player\";\nlet mut options = SceneRaycastOptions3D::default();\noptions.includes_hidden = true;\noptions.filter = Some(&is_target);\nassert!(options.filter.is_some());",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "SceneRaycastFilter3D",
+					"kind": "type",
+					"summary": {
+						"ko": "SceneRaycastOptions3D 의 거르는 함수. (씬 문서의 물체와, 프리팹 안의 물체면 그것)",
+						"en": "The filter function of SceneRaycastOptions3D. (the object in the scene document, and the object inside the prefab if there is one)"
+					},
+					"signature": "pub type SceneRaycastFilter3D<'a> = dyn Fn(&SceneObject3D, Option<&SceneObject3D>) -> bool + 'a",
+					"source": "src/graphics3d/scene3d.rs",
+					"members": []
+				},
+				{
+					"name": "SceneRaycastHit3D",
+					"kind": "struct",
+					"summary": {
+						"ko": "Scene3D::raycast 에 맞은 것.",
+						"en": "What Scene3D::raycast hit."
+					},
+					"traits": [
+						"Clone",
+						"Debug"
+					],
+					"source": "src/graphics3d/scene3d.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "object",
+							"signature": "pub object: SceneObject3D",
+							"params": [],
+							"returns": {
+								"type": "SceneObject3D",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "씬 문서의 물체. (프리팹 안의 것을 맞혔으면 프리팹을 놓은 물체)",
+								"en": "The object in the scene document. (if something inside a prefab was hit, the object that places the prefab)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "prefab_object",
+							"signature": "pub prefab_object: Option<SceneObject3D>",
+							"params": [],
+							"returns": {
+								"type": "Option<SceneObject3D>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "맞은 프리팹 안의 물체. (프리팹이 아니면 None)",
+								"en": "The object inside the prefab that was hit. (None if it is not a prefab)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "distance",
+							"signature": "pub distance: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "시작 자리에서의 거리. (미터)",
+								"en": "The distance from the start position. (meters)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "position",
+							"signature": "pub position: Vector3",
+							"params": [],
+							"returns": {
+								"type": "Vector3",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "맞은 월드의 자리.",
+								"en": "The position that was hit in the world."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "normal",
+							"signature": "pub normal: Vector3",
+							"params": [],
+							"returns": {
+								"type": "Vector3",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "맞은 면의 노멀. (길이 1, 광선이 온 쪽을 본다)",
+								"en": "The normal of the face that was hit. (length 1, facing the side the ray came from)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "foliage_instance_id",
+							"signature": "pub foliage_instance_id: Option<u32>",
+							"params": [],
+							"returns": {
+								"type": "Option<u32>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "맞은 심은 것의 번호. (FoliageData::get_instance, 뿌리기가 아니면 None)",
+								"en": "The number of the placed instance that was hit. (FoliageData::get_instance, None if it is not foliage)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "맞은 심은 것 지우기",
+								"en": "Removing the placed instance that was hit"
+							},
+							"code": "use vanilla::SceneRaycastHit3D;\n\nfn remove_tree(hit: &SceneRaycastHit3D) {\n\tif let Some((foliage_data, id)) = hit.object.get_foliage_data().zip(hit.foliage_instance_id) {\n\t\tfoliage_data.borrow_mut().remove_instances(&[id]);\n\t\thit.object.update_foliage();\n\t}\n}",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "SceneModelWarning3D",
+					"kind": "struct",
+					"summary": {
+						"ko": "모형 파일에서 다 읽지 못한 것 하나. (SceneObject3D::get_model_warning_list)\n- 코드: noMesh (그릴 메시가 없음), textureMissing (텍스처 파일이 없음), textureUnreadable (풀지 못하는 그림), leftHandedAxes (왼손 좌표), inBetweenShape (사이 셰이프), unknownDeformer (읽지 않는 디포머), tooManyShapes (그리는 수를 넘은 블렌드 셰이프), sphericRotation (SphericXYZ 회전 차례), inheritType (InheritType).\n- 글로 찍으면 text 가 나온다. 다른 언어로 보이려면 코드로 글을 고른다.",
+						"en": "One thing that could not be fully read from a model file. (SceneObject3D::get_model_warning_list)\n- Codes: noMesh (no mesh to draw), textureMissing (texture file not found), textureUnreadable (an image that cannot be decoded), leftHandedAxes (left-handed coordinates), inBetweenShape (in-between shape), unknownDeformer (a deformer that is not read), tooManyShapes (blend shapes beyond the number drawn), sphericRotation (SphericXYZ rotation order), inheritType (InheritType).\n- Printing it as text gives text. To show it in another language, choose the text by the code."
+					},
+					"traits": [
+						"Clone",
+						"Debug",
+						"PartialEq",
+						"Eq",
+						"std::fmt::Display"
+					],
+					"source": "src/graphics3d/scene3d.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "code",
+							"signature": "pub code: String",
+							"params": [],
+							"returns": {
+								"type": "String",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "무엇을 못 읽었는지의 코드.",
+								"en": "The code that tells what could not be read."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "name_list",
+							"signature": "pub name_list: Vec<String>",
+							"params": [],
+							"returns": {
+								"type": "Vec<String>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "파일에 적힌 이름들. (텍스처, 블렌드 셰이프, 디포머, 노드)",
+								"en": "The names written in the file. (textures, blend shapes, deformers, nodes)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "path_list",
+							"signature": "pub path_list: Vec<String>",
+							"params": [],
+							"returns": {
+								"type": "Vec<String>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "찾은 자리들. (textureMissing 만)",
+								"en": "The paths that were searched. (textureMissing only)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "text",
+							"signature": "pub text: String",
+							"params": [],
+							"returns": {
+								"type": "String",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "콘솔에 적는 글.",
+								"en": "The text written to the console."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "없는 텍스처의 이름을 영어로 알리기",
+								"en": "Reporting missing texture names in English"
+							},
+							"code": "use vanilla::SceneModelWarning3D;\n\nfn compose_message(warning: &SceneModelWarning3D) -> String {\n\tmatch warning.code.as_str() {\n\t\t\"textureMissing\" => format!(\"Missing texture: {}\", warning.name_list.join(\", \")),\n\t\t_ => warning.to_string(),\n\t}\n}",
 							"language": "rust"
 						}
 					]
@@ -151020,13 +151400,13 @@
 						{
 							"kind": "method",
 							"name": "get_model_warning_list",
-							"signature": "pub fn get_model_warning_list(&self) -> Vec<String>",
+							"signature": "pub fn get_model_warning_list(&self) -> Vec<SceneModelWarning3D>",
 							"params": [],
 							"returns": {
-								"type": "Vec<String>",
+								"type": "Vec<SceneModelWarning3D>",
 								"description": {
-									"ko": "알릴 글. (모두 읽었거나 모형이 없으면 빈 목록, 콘솔에도 모형을 읽을 때 한 번 알린다)",
-									"en": "The warnings. (an empty list when everything was read or there is no model, also reported once in the console when the model is read)"
+									"ko": "다 읽지 못한 것마다 하나. (모두 읽었거나 모형이 없으면 빈 목록, 콘솔에도 모형을 읽을 때 한 번 알린다)",
+									"en": "One entry for each thing that could not be fully read. (an empty list if everything was read or there is no model; the console also reports it once when the model is read)"
 								}
 							},
 							"description": {
@@ -151047,7 +151427,7 @@
 										"ko": "모형을 끼운 뒤 없는 텍스처를 알리기",
 										"en": "Reporting missing textures after putting in a model"
 									},
-									"code": "use vanilla::{GlContext, Scene3D};\n\nfn show_model(gl: &GlContext, scene: &Scene3D, fbx_bytes: &[u8]) -> Result<(), String> {\n\tlet object = scene.find_slot().ok_or(\"no slot\")?;\n\tobject.set_model(gl, Some(\"mannequin.fbx\"), Some(fbx_bytes))?;\n\tfor warning in object.get_model_warning_list() {\n\t\tprintln!(\"{}\", warning);\n\t}\n\tOk(())\n}",
+									"code": "use vanilla::{GlContext, Scene3D};\n\nfn show_model(gl: &GlContext, scene: &Scene3D, fbx_bytes: &[u8]) -> Result<(), String> {\n\tlet object = scene.find_slot().ok_or(\"no slot\")?;\n\tobject.set_model(gl, Some(\"mannequin.fbx\"), Some(fbx_bytes))?;\n\tfor warning in object.get_model_warning_list() {\n\t\tprintln!(\"{}: {}\", warning.code, warning.name_list.join(\", \"));\n\t}\n\tOk(())\n}",
 									"language": "rust"
 								}
 							]
@@ -152336,8 +152716,8 @@
 									"name": "values",
 									"type": "Value",
 									"description": {
-										"ko": "고칠 칸의 객체. (isOrthographic, fieldOfView 세로 시야각 라디안, orthographicHeight, nearDistance, farDistance, eyePosition, targetPosition, upDirection, fit)",
-										"en": "Object of the fields to change. (isOrthographic, fieldOfView as the vertical field of view in radians, orthographicHeight, nearDistance, farDistance, eyePosition, targetPosition, upDirection, fit)"
+										"ko": "고칠 칸의 객체. (isOrthographic, fieldOfView 세로 시야각 라디안, orthographicHeight, nearDistance, farDistance, eyePosition, targetPosition, upDirection, parent, fit)",
+										"en": "An object with the fields to change. (isOrthographic, fieldOfView vertical field of view in radians, orthographicHeight, nearDistance, farDistance, eyePosition, targetPosition, upDirection, parent, fit)"
 									}
 								}
 							],
@@ -152349,8 +152729,8 @@
 								}
 							},
 							"description": {
-								"ko": "카메라의 값 고치기. (준 칸만, null 인 칸은 지워 처음 값으로, 없는 이름이면 새로 짓는다)\n- 값은 월드의 자리다. fit 을 적은 카메라는 보는 쪽(eyePosition 에서 targetPosition)만 쓰고 거리와 보는 곳은 물체에 맞춘다.",
-								"en": "Changes the values of a camera. (only the fields that are passed, a null field is removed and returns to the initial value, an unknown name builds a new one)\n- Values are positions in the world. A camera with fit uses only the viewing side (from eyePosition to targetPosition) and fits the distance and the target to the object."
+								"ko": "카메라의 값 고치기. (준 칸만, null 인 칸은 지워 처음 값으로, 없는 이름이면 새로 짓는다)\n- 값은 월드의 자리다. parent 에 물체의 이름을 적으면 그 물체의 좌표로 읽고 물체를 따라간다. fit 을 적은 카메라는 보는 쪽(eyePosition 에서 targetPosition)만 쓰고 거리와 보는 곳은 물체에 맞춘다.",
+								"en": "Changes the values of a camera. (only the fields that are passed, a null field is removed and returns to the initial value, an unknown name builds a new one)\n- Values are world positions. Write the name of an object in parent to read them in that object's coordinates and follow the object. A camera with fit uses only the viewing direction (from eyePosition to targetPosition) and fits the distance and the target to the object."
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
@@ -153004,8 +153384,8 @@
 								}
 							},
 							"description": {
-								"ko": "물체의 이름 바꾸기. (딸린 물체의 parent 와 카메라의 fit.object 가 따라 바뀐다, 화면은 그대로, 앞서 받은 손잡이의 get_name 도 새 이름이다)\n- 구운 라이트맵은 구울 때의 이름으로 찾으므로, 라이트맵이 걸린 씬이면 앞의 이름을 lightmapName 에 적어 둔다.",
-								"en": "Renames an object. (parent of attached objects and fit.object of cameras change along, the picture stays the same, get_name of handles received earlier also gives the new name)\n- A baked lightmap is found by the name at baking time, so for a scene with a lightmap, the previous name is written in lightmapName."
+								"ko": "물체의 이름 바꾸기. (딸린 물체와 카메라와 반사 프로브의 parent, 카메라의 fit.object 가 따라 바뀐다, 화면은 그대로, 앞서 받은 손잡이의 get_name 도 새 이름이다)\n- 구운 라이트맵은 구울 때의 이름으로 찾으므로, 라이트맵이 걸린 씬이면 앞의 이름을 lightmapName 에 적어 둔다.",
+								"en": "Renames an object. (the parent of attached objects, cameras and reflection probes and fit.object of cameras change with it, the picture stays the same, and get_name of handles received earlier also gives the new name)\n- A baked lightmap is found by the name at baking time, so for a scene with a lightmap, the previous name is written in lightmapName."
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
@@ -153101,8 +153481,8 @@
 								}
 							],
 							"description": {
-								"ko": "물체 빼기. (딸린 물체도 같이 뺀다)",
-								"en": "Removes an object. (objects that belong to it are removed too)"
+								"ko": "물체 빼기. (딸린 물체와 카메라와 반사 프로브도 같이 뺀다)",
+								"en": "Removes an object. (attached objects, cameras and reflection probes are removed too)"
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
@@ -153136,8 +153516,8 @@
 								}
 							],
 							"description": {
-								"ko": "물체 여럿 빼기. (딸린 물체도 같이 뺀다)",
-								"en": "Removes several objects. (attached objects are removed too)"
+								"ko": "물체 여럿 빼기. (딸린 물체와 카메라와 반사 프로브도 같이 뺀다)",
+								"en": "Removes several objects. (attached objects, cameras and reflection probes are removed too)"
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
@@ -153232,6 +153612,82 @@
 								"class": "Scene3D",
 								"name": "getBounds"
 							}
+						},
+						{
+							"kind": "method",
+							"name": "raycast",
+							"signature": "pub fn raycast(&self, gl: &GlContext, origin: Vector3, direction: Vector3, maximum_distance: f64, options: &SceneRaycastOptions3D<'_>) -> Option<SceneRaycastHit3D>",
+							"params": [
+								{
+									"name": "gl",
+									"type": "&GlContext",
+									"description": {
+										"ko": "GL 컨텍스트. (모형의 자세를 셈할 때 쓴다)",
+										"en": "The GL context. (used to compute the pose of models)"
+									}
+								},
+								{
+									"name": "origin",
+									"type": "Vector3",
+									"description": {
+										"ko": "월드의 시작 자리.",
+										"en": "The start position in the world."
+									}
+								},
+								{
+									"name": "direction",
+									"type": "Vector3",
+									"description": {
+										"ko": "방향. (길이는 상관없다, 0 이면 None 을 돌려준다)",
+										"en": "The direction. (its length does not matter; returns None if it is 0)"
+									}
+								},
+								{
+									"name": "maximum_distance",
+									"type": "f64",
+									"description": {
+										"ko": "볼 거리. (미터, 끝없이 보려면 f64::INFINITY)",
+										"en": "Distance to look. (meters, f64::INFINITY to look endlessly)"
+									}
+								},
+								{
+									"name": "options",
+									"type": "&SceneRaycastOptions3D<'_>",
+									"description": {
+										"ko": "숨긴 물체도 맞힐지와 거르는 함수. (보통 SceneRaycastOptions3D::default())",
+										"en": "Whether to hit hidden objects too, and the filter function. (usually SceneRaycastOptions3D::default())"
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<SceneRaycastHit3D>",
+								"description": {
+									"ko": "맞은 물체와 자리. (없으면 None)",
+									"en": "The object that was hit and the position. (None if there is none)"
+								}
+							},
+							"description": {
+								"ko": "광선에 맞는 가장 가까운 물체. (클릭과 터치로 고르기, 시야가 가렸는지 보기, 유니티의 Physics.Raycast, 언리얼의 LineTrace 자리)\n- 충돌체가 아니라 그려지는 세모를 맞힌다. 도형, 모형(건 클립의 지금 자세, 모프는 보지 않는다), 지형, 뿌리기(심은 것 하나까지, 가장 가까운 단계의 모양)다.\n- 세모는 앞뒤를 가리지 않고, 재질의 투명한 자리도 맞는다. 숨긴 드로어블은 맞지 않는다.\n- 경계 상자로 먼저 거르고 가까운 것부터 세모를 본다. 아직 읽는 중인 물체는 맞지 않는다.",
+								"en": "The nearest object hit by a ray. (picking with clicks and touches, checking whether a view is blocked; the place of Unity's Physics.Raycast and Unreal's LineTrace)\n- It hits the triangles that are drawn, not colliders: shapes, models (the current pose of the clip that is set; morphs are not considered), terrain and foliage (down to a single instance, using the shape of the nearest level).\n- Both sides of a triangle are hit, and so are transparent parts of a material. Hidden drawables are not hit.\n- Bounding boxes filter first, then triangles are checked from the nearest. Objects that are still loading are not hit."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "Scene3D",
+								"name": "raycast"
+							},
+							"examples": [
+								{
+									"title": {
+										"ko": "화면에서 누른 자리의 물체 고르기",
+										"en": "Picking the object at the pressed position on the screen"
+									},
+									"code": "use vanilla::{GlContext, Rect, Scene3D, SceneObject3D, SceneRaycastOptions3D, Vector2};\n\nfn pick_item(gl: &GlContext, scene: &Scene3D, touch_position: Vector2, view_rect: Rect) -> Option<SceneObject3D> {\n\tlet ray = scene.get_camera().unproject_to_ray(touch_position, view_rect)?;\n\tlet is_item = |object: &SceneObject3D, _: Option<&SceneObject3D>| object.get_tag() == \"item\";\n\tlet mut options = SceneRaycastOptions3D::default();\n\toptions.filter = Some(&is_item);\n\tscene.raycast(gl, ray.origin, ray.direction, 100.0, &options).map(|hit| hit.object)\n}",
+									"language": "rust"
+								}
+							]
 						},
 						{
 							"kind": "method",
@@ -166950,8 +167406,8 @@
 									"name": "time",
 									"type": "f64",
 									"description": {
-										"ko": "클립 시각. (초, 클립 길이를 넘으면 되감아 읽는다)",
-										"en": "Clip time. (seconds, wraps around when it passes the length of the clip)"
+										"ko": "클립 시각. (초, 클립 길이를 넘으면 되감아 읽는다, 되풀이를 껐으면 끝 자세다)",
+										"en": "Clip time. (seconds; wraps around past the clip length, or gives the last pose when looping is off)"
 									}
 								}
 							],
@@ -166977,6 +167433,68 @@
 									"language": "rust"
 								}
 							]
+						},
+						{
+							"kind": "method",
+							"name": "set_animation_loop",
+							"signature": "pub fn set_animation_loop(&mut self, is_loop: bool)",
+							"params": [
+								{
+									"name": "is_loop",
+									"type": "bool",
+									"description": {
+										"ko": "되풀이할지.",
+										"en": "Whether to loop."
+									}
+								}
+							],
+							"description": {
+								"ko": "돌리는 클립의 되풀이 설정. (원본 setAnimationLoop, 처음 true. 끄면 클립의 끝에서 그 자세로 멈춘다, 문 열기나 쓰러지기처럼 한 번만 도는 것)\n- play_animation 으로 다른 클립을 걸면 다시 되풀이한다. 끄려면 걸고 나서 부른다. 앞 클립은 제 되풀이대로 넘어가며 섞인다.\n- 끝났는지는 get_animation_time 이 클립의 길이에 닿았는지로 안다.",
+								"en": "Sets whether the playing clip loops. (original setAnimationLoop, true at first. When off, it stops at the pose at the end of the clip; for things that play once, such as opening a door or falling down)\n- Setting another clip with play_animation makes it loop again. To turn looping off, call this after setting the clip. The previous clip keeps its own loop setting while it blends out.\n- To know whether it has finished, check whether get_animation_time has reached the length of the clip."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/skinnedmodel.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/skinnedmodel",
+								"class": "SkinnedModel",
+								"name": "setAnimationLoop"
+							},
+							"examples": [
+								{
+									"title": {
+										"ko": "한 번만 돌고 끝 자세로 멈추기",
+										"en": "Playing once and stopping at the last pose"
+									},
+									"code": "use vanilla::SkinnedModel;\n\nlet glb_bytes = std::fs::read(\"examples/assets/ancientmountain/fox.glb\").unwrap();\nlet (json, binary_buffer) = SkinnedModel::read_glb_chunks(&glb_bytes).unwrap();\nlet mut skinned_model = SkinnedModel::create_without_shader_program();\nskinned_model.interpret_content(&json, &binary_buffer).unwrap();\nskinned_model.play_animation(\"Survey\", 0.0);\nskinned_model.set_animation_loop(false);\nskinned_model.update(60.0);\nlet duration = skinned_model.get_animation_list().iter().find(|animation| animation.name == \"Survey\").unwrap().duration;\nassert_eq!(skinned_model.get_animation_time(), duration);",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "method",
+							"name": "is_animation_loop",
+							"signature": "pub fn is_animation_loop(&self) -> bool",
+							"params": [],
+							"returns": {
+								"type": "bool",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "돌리는 클립이 되풀이하는지. (원본 isAnimationLoop)",
+								"en": "Whether the playing clip loops. (original isAnimationLoop)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/skinnedmodel.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/skinnedmodel",
+								"class": "SkinnedModel",
+								"name": "isAnimationLoop"
+							}
 						},
 						{
 							"kind": "method",
@@ -167045,6 +167563,51 @@
 								"class": "SkinnedModel",
 								"name": "sampleAnimation"
 							}
+						},
+						{
+							"kind": "method",
+							"name": "sample_animation_with",
+							"signature": "pub fn sample_animation_with(&mut self, animation_index: usize, time: f64, blend_weight: f64, is_loop: bool)",
+							"params": [
+								{
+									"name": "animation_index",
+									"type": "usize",
+									"description": {
+										"ko": "클립 인덱스. (밖이면 무시)",
+										"en": "Clip index. (ignored if out of range)"
+									}
+								},
+								{
+									"name": "time",
+									"type": "f64",
+									"description": {
+										"ko": "클립 시간. (초)",
+										"en": "Clip time. (seconds)"
+									}
+								},
+								{
+									"name": "blend_weight",
+									"type": "f64",
+									"description": {
+										"ko": "섞는 비율. (0 ~ 1)",
+										"en": "Blend ratio. (0 to 1)"
+									}
+								},
+								{
+									"name": "is_loop",
+									"type": "bool",
+									"description": {
+										"ko": "되감아 읽을지. (false 면 클립의 처음과 끝에서 멈춘다)",
+										"en": "Whether to wrap around when reading. (when false it stops at the start and the end of the clip)"
+									}
+								}
+							],
+							"description": {
+								"ko": "애니메이션 샘플링. (sample_animation 에 되감아 읽을지를 더한 것, 원본 sampleAnimation 의 isLoop)",
+								"en": "Samples an animation. (sample_animation with a choice of whether to wrap around, isLoop of the original sampleAnimation)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/skinnedmodel.rs"
 						},
 						{
 							"kind": "method",
@@ -204401,6 +204964,71 @@
 					]
 				},
 				{
+					"name": "ViewRay",
+					"kind": "struct",
+					"summary": {
+						"ko": "화면의 자리에서 나간 시선. (Camera3D::unproject_to_ray 가 준다)",
+						"en": "The line of sight from a position on the screen. (given by Camera3D::unproject_to_ray)"
+					},
+					"traits": [
+						"Clone",
+						"Copy",
+						"Debug",
+						"PartialEq"
+					],
+					"source": "src/graphics3d/camera3d.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "origin",
+							"signature": "pub origin: Vector3",
+							"params": [],
+							"returns": {
+								"type": "Vector3",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "월드의 시작 자리. (가까운 면 위)",
+								"en": "The start position in the world. (on the near plane)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/camera3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "direction",
+							"signature": "pub direction: Vector3",
+							"params": [],
+							"returns": {
+								"type": "Vector3",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "길이 1 의 방향.",
+								"en": "A direction of length 1."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/camera3d.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "시선 위의 점",
+								"en": "A point on the line of sight"
+							},
+							"code": "use vanilla::{Vector3, ViewRay};\n\nfn read_point(ray: &ViewRay, distance: f64) -> Vector3 {\n\tray.origin + ray.direction * distance\n}",
+							"language": "rust"
+						}
+					]
+				},
+				{
 					"name": "Camera3D",
 					"kind": "struct",
 					"summary": {
@@ -205408,6 +206036,58 @@
 										"en": "With a camera looking forward, the bottom edge hits the floor and the top edge is sky, so None"
 									},
 									"code": "use vanilla::{Camera3D, Rect, Vector2, Vector3};\n\nlet mut camera = Camera3D::new();\ncamera.look_at(Vector3::create(0.0, 1.0, 0.0), Vector3::create(0.0, 1.0, -10.0), Vector3::up());\nlet view_rect = Rect::create(0.0, 0.0, 400.0, 400.0);\n\nlet ground_point = camera.unproject_to_plane(Vector2::create(200.0, 400.0), 0.0, view_rect).unwrap();\nassert_eq!(ground_point.y, 0.0);\nassert!(ground_point.z < 0.0);\nassert_eq!(camera.unproject_to_plane(Vector2::create(200.0, 0.0), 0.0, view_rect), None);",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "method",
+							"name": "unproject_to_ray",
+							"signature": "pub fn unproject_to_ray(&self, view_position: Vector2, view_rect: Rect) -> Option<ViewRay>",
+							"params": [
+								{
+									"name": "view_position",
+									"type": "Vector2",
+									"description": {
+										"ko": "시선이 나가는 자리. (view_rect 와 같은 좌표)",
+										"en": "The position the line of sight goes through. (same coordinates as view_rect)"
+									}
+								},
+								{
+									"name": "view_rect",
+									"type": "Rect",
+									"description": {
+										"ko": "3D 를 그리는 사각형.",
+										"en": "The rectangle where 3D is drawn."
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<ViewRay>",
+								"description": {
+									"ko": "월드의 시작 자리와 길이 1 의 방향. (view_rect 크기가 0 이하거나 뒤집을 수 없는 행렬이면 None)",
+									"en": "The start position in the world and a direction of length 1. (None if the size of view_rect is 0 or less or the matrix cannot be inverted)"
+								}
+							},
+							"description": {
+								"ko": "view_rect 안의 자리에서 나간 시선. (클릭하고 터치한 자리로 3D 물체를 고를 때 Scene3D::raycast 에 준다)\n- 시작은 가까운 면 위의 점이다. 원근이면 눈에서 퍼지고, 직교면 서로 나란하다.",
+								"en": "The line of sight from a position inside view_rect. (give it to Scene3D::raycast to pick 3D objects at a clicked or touched position)\n- The start is a point on the near plane. In perspective the rays spread from the eye, and in orthographic they are parallel."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/camera3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/camera3d",
+								"class": "Camera3D",
+								"name": "unprojectToRay"
+							},
+							"examples": [
+								{
+									"title": {
+										"ko": "화면 가운데로 나간 시선",
+										"en": "The line of sight through the center of the screen"
+									},
+									"code": "use vanilla::{Camera3D, Rect, Vector2, Vector3};\n\nlet mut camera = Camera3D::new();\ncamera.look_at(Vector3::create(0.0, 0.0, 10.0), Vector3::create(0.0, 0.0, 0.0), Vector3::up());\nlet ray = camera.unproject_to_ray(Vector2::create(320.0, 180.0), Rect::create(0.0, 0.0, 640.0, 360.0)).unwrap();\nassert!((ray.direction.z + 1.0).abs() < 0.001);\nassert!(ray.origin.z < 10.0);",
 									"language": "rust"
 								}
 							]
@@ -208837,8 +209517,8 @@
 		{
 			"name": "graphics3d/foliage3d",
 			"summary": {
-				"ko": "뿌리기 그리기. (vanilla.js graphics3d/foliage3d.js 의 Foliage3D, FoliageData 의 나무, 풀, 바위를 칸 단위로 골라 종류와 단계마다 인스턴스 그리기 한 번으로, 유니티 Terrain 의 나무와 디테일, 언리얼 Foliage 자리)\n- 고르기: 칸마다 절두체와 단계의 거리로 거른다. 심은 것 하나하나는 정점 셰이더가 거리로 단계를 고르고 바람을 준다. 매 프레임 CPU 가 심은 것마다 돌지 않는다.\n- 올리기: 보이는 칸의 목록이나 칸의 내용이 바뀐 단계만, 바뀐 칸부터 뒤로 다시 올린다. 카메라가 멈춰 있으면 아무것도 올리지 않는다.\n- 단계: set_type_levels 가 종류의 단계마다 메시와 재질을 준다. 거리는 FoliageData 의 단계 end_distance 이고 엔진 전역 LOD 배율(Engine::set_lod_bias)이 곱해진다.\n  단계 사이와 끝 거리에서는 fade_ratio 만큼의 폭에서 엇갈린 디더로 바뀐다. (LodGroup 의 교차 페이드와 같은 디더, 그림자와 선의 판도 같이)\n- 그림자: 종류의 shadow_distance 안의 것만, 화면 밖의 칸도 드리운다. 그리기 줄에는 그림자만 드리우는 항목으로 따로 담는다. (is_shadow_only)\n- 점광: 장면의 점광과 스포트라이트가 여덟보다 많으면 칸마다 그 칸에 닿는 센 여덟을 고른다. 그리기 수는 늘지 않는다. (LightEnvironment 의 설명)\n  한 칸에 닿는 빛이 여덟보다 많으면 FoliageData 의 cell_size 를 줄인다.\n- 재질: LitMaterial, UnlitMaterial, 툰 재질을 모두 받는다. 부분마다의 꼴은 DrawQueue3D::add_mesh 와 같다. (바깥선, 알파 시험, 양면, 스텐실) 심은 것의 틴트는 바탕색에 곱한다.\n- 바람: set_wind 로 방향과 세기와 빠르기를 준다. 종류의 wind_influence 를 곱하고, 바람이 없거나 0 인 종류는 셈이 셰이더에 없다.\n- 자리: 심은 것의 자리는 set_position 이 정한 원점에서 잰다. Terrain3D::set_position 과 같은 값을 주면 지형 자료의 좌표로 심은 것이 지형 위에 놓인다.\n- 칸은 update 에 준 카메라로 고른다. 반사 프로브나 거울처럼 다른 카메라로 그리는 것에는 그 칸만 보인다.\n- 원본과 다른 것: GL 컨텍스트와 렌더러를 함수마다 받는다. 메시와 재질은 Rc 로 나눠 쥔다. (메시는 부른 쪽이 지운다) 부분은 구조체(FoliagePart)이고 원본의 material 칸은 툰 재질(material)과 셰이더를 든 재질(mesh_material)로 나뉜다.",
-				"en": "Foliage drawing. (Foliage3D of vanilla.js graphics3d/foliage3d.js, selects the trees, grass and rocks of FoliageData cell by cell and draws them with one instanced draw per type and level, the place of Unity Terrain trees and details and of Unreal Foliage)\n- Selection: each cell is culled by the frustum and the level distance. For each placed object, the vertex shader picks the level by distance and applies the wind. The CPU does not run over every placed object each frame.\n- Uploading: only the levels whose list of visible cells or cell contents changed are uploaded again, from the changed cell onward. While the camera is still, nothing is uploaded.\n- Levels: set_type_levels gives a mesh and a material for each level of a type. The distance is the level end_distance of FoliageData, multiplied by the engine-wide LOD bias (Engine::set_lod_bias).\n  Between levels and at the end distance, it changes with interleaved dithering over a width of fade_ratio. (the same dithering as the LodGroup cross fade, the shadow and the line target too)\n- Shadows: only objects within the shadow_distance of the type cast them, including cells off screen. They are put in the draw queue separately as items that only cast shadows. (is_shadow_only)\n- Point lights: if the scene has more than eight point lights and spotlights, each cell picks the eight strongest that reach it. The number of draws does not grow. (see the description of LightEnvironment)\n  If more than eight lights reach one cell, reduce cell_size of FoliageData.\n- Materials: LitMaterial, UnlitMaterial and toon materials are all accepted. The style of each part is the same as DrawQueue3D::add_mesh. (outline, alpha test, double sided, stencil) The tint of a placed object is multiplied with the base color.\n- Wind: give the direction, strength and speed with set_wind. It is multiplied by the wind_influence of the type, and with no wind, or for a type where it is 0, the math is not in the shader.\n- Position: positions of placed objects are measured from the origin set by set_position. Give it the same value as Terrain3D::set_position and objects placed in the coordinates of the terrain data sit on the terrain.\n- Cells are selected with the camera given to update. Anything drawn with another camera, such as a reflection probe or a mirror, shows only those cells.\n- Differences from the original: each function takes the GL context and the renderer. Meshes and materials are shared with Rc. (the caller deletes the meshes) A part is a struct (FoliagePart), and the material field of the original is split into the toon material (material) and the material that carries a shader (mesh_material)."
+				"ko": "뿌리기 그리기. (vanilla.js graphics3d/foliage3d.js 의 Foliage3D, FoliageData 의 나무, 풀, 바위를 칸 단위로 골라 종류와 단계마다 인스턴스 그리기 한 번으로, 유니티 Terrain 의 나무와 디테일, 언리얼 Foliage 자리)\n- 고르기: 칸마다 절두체와 단계의 거리로 거른다. 심은 것 하나하나는 정점 셰이더가 거리로 단계를 고르고 바람을 준다. 매 프레임 CPU 가 심은 것마다 돌지 않는다.\n- 올리기: 보이는 칸의 목록이나 칸의 내용이 바뀐 단계만, 바뀐 칸부터 뒤로 다시 올린다. 카메라가 멈춰 있으면 아무것도 올리지 않는다.\n- 단계: set_type_levels 가 종류의 단계마다 메시와 재질을 준다. 거리는 FoliageData 의 단계 end_distance 이고 엔진 전역 LOD 배율(Engine::set_lod_bias)이 곱해진다.\n  단계 사이와 끝 거리에서는 fade_ratio 만큼의 폭에서 엇갈린 디더로 바뀐다. (LodGroup 의 교차 페이드와 같은 디더, 그림자와 선의 판도 같이)\n- 밀도 배율: is_density_scaled 를 켠 종류는 엔진 전역 밀도 배율(Engine::set_foliage_density_scale)만큼만 올려 그린다. 빠지는 것은 심은 자리로 정해져 카메라가 움직여도 같다.\n- 그림자: 종류의 shadow_distance 안의 것만, 화면 밖의 칸도 드리운다. 그리기 줄에는 그림자만 드리우는 항목으로 따로 담는다. (is_shadow_only)\n- 점광: 장면의 점광과 스포트라이트가 여덟보다 많으면 칸마다 그 칸에 닿는 센 여덟을 고른다. 그리기 수는 늘지 않는다. (LightEnvironment 의 설명)\n  한 칸에 닿는 빛이 여덟보다 많으면 FoliageData 의 cell_size 를 줄인다.\n- 재질: LitMaterial, UnlitMaterial, 툰 재질을 모두 받는다. 부분마다의 꼴은 DrawQueue3D::add_mesh 와 같다. (바깥선, 알파 시험, 양면, 스텐실) 심은 것의 틴트는 바탕색에 곱한다.\n- 바람: set_wind 로 방향과 세기와 빠르기를 준다. 종류의 wind_influence 를 곱하고, 바람이 없거나 0 인 종류는 셈이 셰이더에 없다.\n- 자리: 심은 것의 자리는 set_position 이 정한 원점에서 잰다. Terrain3D::set_position 과 같은 값을 주면 지형 자료의 좌표로 심은 것이 지형 위에 놓인다.\n- 칸은 update 에 준 카메라로 고른다. 반사 프로브나 거울처럼 다른 카메라로 그리는 것에는 그 칸만 보인다.\n- 원본과 다른 것: GL 컨텍스트와 렌더러를 함수마다 받는다. 메시와 재질은 Rc 로 나눠 쥔다. (메시는 부른 쪽이 지운다) 부분은 구조체(FoliagePart)이고 원본의 material 칸은 툰 재질(material)과 셰이더를 든 재질(mesh_material)로 나뉜다.",
+				"en": "Foliage drawing. (Foliage3D of vanilla.js graphics3d/foliage3d.js, selects the trees, grass and rocks of FoliageData cell by cell and draws them with one instanced draw per type and level, the place of Unity Terrain trees and details and of Unreal Foliage)\n- Selection: each cell is culled by the frustum and the level distance. For each placed object, the vertex shader picks the level by distance and applies the wind. The CPU does not run over every placed object each frame.\n- Uploading: only the levels whose list of visible cells or cell contents changed are uploaded again, from the changed cell onward. While the camera is still, nothing is uploaded.\n- Levels: set_type_levels gives a mesh and a material for each level of a type. The distance is the level end_distance of FoliageData, multiplied by the engine-wide LOD bias (Engine::set_lod_bias).\n  Between levels and at the end distance, it changes with interleaved dithering over a width of fade_ratio. (the same dithering as the LodGroup cross fade, the shadow and the line target too)\n- Density scale: types with is_density_scaled on are uploaded and drawn only by the share of the engine-wide density scale (Engine::set_foliage_density_scale). Which instances are left out is decided by where they are planted, so it stays the same as the camera moves.\n- Shadows: only objects within the shadow_distance of the type cast them, including cells off screen. They are put in the draw queue separately as items that only cast shadows. (is_shadow_only)\n- Point lights: if the scene has more than eight point lights and spotlights, each cell picks the eight strongest that reach it. The number of draws does not grow. (see the description of LightEnvironment)\n  If more than eight lights reach one cell, reduce cell_size of FoliageData.\n- Materials: LitMaterial, UnlitMaterial and toon materials are all accepted. The style of each part is the same as DrawQueue3D::add_mesh. (outline, alpha test, double sided, stencil) The tint of a placed object is multiplied with the base color.\n- Wind: give the direction, strength and speed with set_wind. It is multiplied by the wind_influence of the type, and with no wind, or for a type where it is 0, the math is not in the shader.\n- Position: positions of placed objects are measured from the origin set by set_position. Give it the same value as Terrain3D::set_position and objects placed in the coordinates of the terrain data sit on the terrain.\n- Cells are selected with the camera given to update. Anything drawn with another camera, such as a reflection probe or a mirror, shows only those cells.\n- Differences from the original: each function takes the GL context and the renderer. Meshes and materials are shared with Rc. (the caller deletes the meshes) A part is a struct (FoliagePart), and the material field of the original is split into the toon material (material) and the material that carries a shader (mesh_material)."
 			},
 			"classes": [
 				{
@@ -209763,8 +210443,8 @@
 		{
 			"name": "graphics3d/foliagedata",
 			"summary": {
-				"ko": "뿌리기 자료. (vanilla.js graphics3d/foliagedata.js 의 FoliageData, 나무, 풀, 바위의 종류와 심은 것들, 유니티 TerrainData 의 Tree 와 Detail, 언리얼 Foliage 자리)\n- 좌표는 놓일 면의 기준이다. 지형에 심으면 TerrainData 와 같은 지형 기준 좌표(미터)다. 그리기는 Foliage3D 가 맡고, 옮긴 지형이면 Foliage3D::set_position 을 지형과 같게 준다.\n- 종류(FoliageType): 이름, 단계(source 는 모델이나 메시를 가리키는 글로 엔진은 풀이하지 않는다, end_distance 는 그 단계를 그리는 끝 거리), 뿌릴 때의 값, 그리는 거리의 값이다.\n- 심은 것(FoliageInstance): 번호(id)와 자리, 돌림, 너비 배율, 높이 배율, 틴트. 번호는 이 자료 안에서 늘어나기만 하고 되돌려도 그대로다. 파일에는 담지 않는다. (읽으면 1 부터 다시 매긴다)\n- 편집: 붓(FoliageBrush)으로 뿌리고(scatter) 지우고(erase), 하나씩 놓고(place_instance, add_instance) 고치고(update_instance) 뺀다(remove_instances).\n  면은 부르는 쪽이 준다. TerrainData 를 그대로 주거나, (x, z) 를 받아 Option<FoliageSurfacePoint> 를 돌려주는 함수, 또는 FoliageSurface 를 구현한 것을 준다.\n- 되돌리기: 편집 함수는 모두 바뀐 것(FoliageChange)을 돌려준다. (바뀐 것이 없으면 None) revert_change 로 되돌리고 apply_change 로 다시 한다. 붓질 하나로 모을 때는 FoliageData::unite_changes.\n- 지형의 높이를 고친 뒤에는 snap_to_surface 로 그 네모 안의 것을 땅에 다시 붙인다. (네모는 FoliageData::read_terrain_area)\n- 파일: write_bytes 와 create_from_bytes. 두 엔진이 같은 꼴을 읽고 쓴다. 모두 리틀 엔디언이다.\n  0 \"VFOL\", 4 판 번호(u32, 지금 1), 8 칸 크기(f64), 16 종류 수(u32), 20 비움(u32, 0). 그 뒤 종류마다\n  이름(u32 바이트 수와 UTF-8), 단계 수(u32), 단계마다 source(u32 바이트 수와 UTF-8)와 endDistance(f64), 수 칸 18 개(f64, fadeRatio, shadowDistance, density, minimumSpacing, minimumScale, maximumScale, heightVariation, minimumYaw, maximumYaw, surfaceAlign, minimumSlope, maximumSlope, minimumHeight, maximumHeight, layerIndex, minimumLayerWeight, verticalOffset, windInfluence),\n  minimumTint 와 maximumTint(f64 x 6), 심은 수(u32), 심은 것마다 36 바이트(f32 x 8 자리 셋, 너비 배율, 돌림 x, y, z, 높이 배율, u8 x 4 틴트).\n- 뿌리기의 셈은 정수와 사칙과 제곱근만 써서, 씨앗이 같으면 두 엔진이 같은 자리에 심는다.\n- 원본과 다른 것: 종류, 붓, 심은 것, 놓기 값, 네모, 바뀐 것이 구조체이고, 원본의 null 과 레이어 번호 -1 은 None 이다. update_instance 는 심은 것의 값을 통째로 받는다. (get_instance 로 얻어 고칠 칸만 바꾼다)",
-				"en": "Foliage data. (FoliageData of vanilla.js graphics3d/foliagedata.js, the types of trees, grass and rocks and the placed objects, the place of Unity TerrainData Tree and Detail and of Unreal Foliage)\n- Coordinates are relative to the surface they are placed on. When placed on a terrain, they are the same terrain-local coordinates (meters) as TerrainData. Foliage3D does the drawing, and for a moved terrain give Foliage3D::set_position the same value as the terrain.\n- Type (FoliageType): name, levels (source is a string that points to a model or a mesh and the engine does not interpret it, end_distance is the end distance up to which that level is drawn), values for scattering, and values for the drawing distances.\n- Placed object (FoliageInstance): number (id), position, rotation, width scale, height scale and tint. Numbers only increase within this data and stay the same after undo. They are not stored in the file. (on read they are numbered again from 1)\n- Editing: scatter (scatter) and erase (erase) with a brush (FoliageBrush), place one at a time (place_instance, add_instance), change (update_instance) and remove (remove_instances).\n  The caller gives the surface. Give a TerrainData as it is, a function that takes (x, z) and returns Option<FoliageSurfacePoint>, or something that implements FoliageSurface.\n- Undo: every editing function returns what changed (FoliageChange). (None when nothing changed) Undo it with revert_change and redo it with apply_change. To gather them into one brush stroke, use FoliageData::unite_changes.\n- After you edit the height of the terrain, attach the objects in that rectangle to the ground again with snap_to_surface. (the rectangle comes from FoliageData::read_terrain_area)\n- File: write_bytes and create_from_bytes. Both engines read and write the same format. Everything is little endian.\n  0 \"VFOL\", 4 version number (u32, currently 1), 8 cell size (f64), 16 type count (u32), 20 reserved (u32, 0). After that, for each type\n  name (u32 byte count and UTF-8), level count (u32), for each level source (u32 byte count and UTF-8) and endDistance (f64), 18 number fields (f64, fadeRatio, shadowDistance, density, minimumSpacing, minimumScale, maximumScale, heightVariation, minimumYaw, maximumYaw, surfaceAlign, minimumSlope, maximumSlope, minimumHeight, maximumHeight, layerIndex, minimumLayerWeight, verticalOffset, windInfluence),\n  minimumTint and maximumTint (f64 x 6), placed object count (u32), 36 bytes for each placed object (f32 x 8 three for position, width scale, rotation x, y, z, height scale, u8 x 4 tint).\n- The scattering math uses only integers, the four basic operations and square roots, so with the same seed both engines place at the same positions.\n- Differences from the original: the type, brush, placed object, placing values, rectangle and change are structs, and null and the layer number -1 of the original are None. update_instance takes all the values of a placed object. (get it with get_instance and change only the fields you need)"
+				"ko": "뿌리기 자료. (vanilla.js graphics3d/foliagedata.js 의 FoliageData, 나무, 풀, 바위의 종류와 심은 것들, 유니티 TerrainData 의 Tree 와 Detail, 언리얼 Foliage 자리)\n- 좌표는 놓일 면의 기준이다. 지형에 심으면 TerrainData 와 같은 지형 기준 좌표(미터)다. 그리기는 Foliage3D 가 맡고, 옮긴 지형이면 Foliage3D::set_position 을 지형과 같게 준다.\n- 종류(FoliageType): 이름, 단계(source 는 모델이나 메시를 가리키는 글로 엔진은 풀이하지 않는다, end_distance 는 그 단계를 그리는 끝 거리), 뿌릴 때의 값, 그리는 거리의 값이다.\n- 심은 것(FoliageInstance): 번호(id)와 자리, 돌림, 너비 배율, 높이 배율, 틴트. 번호는 이 자료 안에서 늘어나기만 하고 되돌려도 그대로다. 파일에는 담지 않는다. (읽으면 1 부터 다시 매긴다)\n- 편집: 붓(FoliageBrush)으로 뿌리고(scatter) 지우고(erase), 하나씩 놓고(place_instance, add_instance) 고치고(update_instance) 뺀다(remove_instances).\n  면은 부르는 쪽이 준다. TerrainData 를 그대로 주거나, (x, z) 를 받아 Option<FoliageSurfacePoint> 를 돌려주는 함수, 또는 FoliageSurface 를 구현한 것을 준다.\n- 되돌리기: 편집 함수는 모두 바뀐 것(FoliageChange)을 돌려준다. (바뀐 것이 없으면 None) revert_change 로 되돌리고 apply_change 로 다시 한다. 붓질 하나로 모을 때는 FoliageData::unite_changes.\n- 지형의 높이를 고친 뒤에는 snap_to_surface 로 그 네모 안의 것을 땅에 다시 붙인다. (네모는 FoliageData::read_terrain_area)\n- 파일: write_bytes 와 create_from_bytes. 두 엔진이 같은 꼴을 읽고 쓴다. 모두 리틀 엔디언이다.\n  0 \"VFOL\", 4 판 번호(u32, 1 이나 2, 밀도 배율을 받는 종류가 있을 때만 2), 8 칸 크기(f64), 16 종류 수(u32), 20 비움(u32, 0). 그 뒤 종류마다\n  이름(u32 바이트 수와 UTF-8), 단계 수(u32), 단계마다 source(u32 바이트 수와 UTF-8)와 endDistance(f64), 수 칸 18 개(f64, fadeRatio, shadowDistance, density, minimumSpacing, minimumScale, maximumScale, heightVariation, minimumYaw, maximumYaw, surfaceAlign, minimumSlope, maximumSlope, minimumHeight, maximumHeight, layerIndex, minimumLayerWeight, verticalOffset, windInfluence),\n  minimumTint 와 maximumTint(f64 x 6), 판 2 면 밀도 배율을 받는지(u32, 0 이나 1), 심은 수(u32), 심은 것마다 36 바이트(f32 x 8 자리 셋, 너비 배율, 돌림 x, y, z, 높이 배율, u8 x 4 틴트).\n- 뿌리기의 셈은 정수와 사칙과 제곱근만 써서, 씨앗이 같으면 두 엔진이 같은 자리에 심는다.\n- 원본과 다른 것: 종류, 붓, 심은 것, 놓기 값, 네모, 바뀐 것이 구조체이고, 원본의 null 과 레이어 번호 -1 은 None 이다. update_instance 는 심은 것의 값을 통째로 받는다. (get_instance 로 얻어 고칠 칸만 바꾼다)",
+				"en": "Foliage data. (FoliageData of vanilla.js graphics3d/foliagedata.js, the types of trees, grass and rocks and the placed objects, the place of Unity TerrainData Tree and Detail and of Unreal Foliage)\n- Coordinates are relative to the surface they are placed on. When placed on a terrain, they are the same terrain-local coordinates (meters) as TerrainData. Foliage3D does the drawing, and for a moved terrain give Foliage3D::set_position the same value as the terrain.\n- Type (FoliageType): name, levels (source is a string that points to a model or a mesh and the engine does not interpret it, end_distance is the end distance up to which that level is drawn), values for scattering, and values for the drawing distances.\n- Placed object (FoliageInstance): number (id), position, rotation, width scale, height scale and tint. Numbers only increase within this data and stay the same after undo. They are not stored in the file. (on read they are numbered again from 1)\n- Editing: scatter (scatter) and erase (erase) with a brush (FoliageBrush), place one at a time (place_instance, add_instance), change (update_instance) and remove (remove_instances).\n  The caller gives the surface. Give a TerrainData as it is, a function that takes (x, z) and returns Option<FoliageSurfacePoint>, or something that implements FoliageSurface.\n- Undo: every editing function returns what changed (FoliageChange). (None when nothing changed) Undo it with revert_change and redo it with apply_change. To gather them into one brush stroke, use FoliageData::unite_changes.\n- After you edit the height of the terrain, attach the objects in that rectangle to the ground again with snap_to_surface. (the rectangle comes from FoliageData::read_terrain_area)\n- File: write_bytes and create_from_bytes. Both engines read and write the same format. Everything is little endian.\n  0 \"VFOL\", 4 version number (u32, 1 or 2; 2 only when a type follows the density scale), 8 cell size (f64), 16 number of types (u32), 20 empty (u32, 0). Then for each type\n  name (u32 byte count and UTF-8), level count (u32), for each level source (u32 byte count and UTF-8) and endDistance (f64), 18 number fields (f64, fadeRatio, shadowDistance, density, minimumSpacing, minimumScale, maximumScale, heightVariation, minimumYaw, maximumYaw, surfaceAlign, minimumSlope, maximumSlope, minimumHeight, maximumHeight, layerIndex, minimumLayerWeight, verticalOffset, windInfluence),\n  minimumTint and maximumTint (f64 x 6), in version 2 whether it follows the density scale (u32, 0 or 1), number of instances (u32), and 36 bytes per instance (f32 x 8: three for the position, width scale, rotation x, y, z, height scale; u8 x 4: tint).\n- The scattering math uses only integers, the four basic operations and square roots, so with the same seed both engines place at the same positions.\n- Differences from the original: the type, brush, placed object, placing values, rectangle and change are structs, and null and the layer number -1 of the original are None. update_instance takes all the values of a placed object. (get it with get_instance and change only the fields you need)"
 			},
 			"classes": [
 				{
@@ -210296,6 +210976,25 @@
 							"description": {
 								"ko": "심을 때 고르는 틴트의 다른 쪽 끝. (기본 흰색)",
 								"en": "The other end of the tint picked when placing. (default white)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "is_density_scaled",
+							"signature": "pub is_density_scaled: bool",
+							"params": [],
+							"returns": {
+								"type": "bool",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "엔진 전역 밀도 배율(Engine::set_foliage_density_scale)을 받을지. (기본 false, 풀과 꽃처럼 솎아도 되는 것만 켠다)",
+								"en": "Whether to follow the engine-wide density scale (Engine::set_foliage_density_scale). (false by default; turn it on only for things that may be thinned out, such as grass and flowers)"
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/foliagedata.rs"
