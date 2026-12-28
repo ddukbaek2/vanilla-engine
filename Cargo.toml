@@ -212,6 +212,11 @@ harness = false
 name = "toonpointlightcull"
 harness = false
 
+# 점광이 여덟보다 많은 장면 찍기 시험. (원본 tests/graphics3d/manypointlightschrome.test.mjs 와 같은 장면)
+[[test]]
+name = "manypointlights"
+harness = false
+
 # 툰 몸 조각 셰이더 샘플러 한도 찍기 시험. (원본 tests/graphics3d/toonsamplerlimitchrome.test.mjs 와 같은 장면)
 [[test]]
 name = "toonsamplerlimit"

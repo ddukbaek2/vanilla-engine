@@ -34,7 +34,8 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use crate::core::gluniform::GlUniformF64;
 use crate::core::shaderprogram::ShaderProgram;
-use crate::graphics3d::lightenvironment::{LightEnvironment, BAKED_FILL_BIT, BAKED_SUN_BIT, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
+use crate::graphics3d::lightenvironment::{LightEnvironment, BAKED_FILL_BIT, BAKED_SUN_BIT, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS, ToonPointLight};
+use crate::graphics3d::pointlightlist::InstancePointLights;
 use crate::graphics3d::materialbase::MaterialBase;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -1629,9 +1630,23 @@ impl Renderer3D {
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn read_draw_sphere(&self, draw_bounds: DrawBounds, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, instance_buffer: Option<&ToonInstanceBuffer>, instance_data: &[f32], instance_stride: usize, instance_buffer_shift: Option<[f64; 3]>, probe_anchor: Option<[f64; 3]>) -> [f64; 4] {
+		let instance_bounds = (mesh.bounding_center, mesh.bounding_radius);
+		let mut sphere = Renderer3D::read_shifted_draw_sphere(draw_bounds, mesh, instance_bounds, model_matrix, if draw_bounds == DrawBounds::BatchData { 1 } else { instance_count }, instance_buffer, instance_data, instance_stride, instance_buffer_shift);
+		for axis in 0..3 {
+			sphere[axis] = probe_anchor.map_or(sphere[axis] + self.render_origin[axis], |probe_anchor| probe_anchor[axis]);
+		}
+		sphere
+	}
+
+	//==============================================================================
+	/// 이 그리기의 경계 구 읽기. (렌더 원점을 뺀 자리, 인스턴스를 여럿 담은 그리기는 가운데들의 상자를 두르는 구에 가장 큰 반지름을 더한 것)
+	/// - instance_bounds 는 인스턴스 하나의 경계 (가운데, 반지름) 이고, instance_count 는 볼 인스턴스 수다.
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn read_shifted_draw_sphere(draw_bounds: DrawBounds, mesh: &ToonMesh, instance_bounds: ([f64; 3], f64), model_matrix: &Matrix4, instance_count: i32, instance_buffer: Option<&ToonInstanceBuffer>, instance_data: &[f32], instance_stride: usize, instance_buffer_shift: Option<[f64; 3]>) -> [f64; 4] {
 		let buffer_sphere = if draw_bounds == DrawBounds::InstanceBuffer { instance_buffer.and_then(|instance_buffer| read_instance_buffer_sphere(mesh, instance_buffer)) } else { None };
 		let is_instance_data = matches!(draw_bounds, DrawBounds::InstanceData | DrawBounds::BatchData);
-		let read_instance_sphere = |index: usize| read_transformed_sphere(mesh.bounding_center, mesh.bounding_radius, &instance_data[index * instance_stride..index * instance_stride + 16]);
+		let read_instance_sphere = |index: usize| read_transformed_sphere(instance_bounds.0, instance_bounds.1, &instance_data[index * instance_stride..index * instance_stride + 16]);
 		let mut sphere = match buffer_sphere {
 			Some(mut sphere) => {
 				let shift = instance_buffer_shift.unwrap_or([0.0; 3]);
@@ -1648,7 +1663,7 @@ impl Renderer3D {
 				read_transformed_sphere(center, radius, &model_matrix.elements)
 			}
 		};
-		if draw_bounds == DrawBounds::InstanceData && instance_count > 1 {
+		if is_instance_data && instance_count > 1 {
 			let mut minimum = [sphere[0], sphere[1], sphere[2]];
 			let mut maximum = minimum;
 			let mut radius = sphere[3];
@@ -1665,9 +1680,6 @@ impl Renderer3D {
 			}
 			let extent: [f64; 3] = std::array::from_fn(|axis| maximum[axis] - minimum[axis]);
 			sphere[3] = radius + (extent[0] * extent[0] + extent[1] * extent[1] + extent[2] * extent[2]).sqrt() * 0.5;
-		}
-		for axis in 0..3 {
-			sphere[axis] = probe_anchor.map_or(sphere[axis] + self.render_origin[axis], |probe_anchor| probe_anchor[axis]);
 		}
 		sphere
 	}
@@ -2377,6 +2389,7 @@ impl Renderer3D {
 		let mut mesh = ToonMesh {
 			mesh_id: NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed),
 			body_vertex_array,
+			point_lights: RefCell::new(None),
 			body_index_count: arrays.index_data.len() as i32,
 			outline_vertex_array: None,
 			outline_index_count: 0,
@@ -2667,6 +2680,16 @@ impl Renderer3D {
 	}
 
 	//==============================================================================
+	/// 모형의 몸 버텍스 어레이와 같은 꼴에 어트리뷰트를 더한 버텍스 어레이 짓기. (바깥선은 짓지 않는다)
+	//==============================================================================
+	pub(crate) fn create_body_vertex_array(gl: &crate::GlContext, mesh: &ToonMesh, add_instances: impl Fn(&mut VertexInputBuilder)) -> Option<GlVertexArray> {
+		let mut body_input = VertexInputBuilder::new();
+		Renderer3D::add_mesh_body_attributes(&mut body_input, mesh);
+		add_instances(&mut body_input);
+		gl.create_device_vertex_input(&body_input.get_descriptor()).ok()
+	}
+
+	//==============================================================================
 	/// 모형과 인스턴스 버퍼를 함께 묶은 버텍스 어레이. (처음 그릴 때 짓고 인스턴스 버퍼에 담아 둔다, (몸, 바깥선))
 	//==============================================================================
 	pub(crate) fn read_instance_vertex_arrays(&self, gl: &crate::GlContext, mesh: &ToonMesh, instance_buffer: &ToonInstanceBuffer) -> Option<(GlVertexArray, Option<GlVertexArray>)> {
@@ -2732,6 +2755,9 @@ impl Renderer3D {
 		gl.delete_device_vertex_input(mesh.body_vertex_array);
 		if let Some(outline_vertex_array) = mesh.outline_vertex_array {
 			gl.delete_device_vertex_input(outline_vertex_array);
+		}
+		if let Some(point_lights) = mesh.point_lights.take() {
+			point_lights.destroy(gl);
 		}
 		gl.delete_device_buffer(mesh.instance_buffer);
 		if let Some(outline_color_buffer) = mesh.outline_color_buffer.get() {
@@ -2977,6 +3003,8 @@ impl InstanceLayout3D {
 pub struct ToonMesh {
 	pub(crate) mesh_id: u64,
 	pub(crate) body_vertex_array: GlVertexArray,
+	/// draw_mesh_instanced 의 인스턴스마다의 점광 번호. (점광이 많은 장면에서 처음 그릴 때 짓는다)
+	pub(crate) point_lights: RefCell<Option<InstancePointLights>>,
 	pub(crate) body_index_count: i32,
 	pub(crate) outline_vertex_array: Option<GlVertexArray>,
 	pub(crate) outline_index_count: i32,
@@ -3698,7 +3726,30 @@ pub(crate) fn upload_light_environment(gl: &crate::GlContext, program: &ShaderPr
 	let sky_color = light_environment.get_sky_color();
 	let ground_color = light_environment.get_ground_color();
 	let (fill_direction, fill_color) = light_environment.get_fill_light();
-	let point_light_count = light_environment.get_point_light_count();
+	unsafe {
+		gl.uniform_3_f64(program.get_uniform_location(gl, "sunDirection").as_ref(), sun_direction[0], sun_direction[1], sun_direction[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "sunColor").as_ref(), sun_color[0], sun_color[1], sun_color[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "skyColor").as_ref(), sky_color[0], sky_color[1], sky_color[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "groundColor").as_ref(), ground_color[0], ground_color[1], ground_color[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "fillDirection").as_ref(), fill_direction[0], fill_direction[1], fill_direction[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "fillColor").as_ref(), fill_color[0], fill_color[1], fill_color[2]);
+	}
+	upload_point_lights(gl, program, light_environment.get_point_lights(), None, light_environment.get_point_light_count(), render_origin, removed_point_parts);
+}
+
+//==============================================================================
+/// 점광 유니폼 여덟 칸 올리기. (원본 uploadPointLights, 장면의 앞 점광이나, 점광이 많은 장면에서 이 그리기에 고른 점광)
+///
+/// # 인자
+/// - `gl`: GL 컨텍스트.
+/// - `program`: 올릴 프로그램. (use_program 한 것)
+/// - `point_lights`: 장면의 점광 목록.
+/// - `placed_indices`: 자리마다 놓을 점광의 번호. (-1 은 빈 자리, None 이면 자리와 번호가 같다)
+/// - `point_light_count`: 올릴 자리 수.
+/// - `render_origin`: 렌더 원점.
+/// - `removed_point_parts`: 뺄 점광 갈래. (LIGHT_UPLOAD_NO_POINT_* 의 합, 없으면 0)
+//==============================================================================
+pub(crate) fn upload_point_lights(gl: &crate::GlContext, program: &ShaderProgram, point_lights: &[ToonPointLight], placed_indices: Option<&[i32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS]>, point_light_count: usize, render_origin: [f64; 3], removed_point_parts: u32) {
 	let mut position_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4];
 	let mut color_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 3];
 	let mut shape_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 3];
@@ -3707,7 +3758,11 @@ pub(crate) fn upload_light_environment(gl: &crate::GlContext, program: &ShaderPr
 	let is_range_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_RANGE != 0;
 	let is_decay_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_DECAY != 0;
 	let is_spot_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_SPOT != 0;
-	for (light_index, point_light) in light_environment.get_point_lights().iter().take(point_light_count).enumerate() {
+	for light_index in 0..point_light_count.min(LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS) {
+		let point_light_index = placed_indices.map_or(Some(light_index), |placed_indices| usize::try_from(placed_indices[light_index]).ok());
+		let Some(point_light) = point_light_index.and_then(|point_light_index| point_lights.get(point_light_index)) else {
+			continue;
+		};
 		position_values[light_index * 4..light_index * 4 + 4].copy_from_slice(&[(point_light.position[0] - render_origin[0]) as f32, (point_light.position[1] - render_origin[1]) as f32, (point_light.position[2] - render_origin[2]) as f32, if is_range_removed { 0.0 } else { point_light.range as f32 }]);
 		color_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[(point_light.color[0] * point_light.intensity) as f32, (point_light.color[1] * point_light.intensity) as f32, (point_light.color[2] * point_light.intensity) as f32]);
 		shape_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[if is_decay_removed { 0.0 } else { point_light.decay as f32 }, point_light.range_exponent as f32, point_light.wrap as f32]);
@@ -3719,12 +3774,6 @@ pub(crate) fn upload_light_environment(gl: &crate::GlContext, program: &ShaderPr
 	}
 	let uploaded_point_light_count = if removed_point_parts & LIGHT_UPLOAD_NO_POINT_LIGHTS != 0 { 0 } else { point_light_count as i32 };
 	unsafe {
-		gl.uniform_3_f64(program.get_uniform_location(gl, "sunDirection").as_ref(), sun_direction[0], sun_direction[1], sun_direction[2]);
-		gl.uniform_3_f64(program.get_uniform_location(gl, "sunColor").as_ref(), sun_color[0], sun_color[1], sun_color[2]);
-		gl.uniform_3_f64(program.get_uniform_location(gl, "skyColor").as_ref(), sky_color[0], sky_color[1], sky_color[2]);
-		gl.uniform_3_f64(program.get_uniform_location(gl, "groundColor").as_ref(), ground_color[0], ground_color[1], ground_color[2]);
-		gl.uniform_3_f64(program.get_uniform_location(gl, "fillDirection").as_ref(), fill_direction[0], fill_direction[1], fill_direction[2]);
-		gl.uniform_3_f64(program.get_uniform_location(gl, "fillColor").as_ref(), fill_color[0], fill_color[1], fill_color[2]);
 		gl.uniform_1_i32(program.get_uniform_location(gl, "pointLightCount").as_ref(), uploaded_point_light_count);
 		gl.uniform_4_f32_slice(program.get_uniform_location(gl, "pointLightPositions").as_ref(), &position_values);
 		gl.uniform_3_f32_slice(program.get_uniform_location(gl, "pointLightColors").as_ref(), &color_values);
@@ -3905,7 +3954,7 @@ const POINT_LIGHT_CULL_MARGIN: f64 = 0.001;
 /// # 돌려줌
 /// [x, y, z, 반지름].
 //==============================================================================
-fn read_transformed_sphere(center: [f64; 3], radius: f64, elements: &[f32]) -> [f64; 4] {
+pub(crate) fn read_transformed_sphere(center: [f64; 3], radius: f64, elements: &[f32]) -> [f64; 4] {
 	let element = |index: usize| elements[index] as f64;
 	[
 		element(0) * center[0] + element(4) * center[1] + element(8) * center[2] + element(12),
@@ -3993,7 +4042,7 @@ impl PointLightCullCache {
 //==============================================================================
 /// 스포트라이트 원뿔의 각 감쇠 배와 덧셈. (glTF KHR_lights_punctual, 각 감쇠는 clamp(cos 각 x 배 + 덧셈, 0, 1) 의 제곱)
 //==============================================================================
-fn read_spot_cone(inner_cone_angle: f64, outer_cone_angle: f64) -> (f64, f64) {
+pub(crate) fn read_spot_cone(inner_cone_angle: f64, outer_cone_angle: f64) -> (f64, f64) {
 	let outer_cosine = outer_cone_angle.cos();
 	let cone_scale = 1.0 / (inner_cone_angle.min(outer_cone_angle).cos() - outer_cosine).max(0.001);
 	(cone_scale, -outer_cosine * cone_scale)

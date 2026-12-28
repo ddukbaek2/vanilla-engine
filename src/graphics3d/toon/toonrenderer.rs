@@ -217,7 +217,8 @@ use crate::graphics3d::shadowregion::{CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARA
 use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix, create_shadow_depth_sampler, read_shadow_bias, read_shadow_depth_range, read_shadow_filter_radius, read_shadow_filter_settings, local_shadow_glsl, shadow_pcss_glsl, LightBasis, ShadowAtlas, ShadowAtlasLight, ShadowMap, ShadowTarget, DEFAULT_SHADOW_FILTER_SETTINGS, SHADOW_ATLAS_MAXIMUM_LIGHTS, DEFAULT_SHADOW_DEPTH_BIAS, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, DEFAULT_SHADOW_NORMAL_BIAS};
 use crate::graphics3d::lightenvironment::{LightEnvironment, ReceivedShadowAtlas, ReceivedShadowMap, ToonPointLight, BAKED_FILL_BIT, BAKED_POINT_LIGHT_MASK, BAKED_SUN_BIT};
 use crate::graphics3d::lightmap::Lightmap;
-use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, float_slice_to_bytes, upload_light_environment, DirectPass3D, FrameCamera3D, FrameStatistics3D, Renderer3D, FRAME_BLOCK_BINDING, FRAME_BLOCK_FLOAT_COUNT};
+use crate::graphics3d::pointlightlist::{self, InstancePointLightDraw, InstancePointLights, PointLightChoice, PointLightList, PointLightProgramState, POINT_LIGHT_LIST_KEYWORD_BIT, POINT_LIGHT_LIST_UNIFORM_NAME};
+use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, float_slice_to_bytes, upload_light_environment, upload_point_lights, DirectPass3D, FrameCamera3D, FrameStatistics3D, Renderer3D, FRAME_BLOCK_BINDING, FRAME_BLOCK_FLOAT_COUNT};
 use crate::graphics3d::renderer3d::{bind_block, clear_block_cache, read_uniform_block, BlockCache, DrawBounds, LIGHT_UPLOAD_NO_POINT_DECAY, LIGHT_UPLOAD_NO_POINT_LIGHTS, LIGHT_UPLOAD_NO_POINT_RANGE, LIGHT_UPLOAD_NO_POINT_SPOT, MATERIAL_BLOCK_BINDING};
 pub(crate) use crate::graphics3d::renderer3d::MATERIAL_BLOCK_FLOAT_COUNT;
 use crate::graphics3d::drawrenderstate::AppliedDrawRenderState;
@@ -1007,8 +1008,12 @@ fn read_environment_feature_mask(light_set: &ToonLightSet, lightmap: Option<&Lig
 //==============================================================================
 /// 장면 빛의 점광이 쓰는 갈래 비트. (원본 readPointFeatureMask, 셰이더에 넘기는 점광이 있으면 점광 고리 비트를 켜고, 그 수 안에서 스포트라이트, 거리 감쇠, 반지름 가운데 쓰는 빛이 하나라도 있으면 그 비트를 켠다)
 /// - 점광이 하나도 없으면 점광 고리 비트를 끄고 세 비트는 모두 켠다. (고리를 통째로 빼니 세 비트는 글을 바꾸지 않는다, 열쇠를 하나로 모은다)
+/// - 점광이 물체마다의 한도보다 많은 장면은 물체마다 고르는 빛이 달라 세 비트를 모두 켜고, 번호 목록을 도는 몸의 비트를 함께 싣는다. (원본은 요청의 isPointLightListed)
 //==============================================================================
 fn read_point_feature_mask(light_environment: &LightEnvironment) -> u32 {
+	if light_environment.is_point_light_listed() {
+		return TOON_LIGHT_FEATURE_POINT_LIGHTS | TOON_LIGHT_FEATURE_POINT_BITS | POINT_LIGHT_LIST_KEYWORD_BIT;
+	}
 	let point_lights = light_environment.get_point_lights();
 	let point_light_count = light_environment.get_point_light_count();
 	if point_light_count == 0 {
@@ -1027,6 +1032,13 @@ fn read_point_feature_mask(light_environment: &LightEnvironment) -> u32 {
 		}
 	}
 	mask
+}
+
+//==============================================================================
+/// 점광 고리를 끈 빛 낱말에서 번호 목록의 비트도 끄기. (고리가 없으면 목록도 없다, 원본 isPointLightListedDraw 의 앞 조건)
+//==============================================================================
+fn trim_point_light_list(light_feature_mask: u32) -> u32 {
+	if light_feature_mask & TOON_LIGHT_FEATURE_POINT_LIGHTS == 0 { light_feature_mask & !POINT_LIGHT_LIST_KEYWORD_BIT } else { light_feature_mask }
 }
 
 //==============================================================================
@@ -1058,9 +1070,10 @@ fn read_program_slot(is_morphed: bool, is_lod_faded: bool) -> u32 {
 //==============================================================================
 /// 두 낱말이 모든 갈래를 켰는지. (원본 isFullFeatureMask, 그렇면 갈래를 지우지 않은 기본 몸 프로그램을 쓴다, 모프 비트와 LOD 교차 페이드 비트는 보지 않는다)
 /// - 더하는 갈래(TOON_DRAW_FEATURE_ADDED, TOON_LIGHT_FEATURE_ADDED)를 켠 낱말은 기본 몸이 아니다. (기본 몸에 그 글이 없다)
+/// - 점광 번호 목록을 도는 몸도 기본 몸이 아니다.
 //==============================================================================
 fn is_full_feature_mask(feature_mask: u32, light_feature_mask: u32) -> bool {
-	feature_mask & TOON_DRAW_FEATURE_ADDED == 0 && light_feature_mask & TOON_LIGHT_FEATURE_ADDED == 0 && TOON_SHADER.with(|shader| shader.is_full_keyword_mask(feature_mask | TOON_DRAW_FEATURE_ADDED, light_feature_mask | TOON_LIGHT_FEATURE_ADDED))
+	feature_mask & TOON_DRAW_FEATURE_ADDED == 0 && light_feature_mask & (TOON_LIGHT_FEATURE_ADDED | POINT_LIGHT_LIST_KEYWORD_BIT) == 0 && TOON_SHADER.with(|shader| shader.is_full_keyword_mask(feature_mask | TOON_DRAW_FEATURE_ADDED, light_feature_mask | TOON_LIGHT_FEATURE_ADDED))
 }
 
 //==============================================================================
@@ -1079,7 +1092,7 @@ fn read_wide_point_feature_mask(light_feature_mask: u32) -> u32 {
 /// - 켜는 쪽은 넓힌 변형이라 점광이 나타난 첫 그리기가 그것으로 그린다. 끄는 쪽은 점광이 없는 빛 묶음의 낱말과 같다. (read_point_feature_mask)
 //==============================================================================
 fn read_point_lights_twin_mask(light_feature_mask: u32) -> u32 {
-	(light_feature_mask ^ TOON_LIGHT_FEATURE_POINT_LIGHTS) | TOON_LIGHT_FEATURE_POINT_BITS
+	((light_feature_mask & !POINT_LIGHT_LIST_KEYWORD_BIT) ^ TOON_LIGHT_FEATURE_POINT_LIGHTS) | TOON_LIGHT_FEATURE_POINT_BITS
 }
 
 //==============================================================================
@@ -3909,8 +3922,49 @@ struct BatchSlot {
 	buffer: GlBuffer,
 	values: Vec<f32>,
 	count: usize,
-	/// 모형 번호마다 (몸, 바깥선) 버텍스 어레이.
-	vertex_arrays: Vec<(u64, GlVertexArray, Option<GlVertexArray>)>,
+	/// 행렬을 다시 올릴 때마다 오르는 번호. (점광을 다시 고를지 가른다)
+	serial: u64,
+	/// 모형마다의 버텍스 어레이.
+	vertex_arrays: Vec<BatchVertexArrays>,
+}
+
+//==============================================================================
+/// 묶음 자리의 버퍼와 모형 하나를 묶은 버텍스 어레이. (원본 createBatchVertexArrays 의 칸)
+//==============================================================================
+struct BatchVertexArrays {
+	mesh_id: u64,
+	body: GlVertexArray,
+	outline: Option<GlVertexArray>,
+	/// 인스턴스마다의 점광 번호. (점광이 많은 장면에서 처음 그릴 때 짓는다)
+	point_lights: Option<InstancePointLights>,
+}
+
+impl BatchVertexArrays {
+	//==============================================================================
+	/// 지우기.
+	//==============================================================================
+	fn destroy(self, gl: &crate::GlContext) {
+		gl.delete_device_vertex_input(self.body);
+		if let Some(outline) = self.outline {
+			gl.delete_device_vertex_input(outline);
+		}
+		if let Some(point_lights) = self.point_lights {
+			point_lights.destroy(gl);
+		}
+	}
+}
+
+//==============================================================================
+/// 점광을 고를 그리기 하나. (원본 applyDrawPointLights 의 draw)
+//==============================================================================
+struct PointLightDraw<'d> {
+	draw_bounds: DrawBounds,
+	mesh: &'d ToonMesh,
+	model_matrix: &'d Matrix4,
+	instance_count: i32,
+	instance_buffer: Option<&'d ToonInstanceBuffer>,
+	material: Option<&'d MaterialBase>,
+	is_culled: bool,
 }
 
 //==============================================================================
@@ -4742,6 +4796,8 @@ struct MeshProgramEntry {
 	is_energy_normalized: Cell<bool>,
 	/// 구운 것으로 이미 받아 0 으로 올린 빛의 비트.
 	light_baked_mask: Cell<u32>,
+	/// 물체마다 고른 점광을 받는 꼴.
+	point_light_state: PointLightProgramState,
 	/// 마지막에 올린 반사 프로브. (둘의 판 번호, 렌더 원점, 반사 세기)
 	reflection_probe_key: Cell<Option<((u64, u64), [f64; 3], f64)>>,
 }
@@ -4915,6 +4971,8 @@ struct ToonProgramEntry {
 	light_removed_mask: Cell<u32>,
 	/// 구운 것으로 이미 받아 0 으로 올린 빛의 비트.
 	light_baked_mask: Cell<u32>,
+	/// 물체마다 고른 점광을 받는 꼴.
+	point_light_state: PointLightProgramState,
 	/// 해 그림자를 날 깊이로 읽는 몸인지. (빛 낱말의 shadowCompare 를 끈 PCSS 변형, 원본 entry.isShadowDepthRead, 그릴 때 비교를 끈 샘플러 객체를 묶는다)
 	is_shadow_depth_read: bool,
 	/// 이 몸이 지닌 그리기 갈래. (원본 entry.featureMask, 기능 갈래 몸은 그 열쇠의 그리기 낱말, 모든 갈래를 켠 기본 몸은 TOON_DRAW_FEATURE_ALL, 품질 덜기가 지운 갈래를 끌지 가른다)
@@ -4928,7 +4986,7 @@ impl ToonProgramEntry {
 	/// 프로그램 칸 짓기. (올린 프레임 번호와 빛 묶음은 비운 채로, 모든 갈래를 지닌 몸으로)
 	//==============================================================================
 	fn new(program: ShaderProgram) -> ToonProgramEntry {
-		ToonProgramEntry { program, light_set_id: Cell::new(0), light_version: Cell::new(u64::MAX), light_origin: Cell::new([0.0; 3]), light_removed_mask: Cell::new(0), light_baked_mask: Cell::new(0), is_shadow_depth_read: false, feature_mask: TOON_DRAW_FEATURE_ALL, light_feature_mask: TOON_LIGHT_FEATURE_ALL }
+		ToonProgramEntry { program, light_set_id: Cell::new(0), light_version: Cell::new(u64::MAX), light_origin: Cell::new([0.0; 3]), light_removed_mask: Cell::new(0), light_baked_mask: Cell::new(0), point_light_state: PointLightProgramState::default(), is_shadow_depth_read: false, feature_mask: TOON_DRAW_FEATURE_ALL, light_feature_mask: TOON_LIGHT_FEATURE_ALL }
 	}
 }
 
@@ -5331,6 +5389,12 @@ pub struct ToonRenderer {
 	/// 자동 인스턴싱 묶음 자리. (색 패스와 그림자 패스가 따로 센다)
 	batch_slots: RefCell<Vec<BatchSlot>>,
 	shadow_batch_slots: RefCell<Vec<BatchSlot>>,
+	/// 지금 그리는 묶음의 자리. (DrawBounds::BatchData 의 그리기에서만 읽는다)
+	batch_slot_index: usize,
+	/// 물체마다의 점광 번호 목록. (점광이 많은 장면에서만 쓴다)
+	point_light_list: RefCell<PointLightList>,
+	/// 번호 목록을 넣어 짓지 못한 재질 프로그램. (보통 몸으로 그린다, 원본 #unlistedProgramKeys)
+	unlisted_program_keys: std::collections::HashSet<ShaderProgramKey>,
 	/// 자동 인스턴싱 행렬을 담는 칸. (다시 쓴다)
 	batch_data: RefCell<Vec<f32>>,
 	instance_data: Vec<f32>,
@@ -5814,6 +5878,9 @@ impl ToonRenderer {
 			outline_blocks: RefCell::new(BlockCache::new(OUTLINE_BLOCK_BINDING, OUTLINE_BLOCK_FLOAT_COUNT)),
 			batch_slots: RefCell::new(Vec::new()),
 			shadow_batch_slots: RefCell::new(Vec::new()),
+			batch_slot_index: 0,
+			point_light_list: RefCell::new(PointLightList::default()),
+			unlisted_program_keys: std::collections::HashSet::new(),
 			batch_data: RefCell::new(Vec::new()),
 			instance_data: Vec::new(),
 			is_instancing_reported: false,
@@ -6516,6 +6583,10 @@ impl ToonRenderer {
 	/// 쓰는 기능 갈래만 남긴 몸 프로그램이 있게 하기. (원본 readSolidVariant, 없으면 짓고, 짓지 못하면 알리고 None 을 기억해 기본 몸 칸으로 그린다)
 	//==============================================================================
 	fn ensure_solid_variant(&mut self, gl: &crate::GlContext, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, feature_mask: u32, light_feature_mask: u32) {
+		if light_feature_mask & POINT_LIGHT_LIST_KEYWORD_BIT != 0 && self.ensure_listed_solid_variant(gl, material, instance_layout, is_ambient_occlusion, feature_mask, light_feature_mask) {
+			return;
+		}
+		let light_feature_mask = light_feature_mask & !POINT_LIGHT_LIST_KEYWORD_BIT;
 		// 모프 비트는 프로그램 칸이 이미 고른 것이다. (모프 칸이면 그 칸의 몸이 전부 켠 몸)
 		if is_full_feature_mask(feature_mask, light_feature_mask) {
 			return;
@@ -6560,6 +6631,48 @@ impl ToonRenderer {
 		};
 		let name = ToonRenderer::read_program_name(material, (key.0, key.1));
 		self.finish_solid_variant(gl, key, &name, started);
+	}
+
+	//==============================================================================
+	/// 물체마다의 점광 번호 목록을 도는 몸 프로그램이 있게 하기. (원본 readListedSolidVariant, ensure_solid_variant 의 점광이 많은 장면 길)
+	/// - 짓는 동안은 이미 지은 보통 변형이나 전부 켠 기본 몸으로 그린다. 그 몸에는 고른 점광 여덟을 유니폼에 모아 올린다. (apply_draw_point_lights, 묶어 그린 인스턴스는 묶음 전체가 같은 여덟을 받는다)
+	/// - 대신 그릴 몸이 없거나 찍기 모드면 그 자리에서 짓는다.
+	///
+	/// # 돌려줌
+	/// 이 그리기에 더 지을 것이 없으면 true. (짓지 못해 보통 변형으로 그려야 하면 false)
+	//==============================================================================
+	fn ensure_listed_solid_variant(&mut self, gl: &crate::GlContext, material: Option<&ToonMaterial>, instance_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, feature_mask: u32, light_feature_mask: u32) -> bool {
+		let key = (material.map(|material| material.get_id()).unwrap_or(0), instance_layout.map(|instance_layout| instance_layout.get_id()).unwrap_or(0), is_ambient_occlusion, feature_mask, light_feature_mask);
+		if let Some(entry) = self.solid_variant_table.get(&key) {
+			return entry.is_some();
+		}
+		let is_plain_ready = matches!(self.solid_variant_table.get(&(key.0, key.1, key.2, key.3, light_feature_mask & !POINT_LIGHT_LIST_KEYWORD_BIT)), Some(Some(_)));
+		let is_added = feature_mask & TOON_DRAW_FEATURE_ADDED != 0 || light_feature_mask & TOON_LIGHT_FEATURE_ADDED != 0;
+		let pending_key = self.read_pending_program_key(PendingKey::Variant(key));
+		let program_slot = feature_mask & TOON_PROGRAM_SLOT_BITS;
+		if self.program_cache.is_async_build_active() && (is_plain_ready || (!is_added && self.is_solid_fallback_ready(key))) {
+			let pending_state = self.program_cache.get_pending_build(&pending_key).map(|pending_build| pending_build.program_list.iter().all(|program| program.is_build_complete(gl)));
+			if pending_state == Some(false) {
+				return true;
+			}
+			if pending_state.is_none() && ToonRenderer::is_async_build_available(gl) {
+				if let Ok(program) = ToonRenderer::start_solid_program(gl, material, instance_layout, is_ambient_occlusion, self.renderer.color_space, Some((feature_mask, light_feature_mask)), program_slot, true) {
+					self.program_cache.set_pending_build(pending_key, ShaderPendingBuild { program_list: vec![program], name: ToonRenderer::read_program_name(material, (key.0, key.1)) });
+					return true;
+				}
+			}
+		}
+		let started = match self.take_pending_solid(PendingKey::Variant(key)) {
+			Some(program) => {
+				Ok(program)
+			}
+			None => {
+				ToonRenderer::start_solid_program(gl, material, instance_layout, is_ambient_occlusion, self.renderer.color_space, Some((feature_mask, light_feature_mask)), program_slot, false)
+			}
+		};
+		let name = ToonRenderer::read_program_name(material, (key.0, key.1));
+		self.finish_solid_variant(gl, key, &name, started);
+		matches!(self.solid_variant_table.get(&key), Some(Some(_)))
 	}
 
 	//==============================================================================
@@ -6677,8 +6790,17 @@ impl ToonRenderer {
 			Ok(mut entry) => {
 				entry.is_shadow_depth_read = key.4 & TOON_LIGHT_FEATURE_SHADOW_COMPARE == 0 || key.3 & TOON_DRAW_FEATURE_SHADOW_EXTINCTION != 0;
 				entry.feature_mask = key.3;
-				entry.light_feature_mask = key.4;
+				entry.light_feature_mask = key.4 & !POINT_LIGHT_LIST_KEYWORD_BIT;
+				// 재질 조각이 점광 유니폼을 직접 읽으면 보통 글로 지어져 목록을 돌지 않는다.
+				entry.point_light_state.is_listed = key.4 & POINT_LIGHT_LIST_KEYWORD_BIT != 0 && pointlightlist::bind_program_blocks(gl, &entry.program);
 				Some(entry)
+			}
+			Err(error) if key.4 & POINT_LIGHT_LIST_KEYWORD_BIT != 0 => {
+				if gl.is_context_lost() {
+					return; // 되살린 뒤 다시 짓는다.
+				}
+				eprintln!("[ToonRenderer] 기능 갈래 {}/{} 의 점광 번호 목록 몸을 짓지 못해 보통 몸으로 그린다. ({}) {}", key.3, key.4 & !POINT_LIGHT_LIST_KEYWORD_BIT, name, error);
+				None
 			}
 			Err(error) => {
 				if self.is_solid_fallback_ready(key) {
@@ -7068,7 +7190,7 @@ impl ToonRenderer {
 				}
 			}
 			for light_feature_mask in light_feature_mask_list {
-				let expanded = ToonProgramRequest { material, instance_layout, feature_mask: Some(base_mask), light_feature_mask: light_feature_mask & !self.quality_light_feature_mask, is_morphed, is_lod_faded, is_shadow_alpha_tested, is_shadow_dissolved, outline_feature_mask };
+				let expanded = ToonProgramRequest { material, instance_layout, feature_mask: Some(base_mask), light_feature_mask: trim_point_light_list(light_feature_mask & !self.quality_light_feature_mask), is_morphed, is_lod_faded, is_shadow_alpha_tested, is_shadow_dissolved, outline_feature_mask };
 				if key_set.insert(request_key(&expanded)) {
 					program_requests.request_list.push(expanded);
 				}
@@ -7525,6 +7647,7 @@ impl ToonRenderer {
 		let material_id = mesh_material.get_material_base().get_id();
 		self.program_cache.delete_material_pending_builds(gl, material_id);
 		self.delete_fake_shadow_programs(gl, material_id);
+		self.unlisted_program_keys.retain(|key| key.material_id != material_id);
 		let key_list: Vec<ShaderProgramKey> = self.mesh_program_table.keys().filter(|key| key.material_id == material_id).copied().collect();
 		for key in key_list {
 			if let Some(Some(entry)) = self.mesh_program_table.remove(&key) {
@@ -7597,6 +7720,7 @@ impl ToonRenderer {
 		}
 		if light_environment.get_point_light_count() > 0 {
 			scene_keyword_mask |= table.point_lights;
+			scene_keyword_mask |= if table.point_lights != 0 && light_environment.is_point_light_listed() { POINT_LIGHT_LIST_KEYWORD_BIT } else { 0 };
 			if receives_shadow && self.read_active_local_shadow_input().is_some() {
 				scene_keyword_mask |= table.local_shadow;
 			}
@@ -7802,7 +7926,7 @@ impl ToonRenderer {
 		}
 		let point_light_bits = (1u32 << light_environment.get_point_light_count()) - 1;
 		if baked_light_mask & point_light_bits == point_light_bits {
-			mask &= !(table.point_lights | table.local_shadow);
+			mask &= !(table.point_lights | table.local_shadow | POINT_LIGHT_LIST_KEYWORD_BIT);
 		}
 		mask
 	}
@@ -7888,12 +8012,19 @@ impl ToonRenderer {
 		if self.mesh_program_table.contains_key(&key) {
 			return key;
 		}
-		if self.program_cache.has_pending_build(&key) {
-			self.finish_mesh_program(gl, key);
-			return key;
+		if !self.unlisted_program_keys.contains(&key) {
+			if self.program_cache.has_pending_build(&key) {
+				self.finish_mesh_program(gl, key);
+			}
+			else {
+				let started = ShaderProgramCache::start_program(gl, shader, request, false);
+				self.insert_mesh_program(gl, key, &ToonRenderer::read_mesh_material_name(material_base), started);
+			}
 		}
-		let started = ShaderProgramCache::start_program(gl, shader, request, false);
-		self.insert_mesh_program(gl, key, &ToonRenderer::read_mesh_material_name(material_base), started);
+		if self.unlisted_program_keys.contains(&key) {
+			// 점광 번호 목록을 넣어 짓지 못한 기기는 보통 몸으로 그린다. (고른 점광 여덟을 유니폼에 모아 올린다)
+			return self.ensure_mesh_program(gl, shader, material_base, &ShaderProgramRequest { scene_keyword_mask: request.scene_keyword_mask.map(|scene_keyword_mask| scene_keyword_mask & !POINT_LIGHT_LIST_KEYWORD_BIT), ..*request });
+		}
 		key
 	}
 
@@ -7935,7 +8066,12 @@ impl ToonRenderer {
 					ToonRenderer::bind_uniform_block(gl, &program, MESH_MATERIAL_BLOCK_NAME, MATERIAL_BLOCK_BINDING);
 					crate::core::glstatecache::use_program(gl, previous_program);
 				}
-				Some(MeshProgramEntry { program, light_environment_id: Cell::new(0), light_version: Cell::new(u64::MAX), light_origin: Cell::new([0.0; 3]), is_energy_normalized: Cell::new(false), light_baked_mask: Cell::new(0), reflection_probe_key: Cell::new(None) })
+				Some(MeshProgramEntry { light_environment_id: Cell::new(0), light_version: Cell::new(u64::MAX), light_origin: Cell::new([0.0; 3]), is_energy_normalized: Cell::new(false), light_baked_mask: Cell::new(0), point_light_state: PointLightProgramState::new(key.scene_keyword_mask & POINT_LIGHT_LIST_KEYWORD_BIT != 0 && pointlightlist::bind_program_blocks(gl, &program)), reflection_probe_key: Cell::new(None), program })
+			}
+			Err(error) if key.scene_keyword_mask & POINT_LIGHT_LIST_KEYWORD_BIT != 0 && !gl.is_context_lost() => {
+				eprintln!("[ToonRenderer] 재질 {} 의 점광 번호 목록 셰이더를 짓지 못해 보통 셰이더로 그린다. {}", name, error);
+				self.unlisted_program_keys.insert(key);
+				return;
 			}
 			Err(error) => {
 				eprintln!("[ToonRenderer] 재질 {} 의 셰이더를 짓지 못해 그리기를 건너뛴다. {}", name, error);
@@ -8059,6 +8195,7 @@ impl ToonRenderer {
 		entry.light_origin.set(render_origin);
 		entry.is_energy_normalized.set(is_energy_normalized);
 		entry.light_baked_mask.set(baked_light_mask);
+		entry.point_light_state.placed_serial.set(None); // 여덟 칸 유니폼을 장면의 앞 점광으로 다시 쓴다. (apply_draw_point_lights 가 다시 놓는다)
 		let program = &entry.program;
 		upload_light_environment(gl, program, light_environment, render_origin, 0);
 		clear_baked_light_uniforms(gl, program, baked_light_mask);
@@ -8215,7 +8352,10 @@ impl ToonRenderer {
 		let index_start = options.index_start.min(body_index_count);
 		let index_count = if options.index_count > 0 { options.index_count.min(body_index_count - index_start) } else { body_index_count - index_start };
 		// 물체별 빛 목록은 프로그램 칸을 빌리기 전에 셈한다. (점광 자리 칸을 고친다)
-		let point_light_culled_mask = if scene_keyword_mask & table.point_lights != 0 {
+		let is_point_light_listed = scene_keyword_mask & POINT_LIGHT_LIST_KEYWORD_BIT != 0;
+		let mut culled_point_light_count = 0;
+		let mut body_vertex_array = body_vertex_array;
+		let point_light_culled_mask = if scene_keyword_mask & table.point_lights != 0 && !is_point_light_listed {
 			let batch_data = self.batch_data.borrow();
 			let instance_data: &[f32] = if draw_bounds == DrawBounds::BatchData { &batch_data } else { &self.instance_data };
 			self.renderer.read_point_light_culled_mask(options.light_set.unwrap_or(&self.light_set).get_light_environment(), draw_bounds, mesh, model_matrix, instance_count, instance_buffer, Some(material_base), options.is_culled, instance_data, TOON_INSTANCE_FLOAT_COUNT, self.instance_buffer_shift)
@@ -8244,7 +8384,13 @@ impl ToonRenderer {
 			self.upload_frame_block(gl);
 			if let Some(entry) = entry.filter(|_| !is_shadow_pass) {
 				self.upload_mesh_light_uniforms(gl, entry, options.light_set.unwrap_or(&self.light_set), baked_light_mask);
-				if scene_keyword_mask & table.point_lights != 0 {
+				if is_point_light_listed {
+					let point_light_draw = PointLightDraw { draw_bounds, mesh, model_matrix, instance_count, instance_buffer, material: Some(material_base), is_culled: options.is_culled };
+					let listed_vertex_array;
+					(culled_point_light_count, listed_vertex_array) = self.apply_draw_point_lights(gl, program, &entry.point_light_state, options.light_set.unwrap_or(&self.light_set).get_light_environment(), &point_light_draw, baked_light_mask, 0);
+					body_vertex_array = listed_vertex_array.unwrap_or(body_vertex_array);
+				}
+				else if scene_keyword_mask & table.point_lights != 0 {
 					self.write_uniform_1i(gl, program, "pointLightCulledMask", (point_light_culled_mask | (baked_light_mask & BAKED_POINT_LIGHT_MASK)) as i32);
 				}
 			}
@@ -8365,10 +8511,99 @@ impl ToonRenderer {
 				}
 			}
 		}
+		self.renderer.frame_statistics.culled_point_light_count += culled_point_light_count;
 		self.apply_front_face(gl, glow::CCW);
 		if index_count > 0 {
 			self.renderer.frame_statistics.draw_call_count += 1;
 		}
+	}
+
+	//==============================================================================
+	/// 이 그리기에 걸 점광 고르기. (원본 applyDrawPointLights, 장면의 점광이 물체마다의 한도보다 많을 때, 몸 프로그램을 쓰는 중에 부른다)
+	/// - 번호 목록을 도는 프로그램: 보통 그리기는 고른 번호를 유니폼 하나로, 묶어 그린 인스턴스는 저마다 고른 번호를 인스턴스 어트리뷰트로 준다. 빛 값은 장면의 유니폼 블록에 한 번 올린다.
+	/// - 그 밖의 프로그램(짓는 동안 대신 그리는 몸, 점광 유니폼을 직접 읽는 재질): 고른 점광을 여덟 칸 유니폼에 모아 올린다. 묶어 그린 인스턴스는 모두를 두르는 구로 한 번 고른다.
+	/// - 영구 인스턴스 버퍼는 버퍼 전체를 물체 하나로 보고 고른다. 경계를 모르는 그리기는 카메라에 가까운 빛부터 고른다.
+	///
+	/// # 인자
+	/// - `program`: 쓰는 중인 몸 프로그램.
+	/// - `program_state`: 그 프로그램이 점광을 받는 꼴.
+	/// - `light_environment`: 장면 빛.
+	/// - `draw`: 그리기.
+	/// - `baked_light_mask`: 이 그리기가 구운 것으로 이미 받은 빛의 비트. (0 이 아니면 직접까지 구운 점광을 뺀다)
+	/// - `removed_point_parts`: 여덟 칸 유니폼에서 기여를 없앨 점광 갈래. (LIGHT_UPLOAD_NO_POINT_* 의 합)
+	///
+	/// # 돌려줌
+	/// (거른 점광 수, 대신 묶을 버텍스 어레이). (인스턴스마다의 번호를 읽는 그리기만 버텍스 어레이가 있다)
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	fn apply_draw_point_lights(&self, gl: &crate::GlContext, program: &ShaderProgram, program_state: &PointLightProgramState, light_environment: &LightEnvironment, draw: &PointLightDraw, baked_light_mask: u32, removed_point_parts: u32) -> (u32, Option<GlVertexArray>) {
+		let mut point_light_list = self.point_light_list.borrow_mut();
+		let render_origin = self.renderer.get_render_origin();
+		let shadow_lights: &[ShadowAtlasLight] = self.read_active_local_shadow_input().map_or(&[], |local_shadow_input| &local_shadow_input.light_list);
+		let record_index = point_light_list.read_record(gl, light_environment, render_origin, shadow_lights.iter().map(|shadow_light| shadow_light.light_index));
+		let choice = PointLightChoice {
+			limit: light_environment.get_point_light_count(),
+			is_bounds_trusted: draw.is_culled && draw.draw_bounds != DrawBounds::Unknown && draw.material.is_none_or(|material| material.get_vertex_chunk().is_empty()),
+			is_baked_skipped: baked_light_mask != 0,
+		};
+		if program_state.is_listed {
+			point_light_list.bind(gl, record_index, light_environment);
+		}
+		let record = point_light_list.get_record(record_index);
+		let light_count = record.get_light_count();
+		let instance_bounds = draw.mesh.probe_bounds.unwrap_or((draw.mesh.bounding_center, draw.mesh.bounding_radius));
+		let batch_data = self.batch_data.borrow();
+		let instance_data: &[f32] = if draw.draw_bounds == DrawBounds::BatchData { &batch_data } else { &self.instance_data };
+		if program_state.is_listed && matches!(draw.draw_bounds, DrawBounds::InstanceData | DrawBounds::BatchData) {
+			let instance_draw = InstancePointLightDraw { mesh: draw.mesh, bounds: instance_bounds, instance_data, instance_count: draw.instance_count.max(0) as usize };
+			let applied = if draw.draw_bounds == DrawBounds::BatchData {
+				let mut slot_list = self.batch_slots.borrow_mut();
+				slot_list.get_mut(self.batch_slot_index).and_then(|slot| {
+					let (instance_buffer, serial) = (slot.buffer, slot.serial);
+					slot.vertex_arrays.iter_mut().find(|entry| entry.mesh_id == draw.mesh.mesh_id).and_then(|entry| InstancePointLights::apply(gl, &mut entry.point_lights, record, &instance_draw, instance_buffer, &choice, Some(serial)))
+				})
+			}
+			else {
+				InstancePointLights::apply(gl, &mut draw.mesh.point_lights.borrow_mut(), record, &instance_draw, draw.mesh.instance_buffer, &choice, None)
+			};
+			if let Some((maximum_count, vertex_array)) = applied {
+				self.write_uniform_floats(gl, program, POINT_LIGHT_LIST_UNIFORM_NAME, 4, [-1.0, 0.0, 0.0, 0.0]);
+				return ((light_count - maximum_count) as u32, Some(vertex_array));
+			}
+			// 인스턴스 버퍼를 짓지 못했으면 묶음을 물체 하나로 보고 고른다.
+		}
+		let is_sphere_known = match draw.draw_bounds {
+			DrawBounds::Unknown => {
+				false
+			}
+			DrawBounds::InstanceBuffer => {
+				draw.instance_buffer.is_some_and(|instance_buffer| read_instance_buffer_sphere(draw.mesh, instance_buffer).is_some())
+			}
+			_ => {
+				true
+			}
+		};
+		let sphere = if is_sphere_known {
+			Renderer3D::read_shifted_draw_sphere(draw.draw_bounds, draw.mesh, instance_bounds, draw.model_matrix, draw.instance_count, draw.instance_buffer, instance_data, TOON_INSTANCE_FLOAT_COUNT, self.instance_buffer_shift)
+		}
+		else {
+			let camera_position = self.renderer.get_frame_camera().position;
+			[camera_position[0] - render_origin[0], camera_position[1] - render_origin[1], camera_position[2] - render_origin[2], 0.0]
+		};
+		let selected = record.select_point_lights(&sphere, choice.limit, choice.is_bounds_trusted && is_sphere_known, choice.is_baked_skipped);
+		let culled_count = (light_count - selected.get_indices().len()) as u32;
+		if program_state.is_listed {
+			self.write_uniform_floats(gl, program, POINT_LIGHT_LIST_UNIFORM_NAME, 4, selected.read_list().map(f64::from));
+			return (culled_count, None);
+		}
+		let placed_indices = record.read_placed_indices(&selected);
+		if program_state.placed_serial.get() != Some(record.get_serial()) || program_state.placed_indices.get() != placed_indices {
+			program_state.placed_serial.set(Some(record.get_serial()));
+			program_state.placed_indices.set(placed_indices);
+			upload_point_lights(gl, program, light_environment.get_point_lights(), Some(&placed_indices), placed_indices.len(), render_origin, removed_point_parts);
+		}
+		self.write_uniform_1i(gl, program, "pointLightCulledMask", pointlightlist::read_empty_place_mask(&placed_indices) as i32);
+		(culled_count, None)
 	}
 
 	//==============================================================================
@@ -8454,7 +8689,7 @@ impl ToonRenderer {
 				continue;
 			}
 			let key = ShaderProgramCache::read_program_key(&shader, &request);
-			if self.mesh_program_table.contains_key(&key) || self.program_cache.has_pending_build(&key) {
+			if self.mesh_program_table.contains_key(&key) || self.program_cache.has_pending_build(&key) || self.unlisted_program_keys.contains(&key) {
 				continue;
 			}
 			// 컨텍스트를 잃은 탓 같은 실패는 그릴 때 다시 짓고 알린다.
@@ -8542,6 +8777,7 @@ impl ToonRenderer {
 		self.uniform_slot_table.borrow_mut().clear();
 		clear_block_cache(gl, &mut self.outline_blocks.borrow_mut()); // 재질 블록은 Renderer3D 가 지운다.
 		self.environment_block_buffer.destroy(gl);
+		self.point_light_list.borrow_mut().destroy(gl);
 		if let Some(mut sky_renderer) = self.sky_renderer.borrow_mut().take() {
 			sky_renderer.destroy(gl);
 		}
@@ -9222,6 +9458,7 @@ impl ToonRenderer {
 		self.renderer.forget_all_uniform_values();
 		self.outline_blocks.borrow_mut().bound_serial = 0;
 		self.environment_block_buffer.forget_binding();
+		self.point_light_list.borrow_mut().forget_binding();
 		self.bound_reflection_probe_texture.set(None);
 		self.direct_pass = Some(direct_pass);
 		self.direct_first_texture = if !direct_pass.is_depth_only && self.read_active_local_shadow_input().is_some() { Some(Renderer3D::read_first_unit_texture(gl)) } else { None };
@@ -9555,6 +9792,7 @@ impl ToonRenderer {
 		entry.light_origin.set(render_origin);
 		entry.light_removed_mask.set(removed_light_mask);
 		entry.light_baked_mask.set(baked_light_mask);
+		entry.point_light_state.placed_serial.set(None); // 여덟 칸 유니폼을 장면의 앞 점광으로 다시 쓴다. (apply_draw_point_lights 가 다시 놓는다)
 		let program = &entry.program;
 		let light_response = light_set.get_light_response();
 		let rim_light = light_response.get_rim_light();
@@ -9805,6 +10043,7 @@ impl ToonRenderer {
 		self.renderer.forget_all_uniform_values();
 		self.outline_blocks.borrow_mut().bound_serial = 0;
 		self.environment_block_buffer.forget_binding();
+		self.point_light_list.borrow_mut().forget_binding();
 		self.bound_reflection_probe_texture.set(None);
 	}
 
@@ -10071,7 +10310,7 @@ impl ToonRenderer {
 					self.batch_data.replace(instance_data);
 					return;
 				};
-				slot_list.push(BatchSlot { buffer, values: Vec::new(), count: 0, vertex_arrays: Vec::new() });
+				slot_list.push(BatchSlot { buffer, values: Vec::new(), count: 0, serial: 0, vertex_arrays: Vec::new() });
 			}
 			let slot = &mut slot_list[slot_index];
 			// 같은 값이면 올리지 않는다. (비트로 견주지 않고 값으로, 원본 isSameNumber 와 같이 0 과 -0 은 같고 NaN 은 같은 것으로)
@@ -10080,22 +10319,20 @@ impl ToonRenderer {
 				slot.values.clear();
 				slot.values.extend_from_slice(&instance_data);
 				slot.count = count;
+				slot.serial += 1;
 				#[cfg(test)]
 				count_upload(0);
 				gl.write_device_buffer(slot.buffer, 0, float_slice_to_bytes(&instance_data), true);
 			}
-			let found = slot.vertex_arrays.iter().find(|entry| entry.0 == mesh.mesh_id).map(|entry| (entry.1, entry.2));
+			let found = slot.vertex_arrays.iter().find(|entry| entry.mesh_id == mesh.mesh_id).map(|entry| (entry.body, entry.outline));
 			match found {
 				Some(vertex_arrays) => {
 					vertex_arrays
 				}
 				None => {
 					if slot.vertex_arrays.len() >= BATCH_SLOT_MESH_LIMIT {
-						for (_, body_vertex_array, outline_vertex_array) in slot.vertex_arrays.drain(..) {
-							gl.delete_device_vertex_input(body_vertex_array);
-							if let Some(outline_vertex_array) = outline_vertex_array {
-								gl.delete_device_vertex_input(outline_vertex_array);
-							}
+						for vertex_arrays in slot.vertex_arrays.drain(..) {
+							vertex_arrays.destroy(gl);
 						}
 					}
 					let buffer = slot.buffer;
@@ -10103,7 +10340,7 @@ impl ToonRenderer {
 						self.batch_data.replace(instance_data);
 						return;
 					};
-					slot.vertex_arrays.push((mesh.mesh_id, vertex_arrays.0, vertex_arrays.1));
+					slot.vertex_arrays.push(BatchVertexArrays { mesh_id: mesh.mesh_id, body: vertex_arrays.0, outline: vertex_arrays.1, point_lights: None });
 					vertex_arrays
 				}
 			}
@@ -10111,6 +10348,7 @@ impl ToonRenderer {
 		let first_matrix = self.read_shifted_model_matrix(&model_matrices[0], options.world_offset);
 		self.batch_data.replace(instance_data);
 		self.draw_bounds = DrawBounds::BatchData;
+		self.batch_slot_index = slot_index;
 		self.draw_with_count(gl, mesh, &first_matrix, count as i32, options, None, parts, Some(vertex_arrays));
 	}
 
@@ -10125,11 +10363,8 @@ impl ToonRenderer {
 	/// 묶음 자리 지우기. (버퍼와 버텍스 어레이)
 	//==============================================================================
 	fn delete_batch_slot(gl: &crate::GlContext, slot: BatchSlot) {
-		for (_, body_vertex_array, outline_vertex_array) in slot.vertex_arrays {
-			gl.delete_device_vertex_input(body_vertex_array);
-			if let Some(outline_vertex_array) = outline_vertex_array {
-				gl.delete_device_vertex_input(outline_vertex_array);
-			}
+		for vertex_arrays in slot.vertex_arrays {
+			vertex_arrays.destroy(gl);
 		}
 		gl.delete_device_buffer(slot.buffer);
 	}
@@ -10641,7 +10876,11 @@ impl ToonRenderer {
 
 		// 몸. (모서리 어둠을 걸었으면 모서리 어둠 몸 프로그램, 짓지 못했으면 기본 칸)
 		// 물체별 빛 목록은 프로그램을 고르기 전에 셈한다. (점광 자리 칸을 고치니 프로그램 칸을 빌리기 전에)
-		let point_light_culled_mask = {
+		let is_point_light_listed = light_feature_mask & POINT_LIGHT_LIST_KEYWORD_BIT != 0;
+		let point_light_culled_mask = if is_point_light_listed {
+			0
+		}
+		else {
 			let batch_data = self.batch_data.borrow();
 			let instance_data: &[f32] = if draw_bounds == DrawBounds::BatchData { &batch_data } else { &self.instance_data };
 			self.renderer.read_point_light_culled_mask(options.light_set.unwrap_or(&self.light_set).get_light_environment(), draw_bounds, mesh, model_matrix, instance_count, instance_buffer, options.material.map(|material| material.get_material_base()), options.is_culled, instance_data, TOON_INSTANCE_FLOAT_COUNT, self.instance_buffer_shift)
@@ -10654,6 +10893,10 @@ impl ToonRenderer {
 			match variant_table.get(&variant_key) {
 				Some(Some(entry)) => {
 					Some(entry)
+				}
+				_ if variant_key.4 & POINT_LIGHT_LIST_KEYWORD_BIT != 0 => {
+					// 점광 번호 목록을 도는 몸을 짓는 중이거나 짓지 못했으면 보통 변형이나 바탕 프로그램으로. (고른 점광을 유니폼에 모아 올린다)
+					read_variant(variant_table, (variant_key.0, variant_key.1, variant_key.2, variant_key.3, variant_key.4 & !POINT_LIGHT_LIST_KEYWORD_BIT), base_entry)
 				}
 				Some(None) => {
 					base_entry
@@ -10727,7 +10970,17 @@ impl ToonRenderer {
 		if solid_entry.light_feature_mask & TOON_LIGHT_FEATURE_AMBIENT_OCCLUSION_COLOR != 0 {
 			self.upload_ambient_occlusion_color(gl, solid_program);
 		}
-		self.write_uniform_1i(gl, solid_program, "pointLightCulledMask", (point_light_culled_mask | (baked_light_mask & BAKED_POINT_LIGHT_MASK)) as i32);
+		let mut culled_point_light_count = 0;
+		let mut body_vertex_array = body_vertex_array;
+		if is_point_light_listed {
+			let point_light_draw = PointLightDraw { draw_bounds, mesh, model_matrix, instance_count, instance_buffer, material: options.material.map(|material| material.get_material_base()), is_culled: options.is_culled };
+			let listed_vertex_array;
+			(culled_point_light_count, listed_vertex_array) = self.apply_draw_point_lights(gl, solid_program, &solid_entry.point_light_state, light_environment, &point_light_draw, baked_light_mask, read_removed_point_parts(removed_light_mask));
+			body_vertex_array = listed_vertex_array.unwrap_or(body_vertex_array);
+		}
+		else {
+			self.write_uniform_1i(gl, solid_program, "pointLightCulledMask", (point_light_culled_mask | (baked_light_mask & BAKED_POINT_LIGHT_MASK)) as i32);
+		}
 		let ramp_texture = light_set.get_light_response().get_ramp_texture();
 		self.upload_draw_uniforms(gl, solid_program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable);
 		if let Some(morph_weights) = morph_weights {
@@ -10860,6 +11113,7 @@ impl ToonRenderer {
 				crate::core::glstatecache::disable(gl, glow::BLEND);
 			}
 		}
+		self.renderer.frame_statistics.culled_point_light_count += culled_point_light_count;
 		self.apply_front_face(gl, glow::CCW);
 		self.renderer.frame_statistics.draw_call_count += draw_call_count;
 	}
@@ -11836,7 +12090,7 @@ impl ToonRenderer {
 	/// - is_shadow_received 는 해 그림자를 받는 프레임인지다. (그리기는 받은 그림자가 있고 받기가 켜졌는지, 미리 짓기는 받기가 켜졌는지만 본다, 원본 기본값 인자)
 	//==============================================================================
 	pub(crate) fn read_shadow_feature_mask(&self, feature_mask: u32, light_feature_mask: u32, is_shadow_received: bool) -> u32 {
-		let light_feature_mask = light_feature_mask & !self.quality_light_feature_mask; // 품질 항목 ToonFeatureMask 가 덜어 낸 빛 갈래는 끈다.
+		let light_feature_mask = trim_point_light_list(light_feature_mask & !self.quality_light_feature_mask); // 품질 항목 ToonFeatureMask 가 덜어 낸 빛 갈래는 끈다.
 		if feature_mask & TOON_DRAW_FEATURE_SHADOW == 0 || !is_shadow_received {
 			return light_feature_mask | TOON_LIGHT_FEATURE_SHADOW_BITS;
 		}

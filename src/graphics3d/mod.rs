@@ -45,6 +45,7 @@ pub mod material;
 pub mod materialbase;
 pub(crate) mod meshshaders;
 pub(crate) mod modelfilecheck;
+pub(crate) mod pointlightlist;
 pub mod postprocessstack;
 pub mod lightprobegroup;
 pub mod probecapture;
@@ -109,6 +110,8 @@ mod ambientocclusioncolortests;
 mod depthrimtests;
 #[cfg(all(test, target_os = "macos"))]
 mod linesurfacetests;
+#[cfg(test)]
+mod pointlightlisttests;
 #[cfg(all(test, target_os = "macos"))]
 mod programsourcehashtests;
 #[cfg(all(test, target_os = "macos"))]

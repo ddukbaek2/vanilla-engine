@@ -146,7 +146,7 @@ pub const SHADER_MAXIMUM_SAMPLERS: usize = 16;
 /// 재질 낱말에서 키워드와 남긴 비트가 쓰는 비트 수. (비트 0 ~ 30, 원본 SHADER_MATERIAL_KEYWORD_BIT_COUNT, 원본의 32 비트 정수 연산과 같게 부호 칸 31 은 쓰지 않는다)
 const SHADER_MATERIAL_KEYWORD_BIT_COUNT: u32 = 31;
 /// 장면 낱말에서 키워드가 쓰는 비트 수. (비트 0 ~ 21, 원본 SHADER_SCENE_KEYWORD_BIT_COUNT)
-const SHADER_SCENE_KEYWORD_BIT_COUNT: u32 = 22;
+pub(crate) const SHADER_SCENE_KEYWORD_BIT_COUNT: u32 = 22;
 /// 변형 열쇠에서 재질 낱말에 곱하는 수. (2^22, 원본 SHADER_VARIANT_KEY_SCALE, 재질 낱말 31 비트와 곱해 2^53 안이라 원본의 수로도 정확하다)
 pub(crate) const SHADER_VARIANT_KEY_SCALE: u64 = 4194304;
 /// 변형 열쇠의 가장 큰 값. (2^53 - 1, 원본 Number.MAX_SAFE_INTEGER)

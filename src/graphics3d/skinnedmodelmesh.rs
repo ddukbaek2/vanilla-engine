@@ -384,6 +384,7 @@ pub(crate) fn create_drawable_mesh(drawable: &Drawable, outline: Option<&Drawabl
 		morph_weights: Vec::new(),
 		body_index_component_type: if drawable.is_indexed { drawable.index_component_type } else { 0 },
 		probe_bounds: None,
+		point_lights: RefCell::new(None),
 		is_skinned_drawable: true,
 		drawable_input: Some(drawable_input),
 		has_vertex_color,

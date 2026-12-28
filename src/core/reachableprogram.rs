@@ -206,7 +206,7 @@ impl ReachablePrograms {
 	/// 셰이더 라이브러리의 요청 하나 적기. (ShaderProgramCache::start_program 이 짓는 글 그대로, 셰이더가 내지 않는 패스면 하는 일이 없다)
 	//==============================================================================
 	pub(crate) fn add_request(&self, shader: &Shader, request: &ShaderProgramRequest) {
-		if let Some(sources) = shader.read_program_sources(request) {
+		if let Some(sources) = crate::graphics3d::shaderprogramcache::ShaderProgramCache::read_request_sources(shader, request) {
 			self.add(&crate::graphics3d::shaderprogramcache::ShaderProgramCache::describe_request(shader, request), &sources.vertex_shader, &sources.fragment_shader);
 		}
 	}
