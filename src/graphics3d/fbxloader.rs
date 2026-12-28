@@ -3,6 +3,7 @@
 //! - 바이너리 FBX → GL 무관 중간 표현(FbxSceneData). 저수준 노드/프로퍼티 파싱 후 오브젝트/커넥션 그래프를 해석해
 //!   노드 계층 / 스키닝 메시 / 블렌드 셰이프 / 머티리얼 / 임베디드 텍스처 / 골격과 가중치 애니메이션을 뽑는다. 결과는 SkinnedModel 이 GL 리소스로 소비한다.
 //! - 블렌드 셰이프는 지오메트리 표의 get_morph_targets 와 get_morph_weights 이고, DeformPercent 의 클립은 path 가 AnimationPath::Weights 인 채널이다.
+//! - 노드의 회전 자리(RotationOrder, PostRotation, RotationPivot 같은 것)는 이동, 회전, 크기로 풀어 담는다. 한 노드로 담기지 않는 것만 보조 노드 "$FbxPivot" 을 부모와 노드 사이에 끼운다.
 //! - 원본처럼 순수 파서다. GL 이나 셰이딩을 모르고, wasm32 에서도 돈다. 압축 배열(deflate, zlib 머리)은 flate2(순수 러스트)로 푼다.
 //! - 원본과 다른 것:
 //!   - 원본은 async 다. (압축 배열을 브라우저 DecompressionStream 으로 풀어서다) 러스트 판은 flate2 로 그 자리에서 끝난다.
@@ -41,6 +42,7 @@
 use crate::core::asset::AssetLoadHandle;
 use crate::core::engine::Engine;
 use crate::graphics3d::fbxblendshape::{attach_fbx_blend_shapes, create_fbx_morph_channels, FbxMorphTable};
+use crate::graphics3d::fbxpivot::apply_fbx_pivots;
 use crate::graphics3d::fbxproperty::{read_fbx_object_name, read_property_vector};
 use crate::graphics3d::skinnedmodel::{AnimationPath, MorphTarget};
 use std::collections::{HashMap, HashSet};
@@ -1830,7 +1832,7 @@ impl FbxLoader {
 		let morph_table = attach_fbx_blend_shapes(objects_node, &object_link_list, &mut geometry_by_id, &node_list);
 		let animation_list = self.interpret_animations(objects_node, &object_connection_list, &property_connection_list, &node_id_to_index, &morph_table);
 
-		Ok(FbxSceneData {
+		let mut scene_data = FbxSceneData {
 			node_list,
 			node_id_to_index,
 			root_node_indices,
@@ -1841,7 +1843,9 @@ impl FbxLoader {
 			texture_by_id,
 			video_by_id,
 			animation_list,
-		})
+		};
+		apply_fbx_pivots(&mut scene_data, objects_node);
+		Ok(scene_data)
 	}
 
 	//==============================================================================

@@ -28,6 +28,7 @@ pub(crate) mod environmentlight;
 pub mod environmentmap;
 mod fbxblendshape;
 pub mod fbxloader;
+mod fbxpivot;
 mod fbxproperty;
 pub mod hairshadow;
 pub mod hdrimage;

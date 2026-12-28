@@ -66,6 +66,7 @@ use crate::core::task;
 use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COUNT};
 use crate::graphics3d::fbxblendshape::{retarget_fbx_morph_channel, split_fbx_morph_targets};
 use crate::graphics3d::fbxloader::{FbxAnimationChannel, FbxLoadHandle, FbxLoader, FbxSceneData};
+use crate::graphics3d::fbxpivot::{map_fbx_node_names, retarget_fbx_channels};
 use crate::graphics3d::litmaterial::{ImageDescription, LitMaterial, MaterialDescription};
 use crate::graphics3d::surfacedescription::read_gltf_surface_description;
 use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAssetContent};
@@ -1329,11 +1330,8 @@ fn convert_fbx_scene_animations(retarget_table: &FbxRetargetTable, scene_data: &
 	let channel_animation_list: Vec<_> = scene_data.animation_list.iter().filter(|fbx_animation| !fbx_animation.channels.is_empty()).collect();
 	let stack_count = channel_animation_list.len();
 	for (stack_index, fbx_animation) in channel_animation_list.into_iter().enumerate() {
-		let target_list = fbx_animation.channels.iter().filter_map(|channel| {
-			let source_name = scene_data.node_list.get(channel.node_index)?.name.as_str();
-			Some((*retarget_table.node_index_by_name.get(source_name)?, channel.clone()))
-		});
-		let mut channels = convert_fbx_animation_channels(scene_data, target_list.filter_map(|(target_node_index, channel)| {
+		let target_list = retarget_fbx_channels(scene_data, fbx_animation, &retarget_table.node_index_by_name);
+		let mut channels = convert_fbx_animation_channels(scene_data, target_list.into_iter().filter_map(|(target_node_index, channel)| {
 			if channel.path != AnimationPath::Weights {
 				return Some((target_node_index, channel));
 			}
@@ -2770,10 +2768,7 @@ impl SkinnedModel {
 	/// 노드와 모프 타깃의 이름. (애니메이션 FBX 의 채널을 이름으로 맞출 때)
 	//==============================================================================
 	fn create_fbx_retarget_table(&self) -> FbxRetargetTable {
-		let mut node_index_by_name: HashMap<String, usize> = HashMap::new();
-		for (node_index, node) in self.node_list.iter().enumerate() {
-			node_index_by_name.insert(node.name.clone(), node_index);
-		}
+		let node_index_by_name = map_fbx_node_names(&self.node_list.iter().map(|node| (node.name.as_str(), node.child_indices.as_slice())).collect::<Vec<_>>());
 		let mut morph_names_by_node: HashMap<usize, Vec<String>> = HashMap::new();
 		for drawable in &self.drawable_list {
 			if let Some(node_index) = drawable.mesh_description.node_index {
