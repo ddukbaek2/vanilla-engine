@@ -3,7 +3,7 @@
 // - 쓰는 법 (러스트 저장소에서, 원본은 읽기만 한다):
 //   NODE_PATH=$(npm root -g) node tests/assets/scene3d/scene3dcompare.mjs <원본 저장소 경로> <폴더>
 //   안에서 SCREEN_DUMP_PATH=<폴더> cargo test --lib screens_for_comparison 으로 러스트 쪽을 그린다. (--skip-rust 를 주면 이미 그린 것을 쓴다)
-// - 장면: 기본 씬 셋(스튜디오, 툰, 실사)에 여우(Survey 1.2 초)와 VRM, 예제 씬(camp)의 카메라 셋과 저녁, 여러 칸을 고친 씬, FBX(스킨 모형 마네킹과, 원본 시험의 도우미로 <폴더>/fbx 에 지은 상자: 센티미터에 +Y 위와 +Z 위, 클립, 재질 셋, 든 그림과 바깥 그림과 없는 그림, 이어받은 툰, 팔의 회전 자리, 블렌드 셰이프의 클립). 두 쪽 다 엔진 없이 그린다. (엔진이 있으면 품질 단계가 끼어든다, 크롬은 헤드리스)
+// - 장면: 기본 씬 셋(스튜디오, 툰, 실사)에 여우(Survey 1.2 초)와 VRM, 예제 씬(camp)의 카메라 셋과 저녁, 여러 칸을 고친 씬, FBX(스킨 모형 마네킹과, 원본 시험의 도우미로 <폴더>/fbx 에 지은 상자: 센티미터에 +Y 위와 +Z 위, 클립, 재질 셋, 든 그림과 바깥 그림과 없는 그림, 이어받은 툰, 팔의 회전 자리, 블렌드 셰이프의 클립), 물체 144 개를 묶어 그리는 씬과 프리팹 29 개를 놓은 씬. 두 쪽 다 엔진 없이 그린다. (엔진이 있으면 품질 단계가 끼어든다, 크롬은 헤드리스)
 // - 결과: <폴더>/compare.json (장면마다 RGB 의 평균 차이, 가장 큰 차이, 2 와 16 을 넘는 화소의 몫, 저장한 글이 같은지)과 <이름>_vanillajs.png, <이름>_vanillaengine.png, <이름>_diff.png(차이의 4 배)
 //==============================================================================
 import childProcess from "node:child_process";
@@ -69,6 +69,26 @@ for (const [name, model, isFollowed, clip = "Swing", scale = 1] of [["embedded",
 	}));
 	const scene = path.relative(enginePath, sceneFile);
 	sceneList.push({ name: "fbx_" + name, scene: scene, directory: path.dirname(scene) + "/", size: [640, 480] });
+}
+// 물체가 많아 묶어 그리는 씬과, 프리팹(안에 프리팹과 모형이 든 것)을 여러 번 놓은 씬.
+const mapBase = {
+	kind: "scene3d", version: 1, cameras: [{ name: "main", eyePosition: [5, 5, 8], targetPosition: [0, 0.3, 0], nearDistance: 0.1, farDistance: 40 }], shadow: {}, light: { sunDirection: [0.4, -0.8, -0.5] },
+	materials: [{ name: "floor", baseColorFactor: [0.4, 0.42, 0.45] }, { name: "red", type: "lit", baseColorFactor: [0.7, 0.2, 0.15], roughnessFactor: 0.4 }, { name: "blue", type: "toon", tintColor: [0.2, 0.4, 0.8, 1], tintAmount: 1 }],
+};
+const floorObject = { name: "floor", mesh: { type: "plane", width: 14, depth: 14 }, material: "floor" };
+const gridList = Array.from({ length: 144 }, (_, index) => ({ position: [(index % 12) - 5.5, 0.3, Math.floor(index / 12) - 5.5], rotation: [0, Math.sin(index * 0.1), 0, Math.cos(index * 0.1)] }));
+const mapFileTable = {
+	"batch.scene3d.json": { ...mapBase, objects: [floorObject, ...gridList.map((place, index) => ({ name: "shape " + index, ...place, ...(index % 7 === 0 ? { model: "embedded.fbx", scale: [0.3, 0.3, 0.3] } : { mesh: { type: ["box", "sphere", "cylinder"][index % 3] }, material: ["red", "blue"][index % 2], scale: [0.5, 0.5, 0.5] }) }))] },
+	"prefab.scene3d.json": { ...mapBase, objects: [floorObject, ...gridList.filter((_, index) => index % 5 === 0).map((place, index) => ({ name: "tree " + index, prefab: "tree.scene3d.json", ...place, tag: "tree", userData: { index: index } }))] },
+	"tree.scene3d.json": { kind: "scene3d", version: 1, materials: [{ name: "leaf", type: "toon", tintColor: [0.2, 0.6, 0.25, 1], tintAmount: 1 }], objects: [{ name: "crown", mesh: { type: "sphere" }, material: "leaf", position: [0, 0.8, 0] }, { name: "trunk", prefab: "trunk.scene3d.json", scale: [0.6, 1, 0.6] }] },
+	"trunk.scene3d.json": { kind: "scene3d", version: 1, materials: [{ name: "wood", type: "lit", baseColorFactor: [0.4, 0.25, 0.15] }], objects: [{ name: "wood", mesh: { type: "cylinder", radius: 0.15, height: 0.8 }, material: "wood" }, { name: "sign", model: "embedded.fbx", scale: [0.2, 0.2, 0.2], position: [0.5, 0, 0.3] }] },
+};
+for (const [name, document] of Object.entries(mapFileTable)) {
+	fs.writeFileSync(path.join(fbxPath, name), JSON.stringify(document));
+}
+for (const name of ["batch", "prefab"]) {
+	const scene = path.relative(enginePath, path.join(fbxPath, name + ".scene3d.json"));
+	sceneList.push({ name: "map_" + name, scene: scene, directory: path.dirname(scene) + "/", size: [960, 540] });
 }
 fs.writeFileSync(path.join(folderText, "scenes.json"), JSON.stringify(sceneList));
 
@@ -139,7 +159,7 @@ try {
 			const { Scene3D } = await import("/original/import.js");
 			const canvas = Object.assign(document.getElementById("canvas"), { width: item.size[0], height: item.size[1] });
 			const gl = canvas.getContext("webgl2", { antialias: false, stencil: true, preserveDrawingBuffer: true });
-			const readAddress = (filePath) => item.name.startsWith("fbx_") ? "/files/" + filePath.split("/fbx/").pop() : "/engine/" + filePath;
+			const readAddress = (filePath) => filePath.includes("/fbx/") ? "/files/" + filePath.split("/fbx/").pop() : "/engine/" + filePath;
 			const readFile = async (filePath) => {
 				const response = await fetch(new URL(readAddress((item.directory ?? "") + filePath), location.href));
 				if (!response.ok) {

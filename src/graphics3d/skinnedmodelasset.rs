@@ -36,6 +36,8 @@ use crate::graphics3d::skinnedmodelmesh::{DrawableOutline, JointBounds};
 use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 
 //==============================================================================
 // 전역 변수 목록.
@@ -139,6 +141,8 @@ pub struct SkinnedModelAsset {
 	layout_vertex_array_list: RefCell<Vec<(GlVertexArray, String, GlVertexArray)>>,
 	/// 공통 그리기 길의 값 하나짜리 어트리뷰트 버퍼. (드로어블의 버텍스 어레이가 모두 같이 쓴다, 없으면 None)
 	constant_attribute_buffer: Cell<Option<GlBuffer>>,
+	/// 그 버퍼에 담은 줄 수. (한 번에 그릴 인스턴스가 늘면 늘린다, reserve_constant_attributes)
+	constant_row_count: Arc<AtomicUsize>,
 	/// 드로어블마다 관절의 바인드 자세 경계와 모프가 옮길 수 있는 길이. (인스턴스가 모두 같이 쓴다)
 	bind_bounds_list: RefCell<Rc<Vec<(JointBounds, f64)>>>,
 	/// 드로어블마다의 바깥선 껍데기. (껍데기를 지은 자산이 아니면 비어 있다)
@@ -188,6 +192,7 @@ impl SkinnedModelAsset {
 			buffer_byte_count: content.buffer_byte_count,
 			layout_vertex_array_list: RefCell::new(Vec::new()),
 			constant_attribute_buffer: Cell::new(None),
+			constant_row_count: Arc::new(AtomicUsize::new(1)),
 			bind_bounds_list: RefCell::new(Rc::new(Vec::new())),
 			outline_list: RefCell::new(Vec::new()),
 		}
@@ -518,6 +523,13 @@ impl SkinnedModelAsset {
 	//==============================================================================
 	pub(crate) fn get_constant_attribute_buffer(&self) -> Option<GlBuffer> {
 		self.constant_attribute_buffer.get()
+	}
+
+	//==============================================================================
+	/// 값 하나짜리 어트리뷰트 버퍼에 담은 줄 수 반환. (드로어블의 공통 길 모형이 나눠 쥔다)
+	//==============================================================================
+	pub(crate) fn get_constant_row_count(&self) -> Arc<AtomicUsize> {
+		Arc::clone(&self.constant_row_count)
 	}
 
 	//==============================================================================

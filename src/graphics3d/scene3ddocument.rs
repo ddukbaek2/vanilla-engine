@@ -25,7 +25,7 @@
 //==============================================================================
 use crate::misc::storagetext::{self, read_array_index_key, JsonSurrogateTable};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 //==============================================================================
 // 전역 상수 목록.
@@ -133,6 +133,8 @@ pub(crate) enum SceneValueType {
 	Numbers,
 	/// 이름마다 수인 객체.
 	Weights,
+	/// 게임의 값인 객체. (안은 살피지 않는다, glTF 의 extras 와 같은 뜻)
+	Record,
 	/// 그림 파일의 경로나 { file, isRepeated, ... }.
 	Texture,
 	/// 재질 하나. (type 마다 표가 다르다)
@@ -150,7 +152,7 @@ pub(crate) enum SceneValueType {
 /// 칸 이름 → 꼴.
 pub(crate) type SceneTable = &'static [(&'static str, SceneValueType)];
 
-use SceneValueType::{Amount, Boolean, Choice, Drawable, File, List, Material, Number, Numbers, Table, Text, Texture, Vector, Weights};
+use SceneValueType::{Amount, Boolean, Choice, Drawable, File, List, Material, Number, Numbers, Record, Table, Text, Texture, Vector, Weights};
 
 /// 고르는 글의 목록. (엔진의 열거 값과 같은 글)
 const COLOR_SPACE_LIST: &[&str] = &["gamma", "linear"];
@@ -314,10 +316,12 @@ const MESH_TABLE: SceneTable = &[
 ];
 /// 물체.
 const OBJECT_TABLE: SceneTable = &[
-	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("model", File), ("mesh", Table(MESH_TABLE)),
+	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("model", File), ("mesh", Table(MESH_TABLE)),
 	("fit", Table(&[("size", Number), ("axis", Choice(&["largest", "height"]))])), ("material", Text), ("drawableMaterials", List(&Table(&[("drawable", Drawable), ("material", Text), ("isVisible", Boolean)]))),
 	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
 ];
+/// 프리팹을 놓은 물체가 함께 적지 못하는 칸. (안의 물체는 원본 파일이 정한다)
+const PREFAB_EXCLUDED_NAME_LIST: [&str; 9] = ["model", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "drawOptions", "isSlot"];
 /// 맨 위. (materials 는 type 마다 표가 달라 따로 살핀다)
 pub(crate) const SCENE_TABLE: SceneTable = &[
 	("kind", Text), ("version", Number), ("name", Text), ("colorSpace", Choice(COLOR_SPACE_LIST)), ("activeCamera", Text), ("cameras", List(&Table(CAMERA_TABLE))), ("light", Table(LIGHT_TABLE)),
@@ -429,6 +433,7 @@ pub(crate) fn check_scene_value(value: &Value, value_type: SceneValueType, path:
 		Drawable => (value.is_string() || value.as_f64().is_some_and(|number| number >= 0.0 && number.fract() == 0.0), "드로어블의 이름이나 번호"),
 		Numbers => (is_number_list(value), "수의 배열"),
 		Weights => (value.as_object().is_some_and(|record| record.values().all(Value::is_number)), "이름마다 수인 객체"),
+		Record => (value.is_object(), "객체"),
 		Texture => {
 			let is_valid = match value {
 				Value::Object(record) => {
@@ -495,6 +500,11 @@ pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), Strin
 	if object.get("model").is_some_and(Value::is_string) && object.get("mesh").is_some_and(Value::is_object) {
 		return Err(format!("Scene3D: {} 에 model 과 mesh 가 같이 있다. 하나만 적는다.", path));
 	}
+	if object.get("prefab").is_some_and(Value::is_string) {
+		if let Some(excluded_name) = PREFAB_EXCLUDED_NAME_LIST.into_iter().find(|name| read_given(object, name).is_some()) {
+			return Err(format!("Scene3D: {} 에 prefab 과 {} 이(가) 같이 있다. 프리팹을 놓은 물체에는 자리와 보임, tag, userData 만 적는다.", path, excluded_name));
+		}
+	}
 	Ok(())
 }
 
@@ -554,23 +564,28 @@ pub(crate) fn read_scene_name(record: &Value) -> &str {
 /// 물체의 부모 살피기. (없는 부모, 돌고 도는 부모)
 ///
 /// # 인자
-/// - `object_list`: 물체 목록.
+/// - `object_list`: 살필 물체 목록.
+/// - `find_object`: 이름 → 물체. (부모가 바뀐 물체만 살필 때도 모든 물체에서 찾는다)
 //==============================================================================
-pub(crate) fn check_scene_parents(object_list: &[&Value]) -> Result<(), String> {
+pub(crate) fn check_scene_parents<'v>(object_list: &[&'v Value], find_object: impl Fn(&str) -> Option<&'v Value>) -> Result<(), String> {
+	// 맨 위까지 이어지는 것을 본 물체. (위는 다시 보지 않는다)
+	let mut checked_set: HashSet<&str> = HashSet::new();
 	for object in object_list {
-		let mut visited_list = vec![read_scene_name(object)];
+		let mut visited_set: HashSet<&str> = HashSet::from([read_scene_name(object)]);
 		let mut current: &Value = object;
 		while let Some(parent_name) = current.get("parent").and_then(Value::as_str) {
-			// 이름이 겹친 목록은 앞에서 걸렀다. (원본의 Map 은 뒤의 것을 쓴다)
-			let Some(parent) = object_list.iter().rev().find(|candidate| read_scene_name(candidate) == parent_name) else {
+			if checked_set.contains(read_scene_name(current)) {
+				break;
+			}
+			let Some(parent) = find_object(parent_name) else {
 				return Err(format!("Scene3D: 물체 \"{}\" 의 부모 \"{}\" 이(가) 없다.", read_scene_name(current), parent_name));
 			};
-			if visited_list.contains(&parent_name) {
+			if !visited_set.insert(parent_name) {
 				return Err(format!("Scene3D: 물체 \"{}\" 의 부모가 돌고 돈다.", read_scene_name(object)));
 			}
-			visited_list.push(parent_name);
 			current = parent;
 		}
+		checked_set.extend(visited_set);
 	}
 	Ok(())
 }
@@ -620,16 +635,68 @@ pub(crate) fn parse_scene_text(json_text: &str) -> Result<Map<String, Value>, St
 	check_names(material_list, "materials")?;
 	let object_list = read_scene_list(&data, "objects");
 	check_names(object_list, "objects")?;
+	let material_name_set: HashSet<&str> = material_list.iter().map(read_scene_name).collect();
 	for (index, object) in object_list.iter().enumerate() {
 		check_scene_object(object, &format!("objects[{}]", index))?;
 		for material_name in read_object_material_names(object) {
-			if !material_list.iter().any(|material| read_scene_name(material) == material_name) {
+			if !material_name_set.contains(material_name) {
 				return Err(format!("Scene3D: 물체 \"{}\" 의 재질 \"{}\" 이(가) materials 에 없다.", read_scene_name(object), material_name));
 			}
 		}
 	}
-	check_scene_parents(&object_list.iter().collect::<Vec<&Value>>())?;
+	let object_table: HashMap<&str, &Value> = object_list.iter().map(|object| (read_scene_name(object), object)).collect();
+	check_scene_parents(&object_list.iter().collect::<Vec<&Value>>(), |name| object_table.get(name).copied())?;
 	Ok(data)
+}
+
+//==============================================================================
+/// 프리팹 파일의 물체와 재질을 씬에서 본 것으로. (파일의 경로는 프리팹의 폴더에서 풀고, 재질의 이름은 파일마다 따로인 "파일#이름" 이 된다)
+/// - 카메라와 빛, 환경, 후처리 같은 구역은 읽지 않는다. 빈 자리(isSlot)와 구울 때의 이름은 그 파일의 것이라 뺀다.
+///
+/// # 인자
+/// - `data`: parse_scene_text 가 돌려준 문서.
+/// - `file`: 프리팹 파일의 경로. (씬 파일의 폴더에서 본 자리)
+///
+/// # 돌려줌
+/// 재질과 물체. (물체의 이름과 부모는 파일의 것 그대로)
+//==============================================================================
+pub(crate) fn read_scene_prefab(data: &Map<String, Value>, file: &str) -> (Vec<Value>, Vec<Value>) {
+	let directory = read_scene_directory(file);
+	let join_file = |record: &mut Value, name: &str| {
+		if let Some(path) = record.get(name).and_then(Value::as_str).map(|path| join_scene_path(directory, path)) {
+			record[name] = Value::from(path);
+		}
+	};
+	let join_material_name = |record: &mut Value, name: &str| {
+		if let Some(material_name) = record.get(name).and_then(Value::as_str).map(|material_name| format!("{}#{}", file, material_name)) {
+			record[name] = Value::from(material_name);
+		}
+	};
+	let mut material_list = read_scene_list(data, "materials").to_vec();
+	for material in &mut material_list {
+		join_material_name(material, "name");
+		let table = read_material_table(read_material_type(material));
+		for (name, _) in table.iter().filter(|(_, value_type)| *value_type == Texture) {
+			join_file(material, name);
+			if let Some(texture) = material.get_mut(name).filter(|texture| texture.is_object()) {
+				join_file(texture, "file");
+			}
+		}
+	}
+	let mut object_list = read_scene_list(data, "objects").to_vec();
+	for object in &mut object_list {
+		if let Some(record) = object.as_object_mut() {
+			record.shift_remove("isSlot");
+			record.shift_remove("lightmapName");
+		}
+		join_file(object, "model");
+		join_file(object, "prefab");
+		join_material_name(object, "material");
+		for entry in object.get_mut("drawableMaterials").and_then(Value::as_array_mut).into_iter().flatten() {
+			join_material_name(entry, "material");
+		}
+	}
+	(material_list, object_list)
 }
 
 //==============================================================================
@@ -641,6 +708,16 @@ pub(crate) fn read_object_material_names(object: &Value) -> Vec<&str> {
 		name_list.extend(entries.iter().filter_map(|entry| entry.get("material").and_then(Value::as_str)));
 	}
 	name_list
+}
+
+//==============================================================================
+/// 그리는 차례가 화면을 바꾸는 꼴인지. (재질이나 물체의 drawOptions, 스텐실, 깊이를 쓰지 않거나 견주는 법을 바꾼 것, 이런 물체는 같은 모형끼리 묶어 차례를 바꾸지 않는다)
+//==============================================================================
+pub(crate) fn is_draw_order_fixed(settings: &Value) -> bool {
+	settings.get("stencilState").is_some_and(Value::is_object)
+		|| settings.get("depthWrite") == Some(&Value::Bool(false))
+		|| settings.get("depthTest") == Some(&Value::Bool(false))
+		|| settings.get("depthCompare").and_then(Value::as_str).is_some_and(|depth_compare| depth_compare != "lessEqual")
 }
 
 //==============================================================================

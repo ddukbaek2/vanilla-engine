@@ -173,7 +173,7 @@ impl DrawItem3D<'_> {
 }
 
 /// 선의 판 묶음의 열쇠. (모형의 자리, 선 꼴, 뒤집음, 번호 범위, 월드 옮김, 면 버리기, 알파 시험)
-type LineGroupKey = (usize, u8, bool, usize, usize, Option<[u64; 3]>, u8, Option<LineAlphaTestKey>);
+type LineGroupKey = ((usize, Option<usize>), u8, bool, usize, usize, Option<[u64; 3]>, u8, Option<LineAlphaTestKey>);
 /// 알파 시험의 열쇠. (재질 번호, 바탕 텍스처, 문턱과 불투명도와 틴트 알파와 텍스처 좌표 옮김과 상자 투영 배의 비트, 원본은 재질 블록이 같은지로 가른다)
 type LineAlphaTestKey = (u32, Option<GlTexture>, [u64; 8]);
 
@@ -2273,6 +2273,7 @@ impl<'a> DrawQueue3D<'a> {
 			// (번호는 인스턴스마다, 깊이가 같은 곳이 아니면 그리는 차례와 상관없이 같은 판)
 			// 감기를 뒤집는 것(행렬식이 음수, 거울에 비친 모습)은 뒤집는 것끼리 묶는다. 묶지 않는 것(인스턴스 묶음, 뼈대, 모프 가중치)을 만나면 모은 것을 먼저 그려 그것과의 차례는 담은 차례 그대로 둔다. (선의 판은 LEQUAL)
 			let mut line_batch = LineBatch { is_material_drawn, ..LineBatch::default() };
+			let line_joint_counts = self.count_line_joints();
 			for (item_index, item) in self.item_list.iter().enumerate() {
 				if !is_depth_normals_drawn(item) {
 					continue;
@@ -2306,8 +2307,9 @@ impl<'a> DrawQueue3D<'a> {
 					continue;
 				}
 				let is_mirrored = item.options.is_mirrored.unwrap_or_else(|| is_mirrored_mesh(item.mesh, &item.model_matrix));
-				// 뼈대와 모프 가중치를 준 것, 디졸브를 켠 것, 텍스처 좌표의 움직임을 준 것, 스킨 모형의 드로어블(섞어 담은 꼭짓점 버퍼가 없는 것)은 하나씩 그린다. (몸의 자동 인스턴싱과 같은 가름, is_same_batch_state, 묶으면 첫 모형의 뼈대나 가중치, 디졸브 값으로 모두 그린다)
-				if item.mesh.is_skinned_drawable || item.options.joint_matrices.is_some() || item.options.morph_weights.is_some() || read_dissolve_amount(&item.options) > 0.0 || read_uv_motion(&item.options).is_some() {
+				// 모프 가중치를 준 것, 디졸브를 켠 것, 텍스처 좌표의 움직임을 준 것, 저만의 뼈대를 쓰는 것은 하나씩 그린다. (몸의 자동 인스턴싱과 같은 가름, is_same_batch_state, 묶으면 첫 모형의 뼈대나 가중치, 디졸브 값으로 모두 그린다)
+				let joint_key = item.options.joint_matrices.map(|joint_matrices| joint_matrices.as_ptr() as usize);
+				if joint_key.map_or(item.mesh.is_skinned_drawable, |joint_key| line_joint_counts.get(&joint_key).is_none_or(|count| *count < 2)) || item.options.morph_weights.is_some() || read_dissolve_amount(&item.options) > 0.0 || read_uv_motion(&item.options).is_some() {
 					self.flush_line_groups(gl, renderer, screen_outline, &mut line_batch);
 					screen_outline.set_uv_motion(line_uv_motion);
 					screen_outline.draw_mesh(gl, item.mesh, &item.model_matrix, line_id, line_options);
@@ -2318,7 +2320,7 @@ impl<'a> DrawQueue3D<'a> {
 					continue;
 				}
 				let line_flags = item.options.has_crease_line as u8 + 2 * item.options.has_screen_outline as u8;
-				let group_key = (item.mesh as *const ToonMesh as usize, line_flags, is_mirrored, item.options.index_start, item.options.index_count, read_world_offset_key(item.options.world_offset), read_draw_cull_mode(&item.options) as u8, read_line_alpha_test_key(&item.options, is_material_drawn));
+				let group_key = ((item.mesh as *const ToonMesh as usize, joint_key), line_flags, is_mirrored, item.options.index_start, item.options.index_count, read_world_offset_key(item.options.world_offset), read_draw_cull_mode(&item.options) as u8, read_line_alpha_test_key(&item.options, is_material_drawn));
 				let group_index = *line_batch.group_table.entry(group_key).or_insert_with(|| {
 					line_batch.group_list.push(LineGroup { item_index, is_mirrored, position_list: Vec::new() });
 					line_batch.group_list.len() - 1
@@ -2335,6 +2337,25 @@ impl<'a> DrawQueue3D<'a> {
 		unsafe {
 			crate::core::glstatecache::viewport(gl, viewport[0], viewport[1], viewport[2], viewport[3]);
 		}
+	}
+
+	//==============================================================================
+	/// 뼈대 행렬마다 모형 행렬이 다른 그리기의 수 세기. (둘 이상이면 같은 자세를 여러 자리에 세운 것이라 선의 판에서 묶는다, 원본 countLineJoints)
+	//==============================================================================
+	fn count_line_joints(&self) -> HashMap<usize, usize> {
+		let mut line_joint_counts = HashMap::new();
+		let mut previous: Option<(usize, &Matrix4)> = None;
+		for item in self.item_list.iter().filter(|item| is_depth_normals_drawn(item)) {
+			let Some(joint_key) = item.options.joint_matrices.map(|joint_matrices| joint_matrices.as_ptr() as usize) else {
+				continue;
+			};
+			if previous.is_some_and(|(previous_key, previous_matrix)| previous_key == joint_key && previous_matrix.elements == item.model_matrix.elements) {
+				continue;
+			}
+			previous = Some((joint_key, &item.model_matrix));
+			*line_joint_counts.entry(joint_key).or_insert(0) += 1;
+		}
+		line_joint_counts
 	}
 
 	//==============================================================================
@@ -2673,7 +2694,8 @@ impl<'a> DrawQueue3D<'a> {
 	/// 묶지 않은 첫 자리.
 	//==============================================================================
 	fn collect_batch(&self, gl: &GlContext, renderer: &mut ToonRenderer, index_list: &[usize], mut position: usize, item: &DrawItem3D, batch_matrices: &mut Vec<Matrix4>) -> usize {
-		if item.material_block.get().1 == 0 || item.mesh.is_skinned_drawable {
+		// 뼈대를 주지 않은 드로어블은 모형이 없이 메시만 담은 것이라 하나씩 그린다.
+		if item.material_block.get().1 == 0 || (item.mesh.is_skinned_drawable && item.options.joint_matrices.is_none()) {
 			return position;
 		}
 		let mut probe_key: Option<Option<(u64, u64)>> = None; // 비추는 반사 프로브의 열쇠. (묶을 것이 처음 나올 때 읽는다, 프로브를 받지 않는 그리기는 견주지 않는다)

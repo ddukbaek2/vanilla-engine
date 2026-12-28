@@ -913,8 +913,7 @@ fn read_standard_attribute_location(attribute_name: &str) -> Option<u32> {
 /// - UV 는 2 번 UV 가 있으면 (UV, 2 번 UV) 넷을 섞은 버퍼다. vertexUv 는 넷 모두, 옛 이름 vertexTextureCoordinate 는 앞의 둘을 읽는다.
 /// - 관절은 u16 버퍼다. 실수 어트리뷰트(vec4)면 정규화 없이 실수로, 정수 어트리뷰트(uvec4)면 정수로 읽는다.
 //==============================================================================
-fn add_drawable_attributes(vertex_input: &mut VertexInputBuilder, vertex_buffer_list: &[GlBuffer], mesh_description: &MeshDescription, attribute_list: &[SkinnedVertexAttribute]) {
-	let uv_component_count = read_uv_component_count(mesh_description);
+fn add_drawable_attributes(vertex_input: &mut VertexInputBuilder, vertex_buffer_list: &[GlBuffer], uv_component_count: usize, attribute_list: &[SkinnedVertexAttribute]) {
 	let buffer_offset = if uv_component_count > 0 {
 		1
 	}
@@ -947,6 +946,24 @@ fn add_drawable_attributes(vertex_input: &mut VertexInputBuilder, vertex_buffer_
 			vertex_input.add_buffer(*vertex_buffer, stride, false, [(attribute.location, format, 0)]);
 		}
 	}
+}
+
+//==============================================================================
+/// 드로어블의 꼭짓점 버퍼를 엔진 표준 꼭짓점 꼴로 지을 버텍스 어레이에 더하기. (번호 버퍼와 값 하나짜리 버퍼는 부르는 쪽이)
+//==============================================================================
+pub(crate) fn add_drawable_body_attributes(vertex_input: &mut VertexInputBuilder, vertex_buffer_list: &[GlBuffer], uv_component_count: usize) {
+	add_drawable_attributes(vertex_input, vertex_buffer_list, uv_component_count, &read_standard_vertex_attribute_list());
+}
+
+//==============================================================================
+/// 바깥선 껍데기를 지을 버텍스 어레이에 더하기. (자리와 미는 쪽과 번호는 껍데기의 버퍼, UV 와 관절과 가중치는 몸의 버퍼, 원본 attachOutlineShell)
+//==============================================================================
+pub(crate) fn add_drawable_outline_attributes(vertex_input: &mut VertexInputBuilder, vertex_buffer_list: &[GlBuffer], uv_component_count: usize, outline_buffer: GlBuffer, outline_index_buffer: GlBuffer) {
+	let outline_attributes = ["vertexPosition", "vertexNormal"].into_iter().enumerate().filter_map(|(attribute_index, attribute_name)| read_standard_attribute_location(attribute_name).map(|location| (location, VertexFormat::Float3, attribute_index * 12)));
+	vertex_input.add_buffer(outline_buffer, 24, false, outline_attributes);
+	let shared_attribute_list: Vec<SkinnedVertexAttribute> = read_standard_vertex_attribute_list().into_iter().filter(|attribute| attribute.name != "vertexPosition" && attribute.name != "vertexNormal").collect();
+	add_drawable_attributes(vertex_input, vertex_buffer_list, uv_component_count, &shared_attribute_list);
+	vertex_input.set_index(outline_index_buffer, IndexFormat::Uint32);
 }
 
 //==============================================================================
@@ -3106,8 +3123,8 @@ impl SkinnedModel {
 			};
 			vertex_buffer_list.extend(color_buffer);
 			let mut vertex_input = VertexInputBuilder::new();
-			add_drawable_attributes(&mut vertex_input, &vertex_buffer_list, &mesh_description, &read_standard_vertex_attribute_list());
-			add_constant_attributes(&mut vertex_input, constant_attribute_buffer, color_buffer);
+			add_drawable_body_attributes(&mut vertex_input, &vertex_buffer_list, read_uv_component_count(&mesh_description));
+			add_constant_attributes(&mut vertex_input, constant_attribute_buffer, color_buffer, false);
 
 			// 인덱스. (없는 메시는 drawArrays 로 출력)
 			let mut index_count = 0;
@@ -3133,12 +3150,8 @@ impl SkinnedModel {
 					buffer_byte_count += std::mem::size_of_val(vertex_data.as_slice()) + std::mem::size_of_val(index_data.as_slice());
 					let outline_index_buffer = upload_index_buffer(gl, &IndexArray::UnsignedInt(index_data))?;
 					let mut outline_input = VertexInputBuilder::new();
-					let outline_attributes = ["vertexPosition", "vertexNormal"].into_iter().enumerate().filter_map(|(attribute_index, attribute_name)| read_standard_attribute_location(attribute_name).map(|location| (location, VertexFormat::Float3, attribute_index * 12)));
-					outline_input.add_buffer(outline_buffer, 24, false, outline_attributes);
-					let shared_attribute_list: Vec<SkinnedVertexAttribute> = read_standard_vertex_attribute_list().into_iter().filter(|attribute| attribute.name != "vertexPosition" && attribute.name != "vertexNormal").collect();
-					add_drawable_attributes(&mut outline_input, &vertex_buffer_list, &mesh_description, &shared_attribute_list);
-					add_constant_attributes(&mut outline_input, constant_attribute_buffer, None);
-					outline_input.set_index(outline_index_buffer, IndexFormat::Uint32);
+					add_drawable_outline_attributes(&mut outline_input, &vertex_buffer_list, read_uv_component_count(&mesh_description), outline_buffer, outline_index_buffer);
+					add_constant_attributes(&mut outline_input, constant_attribute_buffer, None, false);
 					outline = Some(DrawableOutline { vertex_array: gl.create_device_vertex_input(&outline_input.get_descriptor())?, buffer: outline_buffer, index_buffer: outline_index_buffer, index_count, morph_texture: None });
 				}
 				outline_list.push(outline);
@@ -3242,7 +3255,7 @@ impl SkinnedModel {
 		self.drawable_outline_list = skinned_model_asset.get_outline_list();
 		self.drawable_mesh_list = match skinned_model_asset.get_constant_attribute_buffer() {
 			Some(constant_attribute_buffer) => {
-				self.drawable_list.iter().enumerate().map(|(drawable_index, drawable)| create_drawable_mesh(drawable, self.drawable_outline_list.get(drawable_index).and_then(Option::as_ref), constant_attribute_buffer, read_uv_component_count(&drawable.mesh_description))).collect()
+				self.drawable_list.iter().enumerate().map(|(drawable_index, drawable)| create_drawable_mesh(drawable, self.drawable_outline_list.get(drawable_index).and_then(Option::as_ref), constant_attribute_buffer, &skinned_model_asset.get_constant_row_count(), read_uv_component_count(&drawable.mesh_description))).collect()
 			}
 			None => {
 				Vec::new()
@@ -3959,7 +3972,7 @@ impl SkinnedModel {
 			return Ok(vertex_array);
 		}
 		let mut vertex_input = VertexInputBuilder::new();
-		add_drawable_attributes(&mut vertex_input, &drawable.vertex_buffer_list, &drawable.mesh_description, &vertex_layout.attribute_list);
+		add_drawable_attributes(&mut vertex_input, &drawable.vertex_buffer_list, read_uv_component_count(&drawable.mesh_description), &vertex_layout.attribute_list);
 		if let Some(index_buffer) = drawable.index_buffer {
 			vertex_input.set_index(index_buffer, read_index_format(drawable.index_component_type));
 		}

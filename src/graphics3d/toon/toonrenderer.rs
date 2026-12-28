@@ -4197,18 +4197,18 @@ pub(crate) fn apply_dissolve_feature_bits(feature_mask: Option<u32>, outline_fea
 //==============================================================================
 /// 자동 인스턴싱으로 묶을 수 있는 꼴인지. (원본 isSameBatchState, 그리기 줄이 같은 모형, 같은 재질 블록의 이어진 것을 draw_mesh_batch 한 번으로 그린다)
 /// - 선 번호, 묶음, 깊이 먼저, 그림자와 앞머리 그림자 드리우기와 받기, 거르기 말고 모든 칸이 같아야 한다. (거르기는 그리기 줄이 하나씩 먼저 한다)
-/// - 뼈대 행렬, 모프 가중치, 그리기 앞 함수가 있거나 비치는 것(가짜 그림자도), 모형 공간 해 방향 덮기는 묶지 않는다. (그리기마다 다를 수 있다)
+/// - 모프 가중치, 그리기 앞 함수가 있거나 비치는 것(가짜 그림자도), 모형 공간 해 방향 덮기는 묶지 않는다. (그리기마다 다를 수 있다) 뼈대 행렬은 같은 배열일 때만 묶는다. (같은 모형 인스턴스를 여러 자리에, 모두 같은 자세)
 ///   모프 가중치를 주지 않은 그리기는 같은 모형의 기본 가중치로 그리니 묶는다. (인스턴스가 모두 같은 표정)
 //==============================================================================
 pub(crate) fn is_same_batch_state(options: &ToonDrawOptions, other: &ToonDrawOptions) -> bool {
-	if options.is_fake_shadow || other.is_fake_shadow || options.joint_matrices.is_some() || options.morph_weights.is_some() || options.on_before_draw.is_some() || options.alpha < 1.0 || options.tint_color[3] < 1.0 || options.blend_mode != ToonBlendMode::Alpha {
+	if options.is_fake_shadow || other.is_fake_shadow || options.joint_matrices.map(<[f32]>::as_ptr) != other.joint_matrices.map(<[f32]>::as_ptr) || options.morph_weights.is_some() || options.on_before_draw.is_some() || options.alpha < 1.0 || options.tint_color[3] < 1.0 || options.blend_mode != ToonBlendMode::Alpha {
 		return false;
 	}
 	// 모형 공간 해 방향 덮기는 그리기마다 모형 행렬로 셈하니 묶지 않는다. (묶으면 첫 모형의 행렬로 모두 그린다)
 	if read_sun_direction_override(options).is_some() && options.sun_direction_space == ToonSunDirectionSpace::Object {
 		return false;
 	}
-	if other.joint_matrices.is_some() || other.morph_weights.is_some() || other.on_before_draw.is_some() {
+	if other.morph_weights.is_some() || other.on_before_draw.is_some() {
 		return false;
 	}
 	let is_same_reference = |first: Option<*const ()>, second: Option<*const ()>| first == second;
@@ -10059,6 +10059,9 @@ impl ToonRenderer {
 		}
 		if parts & DRAW_PART_BODY != 0 {
 			self.renderer.frame_statistics.drawn_object_count += count as u32;
+		}
+		if let Some(drawable_input) = &mesh.drawable_input {
+			drawable_input.reserve_instances(gl, count);
 		}
 		let vertex_arrays = {
 			let slot_list_cell = if self.renderer.is_shadow_pass { &self.shadow_batch_slots } else { &self.batch_slots };

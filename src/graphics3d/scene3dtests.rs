@@ -86,7 +86,7 @@ fn create_fetched_scene(gl: &GlContext, json_text: &str) -> (Scene3D, RequestTab
 		closure_table.borrow_mut().insert(String::from(path), load_handle.clone());
 		load_handle
 	};
-	let file_source = SceneFileSource::Fetch(SceneFileFetcher { request: Rc::new(RefCell::new(request)), table: HashMap::new(), fbx_texture_table: HashMap::new() });
+	let file_source = SceneFileSource::Fetch(SceneFileFetcher { request: Rc::new(RefCell::new(request)), table: HashMap::new(), fbx_texture_table: HashMap::new(), prefab_table: HashMap::new() });
 	(Scene3D::create_from_document(gl, parse_scene_text(json_text).expect("씬 글"), file_source).expect("씬"), request_table)
 }
 
@@ -158,6 +158,100 @@ fn fetched_scene_matches_immediate_scene() {
 	scene.destroy(gl);
 	assert!(matches!(interrupted_task.get_result(), Some(Ok(()))), "조용히 끝난다");
 	immediate_scene.destroy(gl);
+}
+
+//==============================================================================
+/// 받는 사이 이름을 바꾼 고침이 실패하면 앞의 값에 새 이름이다. (라이트맵이 걸린 씬은 구울 때의 이름을 남긴다)
+//==============================================================================
+#[test]
+fn renamed_objects_keep_their_new_names_after_a_failed_change() {
+	let glow_context = create_context();
+	let gl: &GlContext = &glow_context;
+	let framebuffer = create_target(gl, SIZE);
+	let json_text = json!({
+		"kind": "scene3d", "version": 1, "materials": [{ "name": "blue", "baseColorFactor": [0.2, 0.3, 0.9] }],
+		"objects": [{ "name": "table", "mesh": { "type": "box" }, "material": "blue" }, { "name": "cup", "parent": "table", "mesh": { "type": "sphere" }, "position": [0, 1, 0] }, { "name": "group" }],
+	}).to_string();
+	let (scene, request_table) = create_fetched_scene(gl, &json_text);
+	let pixels = draw_scene(gl, framebuffer, &scene);
+	let object_task = scene.set_object_settings_list(gl, vec![json!({ "name": "table", "mesh": null, "model": "missing.glb" }), json!({ "name": "cup", "position": [0, 2, 0] })]).expect("받기 시작");
+	let material_task = scene.set_material_settings(gl, "blue", json!({ "baseColorTexture": "missing.png" })).expect("받기 시작");
+	scene.rename_object("table", "bench").expect("이름");
+	scene.rename_material("blue", "navy").expect("이름");
+	while !scene.is_ready() {
+		finish_requests(&request_table);
+		draw_scene(gl, framebuffer, &scene);
+	}
+	assert!(matches!(object_task.get_result(), Some(Err(_))) && matches!(material_task.get_result(), Some(Err(_))));
+	assert_eq!(scene.to_json_text().replace("bench", "table").replace("navy", "blue"), Scene3D::create_from_files(gl, &json_text, read_file).expect("씬").to_json_text(), "앞의 값에 새 이름");
+	assert_eq!(draw_scene(gl, framebuffer, &scene), pixels, "앞의 화면");
+	let _lightmap_task = scene.set_settings(gl, SceneSection3D::Lightmap, json!("missing.json")).expect("받기 시작");
+	scene.rename_object("bench", "tower").expect("이름");
+	scene.rename_object("group", "room").expect("이름");
+	assert_eq!(scene.find_object("tower").expect("물체").get_settings()["lightmapName"], "bench");
+	assert!(scene.find_object("room").expect("물체").get_settings().get("lightmapName").is_none(), "빈 물체는 적지 않는다");
+	scene.destroy(gl);
+}
+
+//==============================================================================
+/// 프리팹을 받은 뒤 그 안의 모형과 텍스처와 프리팹을 부탁한다. (받는 사이 바꾼 이름이 안쪽까지 따라가고, 받지 못하면 뺀다)
+//==============================================================================
+#[test]
+fn prefab_files_are_requested_after_the_prefab() {
+	let glow_context = create_context();
+	let gl: &GlContext = &glow_context;
+	let framebuffer = create_target(gl, SIZE);
+	let write_prefab = |object_list: Value| json!({ "kind": "scene3d", "version": 1, "materials": [{ "name": "skin", "baseColorTexture": "../examples/assets/atlas/icons.png" }], "objects": object_list }).to_string().into_bytes();
+	let file_table: HashMap<&str, Vec<u8>> = HashMap::from([
+		("maps/pair.scene3d.json", write_prefab(json!([{ "name": "box", "mesh": { "type": "box" }, "material": "skin" }, { "name": "inner", "prefab": "fox.scene3d.json", "position": [1, 0, 0] }]))),
+		("maps/fox.scene3d.json", write_prefab(json!([{ "name": "fox", "model": "../examples/assets/ancientmountain/fox.glb", "scale": [0.01, 0.01, 0.01] }]))),
+		("maps/lost.scene3d.json", write_prefab(json!([{ "name": "fox", "model": "missing.glb" }]))),
+	]);
+	let read_prefab_file = |path: &str| file_table.get(path).cloned().map_or_else(|| read_file(path), Ok);
+	let finish_prefab_requests = |request_table: &RequestTable| {
+		let request_list = std::mem::take(&mut *request_table.borrow_mut());
+		request_list.into_iter().map(|(path, load_handle)| {
+			load_handle.finish(read_prefab_file(&path));
+			path
+		}).collect::<Vec<String>>()
+	};
+	let mut data = json!({ "kind": "scene3d", "version": 1, "cameras": [{ "name": "main", "eyePosition": [0, 2, 6], "targetPosition": [0, 0, 0] }], "objects": [{ "name": "pair", "prefab": "maps/pair.scene3d.json" }] });
+	let owned_table: HashMap<String, Vec<u8>> = file_table.iter().map(|(path, bytes)| (String::from(*path), bytes.clone())).collect();
+	let immediate_scene = Scene3D::create_from_files(gl, &data.to_string(), move |path| owned_table.get(path).cloned().map_or_else(|| read_file(path), Ok)).expect("씬");
+	let pixels = draw_scene(gl, framebuffer, &immediate_scene);
+	immediate_scene.destroy(gl);
+
+	let (scene, request_table) = create_fetched_scene(gl, &data.to_string());
+	assert_eq!(finish_prefab_requests(&request_table), ["maps/pair.scene3d.json"]);
+	assert_ne!(draw_scene(gl, framebuffer, &scene), pixels, "받는 동안에는 비었다");
+	assert_eq!(finish_prefab_requests(&request_table), ["examples/assets/atlas/icons.png", "maps/fox.scene3d.json"]);
+	scene.rename_object("pair", "couple").expect("이름");
+	draw_scene(gl, framebuffer, &scene);
+	assert_eq!(finish_prefab_requests(&request_table), ["examples/assets/ancientmountain/fox.glb"]);
+	assert_eq!(draw_scene(gl, framebuffer, &scene), pixels, "다 받은 화면");
+	assert!(scene.is_ready() && scene.find_object("couple/inner/fox").expect("안쪽 물체").get_model().is_some());
+
+	// 다시 읽기. (앞에 읽은 것이 있어도 새로 받는다)
+	let task = scene.reload_prefab(gl, "maps/pair.scene3d.json", None).expect("받기 시작");
+	while !scene.is_ready() {
+		finish_prefab_requests(&request_table);
+		draw_scene(gl, framebuffer, &scene);
+	}
+	assert!(matches!(task.get_result(), Some(Ok(()))));
+	assert_eq!(draw_scene(gl, framebuffer, &scene), pixels, "다시 읽은 화면");
+
+	// 안쪽의 모형을 받지 못한 프리팹.
+	let object = scene.add_object(gl, json!({ "name": "lost", "prefab": "maps/lost.scene3d.json" })).expect("받기 시작");
+	while !scene.is_ready() {
+		finish_prefab_requests(&request_table);
+		draw_scene(gl, framebuffer, &scene);
+	}
+	assert!(scene.find_object(object.get_name()).is_none() && scene.find_object("lost/fox").is_none(), "받지 못하면 뺀다");
+	assert_eq!(draw_scene(gl, framebuffer, &scene), pixels, "앞의 화면");
+	data["objects"][0]["name"] = json!("couple");
+	assert_eq!(serde_json::from_str::<Value>(&scene.to_json_text()).expect("글")["objects"], data["objects"]);
+	scene.destroy(gl);
+	assert_eq!(unsafe { gl.get_error() }, 0);
 }
 
 //==============================================================================
@@ -329,6 +423,9 @@ fn restored_context_rebuilds_the_same_screen() {
 	data["light"]["pointLights"] = json!([{ "position": [1, 2, 1], "intensity": 2, "range": 6, "castsShadow": true }]);
 	data["reflectionProbes"] = json!([{ "position": [0, 1, 0], "minimum": [-2, 0, -2], "maximum": [2, 2, 2] }]);
 	let scene = Scene3D::create_from_files(gl, &data.to_string(), read_file).expect("씬");
+	let write_prefab = |object_list: Value| json!({ "kind": "scene3d", "version": 1, "materials": [{ "name": "skin", "baseColorTexture": "examples/assets/atlas/icons.png" }], "objects": object_list }).to_string().into_bytes();
+	scene.set_file_bytes("crate.scene3d.json", Some(write_prefab(json!([{ "name": "box", "mesh": { "type": "box", "width": 0.4 }, "material": "skin" }]))));
+	scene.add_object(gl, json!({ "name": "crate", "prefab": "crate.scene3d.json", "position": [-1, 0, 0] })).expect("프리팹");
 	let pixels = draw_scene(gl, framebuffer, &scene);
 	let text = scene.to_json_text();
 	GlContext::set_context_lost(true);
@@ -342,11 +439,14 @@ fn restored_context_rebuilds_the_same_screen() {
 	assert!(draw_scene(gl, framebuffer, &scene).iter().all(|value| *value == 0), "잃은 동안은 그리지 않는다");
 	let task = scene.find_slot().expect("빈 자리").set_settings(gl, json!({ "drawOptions": { "rimScale": 1 } })).expect("잃은 동안의 고침");
 	assert!(task.is_finished(), "문서만 고치고 조용히 끝난다");
+	let reload_task = scene.reload_prefab(gl, "crate.scene3d.json", Some(&write_prefab(json!([{ "name": "box", "mesh": { "type": "box", "width": 0.4 }, "material": "skin" }, { "name": "fresh" }])))).expect("잃은 동안의 다시 읽기");
+	assert!(reload_task.is_finished());
 	GlContext::set_context_lost(false);
 	assert!(!scene.is_ready());
 	scene.draw(gl, Some(framebuffer), Some([0, 0, SIZE[0], SIZE[1]]));
 	assert!(scene.is_ready());
 	assert_eq!(draw_scene(gl, framebuffer, &scene), pixels, "되살린 화면");
+	assert!(scene.find_object("crate/fresh").is_some(), "잃은 동안 다시 읽으라고 한 프리팹");
 	scene.find_slot().expect("빈 자리").set_settings(gl, json!({ "drawOptions": null })).expect("되돌리기");
 	assert_eq!(scene.to_json_text(), text, "잃어도 문서가 그대로");
 	scene.destroy(gl);
