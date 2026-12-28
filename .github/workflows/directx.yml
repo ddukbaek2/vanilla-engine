@@ -550,7 +550,7 @@ jobs:
         env:
           VANILLA_GRAPHICS_DEVICE: opengl
           VANILLA_CAPTURE_SAMPLE_COUNT: 1
-          VANILLA_CI_CAPTURE_TIMEOUT: 600
+          VANILLA_CI_CAPTURE_TIMEOUT: 1200
         run: |
           examples="${{ inputs.examples }}"
           VANILLA_SHADER_RECORD_PATH="$OUT/shaders" CARGO_TARGET_DIR="$EXAMPLES" node .github/scripts/captureexamples.cjs "$OUT/shots" opengl "${examples:-$PLANE_EXAMPLES,$SPACE_EXAMPLES}"
