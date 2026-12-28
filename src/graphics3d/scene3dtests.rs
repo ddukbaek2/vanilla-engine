@@ -465,6 +465,91 @@ fn restored_context_rebuilds_the_same_screen() {
 }
 
 //==============================================================================
+/// 재질을 바꾼 뒤 물체를 다른 재질로 옮기는 동안, 새 재질의 그림을 다 받을 때까지 앞의 화면 그대로다. (원본 scene3dresourcechrome.test.mjs 의 3)
+//==============================================================================
+#[test]
+fn swapped_materials_keep_the_previous_screen_while_waiting() {
+	let glow_context = create_context();
+	let gl: &GlContext = &glow_context;
+	let framebuffer = create_target(gl, SIZE);
+	let json_text = json!({
+		"kind": "scene3d", "version": 1,
+		"materials": [{ "name": "first", "baseColorTexture": "examples/assets/atlas/icons.png" }, { "name": "second", "baseColorTexture": "examples/assets/ancientmountain/missing.png" }],
+		"objects": [{ "name": "box", "mesh": { "type": "box" }, "material": "first" }],
+	}).to_string();
+	let (scene, request_table) = create_fetched_scene(gl, &json_text);
+	while !scene.is_ready() {
+		finish_requests(&request_table);
+		draw_scene(gl, framebuffer, &scene);
+	}
+	let pixels = draw_scene(gl, framebuffer, &scene);
+	let material_task = scene.set_material_settings(gl, "first", json!({ "baseColorTexture": "slow.png" })).expect("받기 시작");
+	let object_task = scene.find_object("box").expect("물체").set_settings(gl, json!({ "material": "second" })).expect("받기 시작");
+	assert_eq!(draw_scene(gl, framebuffer, &scene), pixels, "받는 동안 앞의 화면");
+	assert_eq!(unsafe { gl.get_error() }, 0);
+	assert!(!object_task.is_finished());
+	let png = read_file("examples/assets/atlas/icons.png").expect("그림");
+	while !scene.is_ready() {
+		for (_, load_handle) in std::mem::take(&mut *request_table.borrow_mut()) {
+			load_handle.finish(Ok(png.clone()));
+		}
+		draw_scene(gl, framebuffer, &scene);
+	}
+	assert!(matches!(material_task.get_result(), Some(Ok(_))) && matches!(object_task.get_result(), Some(Ok(_))));
+	assert_eq!(draw_scene(gl, framebuffer, &scene), pixels, "같은 그림의 다른 재질");
+	scene.destroy(gl);
+	assert_eq!(unsafe { gl.get_error() }, 0);
+}
+
+//==============================================================================
+/// 컨텍스트를 잃은 동안 더한 물체의 모형이 없어도, 되살리면 나머지 물체는 모두 보인다. (원본 scene3dresourcechrome.test.mjs 의 6)
+//==============================================================================
+#[test]
+fn restored_context_skips_only_unreadable_objects() {
+	let glow_context = create_context();
+	let gl: &GlContext = &glow_context;
+	let framebuffer = create_target(gl, SIZE);
+	let json_text = json!({ "kind": "scene3d", "version": 1, "objects": [{ "name": "a", "mesh": { "type": "box" }, "position": [-1, 0, 0] }] }).to_string();
+	let scene = Scene3D::create_from_files(gl, &json_text, read_file).expect("씬");
+	let expected_scene = Scene3D::create_from_files(gl, &json_text, read_file).expect("씬");
+	let last = json!({ "name": "c", "mesh": { "type": "box" }, "position": [1, 0, 0] });
+	expected_scene.add_object(gl, last.clone()).expect("물체");
+	let previous_pixels = draw_scene(gl, framebuffer, &scene);
+	let expected_pixels = draw_scene(gl, framebuffer, &expected_scene);
+	assert!(count_differences(&previous_pixels, &expected_pixels) > 100, "끝 물체가 화면에 있다");
+	expected_scene.destroy(gl);
+	GlContext::set_context_lost(true);
+	scene.add_object(gl, json!({ "name": "broken", "model": "nowhere.glb" })).expect("잃은 동안의 더하기");
+	scene.add_object(gl, last).expect("잃은 동안의 더하기");
+	GlContext::set_context_lost(false);
+	scene.draw(gl, Some(framebuffer), Some([0, 0, SIZE[0], SIZE[1]]));
+	assert_eq!(count_differences(&draw_scene(gl, framebuffer, &scene), &expected_pixels), 0, "읽지 못한 것 말고 모두");
+	scene.destroy(gl);
+	assert_eq!(unsafe { gl.get_error() }, 0);
+}
+
+//==============================================================================
+/// 붓으로 고친 지형은 물체를 빼도 남지만, 그 파일을 새것으로 바꾸면 놓는다. (원본 scene3dresourcechrome.test.mjs 의 7)
+//==============================================================================
+#[test]
+fn replaced_files_release_edited_field_data() {
+	let glow_context = create_context();
+	let gl: &GlContext = &glow_context;
+	let scene = Scene3D::create_from_files(gl, &json!({ "kind": "scene3d", "version": 1 }).to_string(), read_file).expect("씬");
+	let field = json!({ "name": "field", "terrain": { "file": "tests/assets/terraindata.bin", "layers": [{}], "textureSize": 32 } });
+	let ground = scene.add_object(gl, field).expect("지형");
+	let terrain_data = Rc::downgrade(&ground.get_terrain_data().expect("지형 자료"));
+	let height_region = terrain_data.upgrade().expect("지형 자료").borrow_mut().raise_heights(&TerrainBrush::new(16.0, 12.0, 6.0)).expect("네모");
+	ground.update_terrain_heights_in(gl, height_region);
+	drop(ground);
+	scene.remove_object(gl, "field");
+	assert!(terrain_data.upgrade().is_some(), "물체를 빼도 고친 지형이 남음");
+	scene.set_file_bytes("tests/assets/terraindata.bin", Some(read_file("tests/assets/terraindata.bin").expect("지형")));
+	assert!(terrain_data.upgrade().is_none(), "파일을 바꾸면 앞 자료를 놓음");
+	scene.destroy(gl);
+}
+
+//==============================================================================
 /// 원본과 맞댈 화면 남기기. (폴더의 scenes.json 에 적힌 씬마다 고치고 그려 <이름>.rgba 와 저장한 글 <이름>.json 을 쓴다)
 /// - 자료는 scene3dcompare.mjs 가 적는다: { name, scene, size, camera, model, animation, time, edits: [[구역이나 "material:이름" 이나 "object:이름" 이나 "camera:이름", 값]], fitCamera }
 /// - 엔진 없이 그린다. (엔진이 있으면 품질 단계가 끼어 화면 공간 반사 같은 것이 단계를 따른다, 원본 쪽도 엔진 없는 캔버스다)
