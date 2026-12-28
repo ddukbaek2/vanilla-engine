@@ -1337,6 +1337,37 @@ fn crowddoor() {
 }
 
 //==============================================================================
+/// 벽 모서리를 돌기 바로 앞에서 출발해도 모서리에 걸려 멈추지 않는다.
+//==============================================================================
+#[test]
+fn crowdcorner() {
+	let mesh = build_mesh(|source| {
+		add_floor(source, 8.0);
+		add_plain(source, Box3D::make_box(2.0, 1.0, 2.0), vector(0.0, 1.0, 0.0));
+	});
+	let corner = mesh.find_path(vector(4.0, 0.0, 0.0), vector(0.0, 0.0, -4.0), &NavigationQueryFilter3D::new()).points[1].position;
+	assert!(corner.distance(vector(2.4, 0.0, -2.4)) < 1e-9);
+	// 번호마다 비켜 가는 쪽이 조금씩 다르다.
+	for agent_id in 1..=17 {
+		let mut definition = NavigationAgentDefinition3D::new();
+		definition.position = vector(corner.x, 0.0, corner.z + 0.012);
+		let mut crowd = NavigationCrowd3D::new();
+		loop {
+			let added = crowd.add_agent(&definition);
+			if added == agent_id {
+				break;
+			}
+			crowd.remove_agent(added);
+		}
+		crowd.get_agent_mut(agent_id).expect("에이전트").set_target(vector(-2.0, 0.0, corner.z));
+		for _ in 0..240 {
+			crowd.update(&mesh, STEP);
+		}
+		assert_eq!(crowd.get_agent(agent_id).expect("에이전트").get_state(), NavigationAgentState3D::Arrived, "모서리 {agent_id}");
+	}
+}
+
+//==============================================================================
 /// 이음을 건너고, 길이 막히면 다시 찾고, 목표를 바꾸고 지운다.
 //==============================================================================
 #[test]
