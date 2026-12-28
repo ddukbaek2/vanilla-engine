@@ -4,6 +4,8 @@
 
 ## 새 기능
 
+- 3D 씬 파일이 바이너리 FBX 모형을 읽는다. GLB 와 VRM 을 적던 자리에 .fbx 를 그대로 적는다. 파일에 적힌 단위와 축을 미터와 +Y 위로 맞추고, 뼈대가 없는 메시도 그린다. 바깥 텍스처는 파일에 적힌 상대 경로와 모형 옆에서 찾고, 찾지 못한 것은 빼고 그린 뒤 SceneObject3D::get_model_warning_list 이 알려 준다.
+- 씬 뷰어에 FBX 를 텍스처와 함께 끌어다 놓아 연다.
 - GlContext::is_opengl: 지금 그래픽 장치가 OpenGL(웹은 WebGL2)인지 답한다. 게임이 다른 그래픽 백엔드(Metal, DirectX 12, Vulkan)를 끼우고 그것으로 돌 때만 거짓이다. 거짓인 장치에서는 GL 식으로 텍스처와 판과 셰이더를 짓는 함수(tex_image_2d, framebuffer_texture_2d, create_shader 같은 것)가 함수와 장치의 이름, 대신 쓸 것을 담아 멈추거나 Err 를 주고, 상태 함수와 그리기와 비우기와 유니폼은 그대로 된다. 정점과 색인을 GL 식으로 짓는 코드(create_buffer, buffer_data_u8_slice, create_vertex_array, vertex_attrib_pointer_f32 같은 것)와 묶인 텍스처의 성질을 고르는 코드(tex_parameter_i32, 밉 단계를 두고 지은 텍스처의 generate_mipmap)도 어느 장치에서나 된다. 이때 정점 속성은 f32 의 1 ~ 4 성분, u16 의 4 성분, 0 ~ 1 로 읽는 u8 의 4 성분이고 나눗수는 0 과 1 이다. 그 밖의 꼴이면 까닭을 말하며 멈춘다. 게임 코드가 어디서 막히는지는 데스크탑에서 환경 변수 VANILLA_GRAPHICS_DEVICE=opengl-explicit 로 돌려 미리 볼 수 있다. (같은 OpenGL 을 다른 그래픽 장치처럼 돌리는 검증용이다, 받는 값은 opengl, opengl-explicit, null 이다)
 - 그래픽 장치를 엔진 밖에서 끼운다. OpenGL 이 아닌 그래픽 API 로 엔진과 게임을 그리는 백엔드를 엔진 저장소를 고치지 않고 따로 둔 크레이트로 짓는다. 게임의 코드는 그대로고, 끼우지 않은 게임의 화면과 속도는 전과 같다. 쓰는 법과 약속은 docs/platform/external-graphics-device.md 에 있다. 옮길 것은 없다.
   - 모듈 vanilla::graphicsdevice: 백엔드가 구현하는 트레이트 GraphicsDevice(뿌리에도 있다), 거기 드러나는 타입, 아무 장치나 감싸 약속을 보는 CheckDevice, 아무것도 그리지 않는 NullDevice.
