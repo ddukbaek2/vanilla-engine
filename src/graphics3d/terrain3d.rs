@@ -332,7 +332,7 @@ struct TerrainPatch {
 /// 	terrain.add_to_draw_queue(&mut draw_queue, &camera, 720.0, ToonDrawOptions::default());
 /// 	draw_queue.draw(gl, renderer, &camera);
 /// 	drop(draw_queue);
-/// 	// 편집은 바뀐 네모만 올린다.
+/// 	// Upload only the rectangle that changed.
 /// 	if let Some(region) = terrain_data.raise_heights(&TerrainBrush::new(30.0, 30.0, 8.0)) {
 /// 		terrain.update_heights_in(gl, &terrain_data, region);
 /// 	}
