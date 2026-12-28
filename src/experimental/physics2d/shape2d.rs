@@ -4,7 +4,7 @@
 //! - 원본과 다른 점: 사용자 값(user_data)은 PhysicsUserData2D(Rc<dyn Any>, 견줌은 같은 값을 가리키는지)다. 거르기 비트는 u32, 무리 번호는 i32 다.
 //==============================================================================
 // 옮긴 원문: Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
-use crate::experimental::jsmath::{js_max, js_min};
+use crate::base::jsmath::{js_max, js_min};
 use super::geometry2d::{Capsule2D, Circle2D, Polygon2D, Segment2D, ShapeGeometry2D, ShapeType2D};
 use super::physicsid2d::{BodyId2D, ShapeId2D};
 use super::physicsuserdata2d::PhysicsUserData2D;

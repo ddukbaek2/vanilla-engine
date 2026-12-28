@@ -5,7 +5,7 @@
 //! - 원본과 다른 점: 사용자 값은 PhysicsUserData2D(Rc<dyn Any>, 견줌은 같은 값을 가리키는지)다. 벡터는 f64 의 PhysicsVector2 다.
 //==============================================================================
 // 옮긴 원문: Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
-use crate::experimental::jsmath::js_max;
+use crate::base::jsmath::js_max;
 use super::physicsid2d::{BodyId2D, ShapeId2D};
 use super::physicsmath2d::{PhysicsMath2D, Rotation2D};
 use super::physicsuserdata2d::PhysicsUserData2D;

@@ -547,10 +547,10 @@ OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
 ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ````
 
-### Box2D (experimental module)
+### Box2D
 
-- `src/experimental/physics2d/` and `src/experimental/spatial/dynamictree.rs`: the 2D physics and the dynamic AABB tree follow Box2D (soft step solver, tree insertion and rotation).
-- `src/experimental/physics3d/` and `src/experimental/spatial/dynamictree3d.rs`: the 3D physics uses the same step order, soft constraints and tree as the 2D ones above. Its shapes, collision and joints are written for this engine.
+- `src/experimental/physics2d/` and `src/experimental/spatial/dynamictree.rs` (experimental modules): the 2D physics and the dynamic AABB tree follow Box2D (soft step solver, tree insertion and rotation).
+- `src/physics3d/`, `src/base/dynamictree3d.rs` and `src/base/physicsmath2d.rs`: the 3D physics uses the same step order, soft constraints, sine, cosine and arctangent, and tree as the 2D ones above. Its shapes, collision and joints are written for this engine.
 
 ````text
 MIT License

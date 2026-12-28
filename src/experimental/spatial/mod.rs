@@ -5,11 +5,11 @@
 //==============================================================================
 
 pub mod aabb2d;
-pub mod aabb3d;
 pub mod dynamictree;
-pub mod dynamictree3d;
 
 pub use aabb2d::AABB2D;
-pub use aabb3d::AABB3D;
 pub use dynamictree::DynamicTree;
-pub use dynamictree3d::DynamicTree3D;
+// 정식이 된 이름. (0.4.5 부터 crate::base 에 있다, 초안 때의 경로가 그대로 돌게 다시 내보낸다)
+pub use crate::base::{aabb3d, dynamictree3d};
+pub use crate::base::aabb3d::AABB3D;
+pub use crate::base::dynamictree3d::DynamicTree3D;

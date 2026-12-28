@@ -179,9 +179,9 @@ jobs:
         shell: bash
         run: |
           node tools/physics2dcompare.mjs --check ../vanilla-engine/src/experimental/physics2d/comparison.txt
-          node tools/physics3dcompare.mjs --check ../vanilla-engine/src/experimental/physics3d/comparison.txt
+          node tools/physics3dcompare.mjs --check ../vanilla-engine/src/physics3d/comparison.txt
           node tools/animation3dcompare.mjs --check ../vanilla-engine/src/experimental/animation3d/comparison.txt
-          node tools/navigation3dcompare.mjs --check ../vanilla-engine/src/experimental/navigation3d/comparison.txt
+          node tools/navigation3dcompare.mjs --check ../vanilla-engine/src/navigation3d/comparison.txt
           node tests/run.mjs
           diff -r ../vanilla-engine/src/ui/testdata/uidocument tests/ui/testdata/uidocument
 
