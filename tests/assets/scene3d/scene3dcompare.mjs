@@ -3,7 +3,7 @@
 // - 쓰는 법 (러스트 저장소에서, 원본은 읽기만 한다):
 //   NODE_PATH=$(npm root -g) node tests/assets/scene3d/scene3dcompare.mjs <원본 저장소 경로> <폴더>
 //   안에서 SCREEN_DUMP_PATH=<폴더> cargo test --lib screens_for_comparison 으로 러스트 쪽을 그린다. (--skip-rust 를 주면 이미 그린 것을 쓴다)
-// - 장면: 기본 씬 셋(스튜디오, 툰, 실사)에 여우(Survey 1.2 초)와 VRM, 예제 씬(camp)의 카메라 셋과 저녁, 여러 칸을 고친 씬, FBX(스킨 모형 마네킹과, 원본 시험의 도우미로 <폴더>/fbx 에 지은 상자: 센티미터에 +Y 위와 +Z 위, 클립, 재질 셋, 든 그림과 바깥 그림과 없는 그림, 이어받은 툰). 두 쪽 다 엔진 없이 그린다. (엔진이 있으면 품질 단계가 끼어든다, 크롬은 헤드리스)
+// - 장면: 기본 씬 셋(스튜디오, 툰, 실사)에 여우(Survey 1.2 초)와 VRM, 예제 씬(camp)의 카메라 셋과 저녁, 여러 칸을 고친 씬, FBX(스킨 모형 마네킹과, 원본 시험의 도우미로 <폴더>/fbx 에 지은 상자: 센티미터에 +Y 위와 +Z 위, 클립, 재질 셋, 든 그림과 바깥 그림과 없는 그림, 이어받은 툰, 팔의 회전 자리, 블렌드 셰이프의 클립). 두 쪽 다 엔진 없이 그린다. (엔진이 있으면 품질 단계가 끼어든다, 크롬은 헤드리스)
 // - 결과: <폴더>/compare.json (장면마다 RGB 의 평균 차이, 가장 큰 차이, 2 와 16 을 넘는 화소의 몫, 저장한 글이 같은지)과 <이름>_vanillajs.png, <이름>_vanillaengine.png, <이름>_diff.png(차이의 4 배)
 //==============================================================================
 import childProcess from "node:child_process";
@@ -48,22 +48,24 @@ sceneList.push({ name: "edited", scene: "tests/assets/scene3d/toon.scene3d.json"
 for (const name of ["studio", "toon", "realistic"]) {
 	sceneList.push({ name: name + "_mannequin_fbx", scene: `tests/assets/scene3d/${name}.scene3d.json`, size: [960, 720], model: MANNEQUIN });
 }
-const { createPatternPng, createTestFbx } = await import(pathToFileURL(path.join(originalPath, "tests/graphics3d/fbxfixture.mjs")).href);
+const { createPatternPng, createTestFbx, createVectorRecord } = await import(pathToFileURL(path.join(originalPath, "tests/graphics3d/fbxfixture.mjs")).href);
+const { createMorphFbx } = await import(pathToFileURL(path.join(originalPath, "tests/graphics3d/fbxrigfixture.mjs")).href);
 const fbxPath = path.join(folderText, "fbx");
 fs.mkdirSync(path.join(fbxPath, "textures"), { recursive: true });
 const fbxFileTable = {
 	"embedded.fbx": createTestFbx({ imageBytes: createPatternPng() }), "zup.fbx": createTestFbx({ up: [0, 0, 1], front: [0, -1, 0] }), "missing.fbx": createTestFbx({ imageRelativeName: "nothing.png", imageFileName: "nothing.png" }),
-	"textures/pattern.png": createPatternPng(),
+	"textures/pattern.png": createPatternPng(), "morph.fbx": createMorphFbx(),
+	"pivot.fbx": createTestFbx({ imageBytes: createPatternPng(), armRecordList: [["RotationPivot", [20, 10, 0]], ["RotationOffset", [0, 10, 10]], ["ScalingPivot", [5, 0, 0]], ["PreRotation", [0, 20, 0]], ["PostRotation", [0, 0, 25]]].map(([name, vector]) => createVectorRecord(name, vector)) }),
 };
 for (const [name, bytes] of Object.entries(fbxFileTable)) {
 	fs.writeFileSync(path.join(fbxPath, name), bytes);
 }
-for (const [name, model, isFollowed] of [["embedded", "embedded.fbx", false], ["zup", "zup.fbx", false], ["missing", "missing.fbx", false], ["toon", "zup.fbx", true]]) {
+for (const [name, model, isFollowed, clip = "Swing", scale = 1] of [["embedded", "embedded.fbx", false], ["zup", "zup.fbx", false], ["missing", "missing.fbx", false], ["toon", "zup.fbx", true], ["pivot", "pivot.fbx", false], ["morph", "morph.fbx", false, "Talk", 0.5]]) {
 	const sceneFile = path.join(fbxPath, name + ".scene3d.json");
 	fs.writeFileSync(sceneFile, JSON.stringify({
 		kind: "scene3d", version: 1, cameras: [{ name: "main", eyePosition: [1.2, 1.3, 2.6], targetPosition: [0.15, 0.55, 0], nearDistance: 0.1, farDistance: 20 }],
 		materials: [{ name: "followed", type: "toon", isMaterialFollowed: true }, { name: "floor", baseColorFactor: [0.4, 0.42, 0.45] }], shadow: {}, light: { sunDirection: [0.4, -0.8, -0.5] },
-		objects: [{ name: "model", model: model, animation: { clip: "Swing", time: 0.4, isPlaying: false }, ...(isFollowed ? { material: "followed" } : {}) }, { name: "floor", mesh: { type: "plane", width: 6, depth: 6 }, material: "floor" }],
+		objects: [{ name: "model", model: model, animation: { clip: clip, time: 0.4, isPlaying: false }, scale: [scale, scale, scale], ...(isFollowed ? { material: "followed" } : {}) }, { name: "floor", mesh: { type: "plane", width: 6, depth: 6 }, material: "floor" }],
 	}));
 	const scene = path.relative(enginePath, sceneFile);
 	sceneList.push({ name: "fbx_" + name, scene: scene, directory: path.dirname(scene) + "/", size: [640, 480] });
