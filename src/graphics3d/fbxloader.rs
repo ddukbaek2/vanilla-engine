@@ -738,14 +738,14 @@ impl FbxObjectMap<FbxGeometry> {
 /// assert_eq!(geometry.original_vertex_count, 4);
 /// assert_eq!(geometry.original_vertex_indices, vec![0, 1, 2, 0, 2, 3]);
 /// assert_eq!(&geometry.positions[3..6], &[1.0, 0.0, 0.0]);
-/// assert_eq!(geometry.normals, vec![0.0; 18]);
+/// assert_eq!(geometry.normals, [0.0, 0.0, 1.0].repeat(6));
 /// ```
 //==============================================================================
 #[derive(Clone, Debug, Default)]
 pub struct FbxGeometry {
 	/// 코너별 위치. (코너마다 x, y, z, 삼각형 코너 차례)
 	pub positions: Vec<f64>,
-	/// 코너별 노멀. (코너마다 3개, 노멀 레이어가 없으면 0)
+	/// 코너별 노멀. (코너마다 3개, 노멀 레이어가 없으면 면의 노멀)
 	pub normals: Vec<f64>,
 	/// 코너별 UV. (코너마다 2개, UV 레이어가 없으면 0)
 	pub texture_coordinates: Vec<f64>,
