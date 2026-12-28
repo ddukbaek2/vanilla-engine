@@ -426,9 +426,12 @@ pub struct PhysicsWorld3D {
 	island_sleep_time_list: Vec<f64>,
 	contact_begin_event_list: Vec<ContactEvent3D>,
 	contact_end_event_list: Vec<ContactEvent3D>,
+	/// 다음 step 이 끝날 때 보일 닿기 끝 사건. (걸음 사이에 모양을 없애 끝난 것부터)
+	pending_contact_end_event_list: Vec<ContactEvent3D>,
 	contact_hit_event_list: Vec<ContactHitEvent3D>,
 	sensor_begin_event_list: Vec<SensorEvent3D>,
 	sensor_end_event_list: Vec<SensorEvent3D>,
+	pending_sensor_end_event_list: Vec<SensorEvent3D>,
 	fixed_stepper: FixedStepper,
 	sub_step_count: u32,
 	interpolation_alpha: f64,
@@ -520,9 +523,11 @@ impl PhysicsWorld3D {
 			island_sleep_time_list: Vec::new(),
 			contact_begin_event_list: Vec::new(),
 			contact_end_event_list: Vec::new(),
+			pending_contact_end_event_list: Vec::new(),
 			contact_hit_event_list: Vec::new(),
 			sensor_begin_event_list: Vec::new(),
 			sensor_end_event_list: Vec::new(),
+			pending_sensor_end_event_list: Vec::new(),
 			fixed_stepper: FixedStepper::new(1.0 / 60.0, 5),
 			sub_step_count: 4,
 			interpolation_alpha: 1.0,
@@ -1409,7 +1414,7 @@ impl PhysicsWorld3D {
 	}
 
 	//==============================================================================
-	/// 지난 걸음의 닿기 끝 사건 목록. (모양을 없애 끝난 것 포함)
+	/// 지난 걸음의 닿기 끝 사건 목록. (걸음 사이에 모양을 없애 끝난 것은 그다음 걸음의 목록에 든다)
 	///
 	/// # 돌려줌
 	/// 닿기 끝 사건.
@@ -1429,7 +1434,7 @@ impl PhysicsWorld3D {
 	}
 
 	//==============================================================================
-	/// 지난 걸음의 센서 나감 사건 목록. (센서나 모양을 없애 나간 것 포함)
+	/// 지난 걸음의 센서 나감 사건 목록. (걸음 사이에 센서나 모양을 없애 나간 것은 그다음 걸음의 목록에 든다)
 	///
 	/// # 돌려줌
 	/// 센서 나감 사건.
@@ -1529,16 +1534,17 @@ impl PhysicsWorld3D {
 	//==============================================================================
 	pub fn step(&mut self, time_step: f64, sub_step_count: u32) {
 		self.contact_begin_event_list.clear();
-		self.contact_end_event_list.clear();
 		self.contact_hit_event_list.clear();
 		self.sensor_begin_event_list.clear();
-		self.sensor_end_event_list.clear();
 		for data in self.body_list.iter_mut().flatten() {
 			save_previous_transform(data);
 		}
 		self.apply_pending_changes();
 		self.update_pairs();
 		self.collide();
+		// 끝 사건은 모두 여기까지에서 난다. (앞 걸음 뒤에 없앤 것, 거르기, 짝과 접점)
+		self.contact_end_event_list = std::mem::take(&mut self.pending_contact_end_event_list);
+		self.sensor_end_event_list = std::mem::take(&mut self.pending_sensor_end_event_list);
 		if !(time_step > 0.0) || !is_usable_number(time_step) || !is_usable_number(1.0 / time_step) {
 			return;
 		}
@@ -1593,6 +1599,10 @@ impl PhysicsWorld3D {
 			for contact_index in 0..self.contact_list.len() {
 				let contact = &self.contact_list[contact_index];
 				if contact.is_alive && (contact.shape_index_a == shape_index || contact.shape_index_b == shape_index) && !self.should_shapes_collide(contact.shape_index_a, contact.shape_index_b) {
+					// 디디던 것이 막지 않게 되면 잠든 몸도 떨어져야 한다.
+					let (body_index_a, body_index_b) = (contact.body_index_a, contact.body_index_b);
+					self.wake_body_index(body_index_a);
+					self.wake_body_index(body_index_b);
 					self.destroy_contact(contact_index);
 				}
 			}
@@ -1602,7 +1612,7 @@ impl PhysicsWorld3D {
 	}
 
 	//==============================================================================
-	/// 순간 이동한 몸의 모양 상자와 나무 고치기.
+	/// 순간 이동한 몸의 모양 상자와 나무 고치기. (닿아 있던 몸을 깨운다)
 	//==============================================================================
 	fn synchronize_transform_changes(&mut self) {
 		for body_index in 0..self.body_list.len() {
@@ -1614,6 +1624,15 @@ impl PhysicsWorld3D {
 				_ => continue,
 			}
 			self.synchronize_body_shapes(body_index, true);
+			// 닿아 있던 몸은 디디던 것을 잃었을 수 있다.
+			for contact_index in 0..self.contact_list.len() {
+				let contact = &self.contact_list[contact_index];
+				if contact.is_alive && contact.is_touching && !contact.is_sensor && (contact.body_index_a == body_index || contact.body_index_b == body_index) {
+					let (body_index_a, body_index_b) = (contact.body_index_a, contact.body_index_b);
+					self.wake_body_index(body_index_a);
+					self.wake_body_index(body_index_b);
+				}
+			}
 		}
 	}
 
@@ -1763,7 +1782,7 @@ impl PhysicsWorld3D {
 	fn destroy_contact(&mut self, contact_index: usize) {
 		let contact = &mut self.contact_list[contact_index];
 		if contact.is_touching {
-			push_end_event(&self.shape_list, contact, &mut self.contact_end_event_list, &mut self.sensor_end_event_list);
+			push_end_event(&self.shape_list, contact, &mut self.pending_contact_end_event_list, &mut self.pending_sensor_end_event_list);
 		}
 		self.contact_table.remove(&contact.key);
 		contact.is_alive = false;
@@ -1814,7 +1833,7 @@ impl PhysicsWorld3D {
 					}
 				}
 				else if !is_inside && was_touching {
-					push_end_event(&self.shape_list, contact, &mut self.contact_end_event_list, &mut self.sensor_end_event_list);
+					push_end_event(&self.shape_list, contact, &mut self.pending_contact_end_event_list, &mut self.pending_sensor_end_event_list);
 				}
 				continue;
 			}
@@ -1868,7 +1887,7 @@ impl PhysicsWorld3D {
 				}
 			}
 			else if !is_touching && was_touching {
-				push_end_event(&self.shape_list, contact, &mut self.contact_end_event_list, &mut self.sensor_end_event_list);
+				push_end_event(&self.shape_list, contact, &mut self.pending_contact_end_event_list, &mut self.pending_sensor_end_event_list);
 			}
 		}
 	}

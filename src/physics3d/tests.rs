@@ -1492,6 +1492,77 @@ fn physics3d_ray_surface() {
 }
 
 //==============================================================================
+/// 걸음 사이에 없앤 모양의 닿기 끝과 센서 나감도 다음 걸음의 사건에 한 번 든다.
+//==============================================================================
+#[test]
+fn physics3d_end_events() {
+	for is_shape_only in [false, true] {
+		let mut world_definition = WorldDefinition3D::new(1.0);
+		world_definition.gravity = Vector3::zero();
+		let mut world = PhysicsWorld3D::new(&world_definition);
+		let mut sensor_definition = ShapeDefinition3D::new();
+		sensor_definition.is_sensor = true;
+		let sensor_options = Options {
+			shape: Some(sensor_definition),
+			..Options::default()
+		};
+		let cube = Box3D::make_box(0.5, 0.5, 0.5);
+		let sensor = create_body(&mut world, BodyType3D::Static, Vector3::zero(), Box3D::make_box(3.0, 3.0, 3.0), &sensor_options).1;
+		let wall = create_body(&mut world, BodyType3D::Static, vector(-1.0, 0.0, 0.0), cube, &Options::default()).1;
+		let (visitor_body, visitor) = create_body(&mut world, BodyType3D::Dynamic, vector(-0.001, 0.0, 0.0), cube, &Options::default());
+		world.step(STEP, 4);
+		assert_eq!((world.get_contact_begin_events().len(), world.get_sensor_begin_events().len()), (1, 1));
+		if is_shape_only {
+			world.destroy_shape(visitor);
+		}
+		else {
+			world.destroy_body(visitor_body);
+		}
+		world.step(STEP, 4);
+		assert_eq!((world.get_contact_end_events().len(), world.get_sensor_end_events().len()), (1, 1));
+		let contact_end = world.get_contact_end_events()[0];
+		let pair = [contact_end.shape_id_a, contact_end.shape_id_b];
+		assert!(pair.contains(&wall) && pair.contains(&visitor));
+		assert_eq!(world.get_sensor_end_events()[0], SensorEvent3D {
+			sensor_shape_id: sensor,
+			visitor_shape_id: visitor,
+		});
+		world.step(STEP, 4);
+		assert_eq!((world.get_contact_end_events().len(), world.get_sensor_end_events().len()), (0, 0));
+	}
+}
+
+//==============================================================================
+/// 잠든 몸의 받침을 옮기거나 거르면 깨어 떨어진다.
+//==============================================================================
+#[test]
+fn physics3d_wake_support() {
+	for body_type in [BodyType3D::Static, BodyType3D::Kinematic] {
+		for is_filtered in [false, true] {
+			let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+			let (support, support_shape) = create_body(&mut world, body_type, vector(0.0, -0.5, 0.0), Box3D::make_box(5.0, 0.5, 5.0), &Options::default());
+			let sleeper = drop_body(&mut world, vector(0.0, 0.5, 0.0), Box3D::make_box(0.5, 0.5, 0.5));
+			for _ in 0..200 {
+				world.step(STEP, 4);
+			}
+			assert!(!world[sleeper].is_awake());
+			if is_filtered {
+				let mut filter = CollisionFilter3D::new();
+				filter.mask_bits = 0;
+				world.get_shape_mut(support_shape).expect("모양").set_filter(&filter);
+			}
+			else {
+				world[support].set_transform(vector(0.0, -50.0, 0.0), Quaternion::identity());
+			}
+			for _ in 0..60 {
+				world.step(STEP, 4);
+			}
+			assert!(world[sleeper].get_position().y < -4.0, "떨어짐 {is_filtered} {}", world[sleeper].get_position().y);
+		}
+	}
+}
+
+//==============================================================================
 /// 축 잠금, 중력 배율, 감쇠, 힘과 돌림힘, 운동학 몸, 거르기.
 //==============================================================================
 #[test]
