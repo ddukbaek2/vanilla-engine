@@ -1549,9 +1549,10 @@ fn read_rebuilt_outline_width(node: &Value, node_names: &HashSet<String>, outlin
 /// 뼈대 메시의 쉬는 자세 크기. (본마다 본의 쉬는 월드 행렬 x inverseBindMatrices 의 균일 크기, 그 가운데값, 셀 수 없으면 1)
 /// - 정수 위치(KHR_mesh_quantization)의 뼈대 메시는 되풀이 크기가 inverseBindMatrices 에 들어 있어, 메시 좌표 1 이 모형 좌표로 이만큼이다.
 /// - 쉬는 자세가 묶은 자세와 같은 보통 모형에서 실수 위치면 1 에 가깝다.
+/// - json 은 glTF 의 JSON, inverse_bind_matrices 는 skin 의 접근자를 읽은 값이다. (본마다 16, 없으면 None)
 //==============================================================================
-fn read_skin_bind_scale(chunks: &GlbChunks, skin: &Value) -> Result<f64, String> {
-	let nodes = chunks.json["nodes"].as_array().map(|nodes| nodes.as_slice()).unwrap_or(&[]);
+pub(crate) fn read_skin_bind_scale(json: &Value, skin: &Value, inverse_bind_matrices: Option<&[f64]>) -> f64 {
+	let nodes = json["nodes"].as_array().map(|nodes| nodes.as_slice()).unwrap_or(&[]);
 	let mut parent_indices: Vec<Option<usize>> = vec![None; nodes.len()];
 	for (node_index, node) in nodes.iter().enumerate() {
 		if let Some(children) = node["children"].as_array() {
@@ -1564,26 +1565,18 @@ fn read_skin_bind_scale(chunks: &GlbChunks, skin: &Value) -> Result<f64, String>
 			}
 		}
 	}
-	let inverse_bind_matrices = match skin["inverseBindMatrices"].as_u64() {
-		Some(accessor_index) => {
-			Some(read_float_accessor(chunks, accessor_index as usize, false)?)
-		}
-		None => {
-			None
-		}
-	};
 	let mut scales = Vec::new();
 	let joints = skin["joints"].as_array().map(|joints| joints.as_slice()).unwrap_or(&[]);
 	for (joint_index, joint) in joints.iter().enumerate() {
 		let mut world_matrix = Matrix4::default();
 		let mut node_index = joint.as_u64().map(|joint| joint as usize);
 		while let Some(current_index) = node_index {
-			let mut parent_matrix = read_node_matrix(&chunks.json["nodes"][current_index]);
+			let mut parent_matrix = read_node_matrix(&nodes[current_index]);
 			parent_matrix.multiply(&world_matrix);
 			world_matrix = parent_matrix;
 			node_index = parent_indices.get(current_index).copied().flatten();
 		}
-		if let Some(inverse_bind_values) = inverse_bind_matrices.as_ref().and_then(|values| values.get(joint_index * 16..joint_index * 16 + 16)) {
+		if let Some(inverse_bind_values) = inverse_bind_matrices.and_then(|values| values.get(joint_index * 16..joint_index * 16 + 16)) {
 			let mut inverse_bind_matrix = Matrix4::default();
 			for (element_index, value) in inverse_bind_values.iter().enumerate() {
 				inverse_bind_matrix.elements[element_index] = *value as f32;
@@ -1598,10 +1591,10 @@ fn read_skin_bind_scale(chunks: &GlbChunks, skin: &Value) -> Result<f64, String>
 		}
 	}
 	if scales.is_empty() {
-		return Ok(1.0);
+		return 1.0;
 	}
 	scales.sort_by(|first, second| first.partial_cmp(second).unwrap_or(std::cmp::Ordering::Equal));
-	Ok(scales[scales.len() / 2])
+	scales[scales.len() / 2]
 }
 
 //==============================================================================
@@ -1751,7 +1744,14 @@ fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Val
 	let vertex_data = ToonOutlineVertexData { colors: Some(&colors), uvs: if has_uv { Some(&uvs) } else { None }, depth_offsets: depth_offsets.as_deref() };
 	if is_skinned {
 		// 정수 위치 뼈대 메시는 메시 좌표가 양자화 칸이라, 굵기를 쉬는 자세의 모형 좌표로 맞춘다. (실수 위치는 메시 좌표 그대로)
-		let shell_width = if has_integer_positions || shell_read_options.is_model_width { outline_width / read_skin_bind_scale(chunks, &chunks.json["skins"][node["skin"].as_u64().unwrap_or(0) as usize])? } else { outline_width };
+		let shell_width = if has_integer_positions || shell_read_options.is_model_width {
+			let skin = &chunks.json["skins"][node["skin"].as_u64().unwrap_or(0) as usize];
+			let inverse_bind_matrices = skin["inverseBindMatrices"].as_u64().map(|accessor_index| read_float_accessor(chunks, accessor_index as usize, false)).transpose()?;
+			outline_width / read_skin_bind_scale(&chunks.json, skin, inverse_bind_matrices.as_deref())
+		}
+		else {
+			outline_width
+		};
 		builder.add_triangle_shell_with_vertex_data(&positions, &normals, &indices, part_matrix, shell_width, Some(&joints), Some(&weights), width_scales, Some(&vertex_data));
 	}
 	else {

@@ -32,7 +32,7 @@ use crate::core::graphic::{GlBuffer, GlVertexArray};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::litmaterial::LitMaterial;
 use crate::graphics3d::skinnedmodel::{AnimationClip, Drawable, Skin, SkinnedModelNode};
-use crate::graphics3d::skinnedmodelmesh::JointBounds;
+use crate::graphics3d::skinnedmodelmesh::{DrawableOutline, JointBounds};
 use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -141,6 +141,8 @@ pub struct SkinnedModelAsset {
 	constant_attribute_buffer: Cell<Option<GlBuffer>>,
 	/// 드로어블마다 관절의 바인드 자세 경계와 모프가 옮길 수 있는 길이. (인스턴스가 모두 같이 쓴다)
 	bind_bounds_list: RefCell<Rc<Vec<(JointBounds, f64)>>>,
+	/// 드로어블마다의 바깥선 껍데기. (껍데기를 지은 자산이 아니면 비어 있다)
+	outline_list: RefCell<Vec<Option<DrawableOutline>>>,
 }
 
 impl SkinnedModelAsset {
@@ -187,6 +189,7 @@ impl SkinnedModelAsset {
 			layout_vertex_array_list: RefCell::new(Vec::new()),
 			constant_attribute_buffer: Cell::new(None),
 			bind_bounds_list: RefCell::new(Rc::new(Vec::new())),
+			outline_list: RefCell::new(Vec::new()),
 		}
 	}
 
@@ -466,7 +469,7 @@ impl SkinnedModelAsset {
 	}
 
 	//==============================================================================
-	/// GPU 자원 지우기. (원형 드로어블의 버텍스 어레이, 버퍼, 모프 텍스처와 머티리얼 원형의 텍스처)
+	/// GPU 자원 지우기. (원형 드로어블의 버텍스 어레이, 버퍼, 모프 텍스처, 바깥선 껍데기와 머티리얼 원형의 텍스처)
 	//==============================================================================
 	fn destroy_resources(&self, gl: &GlContext) {
 		for (_source_vertex_array, _layout_key, vertex_array) in self.layout_vertex_array_list.borrow_mut().drain(..) {
@@ -484,6 +487,14 @@ impl SkinnedModelAsset {
 				gl.delete_device_texture(morph_texture);
 			}
 		}
+		for outline in self.outline_list.borrow_mut().drain(..).flatten() {
+			gl.delete_device_vertex_input(outline.vertex_array);
+			gl.delete_device_buffer(outline.buffer);
+			gl.delete_device_buffer(outline.index_buffer);
+			if let Some(morph_texture) = outline.morph_texture {
+				gl.delete_device_texture(morph_texture);
+			}
+		}
 		if let Some(constant_attribute_buffer) = self.constant_attribute_buffer.take() {
 			gl.delete_device_buffer(constant_attribute_buffer);
 		}
@@ -496,9 +507,10 @@ impl SkinnedModelAsset {
 	//==============================================================================
 	/// 공통 그리기 길의 자료 넣기. (SkinnedModel::upload_meshes_and_materials 가 자산을 지은 바로 뒤에 부른다, 원본은 생성자의 content 와 드로어블이 든다)
 	//==============================================================================
-	pub(crate) fn set_drawable_mesh_content(&self, constant_attribute_buffer: GlBuffer, bind_bounds_list: Vec<(JointBounds, f64)>) {
+	pub(crate) fn set_drawable_mesh_content(&self, constant_attribute_buffer: GlBuffer, bind_bounds_list: Vec<(JointBounds, f64)>, outline_list: Vec<Option<DrawableOutline>>) {
 		self.constant_attribute_buffer.set(Some(constant_attribute_buffer));
 		*self.bind_bounds_list.borrow_mut() = Rc::new(bind_bounds_list);
+		*self.outline_list.borrow_mut() = outline_list;
 	}
 
 	//==============================================================================
@@ -506,6 +518,13 @@ impl SkinnedModelAsset {
 	//==============================================================================
 	pub(crate) fn get_constant_attribute_buffer(&self) -> Option<GlBuffer> {
 		self.constant_attribute_buffer.get()
+	}
+
+	//==============================================================================
+	/// 드로어블마다의 바깥선 껍데기 반환. (껍데기를 지은 자산이 아니면 비어 있다)
+	//==============================================================================
+	pub(crate) fn get_outline_list(&self) -> Vec<Option<DrawableOutline>> {
+		self.outline_list.borrow().clone()
 	}
 
 	//==============================================================================

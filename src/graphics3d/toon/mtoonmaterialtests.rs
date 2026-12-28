@@ -33,6 +33,8 @@ pub(super) struct TestPlate {
 	/// 네 점에 같은 COLOR_0. (None 이면 담지 않는다)
 	pub(super) color: Option<[f64; 4]>,
 	pub(super) is_box: bool,
+	/// 정육면체의 위쪽 점을 이만큼 옮기고 모든 점의 노멀을 +Z 로 더하는 모프 타깃 "raise". (None 이면 담지 않는다)
+	pub(super) morph: Option<[f64; 3]>,
 }
 
 impl Default for TestPlate {
@@ -40,8 +42,21 @@ impl Default for TestPlate {
 	/// 기본값. (원점의 1 x 1 정면 판)
 	//==============================================================================
 	fn default() -> Self {
-		TestPlate { center: [0.0; 2], size: 1.0, normal: [0.0, 0.0, 1.0], material: 0, color: None, is_box: false }
+		TestPlate { center: [0.0; 2], size: 1.0, normal: [0.0, 0.0, 1.0], material: 0, color: None, is_box: false, morph: None }
 	}
+}
+
+//==============================================================================
+/// 시험 모형의 노드 꼴.
+//==============================================================================
+#[derive(Default)]
+pub(super) struct TestLayout {
+	/// 위치를 100 배로 담고 0.01 배의 본 root 에 묶을지. (정육면체의 위쪽 점은 그 자식 본 bend 에 묶는다)
+	pub(super) is_skinned: bool,
+	/// 메시 노드에 덮을 칸. (translation, rotation, scale)
+	pub(super) node: Value,
+	/// 판마다 메시와 노드를 따로 두고 장면에는 거꾸로 늘어놓을지. (노드 번호 차례와 장면 나무의 차례가 다른 GLB, 스킨은 없다)
+	pub(super) is_split: bool,
 }
 
 //==============================================================================
@@ -86,9 +101,17 @@ impl BinaryBuilder {
 //==============================================================================
 /// 판마다 프리미티브 하나인 GLB. (노멀은 준 값을 그대로, 그림은 PNG 로 담는다)
 /// - extra 의 칸(textures, samplers, extensions, extensionsUsed)은 glTF 의 뿌리에 얹는다.
-/// - is_skinned 면 위치를 100 배로 담고 0.01 배의 본 하나에 묶는다.
+/// - is_skinned 는 TestLayout 의 것이다.
 //==============================================================================
 pub(super) fn create_mtoon_glb(plates: &[TestPlate], materials: &[Value], images: &[MtoonPixels], extra: &Value, is_skinned: bool) -> Vec<u8> {
+	create_mtoon_glb_with_layout(plates, materials, images, extra, &TestLayout { is_skinned, ..TestLayout::default() })
+}
+
+//==============================================================================
+/// 노드 꼴까지 정한 시험 GLB.
+//==============================================================================
+pub(super) fn create_mtoon_glb_with_layout(plates: &[TestPlate], materials: &[Value], images: &[MtoonPixels], extra: &Value, layout: &TestLayout) -> Vec<u8> {
+	let is_skinned = layout.is_skinned;
 	const FACES: [[[f64; 3]; 3]; 6] = [
 		[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
 		[[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]],
@@ -117,6 +140,7 @@ pub(super) fn create_mtoon_glb(plates: &[TestPlate], materials: &[Value], images
 			indices.extend([0u16, 1, 2, 0, 2, 3].iter().map(|index| face_index as u16 * 4 + index));
 		}
 		let vertex_count = positions.len() / 3;
+		let is_upper_list: Vec<bool> = positions.chunks(3).map(|position| plate.is_box && position[1] > plate.center[1] * position_scale).collect();
 		let mut attributes = json!({
 			"POSITION": builder.add_floats(&positions, "VEC3", 3),
 			"NORMAL": builder.add_floats(&normals, "VEC3", 3),
@@ -126,18 +150,39 @@ pub(super) fn create_mtoon_glb(plates: &[TestPlate], materials: &[Value], images
 			attributes["COLOR_0"] = json!(builder.add_floats(&color.repeat(vertex_count), "VEC4", 4));
 		}
 		if is_skinned {
-			attributes["JOINTS_0"] = json!(builder.add_accessor(&vec![0; vertex_count * 4], 5121, "VEC4", vertex_count));
+			attributes["JOINTS_0"] = json!(builder.add_accessor(&is_upper_list.iter().flat_map(|is_upper| [u8::from(*is_upper), 0, 0, 0]).collect::<Vec<u8>>(), 5121, "VEC4", vertex_count));
 			attributes["WEIGHTS_0"] = json!(builder.add_floats(&[1.0, 0.0, 0.0, 0.0].repeat(vertex_count), "VEC4", 4));
 		}
 		let index_bytes: Vec<u8> = indices.iter().flat_map(|index| index.to_le_bytes()).collect();
-		primitives.push(json!({ "attributes": attributes, "indices": builder.add_accessor(&index_bytes, 5123, "SCALAR", indices.len()), "material": plate.material }));
+		let mut primitive = json!({ "attributes": attributes, "indices": builder.add_accessor(&index_bytes, 5123, "SCALAR", indices.len()), "material": plate.material });
+		if let Some(morph) = plate.morph {
+			let position_deltas: Vec<f64> = is_upper_list.iter().flat_map(|is_upper| morph.map(|value| if *is_upper { value * position_scale } else { 0.0 })).collect();
+			primitive["targets"] = json!([{ "POSITION": builder.add_floats(&position_deltas, "VEC3", 3), "NORMAL": builder.add_floats(&[0.0, 0.0, 1.0].repeat(vertex_count), "VEC3", 3) }]);
+		}
+		primitives.push(primitive);
 	}
-	let mut json = json!({ "asset": { "version": "2.0" }, "scene": 0, "scenes": [{ "nodes": [0] }], "nodes": [{ "name": "plates", "mesh": 0 }], "meshes": [{ "primitives": primitives }], "materials": materials });
+	let target_names = json!({ "targetNames": ["raise"] });
+	let create_node = |name: String, mesh_index: usize| -> Value {
+		let mut node = json!({ "name": name, "mesh": mesh_index });
+		for (name, value) in layout.node.as_object().into_iter().flatten() {
+			node[name.as_str()] = value.clone();
+		}
+		node
+	};
+	let mut json = json!({ "asset": { "version": "2.0" }, "scene": 0, "scenes": [{ "nodes": [0] }], "nodes": [create_node(String::from("plates"), 0)], "materials": materials });
+	if layout.is_split {
+		json["nodes"] = (0..primitives.len()).map(|index| create_node(format!("plate{index}"), index)).collect();
+		json["scenes"] = json!([{ "nodes": (0..primitives.len()).rev().collect::<Vec<usize>>() }]);
+		json["meshes"] = primitives.into_iter().map(|primitive| json!({ "primitives": [primitive], "extras": target_names })).collect();
+	}
+	else {
+		json["meshes"] = json!([{ "primitives": primitives, "extras": target_names }]);
+	}
 	if is_skinned {
-		json["nodes"] = json!([{ "name": "plates", "mesh": 0, "skin": 0 }, { "name": "root", "scale": [0.01, 0.01, 0.01] }]);
+		json["nodes"] = json!([{ "name": "plates", "mesh": 0, "skin": 0 }, { "name": "root", "scale": [0.01, 0.01, 0.01], "children": [2] }, { "name": "bend" }]);
 		json["scenes"] = json!([{ "nodes": [0, 1] }]);
 		let identity: Vec<f64> = (0..16).map(|index| if index % 5 == 0 { 1.0 } else { 0.0 }).collect();
-		json["skins"] = json!([{ "joints": [1], "inverseBindMatrices": builder.add_floats(&identity, "MAT4", 16) }]);
+		json["skins"] = json!([{ "joints": [1, 2], "inverseBindMatrices": builder.add_floats(&identity.repeat(2), "MAT4", 16) }]);
 	}
 	if !images.is_empty() {
 		let image_list: Vec<Value> = images.iter().map(|pixels| {
@@ -174,7 +219,10 @@ pub(super) fn create_mtoon_material(extension: Value, material: Value) -> Value 
 	let mut material = if material.is_null() { json!({}) } else { material };
 	let mut extension = extension;
 	extension["specVersion"] = json!("1.0");
-	material["extensions"] = json!({ "VRMC_materials_mtoon": extension });
+	if material["extensions"].is_null() {
+		material["extensions"] = json!({});
+	}
+	material["extensions"]["VRMC_materials_mtoon"] = extension;
 	material
 }
 
