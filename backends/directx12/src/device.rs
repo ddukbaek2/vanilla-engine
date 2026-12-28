@@ -1254,7 +1254,12 @@ impl GraphicsDevice for DirectX12Device {
 		let serial = state.submit_commands();
 		state.frame_serial_list.push_back(serial);
 		let is_presented = is_drawn && state.present_window();
-		state.buffers.trim(state.commands.read_serials());
+		let serials = state.commands.read_serials();
+		// 쉬는 프로그램이 앞 프레임에 올린 자리를 쥐고 있으면 그 덩어리를 다시 쓰지 못한다.
+		for program in state.program_table.iter_mut().filter_map(ProgramRecord::find_ready_mut) {
+			program.release_uploads(serials[0]);
+		}
+		state.buffers.trim(serials);
 		state.builder.arena.trim();
 		if state.commands.is_device_lost() {
 			return Err(DeviceError::DeviceLost);

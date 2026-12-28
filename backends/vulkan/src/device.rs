@@ -1170,6 +1170,10 @@ impl GraphicsDevice for VulkanDevice {
 		state.frame_serial_list.push_back(serial);
 		let is_presented = window_semaphores.is_some() && state.present_window(serial);
 		let serials = state.commands.read_serials();
+		// 쉬는 프로그램이 앞 프레임에 올린 자리를 쥐고 있으면 그 덩어리를 다시 쓰지 못한다.
+		for program in state.program_table.iter_mut().filter_map(ProgramRecord::find_ready_mut) {
+			program.release_uploads(serials[0]);
+		}
 		state.buffers.trim(serials);
 		state.descriptor_tables.trim(serials);
 		state.framebuffers.sweep();

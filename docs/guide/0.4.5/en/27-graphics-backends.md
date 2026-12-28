@@ -89,7 +89,7 @@ Baked shaders stay in `vanilla-shader-cache` in the temporary folder and are rea
 
 | Backend | Crate | Function to call | Operating system | GPU required | Bake target |
 | --- | --- | --- | --- | --- | --- |
-| Metal | `vanilla-engine-metal` | `vanilla_metal::install` | macOS | A Mac that supports Metal | `msl`, `metallib` |
+| Metal | `vanilla-engine-metal` | `vanilla_metal::install` | macOS | macOS 11 or later, on a Mac that supports Metal | `msl`, `metallib` |
 | DirectX 12 | `vanilla-engine-directx12` | `vanilla_directx12::install` | Windows | Feature level 11_0 and shader model 6.0 | `dxil` |
 | Vulkan | `vanilla-engine-vulkan` | `vanilla_vulkan::install` | Linux, Windows | Vulkan 1.1 | `spirv` |
 | OpenGL | Built into the engine | None | macOS, Windows, Linux | OpenGL 3.3 core | None |

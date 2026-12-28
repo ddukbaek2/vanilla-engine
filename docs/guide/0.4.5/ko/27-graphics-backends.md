@@ -89,7 +89,7 @@ VANILLA_SHADER_BAKER="$(command -v shaderbaker)" cargo run --release
 
 | 백엔드 | 크레이트 | 부르는 함수 | 운영체제 | 필요한 GPU | 굽는 표적 |
 | --- | --- | --- | --- | --- | --- |
-| Metal | `vanilla-engine-metal` | `vanilla_metal::install` | macOS | Metal 을 받는 맥 | `msl`, `metallib` |
+| Metal | `vanilla-engine-metal` | `vanilla_metal::install` | macOS | 맥 11 이상, Metal 을 받는 맥 | `msl`, `metallib` |
 | DirectX 12 | `vanilla-engine-directx12` | `vanilla_directx12::install` | 윈도우 | 기능 단계 11_0 과 셰이더 모델 6.0 | `dxil` |
 | Vulkan | `vanilla-engine-vulkan` | `vanilla_vulkan::install` | 리눅스, 윈도우 | Vulkan 1.1 | `spirv` |
 | OpenGL | 엔진에 들어 있음 | 없음 | macOS, 윈도우, 리눅스 | OpenGL 3.3 코어 | 없음 |
