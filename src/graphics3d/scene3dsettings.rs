@@ -450,6 +450,7 @@ pub(crate) fn apply_toon_settings(renderer: &mut ToonRenderer, settings: &Value,
 	let rim_light = defaults.get_rim_light();
 	let rim_settings = read_group(settings, "rimLight");
 	light_response.set_rim_light(read_vector(rim_settings, "color").unwrap_or(rim_light.color), read_number(rim_settings, "power").unwrap_or(rim_light.power), read_number(rim_settings, "feather").unwrap_or(rim_light.feather), read_number(rim_settings, "lightMask").unwrap_or(rim_light.light_mask));
+	light_response.set_rim_lift(read_number(rim_settings, "lift").unwrap_or(defaults.get_rim_lift()));
 	let shade_rim_light = defaults.get_shade_rim_light();
 	let shade_rim_settings = read_group(settings, "shadeRimLight");
 	light_response.set_shade_rim_light(read_vector(shade_rim_settings, "color").unwrap_or(shade_rim_light.color), read_number(shade_rim_settings, "power").unwrap_or(shade_rim_light.power));

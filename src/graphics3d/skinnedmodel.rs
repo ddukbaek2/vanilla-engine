@@ -64,13 +64,17 @@ use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, In
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::task;
 use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COUNT};
-use crate::graphics3d::fbxloader::{FbxAnimation, FbxLoadHandle, FbxLoader, FbxSceneData};
+use crate::graphics3d::fbxblendshape::{retarget_fbx_morph_channel, split_fbx_morph_targets};
+use crate::graphics3d::fbxloader::{FbxAnimationChannel, FbxLoadHandle, FbxLoader, FbxSceneData};
+use crate::graphics3d::fbxpivot::{map_fbx_node_names, retarget_fbx_channels};
 use crate::graphics3d::litmaterial::{ImageDescription, LitMaterial, MaterialDescription};
 use crate::graphics3d::surfacedescription::read_gltf_surface_description;
 use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAssetContent};
 use crate::graphics3d::renderer3d::ToonMesh;
-use crate::graphics3d::skinnedmodelmesh::{add_constant_attributes, encode_vertex_colors, is_pose_mirrored, read_vertex_colors, create_constant_attribute_buffer, create_drawable_mesh, read_joint_bounds, read_model_bounds, read_morph_reach, read_pose_bounds, sync_drawable_mesh, JointBounds, CONSTANT_ATTRIBUTE_BYTE_COUNT};
+use crate::graphics3d::skinnedmodelmesh::{add_constant_attributes, encode_vertex_colors, is_pose_mirrored, read_vertex_colors, create_constant_attribute_buffer, create_drawable_mesh, create_outline_shell_data, read_joint_bounds, read_model_bounds, read_morph_reach, read_pose_bounds, sync_drawable_mesh, DrawableOutline, JointBounds, OutlineShell, CONSTANT_ATTRIBUTE_BYTE_COUNT};
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
+use crate::graphics3d::toon::glbmeshreader::read_skin_bind_scale;
+use crate::graphics3d::toon::mtoonmaterial::{is_mtoon_outlined, read_mtoon_description, read_mtoon_materials};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -851,6 +855,24 @@ pub(crate) fn read_index_format(component_type: u32) -> IndexFormat {
 }
 
 //==============================================================================
+/// 노드의 쉬는 월드 행렬. (바인드 값의 자리, 돌림, 크기를 뿌리까지 곱한다, 애니메이션을 걸지 않은 자세의 world_matrix 와 같다, 원본 readRestWorldMatrix)
+//==============================================================================
+fn read_rest_world_matrix(node_list: &[SkinnedModelNode], node_index: usize) -> Matrix4 {
+	let mut world_matrix = Matrix4::create_identity();
+	let mut current_index = Some(node_index);
+	while let Some(index) = current_index {
+		let node = &node_list[index];
+		let mut matrix = Matrix4::create_translation(node.base_translation[0], node.base_translation[1], node.base_translation[2]);
+		matrix.multiply(&Matrix4::create_rotation_from_quaternion(node.base_rotation));
+		matrix.scale(node.base_scale[0], node.base_scale[1], node.base_scale[2]);
+		matrix.multiply(&world_matrix);
+		world_matrix = matrix;
+		current_index = node_list.iter().position(|node| node.child_indices.contains(&index));
+	}
+	world_matrix
+}
+
+//==============================================================================
 /// 메시 서술의 UV 꼭짓점 수. (UV 가 없으면 0, UV 만 있으면 2, 2 번 UV 까지 꼭짓점마다 있으면 UV 와 섞어 4, 원본 readUvComponentCount)
 /// - 툰 메시 짓기(Renderer3D::create_mesh)와 같은 갈래다. 2 번 UV 는 UV 와 함께 꼭짓점 수만큼 있을 때만 싣는다.
 //==============================================================================
@@ -944,11 +966,15 @@ fn merge_animation_clips(animation_list: &mut Vec<AnimationClip>, added_clip_lis
 
 //==============================================================================
 /// 드로어블 모프 타깃 업로드. (upload_morph_targets 본문, 자산과 나눠 쓰던 텍스처면 건드리지 않고 이 드로어블 것을 새로 짓는다)
+/// - outline 은 그 드로어블의 바깥선 껍데기다. (없으면 None) 껍데기의 노멀 칸은 미는 쪽이라, 노멀 델타가 있으면 그것을 0 으로 비운 텍스처를 하나 더 올린다.
 //==============================================================================
-fn upload_drawable_morph_targets(gl: &crate::GlContext, drawable: &mut Drawable) -> Result<(), String> {
+fn upload_drawable_morph_targets(gl: &crate::GlContext, drawable: &mut Drawable, mut outline: Option<&mut DrawableOutline>) -> Result<(), String> {
 	if drawable.is_morph_texture_shared {
 		drawable.morph_texture = None;
 		drawable.is_morph_texture_shared = false;
+		if let Some(outline) = outline.as_deref_mut() {
+			outline.morph_texture = None;
+		}
 	}
 	let target_count = drawable.morph_target_list.len();
 	let vertex_count = drawable.vertex_count;
@@ -956,15 +982,32 @@ fn upload_drawable_morph_targets(gl: &crate::GlContext, drawable: &mut Drawable)
 		if let Some(morph_texture) = drawable.morph_texture.take() {
 			gl.delete_device_texture(morph_texture);
 		}
+		if let Some(morph_texture) = outline.and_then(|outline| outline.morph_texture.take()) {
+			gl.delete_device_texture(morph_texture);
+		}
 		drawable.is_morph_dirty = false;
 		return Ok(());
 	}
-	let (texture_width, rows_per_target, texel_data) = SkinnedModel::build_morph_texel_data(&drawable.morph_target_list, vertex_count);
+	let (texture_width, rows_per_target, mut texel_data) = SkinnedModel::build_morph_texel_data(&drawable.morph_target_list, vertex_count);
 	let texture_height = rows_per_target * 2 * target_count;
-	let morph_texture = gl.create_device_texture(&TextureDescriptor {
-		initial_data: Some(TextureData { format: TextureFormat::Rgba32Float, image_list: &[slice_to_bytes(&texel_data)] }),
+	let create_texture = |texel_data: &[f32]| gl.create_device_texture(&TextureDescriptor {
+		initial_data: Some(TextureData { format: TextureFormat::Rgba32Float, image_list: &[slice_to_bytes(texel_data)] }),
 		..TextureDescriptor::new_plane("MorphTargets", TextureFormat::Rgba32Float, [texture_width as u32, texture_height as u32], SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge))
-	})?;
+	});
+	let morph_texture = create_texture(&texel_data)?;
+	if let Some(outline) = outline {
+		let mut outline_morph_texture = None;
+		if drawable.morph_target_list.iter().any(|morph_target| morph_target.normal_deltas.is_some()) {
+			let block_length = rows_per_target * texture_width * 4;
+			for normal_block in texel_data.chunks_exact_mut(block_length).skip(1).step_by(2) {
+				normal_block.fill(0.0);
+			}
+			outline_morph_texture = Some(create_texture(&texel_data)?);
+		}
+		if let Some(previous_texture) = std::mem::replace(&mut outline.morph_texture, outline_morph_texture) {
+			gl.delete_device_texture(previous_texture);
+		}
+	}
 	unsafe {
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 	}
@@ -1121,6 +1164,8 @@ pub struct SkinnedModel {
 	instance_material_list: Vec<Rc<LitMaterial>>,
 	/// 드로어블의 공통 길 모형. (drawable_list 와 같은 자리, 원본 drawable.mesh)
 	drawable_mesh_list: Vec<ToonMesh>,
+	/// 드로어블마다의 바깥선 껍데기. (drawable_list 와 같은 자리, 껍데기를 지은 모형이 아니면 비어 있다)
+	pub(crate) drawable_outline_list: Vec<Option<DrawableOutline>>,
 	/// 드로어블마다 관절의 바인드 자세 경계와 모프가 옮길 수 있는 길이. (자산의 것, add_morph_target 으로 갈라지면 morph_reach_list 가 따로 든다)
 	bind_bounds_list: Rc<Vec<(JointBounds, f64)>>,
 	/// 드로어블마다 모프가 옮길 수 있는 길이.
@@ -1136,13 +1181,21 @@ pub struct SkinnedModel {
 }
 
 //==============================================================================
-/// 애니메이션 FBX 받기의 나눠 든 상태. (받기 손잡이, 클립 이름, 이동 무시, 부탁할 때의 노드 이름 표, 모델의 클립 목록, 더했는지)
+/// 다른 파일의 클립을 이 모델에 맞출 때 보는 이름. (노드 이름 → 번호, 노드 번호 → 그 메시의 모프 타깃 이름)
+//==============================================================================
+struct FbxRetargetTable {
+	node_index_by_name: HashMap<String, usize>,
+	morph_names_by_node: HashMap<usize, Vec<String>>,
+}
+
+//==============================================================================
+/// 애니메이션 FBX 받기의 나눠 든 상태. (받기 손잡이, 클립 이름, 이동 무시, 부탁할 때의 노드와 모프 타깃 이름, 모델의 클립 목록, 더했는지)
 //==============================================================================
 struct AnimationLoad {
 	fbx_load_handle: FbxLoadHandle,
 	clip_name: String,
 	ignore_translation: bool,
-	node_index_by_name: HashMap<String, usize>,
+	retarget_table: FbxRetargetTable,
 	animation_list: Rc<RefCell<Vec<AnimationClip>>>,
 	apply_result: RefCell<Option<Result<(), String>>>,
 }
@@ -1158,7 +1211,7 @@ impl AnimationLoad {
 		let scene_data_result = self.fbx_load_handle.get_scene_data()?;
 		let apply_result = match scene_data_result {
 			Ok(scene_data) => {
-				let mut added_clip_list = convert_fbx_scene_animations(&self.node_index_by_name, &scene_data, &self.clip_name, self.ignore_translation);
+				let mut added_clip_list = convert_fbx_scene_animations(&self.retarget_table, &scene_data, &self.clip_name, self.ignore_translation);
 				let mut animation_list = self.animation_list.try_borrow_mut().ok()?;
 				merge_animation_clips(&mut animation_list, std::mem::take(&mut added_clip_list));
 				Ok(())
@@ -1313,16 +1366,22 @@ fn create_fbx_clip_name(clip_name: &str, stack_name: &str, stack_index: usize, s
 //==============================================================================
 /// FBX 의 애니메이션들을 모델의 클립으로 바꾸기. (노드는 이름으로 맞추고, 이동 무시면 이동 채널을 뺀다. 채널이 없는 것은 뺀다)
 /// - 채널이 있는 스택이 여럿이면 스택마다 제 이름의 클립이다. (create_fbx_clip_name)
+/// - 모프 가중치는 타깃의 이름으로 다시 맞춘다. (이 모델의 그 노드에 같은 이름의 타깃이 없으면 뺀다)
 //==============================================================================
-fn convert_fbx_scene_animations(node_index_by_name: &HashMap<String, usize>, scene_data: &FbxSceneData, clip_name: &str, ignore_translation: bool) -> Vec<AnimationClip> {
+fn convert_fbx_scene_animations(retarget_table: &FbxRetargetTable, scene_data: &FbxSceneData, clip_name: &str, ignore_translation: bool) -> Vec<AnimationClip> {
 	let mut added_clip_list = Vec::new();
 	let channel_animation_list: Vec<_> = scene_data.animation_list.iter().filter(|fbx_animation| !fbx_animation.channels.is_empty()).collect();
 	let stack_count = channel_animation_list.len();
 	for (stack_index, fbx_animation) in channel_animation_list.into_iter().enumerate() {
-		let mut channels = convert_fbx_animation_channels(scene_data, fbx_animation, |node_index| {
-			let source_name = scene_data.node_list.get(node_index)?.name.as_str();
-			node_index_by_name.get(source_name).copied()
-		});
+		let target_list = retarget_fbx_channels(scene_data, fbx_animation, &retarget_table.node_index_by_name);
+		let mut channels = convert_fbx_animation_channels(scene_data, target_list.into_iter().filter_map(|(target_node_index, channel)| {
+			if channel.path != AnimationPath::Weights {
+				return Some((target_node_index, channel));
+			}
+			let source_geometry_id = scene_data.node_list[channel.node_index].geometry_id?;
+			let target_name_list = retarget_table.morph_names_by_node.get(&target_node_index)?;
+			Some((target_node_index, retarget_fbx_morph_channel(&channel, scene_data.geometry_by_id.get_morph_targets(source_geometry_id), target_name_list)?))
+		}));
 		if ignore_translation {
 			channels.retain(|channel| channel.path != AnimationPath::Translation);
 		}
@@ -1664,6 +1723,7 @@ impl SkinnedModel {
 			asset: None,
 			instance_material_list: Vec::new(),
 			drawable_mesh_list: Vec::new(),
+			drawable_outline_list: Vec::new(),
 			bind_bounds_list: Rc::new(Vec::new()),
 			morph_reach_list: Vec::new(),
 			model_bounds: ([0.0; 3], 0.0),
@@ -1760,7 +1820,40 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 이미 나눈 GLB 청크로부터 로드. (load_from_bytes_with_color_space 의 몸통, Scene3D 는 청크를 따로 들고 쓴다)
+	/// VRM 의 툰 재질(MToon, 1.0 과 0.x)을 따라 바이트로부터 로드. (GLB, 원본 loadFromBytes 의 readOptions { isMtoonFollowed: true })
+	/// - 바깥선이 있는 재질의 프리미티브마다 read_glb_arrays_with_mtoon 과 같은 껍데기를 지어 뼈대와 모프를 따르게 하고, UV 의 옮김을 재질의 것(0.x 의 _MainTex 포함)으로 굽고, 그 재질의 꼭짓점 색은 명세대로 읽지 않는다.
+	///
+	/// # 인자
+	/// - `gl`: 모델을 지을 GL 컨텍스트.
+	/// - `bytes`: GLB 파일 바이트 전체.
+	/// - `skinned_model_renderer`: 셰이더 프로그램을 나눠 줄 렌더러. (None 이면 렌더러 없이 읽는다)
+	/// - `color_space`: 파일의 꼭짓점 색을 담을 색 공간. (그릴 ToonRenderer 의 get_color_space 와 같은 값)
+	///
+	/// # 돌려줌
+	/// 업로드까지 마친 모델. GLB 가 아니거나 해석, 업로드에 실패하면 Err.
+	///
+	/// # 예제
+	/// VRM 의 툰 재질을 따라 바깥선 껍데기까지 짓기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, SkinnedModel, ToonRenderer};
+	///
+	/// fn create_model(gl: &GlContext, renderer: &ToonRenderer, vrm_bytes: &[u8]) -> Result<SkinnedModel, String> {
+	/// 	let skinned_model = SkinnedModel::load_from_bytes_with_mtoon(gl, vrm_bytes, None, renderer.get_color_space())?;
+	/// 	let has_outline = skinned_model.get_drawable_mesh(0)?.has_outline();
+	/// 	println!("{has_outline}");
+	/// 	Ok(skinned_model)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn load_from_bytes_with_mtoon(gl: &crate::GlContext, bytes: &[u8], skinned_model_renderer: Option<&SkinnedModelRenderer>, color_space: ColorSpace) -> Result<SkinnedModel, String> {
+		let mut skinned_model = SkinnedModel::create_with_shader_program(skinned_model_renderer.map(|skinned_model_renderer| skinned_model_renderer.get_shader_program()));
+		skinned_model.color_space = Some(color_space);
+		skinned_model.parse_binary_with_mtoon(gl, bytes)?;
+		Ok(skinned_model)
+	}
+
+	//==============================================================================
+	/// 이미 나눈 GLB 청크로부터 로드. (load_from_bytes_with_color_space 와 같다, Scene3D 는 청크를 따로 들고 쓴다)
 	//==============================================================================
 	pub(crate) fn load_from_content_with_color_space(gl: &crate::GlContext, json: &Value, binary_buffer: &[u8], shader_program: Option<Rc<ShaderProgram>>, color_space: ColorSpace) -> Result<SkinnedModel, String> {
 		let mut skinned_model = SkinnedModel::create_with_shader_program(shader_program);
@@ -2110,6 +2203,21 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
+	/// VRM 의 툰 재질을 따라 GLB 바이너리 해석. (원본 parseBinary 의 readOptions { isMtoonFollowed: true }, load_from_bytes_with_mtoon 의 설명)
+	///
+	/// # 인자
+	/// - `gl`: 업로드할 GL 컨텍스트.
+	/// - `bytes`: GLB 파일 바이트 전체.
+	///
+	/// # 돌려줌
+	/// 다 되면 Ok. 청크 읽기, 해석, 업로드의 Err.
+	//==============================================================================
+	pub fn parse_binary_with_mtoon(&mut self, gl: &crate::GlContext, bytes: &[u8]) -> Result<(), String> {
+		let (json, binary_buffer) = SkinnedModel::read_glb_chunks(bytes)?;
+		self.parse_content_with_mtoon(gl, &json, &binary_buffer)
+	}
+
+	//==============================================================================
 	/// glTF 내용 해석. (노드 / 스킨 / 메시 / 애니메이션 / 텍스처 → GL 업로드)
 	///
 	/// # 인자
@@ -2121,8 +2229,30 @@ impl SkinnedModel {
 	/// 다 되면 Ok. 해석이나 업로드의 Err.
 	//==============================================================================
 	pub fn parse_content(&mut self, gl: &crate::GlContext, json: &Value, binary_buffer: &[u8]) -> Result<(), String> {
-		let (mesh_description_list, material_description_list) = self.interpret_content(json, binary_buffer)?;
-		self.upload_meshes_and_materials(gl, mesh_description_list, material_description_list)
+		self.parse_followed_content(gl, json, binary_buffer, false)
+	}
+
+	//==============================================================================
+	/// VRM 의 툰 재질을 따라 glTF 내용 해석. (원본 parseContent 의 readOptions { isMtoonFollowed: true }, load_from_bytes_with_mtoon 의 설명)
+	///
+	/// # 인자
+	/// - `gl`: 업로드할 GL 컨텍스트.
+	/// - `json`: glTF JSON 전체.
+	/// - `binary_buffer`: BIN 청크 바이트.
+	///
+	/// # 돌려줌
+	/// 다 되면 Ok. 해석이나 업로드의 Err.
+	//==============================================================================
+	pub fn parse_content_with_mtoon(&mut self, gl: &crate::GlContext, json: &Value, binary_buffer: &[u8]) -> Result<(), String> {
+		self.parse_followed_content(gl, json, binary_buffer, true)
+	}
+
+	//==============================================================================
+	/// parse_content 와 parse_content_with_mtoon 의 몸통.
+	//==============================================================================
+	fn parse_followed_content(&mut self, gl: &crate::GlContext, json: &Value, binary_buffer: &[u8], is_mtoon_followed: bool) -> Result<(), String> {
+		let (mesh_description_list, material_description_list, outline_shell_list) = self.interpret_content_with_outline_shells(json, binary_buffer, is_mtoon_followed)?;
+		self.upload_meshes_with_outline_shells(gl, mesh_description_list, material_description_list, &outline_shell_list)
 	}
 
 	//==============================================================================
@@ -2138,7 +2268,26 @@ impl SkinnedModel {
 	/// (메시 서술 목록, 머티리얼 서술 목록). 노드나 씬이 없거나, 없는 메시를 가리키거나, 프리미티브에 POSITION 이 없거나, 스킨 메시에 JOINTS_0 이나 WEIGHTS_0 이 없거나, 접근자를 읽을 수 없으면 Err.
 	//==============================================================================
 	pub fn interpret_content(&mut self, json: &Value, binary_buffer: &[u8]) -> Result<(Vec<MeshDescription>, Vec<MaterialDescription>), String> {
+		let (mesh_description_list, material_description_list, _) = self.interpret_content_with_outline_shells(json, binary_buffer, false)?;
+		Ok((mesh_description_list, material_description_list))
+	}
+
+	//==============================================================================
+	/// glTF 내용을 해석하고 바깥선 껍데기의 꼴까지. (interpret_content 의 몸통, 원본은 메시 서술의 outlineShell 칸에 담는다)
+	/// - is_mtoon_followed 면 VRM 의 툰 재질을 따라 읽고, 셋째 값에 메시 서술과 같은 차례의 껍데기 꼴을 담는다. (끄면 빈 목록)
+	//==============================================================================
+	#[allow(clippy::type_complexity)]
+	fn interpret_content_with_outline_shells(&mut self, json: &Value, binary_buffer: &[u8], is_mtoon_followed: bool) -> Result<(Vec<MeshDescription>, Vec<MaterialDescription>, Vec<Option<OutlineShell>>), String> {
 		check_required_extensions(json)?;
+		// VRM 0.x 의 재질을 1.0 꼴로. (받은 JSON 은 고치지 않는다)
+		let mut followed_json = Value::Null;
+		if is_mtoon_followed {
+			followed_json = json.clone();
+			followed_json["materials"] = Value::Array(read_mtoon_materials(json));
+		}
+		let json = if is_mtoon_followed { &followed_json } else { json };
+		let mut skin_bind_scale_table: HashMap<usize, f64> = HashMap::new(); // 스킨 번호 -> 메시 좌표 1 의 모형 좌표 크기. (바깥선 굵기를 메시 좌표로 바꾼다)
+		let mut outline_shell_list = Vec::new();
 
 		// 노드 구성.
 		let node_value_list = json["nodes"].as_array().ok_or_else(|| String::from("SkinnedModel: glTF has no nodes."))?;
@@ -2303,15 +2452,24 @@ impl SkinnedModel {
 					}
 				};
 				// 재질 텍스처의 KHR_texture_transform 을 굽는다. (바탕 텍스처, 없으면 노멀 텍스처, 없으면 빛남 텍스처의 것)
+				let mtoon = match read_index(&primitive_value["material"]) {
+					Some(material_index) if is_mtoon_followed => {
+						read_mtoon_description(json, &json["materials"][material_index])
+					}
+					_ => {
+						None
+					}
+				};
 				if let (Some(texture_coordinates), Some(material_index)) = (texture_coordinates.as_mut(), read_index(&primitive_value["material"])) {
 					let primitive_material = &json["materials"][material_index];
 					let transformed_texture_info = [&primitive_material["pbrMetallicRoughness"]["baseColorTexture"], &primitive_material["normalTexture"], &primitive_material["emissiveTexture"]].into_iter().find(|texture_info| !texture_info.is_null()).unwrap_or(&Value::Null);
+					let transformed_texture_info = mtoon.as_ref().map(|mtoon| &mtoon.uv_texture_info).filter(|texture_info| !texture_info.is_null()).unwrap_or(transformed_texture_info);
 					apply_texture_transform(texture_coordinates, transformed_texture_info, 0.0);
 					if let Some(second_texture_coordinates) = second_texture_coordinates.as_mut() {
 						apply_texture_transform(second_texture_coordinates, transformed_texture_info, 1.0);
 					}
 				}
-				let vertex_colors = read_vertex_color_array(json, binary_buffer, read_index(&attributes["COLOR_0"]))?;
+				let vertex_colors = if mtoon.is_none() { read_vertex_color_array(json, binary_buffer, read_index(&attributes["COLOR_0"]))? } else { None }; // MToon 은 명세대로 꼭짓점 색을 읽지 않는다.
 				let joints;
 				let mut weights;
 				if is_static_mesh {
@@ -2416,6 +2574,22 @@ impl SkinnedModel {
 					create_flat_normal_arrays(&mut mesh_description);
 				}
 				mesh_description_list.push(mesh_description);
+				if !is_mtoon_followed {
+					continue;
+				}
+				// 바깥선 껍데기. (read_glb_arrays_with_mtoon 처럼 스킨 메시의 굵기는 쉬는 자세의 크기로 나눈 메시 좌표, 스킨 없는 메시는 쉬는 자세의 월드 길이)
+				let mut outline_shell = None;
+				if let Some(mtoon) = mtoon.as_ref().filter(|mtoon| is_mtoon_outlined(mtoon) && primitive_value["mode"].as_u64().unwrap_or(4) == 4) {
+					let mut width = mtoon.outline_width_factor;
+					if !is_static_mesh {
+						width /= *skin_bind_scale_table.entry(skin_index).or_insert_with(|| {
+							let inverse_bind_values: Vec<f64> = self.skin_list[skin_index].inverse_bind_matrices.iter().flat_map(|matrix| matrix.elements.map(|value| value as f64)).collect();
+							read_skin_bind_scale(json, &json["skins"][skin_index], Some(&inverse_bind_values))
+						});
+					}
+					outline_shell = Some(OutlineShell { width, matrix: if is_static_mesh { read_rest_world_matrix(&self.node_list, node_index) } else { Matrix4::create_identity() } });
+				}
+				outline_shell_list.push(outline_shell);
 			}
 		}
 
@@ -2455,7 +2629,7 @@ impl SkinnedModel {
 		if has_animation {
 			self.current_animation_index = Some(0);
 		}
-		Ok((mesh_description_list, material_description_list))
+		Ok((mesh_description_list, material_description_list, outline_shell_list))
 	}
 
 	//==============================================================================
@@ -2476,6 +2650,7 @@ impl SkinnedModel {
 	//==============================================================================
 	/// FBX 중간 표현 해석. (GL 무관, 노드 / 스킨 / 애니메이션을 채우고 중립 메시 / 머티리얼 서술을 돌려준다)
 	/// - 모델의 노드, 루트, 스킨, 클립을 이 내용으로 바꾼다. 클립이 있으면 첫 클립을 재생 중으로 둔다.
+	/// - 블렌드 셰이프는 GLB 의 것과 같은 모프 타깃이다. (이름은 채널의 이름, 처음 가중치는 DeformPercent)
 	///
 	/// # 인자
 	/// - `scene_data`: FbxLoader 가 낸 중간 표현.
@@ -2661,6 +2836,8 @@ impl SkinnedModel {
 					&[]
 				}
 			};
+			let morph_targets = skin_deformer.geometry_id.map_or(&[][..], |geometry_id| scene_data.geometry_by_id.get_morph_targets(geometry_id));
+			let morph_weights = skin_deformer.geometry_id.map_or(&[][..], |geometry_id| scene_data.geometry_by_id.get_morph_weights(geometry_id));
 			let sub_mesh_list = SkinnedModel::split_fbx_corners_by_material(&geometry.material_index_per_triangle, FbxCornerArrays {
 				positions: geometry.positions.clone(),
 				normals: geometry.normals.clone(),
@@ -2693,15 +2870,15 @@ impl SkinnedModel {
 					material_index,
 					material_name,
 					node_index: owner_node_index,
-					morph_targets: Vec::new(),
-					morph_weights: Vec::new(),
+					morph_targets: split_fbx_morph_targets(morph_targets, &geometry.material_index_per_triangle, local_material_index),
+					morph_weights: morph_weights.iter().map(|weight| *weight as f32).collect(),
 				});
 			}
 		}
 
 		// 애니메이션 구성. (회전 채널은 오일러 도 → 사전회전 합성 쿼터니언 4성분으로 변환)
 		let animation_list: Vec<AnimationClip> = scene_data.animation_list.iter().map(|fbx_animation| {
-			let channels = convert_fbx_animation_channels(scene_data, fbx_animation, Some);
+			let channels = convert_fbx_animation_channels(scene_data, fbx_animation.channels.iter().map(|channel| (channel.node_index, channel.clone())));
 			AnimationClip {
 				name: fbx_animation.name.clone(),
 				duration: fbx_animation.duration,
@@ -2728,7 +2905,7 @@ impl SkinnedModel {
 	/// - `ignore_translation`: true 면 이동 채널을 버린다.
 	//==============================================================================
 	pub fn add_animations_from_fbx_scene_data(&mut self, scene_data: &FbxSceneData, clip_name: &str, ignore_translation: bool) {
-		let mut added_clip_list = convert_fbx_scene_animations(&self.create_node_index_by_name(), scene_data, clip_name, ignore_translation);
+		let mut added_clip_list = convert_fbx_scene_animations(&self.create_fbx_retarget_table(), scene_data, clip_name, ignore_translation);
 		merge_animation_clips(&mut self.animation_list.borrow_mut(), std::mem::take(&mut added_clip_list));
 	}
 
@@ -2746,14 +2923,17 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 노드 이름 → 인덱스 표. (애니메이션 FBX 의 노드를 이름으로 맞출 때)
+	/// 노드와 모프 타깃의 이름. (애니메이션 FBX 의 채널을 이름으로 맞출 때)
 	//==============================================================================
-	fn create_node_index_by_name(&self) -> HashMap<String, usize> {
-		let mut node_index_by_name: HashMap<String, usize> = HashMap::new();
-		for (node_index, node) in self.node_list.iter().enumerate() {
-			node_index_by_name.insert(node.name.clone(), node_index);
+	fn create_fbx_retarget_table(&self) -> FbxRetargetTable {
+		let node_index_by_name = map_fbx_node_names(&self.node_list.iter().map(|node| (node.name.as_str(), node.child_indices.as_slice())).collect::<Vec<_>>());
+		let mut morph_names_by_node: HashMap<usize, Vec<String>> = HashMap::new();
+		for drawable in &self.drawable_list {
+			if let Some(node_index) = drawable.mesh_description.node_index {
+				morph_names_by_node.entry(node_index).or_insert_with(|| drawable.morph_target_list.iter().map(|morph_target| morph_target.name.clone()).collect());
+			}
 		}
-		node_index_by_name
+		FbxRetargetTable { node_index_by_name, morph_names_by_node }
 	}
 
 	//==============================================================================
@@ -2805,7 +2985,7 @@ impl SkinnedModel {
 				fbx_load_handle: FbxLoader::load_from_url(engine, url),
 				clip_name: String::from(clip_name),
 				ignore_translation,
-				node_index_by_name: self.create_node_index_by_name(),
+				retarget_table: self.create_fbx_retarget_table(),
 				animation_list: self.animation_list.clone(),
 				apply_result: RefCell::new(None),
 			}),
@@ -2835,6 +3015,13 @@ impl SkinnedModel {
 	/// 다 되면 Ok. 머티리얼이나 GL 객체를 지을 수 없으면 Err.
 	//==============================================================================
 	pub fn upload_meshes_and_materials(&mut self, gl: &crate::GlContext, mesh_description_list: Vec<MeshDescription>, material_description_list: Vec<MaterialDescription>) -> Result<(), String> {
+		self.upload_meshes_with_outline_shells(gl, mesh_description_list, material_description_list, &[])
+	}
+
+	//==============================================================================
+	/// 서술과 바깥선 껍데기 업로드. (upload_meshes_and_materials 의 몸통, outline_shell_list 는 메시 서술과 같은 차례이고 비면 껍데기를 짓지 않는다)
+	//==============================================================================
+	fn upload_meshes_with_outline_shells(&mut self, gl: &crate::GlContext, mesh_description_list: Vec<MeshDescription>, material_description_list: Vec<MaterialDescription>, outline_shell_list: &[Option<OutlineShell>]) -> Result<(), String> {
 		let shader_program = self.shader_program.clone();
 		self.destroy(gl);
 		let mut material_list = Vec::with_capacity(material_description_list.len());
@@ -2853,7 +3040,8 @@ impl SkinnedModel {
 		let bind_bounds_list: Vec<(JointBounds, f64)> = mesh_description_list.iter().map(|mesh_description| (read_joint_bounds(mesh_description), read_morph_reach(&mesh_description.morph_targets, mesh_description.positions.len() / 3))).collect();
 		let mut buffer_byte_count = CONSTANT_ATTRIBUTE_BYTE_COUNT;
 		let mut template_drawable_list = Vec::with_capacity(mesh_description_list.len());
-		for mut mesh_description in mesh_description_list.into_iter() {
+		let mut outline_list: Vec<Option<DrawableOutline>> = Vec::with_capacity(outline_shell_list.len());
+		for (mesh_index, mut mesh_description) in mesh_description_list.into_iter().enumerate() {
 			let generated_normals;
 			let normals = match &mesh_description.normals {
 				Some(normals) => {
@@ -2924,6 +3112,26 @@ impl SkinnedModel {
 			}
 			let vertex_array = gl.create_device_vertex_input(&vertex_input.get_descriptor())?;
 
+			// 바깥선 껍데기. (꼴이 있는 메시만, 자리와 번호 버퍼만 더 올리고 UV, 관절, 가중치는 몸의 버퍼를 같이 읽는다)
+			if let Some(outline_shell) = outline_shell_list.get(mesh_index) {
+				let mut outline = None;
+				if let Some((vertex_data, index_data)) = outline_shell.as_ref().and_then(|outline_shell| create_outline_shell_data(&mesh_description, normals, outline_shell)) {
+					let outline_buffer = upload_vertex_buffer(gl, slice_to_bytes(&vertex_data))?;
+					let index_count = index_data.len();
+					buffer_byte_count += std::mem::size_of_val(vertex_data.as_slice()) + std::mem::size_of_val(index_data.as_slice());
+					let outline_index_buffer = upload_index_buffer(gl, &IndexArray::UnsignedInt(index_data))?;
+					let mut outline_input = VertexInputBuilder::new();
+					let outline_attributes = ["vertexPosition", "vertexNormal"].into_iter().enumerate().filter_map(|(attribute_index, attribute_name)| read_standard_attribute_location(attribute_name).map(|location| (location, VertexFormat::Float3, attribute_index * 12)));
+					outline_input.add_buffer(outline_buffer, 24, false, outline_attributes);
+					let shared_attribute_list: Vec<SkinnedVertexAttribute> = read_standard_vertex_attribute_list().into_iter().filter(|attribute| attribute.name != "vertexPosition" && attribute.name != "vertexNormal").collect();
+					add_drawable_attributes(&mut outline_input, &vertex_buffer_list, &mesh_description, &shared_attribute_list);
+					add_constant_attributes(&mut outline_input, constant_attribute_buffer, None);
+					outline_input.set_index(outline_index_buffer, IndexFormat::Uint32);
+					outline = Some(DrawableOutline { vertex_array: gl.create_device_vertex_input(&outline_input.get_descriptor())?, buffer: outline_buffer, index_buffer: outline_index_buffer, index_count, morph_texture: None });
+				}
+				outline_list.push(outline);
+			}
+
 			let material = match mesh_description.material_index.and_then(|material_index| material_list.get(material_index)) {
 				Some(material) => {
 					material.clone()
@@ -2963,11 +3171,13 @@ impl SkinnedModel {
 		}
 
 		// 모프 텍스처는 원형에 한 번 올려 인스턴스들이 나눠 쓴다.
-		for template_drawable in template_drawable_list.iter_mut() {
+		for (drawable_index, template_drawable) in template_drawable_list.iter_mut().enumerate() {
 			if template_drawable.is_morph_dirty {
-				upload_drawable_morph_targets(gl, template_drawable)?;
+				let mut outline = outline_list.get_mut(drawable_index).and_then(Option::as_mut);
+				upload_drawable_morph_targets(gl, template_drawable, outline.as_deref_mut())?;
 				if template_drawable.morph_texture.is_some() {
-					buffer_byte_count += (template_drawable.morph_texture_width as usize) * (template_drawable.morph_rows_per_target as usize) * 2 * template_drawable.morph_target_list.len() * 16;
+					let texture_count = if outline.is_some_and(|outline| outline.morph_texture.is_some()) { 2 } else { 1 };
+					buffer_byte_count += (template_drawable.morph_texture_width as usize) * (template_drawable.morph_rows_per_target as usize) * 2 * template_drawable.morph_target_list.len() * 16 * texture_count;
 				}
 			}
 		}
@@ -2992,7 +3202,7 @@ impl SkinnedModel {
 				SkinnedModelAsset::create_without_shader_program(gl, asset_content)
 			}
 		});
-		skinned_model_asset.set_drawable_mesh_content(constant_attribute_buffer, bind_bounds_list);
+		skinned_model_asset.set_drawable_mesh_content(constant_attribute_buffer, bind_bounds_list, outline_list);
 		self.attach_asset(skinned_model_asset);
 		Ok(())
 	}
@@ -3017,9 +3227,10 @@ impl SkinnedModel {
 		self.bind_bounds_list = skinned_model_asset.get_bind_bounds_list();
 		self.morph_reach_list = self.bind_bounds_list.iter().map(|(_, morph_reach)| *morph_reach).collect();
 		self.model_bounds = ([0.0; 3], 0.0);
+		self.drawable_outline_list = skinned_model_asset.get_outline_list();
 		self.drawable_mesh_list = match skinned_model_asset.get_constant_attribute_buffer() {
 			Some(constant_attribute_buffer) => {
-				self.drawable_list.iter().map(|drawable| create_drawable_mesh(drawable, constant_attribute_buffer, read_uv_component_count(&drawable.mesh_description))).collect()
+				self.drawable_list.iter().enumerate().map(|(drawable_index, drawable)| create_drawable_mesh(drawable, self.drawable_outline_list.get(drawable_index).and_then(Option::as_ref), constant_attribute_buffer, read_uv_component_count(&drawable.mesh_description))).collect()
 			}
 			None => {
 				Vec::new()
@@ -3033,8 +3244,8 @@ impl SkinnedModel {
 	/// 드로어블의 공통 길 모형을 모프 상태에 맞추기. (모프 텍스처를 올렸거나 타깃이나 가중치를 바꾼 뒤)
 	//==============================================================================
 	fn sync_drawable_meshes(&mut self) {
-		for (mesh, drawable) in self.drawable_mesh_list.iter_mut().zip(self.drawable_list.iter()) {
-			sync_drawable_mesh(mesh, drawable);
+		for (drawable_index, (mesh, drawable)) in self.drawable_mesh_list.iter_mut().zip(self.drawable_list.iter()).enumerate() {
+			sync_drawable_mesh(mesh, drawable, self.drawable_outline_list.get(drawable_index).and_then(Option::as_ref));
 		}
 	}
 
@@ -3283,7 +3494,7 @@ impl SkinnedModel {
 	//==============================================================================
 	pub fn upload_morph_targets(&mut self, gl: &crate::GlContext, drawable_index: usize) -> Result<(), String> {
 		let drawable = self.drawable_list.get_mut(drawable_index).ok_or_else(|| format!("SkinnedModel: drawable {} not found.", drawable_index))?;
-		let result = upload_drawable_morph_targets(gl, drawable);
+		let result = upload_drawable_morph_targets(gl, drawable, self.drawable_outline_list.get_mut(drawable_index).and_then(Option::as_mut));
 		self.sync_drawable_meshes();
 		result
 	}
@@ -4218,12 +4429,14 @@ impl SkinnedModel {
 	//==============================================================================
 	pub fn destroy(&mut self, gl: &crate::GlContext) {
 		self.drawable_mesh_list.clear();
-		for drawable in self.drawable_list.drain(..) {
+		let outline_list = std::mem::take(&mut self.drawable_outline_list);
+		for (drawable_index, drawable) in self.drawable_list.drain(..).enumerate() {
 			if let Some(wireframe_index_buffer) = drawable.wireframe_index_buffer {
 				gl.delete_device_buffer(wireframe_index_buffer);
 			}
 			if !drawable.is_morph_texture_shared {
-				if let Some(morph_texture) = drawable.morph_texture {
+				let outline = outline_list.get(drawable_index).and_then(Option::as_ref);
+				for morph_texture in [drawable.morph_texture, outline.and_then(|outline| outline.morph_texture)].into_iter().flatten() {
 					gl.delete_device_texture(morph_texture);
 				}
 			}
@@ -4441,19 +4654,11 @@ pub fn create_quaternion_from_fbx_euler(x_degree: f64, y_degree: f64, z_degree: 
 
 //==============================================================================
 /// FBX 애니메이션 채널 변환. (회전 = 오일러 도 → 사전회전 합성 쿼터니언 4성분)
-/// - resolve_node_index 로 대상 노드 인덱스를 재지정한다. (본 이름 매칭 리타게팅용, None 이면 버린다)
+/// - 채널마다 대상 노드 인덱스를 따로 받는다. (본 이름 매칭 리타게팅용)
 //==============================================================================
-fn convert_fbx_animation_channels(scene_data: &FbxSceneData, fbx_animation: &FbxAnimation, resolve_node_index: impl Fn(usize) -> Option<usize>) -> Vec<AnimationChannel> {
-	let mut channels = Vec::with_capacity(fbx_animation.channels.len());
-	for fbx_channel in fbx_animation.channels.iter() {
-		let target_node_index = match resolve_node_index(fbx_channel.node_index) {
-			Some(target_node_index) => {
-				target_node_index
-			}
-			None => {
-				continue;
-			}
-		};
+fn convert_fbx_animation_channels(scene_data: &FbxSceneData, target_list: impl Iterator<Item = (usize, FbxAnimationChannel)>) -> Vec<AnimationChannel> {
+	let mut channels = Vec::new();
+	for (target_node_index, fbx_channel) in target_list {
 		if fbx_channel.path == AnimationPath::Rotation {
 			let pre_rotation_degrees = scene_data.node_list.get(fbx_channel.node_index).map(|source_fbx_node| source_fbx_node.pre_rotation_degrees).unwrap_or([0.0, 0.0, 0.0]);
 			let pre_rotation_quaternion = create_quaternion_from_fbx_euler(pre_rotation_degrees[0], pre_rotation_degrees[1], pre_rotation_degrees[2]);
@@ -4468,10 +4673,10 @@ fn convert_fbx_animation_channels(scene_data: &FbxSceneData, fbx_animation: &Fbx
 				quaternion_values[key_index * 4 + 2] = rotation_quaternion.z;
 				quaternion_values[key_index * 4 + 3] = rotation_quaternion.w;
 			}
-			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times.clone(), values: quaternion_values, interpolation: AnimationInterpolation::Linear, cursor: 0 });
+			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times, values: quaternion_values, interpolation: AnimationInterpolation::Linear, cursor: 0 });
 		}
 		else {
-			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times.clone(), values: fbx_channel.values.clone(), interpolation: AnimationInterpolation::Linear, cursor: 0 });
+			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times, values: fbx_channel.values, interpolation: AnimationInterpolation::Linear, cursor: 0 });
 		}
 	}
 	channels
@@ -4695,7 +4900,7 @@ fn read_vertex_color_array(json: &Value, binary_buffer: &[u8], accessor_index: O
 //==============================================================================
 /// 텍스처 정보의 KHR_texture_transform 을 텍스처 좌표에 구워 넣기. (변환이 없거나 다른 좌표 묶음의 것이면 그대로 둔다)
 /// - 명세의 차례대로 크기, 돌림(시계 반대, 라디안), 자리를 건다. uv' = offset + R(rotation) x (scale x uv)
-///   R 은 명세의 GLSL mat3(cos, sin, 0, -sin, cos, 0, 0, 0, 1) 이다. (열 차례)
+///   R 은 u' = cos u + sin v, v' = -sin u + cos v 다. (명세의 GLSL 예는 부호가 반대지만 크로노스의 시험 모형 TextureTransformTest 와 공식 뷰어, three.js 가 이 방향이다)
 /// - texture_info 는 재질의 텍스처 정보({ index, texCoord, extensions }), tex_coord_index 는 texture_coordinates 가 몇 번 텍스처 좌표(TEXCOORD_n)인지다.
 /// - 바꾼 값은 32비트 실수로 반올림해 둔다. (원본 Float32Array 와 같은 값)
 //==============================================================================
@@ -4717,8 +4922,8 @@ fn apply_texture_transform(texture_coordinates: &mut [f64], texture_info: &Value
 	for value_index in (0..texture_coordinates.len().saturating_sub(1)).step_by(2) {
 		let scaled_u = texture_coordinates[value_index] * scale[0];
 		let scaled_v = texture_coordinates[value_index + 1] * scale[1];
-		texture_coordinates[value_index] = ((offset[0] + cosine * scaled_u - sine * scaled_v) as f32) as f64;
-		texture_coordinates[value_index + 1] = ((offset[1] + sine * scaled_u + cosine * scaled_v) as f32) as f64;
+		texture_coordinates[value_index] = ((offset[0] + cosine * scaled_u + sine * scaled_v) as f32) as f64;
+		texture_coordinates[value_index + 1] = ((offset[1] - sine * scaled_u + cosine * scaled_v) as f32) as f64;
 	}
 }
 
@@ -4958,6 +5163,7 @@ fn slice_to_bytes<T: GpuScalar>(values: &[T]) -> &[u8] {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::graphics3d::fbxloader::FbxAnimation;
 	use serde_json::json;
 
 	//==============================================================================
@@ -5000,6 +5206,19 @@ mod tests {
 			self.binary_bytes.extend_from_slice(bytes);
 			self.buffer_view_list.push(buffer_view);
 			self.buffer_view_list.len() - 1
+		}
+	}
+
+	//==============================================================================
+	/// KHR_texture_transform 의 돌림 방향. (크로노스의 시험 모형 TextureTransformTest 의 초록 표시 쪽, 크기 다음에 돌고 자리를 더한다)
+	//==============================================================================
+	#[test]
+	fn texture_transform_rotation_direction() {
+		let texture_info = serde_json::json!({ "index": 0, "extensions": { "KHR_texture_transform": { "offset": [0.5, 0], "rotation": std::f64::consts::FRAC_PI_2, "scale": [2, 4] } } });
+		let mut texture_coordinates = [1.0, 0.0, 0.0, 1.0];
+		apply_texture_transform(&mut texture_coordinates, &texture_info, 0.0);
+		for (actual, expected) in texture_coordinates.iter().zip([0.5, -2.0, 4.5, 0.0]) {
+			assert!((actual - expected).abs() < 1e-6, "{} expected {}", actual, expected);
 		}
 	}
 

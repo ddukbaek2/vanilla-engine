@@ -311,6 +311,37 @@ impl ToonLightSet {
 	pub fn get_rim_light(&self) -> ToonRimLight {
 		self.light_response.get_rim_light()
 	}
+	//==============================================================================
+	/// 림 들기 설정. (림의 거듭제곱에 드는 1 - N.V 에 더할 값, 0 이면 끔, ToonLightResponse::set_rim_lift)
+	///
+	/// # 인자
+	/// - `rim_lift`: 더할 값. (0 보다 크면 림이 면 안쪽까지 들어온다)
+	///
+	/// # 예제
+	/// 면 안쪽까지 들어오는 림
+	/// ```rust
+	/// use vanilla::ToonLightSet;
+	///
+	/// let mut light_set = ToonLightSet::default();
+	/// light_set.set_rim_light([0.6, 0.65, 0.8], 2.5, 1.0, 0.0);
+	/// light_set.set_rim_lift(0.2);
+	/// assert_eq!(light_set.get_rim_lift(), 0.2);
+	/// ```
+	//==============================================================================
+	pub fn set_rim_lift(&mut self, rim_lift: f64) {
+		self.light_response.set_rim_lift(rim_lift);
+	}
+
+	//==============================================================================
+	/// 림 들기 반환.
+	///
+	/// # 돌려줌
+	/// 림의 1 - N.V 에 더하는 값.
+	//==============================================================================
+	pub fn get_rim_lift(&self) -> f64 {
+		self.light_response.get_rim_lift()
+	}
+
 
 	//==============================================================================
 	/// 그늘 쪽 림 빛 설정. (해와 등진 쪽의 테, 선형 색, 거듭제곱, 부드러움은 set_rim_light 의 것을 같이 쓴다, 거듭제곱이 0 이하면 없음)

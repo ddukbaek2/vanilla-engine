@@ -204,7 +204,7 @@ const TOON_TABLE: SceneTable = &[
 	("shadeRamp", Table(&[("positions", Numbers), ("colors", List(&Vector(3))), ("feathers", Numbers), ("isHalfLambert", Boolean)])),
 	("rampTexture", Table(&[("file", File), ("isHalfLambert", Boolean), ("rowCount", Number), ("hasSpecularRows", Boolean), ("isFiltered", Boolean)])),
 	("specular", Table(&[("strength", Number), ("exponent", Number), ("feather", Number), ("color", Vector(3))])), ("specularRamp", Table(&[("positions", Numbers), ("colors", List(&Vector(3))), ("feathers", Numbers)])),
-	("rimLight", Table(&[("color", Vector(3)), ("power", Number), ("feather", Number), ("lightMask", Number)])), ("shadeRimLight", Table(&[("color", Vector(3)), ("power", Number)])),
+	("rimLight", Table(&[("color", Vector(3)), ("power", Number), ("feather", Number), ("lightMask", Number), ("lift", Number)])), ("shadeRimLight", Table(&[("color", Vector(3)), ("power", Number)])),
 	("rimShade", Table(&[("color", Vector(3)), ("strength", Number), ("border", Number), ("feather", Number), ("fresnelPower", Number), ("normalStrength", Number)])),
 	("backlight", Table(&[("color", Vector(3)), ("border", Number), ("feather", Number), ("directivity", Number), ("viewInfluence", Number), ("receivesShadow", Boolean), ("isBackfaceDisabled", Boolean)])),
 	("lightColorUsage", Table(LIGHT_COLOR_USAGE_TABLE)), ("isLightIntensityLimited", Boolean), ("isEnvironmentDiffuse", Boolean), ("isLightProbeDiffuse", Boolean), ("isLightmapDiffuse", Boolean), ("outlineColor", Vector(4)),
