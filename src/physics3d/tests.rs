@@ -1563,6 +1563,36 @@ fn physics3d_wake_support() {
 }
 
 //==============================================================================
+/// 한꺼번에 옮긴 받침 위의 몸만 깬다. (옮기지 않은 받침 위의 몸은 잠든 채)
+//==============================================================================
+#[test]
+fn physics3d_wake_moved_supports() {
+	let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	let pair_list: Vec<(BodyId3D, BodyId3D)> = (0..12)
+		.map(|index| {
+			let x = index as f64 * 4.0;
+			let (support, _) = create_body(&mut world, BodyType3D::Static, vector(x, -0.5, 0.0), Box3D::make_box(1.0, 0.5, 1.0), &Options::default());
+			(support, drop_body(&mut world, vector(x, 0.5, 0.0), Box3D::make_box(0.5, 0.5, 0.5)))
+		})
+		.collect();
+	run_steps(&mut world, 200);
+	assert!(pair_list.iter().all(|(_, sleeper)| !world[*sleeper].is_awake()));
+	for (index, (support, _)) in pair_list.iter().enumerate().filter(|(index, _)| index % 3 != 0) {
+		world[*support].set_transform(vector(index as f64 * 4.0, -50.0, 0.0), Quaternion::identity());
+	}
+	run_steps(&mut world, 60);
+	for (index, (_, sleeper)) in pair_list.iter().enumerate() {
+		let is_right = if index % 3 != 0 {
+			world[*sleeper].get_position().y < -4.0
+		}
+		else {
+			!world[*sleeper].is_awake()
+		};
+		assert!(is_right, "옮긴 받침 위만 떨어진다 {index}");
+	}
+}
+
+//==============================================================================
 /// 축 잠금, 중력 배율, 감쇠, 힘과 돌림힘, 운동학 몸, 거르기.
 //==============================================================================
 #[test]

@@ -1563,6 +1563,20 @@ impl SceneState {
 			}
 		}
 		let has_lightmap = self.read_section(SceneSection3D::Lightmap).is_string();
+		// "house/door" 처럼 놓은 프리팹 안의 물체를 가리키던 칸도 앞의 이름이 따라 바뀐다.
+		let inner_prefix = read_given(&self.record_list[record_index].data, "prefab").map(|_| format!("{}/", name));
+		let document_name_set: HashSet<String> = self.record_list.iter().filter(|record| record.root_id.is_none()).map(|record| String::from(record.get_name())).collect();
+		let replace_reference = |record: &mut Value, key: &str| {
+			let Some(value) = record.get_mut(key) else {
+				return;
+			};
+			let next_reference = match value.as_str() {
+				Some(reference) if reference == name => String::from(new_name),
+				Some(reference) if inner_prefix.as_ref().is_some_and(|prefix| reference.starts_with(prefix.as_str())) && !document_name_set.contains(reference) => format!("{}{}", new_name, &reference[name.len()..]),
+				_ => return,
+			};
+			*value = Value::from(next_reference);
+		};
 		let rename_object = |data: &mut Value| {
 			if read_scene_name(data) == name {
 				if has_lightmap && read_given(data, "lightmapName").is_none() && ["mesh", "model", "prefab"].into_iter().any(|name| read_given(data, name).is_some()) {
@@ -1570,20 +1584,20 @@ impl SceneState {
 				}
 				replace_scene_text(data, "name", name, new_name);
 			}
-			replace_scene_text(data, "parent", name, new_name);
+			replace_reference(data, "parent");
 			if let Some(foliage) = data.get_mut("foliage") {
-				replace_scene_text(foliage, "surface", name, new_name);
+				replace_reference(foliage, "surface");
 			}
 		};
 		self.record_list.iter_mut().for_each(|record| rename_object(&mut record.data));
 		self.list_held_values().0.into_iter().for_each(rename_object);
 		for camera in self.data.get_mut("cameras").and_then(Value::as_array_mut).into_iter().flatten() {
 			if let Some(fit_settings) = camera.get_mut("fit") {
-				replace_scene_text(fit_settings, "object", name, new_name);
+				replace_reference(fit_settings, "object");
 			}
 		}
 		for list_name in ["cameras", "reflectionProbes"] {
-			self.data.get_mut(list_name).and_then(Value::as_array_mut).into_iter().flatten().for_each(|attached| replace_scene_text(attached, "parent", name, new_name));
+			self.data.get_mut(list_name).and_then(Value::as_array_mut).into_iter().flatten().for_each(|attached| replace_reference(attached, "parent"));
 		}
 		let record = &mut self.record_list[record_index];
 		let object_name = Rc::new(SceneObjectName { name: String::from(new_name), next: OnceCell::new() });
@@ -4672,6 +4686,13 @@ pub struct SceneObject3D {
 
 impl SceneObject3D {
 	//==============================================================================
+	/// 같은 물체의 손잡이인지. (이름이 같아도 뺐다 다시 넣은 것이면 다른 물체다)
+	//==============================================================================
+	pub(crate) fn is_same_object(&self, other: &SceneObject3D) -> bool {
+		self.record_id == other.record_id && Rc::ptr_eq(&self.state, &other.state)
+	}
+
+	//==============================================================================
 	/// 이름 반환.
 	///
 	/// # 돌려줌
@@ -6139,6 +6160,7 @@ impl Scene3D {
 
 	//==============================================================================
 	/// 물체의 이름 바꾸기. (딸린 물체와 카메라와 반사 프로브의 parent, 카메라의 fit.object 가 따라 바뀐다, 화면은 그대로, 앞서 받은 손잡이의 get_name 도 새 이름이다)
+	/// - "house/door" 처럼 놓은 프리팹 안의 물체를 가리키던 칸도 앞의 이름이 따라 바뀐다.
 	/// - 구운 라이트맵은 구울 때의 이름으로 찾으므로, 라이트맵이 걸린 씬이면 앞의 이름을 lightmapName 에 적어 둔다.
 	///
 	/// # 인자

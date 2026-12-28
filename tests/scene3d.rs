@@ -1235,6 +1235,14 @@ fn check_prefabbed(target: &Target) {
 	assert_eq!(scene.find_objects_by_tag("leaf").len(), 3);
 	scene.remove_object(gl, "tree 3");
 	check(scene.find_object("tree 3/trunk").is_none(), "뺀 프리팹");
+	// 안의 물체를 가리키던 칸도 따라 바뀐다. (이름의 앞이 같은 다른 물체는 그대로)
+	scene.set_camera_settings("inner", json!({ "fit": { "object": "oak/crown/ball" } })).expect("카메라");
+	scene.set_camera_settings("other", json!({ "fit": { "object": "tree 2/trunk" } })).expect("카메라");
+	scene.rename_object("oak", "elm").expect("이름");
+	assert_eq!(json!(["inner", "other"].map(|name| scene.get_camera_settings(name).expect("카메라")["fit"]["object"].clone())), json!(["elm/crown/ball", "tree 2/trunk"]), "따라 바뀐 안쪽 이름");
+	scene.rename_object("elm", "oak").expect("이름");
+	scene.remove_camera("inner");
+	scene.remove_camera("other");
 	assert_eq!(count_differences(&pixels, &target.draw_scene(&scene)), 0, "되돌린 프리팹 화면의 다른 화소");
 	// 막는 것.
 	let check_error = |result: Result<(), String>, message: &str| {

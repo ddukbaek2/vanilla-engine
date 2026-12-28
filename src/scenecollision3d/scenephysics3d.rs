@@ -18,6 +18,7 @@ struct ScenePhysicsEntry {
 	rotation: Quaternion,
 	body_id: BodyId3D,
 	shape_id_list: Vec<ShapeId3D>,
+	object: SceneObject3D,
 }
 
 //==============================================================================
@@ -89,9 +90,14 @@ impl ScenePhysics3D {
 	pub fn synchronize(&mut self, world: &mut PhysicsWorld3D) -> Result<usize, String> {
 		let (group_list, _) = self.reader.read()?;
 		// 새 모양을 다 지은 뒤에 세계를 고친다. (짓지 못하면 세계는 그대로다)
+		// 모양은 그대로인데 임자가 바뀐 것도 모은다. (같은 이름으로 다시 넣은 물체, 이름을 맞바꾼 물체)
+		let mut replaced_list: Vec<&ColliderGroup> = Vec::new();
 		let mut plan_list: Vec<(&ColliderGroup, Option<Vec<(ShapeGeometry3D, Option<u32>)>>)> = Vec::new();
 		for group in &group_list {
 			if let Some(entry) = self.entry_table.get(&group.key).filter(|entry| entry.shape_key == group.shape_key && entry.settings == group.settings) {
+				if !entry.object.is_same_object(&group.object) {
+					replaced_list.push(group);
+				}
 				if entry.position != group.position || entry.rotation != group.rotation {
 					plan_list.push((group, None));
 				}
@@ -99,6 +105,17 @@ impl ScenePhysics3D {
 			}
 			let shape_list: Result<Vec<(ShapeGeometry3D, Option<u32>)>, String> = group.read_recipes().iter().map(|(recipe, instance_id)| Ok((self.reader.create_geometry(group, recipe)?, *instance_id))).collect();
 			plan_list.push((group, Some(shape_list?)));
+		}
+		for group in replaced_list {
+			let Some(entry) = self.entry_table.get_mut(&group.key) else {
+				continue;
+			};
+			entry.object = group.object.clone();
+			for shape_id in &entry.shape_id_list {
+				if let Some((object, _)) = self.shape_table.get_mut(shape_id) {
+					*object = group.object.clone();
+				}
+			}
 		}
 		let key_set: HashSet<&str> = group_list.iter().map(|group| group.key.as_str()).collect();
 		let removed_key_list: Vec<String> = self.entry_table.keys().filter(|key| !key_set.contains(key.as_str())).cloned().collect();
@@ -218,7 +235,7 @@ impl ScenePhysics3D {
 			shape_id_list.push(shape_id);
 			self.shape_table.insert(shape_id, (group.object.clone(), instance_id));
 		}
-		self.entry_table.insert(group.key.clone(), ScenePhysicsEntry { shape_key: group.shape_key.clone(), settings: group.settings, position: group.position, rotation: group.rotation, body_id, shape_id_list });
+		self.entry_table.insert(group.key.clone(), ScenePhysicsEntry { shape_key: group.shape_key.clone(), settings: group.settings, position: group.position, rotation: group.rotation, body_id, shape_id_list, object: group.object.clone() });
 	}
 
 	//==============================================================================

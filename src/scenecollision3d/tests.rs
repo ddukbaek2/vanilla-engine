@@ -199,6 +199,37 @@ fn write_dump() -> Vec<String> {
 }
 
 //==============================================================================
+/// 이름과 모양이 그대로여도 다른 물체면 임자가 바뀐다. (이름 맞바꾸기, 빼고 다시 넣기)
+//==============================================================================
+#[test]
+fn replaced_object_owns_the_shape() {
+	let gl = create_context();
+	let scene = Scene3D::new(&gl, Scene3DOptions::default()).expect("씬");
+	let create_twin = |name: &str, x: f64| json!({ "name": name, "mesh": { "type": "box" }, "collider": {}, "position": [x, 0, 0] });
+	scene.add_object_list(&gl, vec![create_twin("a", 0.0), create_twin("b", 3.0)]).expect("더하기");
+	let mut world = PhysicsWorld3D::new(&WorldDefinition3D::default());
+	let mut scene_physics = ScenePhysics3D::new(&scene, &mut world).expect("물리");
+	let find_twin = |world: &mut PhysicsWorld3D, scene_physics: &ScenePhysics3D, x: f64| {
+		let hit = world.cast_ray_closest(Vector3::create(x, 5.0, 0.0), Vector3::create(0.0, -10.0, 0.0), &QueryFilter3D::new()).expect("맞은 것");
+		scene_physics.find_object(hit.shape_id).expect("물체")
+	};
+	for (name, new_name) in [("a", "c"), ("b", "a"), ("c", "b")] {
+		scene.rename_object(name, new_name).expect("이름");
+	}
+	scene_physics.synchronize(&mut world).expect("맞추기");
+	for (x, name) in [(0.0, "b"), (3.0, "a")] {
+		let twin = find_twin(&mut world, &scene_physics, x);
+		assert!(twin.get_name() == name && twin.is_same_object(&scene.find_object(name).expect("물체")), "{} 의 임자 {}", x, twin.get_name());
+	}
+	scene.remove_object(&gl, "a");
+	scene.add_object(&gl, create_twin("a", 3.0)).expect("더하기");
+	assert_eq!(scene_physics.synchronize(&mut world), Ok(0));
+	assert!(find_twin(&mut world, &scene_physics, 3.0).is_same_object(&scene.find_object("a").expect("물체")), "빼고 다시 넣은 물체");
+	scene_physics.destroy(&mut world);
+	scene.destroy(&gl);
+}
+
+//==============================================================================
 /// 심은 것 2 천 그루. (한 그루를 베면 그 칸만 다시 짓는다, --nocapture 로 시간을 본다)
 //==============================================================================
 #[test]

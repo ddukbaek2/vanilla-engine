@@ -1615,6 +1615,7 @@ impl PhysicsWorld3D {
 	/// 순간 이동한 몸의 모양 상자와 나무 고치기. (닿아 있던 몸을 깨운다)
 	//==============================================================================
 	fn synchronize_transform_changes(&mut self) {
+		let mut touch_table = self.collect_moved_touches();
 		for body_index in 0..self.body_list.len() {
 			match self.body_list[body_index].as_mut() {
 				Some(data) if data.is_transform_dirty => {
@@ -1625,15 +1626,32 @@ impl PhysicsWorld3D {
 			}
 			self.synchronize_body_shapes(body_index, true);
 			// 닿아 있던 몸은 디디던 것을 잃었을 수 있다.
-			for contact_index in 0..self.contact_list.len() {
-				let contact = &self.contact_list[contact_index];
-				if contact.is_alive && contact.is_touching && !contact.is_sensor && (contact.body_index_a == body_index || contact.body_index_b == body_index) {
-					let (body_index_a, body_index_b) = (contact.body_index_a, contact.body_index_b);
-					self.wake_body_index(body_index_a);
-					self.wake_body_index(body_index_b);
+			for (body_index_a, body_index_b) in touch_table.remove(&body_index).unwrap_or_default() {
+				self.wake_body_index(body_index_a);
+				self.wake_body_index(body_index_b);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 순간 이동한 몸마다 닿아 있던 것 모으기. (옮긴 몸이 많아도 닿기는 한 번만 훑는다)
+	///
+	/// # 돌려줌
+	/// 몸의 칸 번호 → 닿은 두 몸의 칸 번호들.
+	//==============================================================================
+	fn collect_moved_touches(&self) -> HashMap<usize, Vec<(usize, usize)>> {
+		let mut touch_table: HashMap<usize, Vec<(usize, usize)>> = self.body_list.iter().enumerate().filter(|(_, data)| data.as_ref().is_some_and(|data| data.is_transform_dirty)).map(|(body_index, _)| (body_index, Vec::new())).collect();
+		if touch_table.is_empty() {
+			return touch_table;
+		}
+		for contact in self.contact_list.iter().filter(|contact| contact.is_alive && contact.is_touching && !contact.is_sensor) {
+			for body_index in [contact.body_index_a, contact.body_index_b] {
+				if let Some(touch_list) = touch_table.get_mut(&body_index) {
+					touch_list.push((contact.body_index_a, contact.body_index_b));
 				}
 			}
 		}
+		touch_table
 	}
 
 	//==============================================================================
