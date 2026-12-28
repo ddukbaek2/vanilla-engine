@@ -9,6 +9,8 @@ use crate::base::vector3::Vector3;
 use crate::base::jsmath::{js_max, js_min};
 use std::collections::HashMap;
 
+/// 꼭지가 문의 선 위에 있다고 보는 기울기.
+const STRAIGHT_FUNNEL_SINE: f64 = 0.000001;
 /// 타일 자리의 한도.
 const TILE_LIMIT: f64 = 1048576.0;
 
@@ -693,6 +695,18 @@ fn turn(origin: [f64; 3], first: [f64; 3], second: [f64; 3]) -> f64 {
 }
 
 //==============================================================================
+/// 반듯하게 펴진 깔때기인지. (꼭지가 문의 선 위라 두 쪽이 서로 반대편이고, 옮긴 쪽도 그 선 위인지)
+//==============================================================================
+fn is_straight_funnel(apex: [f64; 3], side: [f64; 3], new_side: [f64; 3], other: [f64; 3]) -> bool {
+	let (side_x, side_z) = (side[0] - apex[0], side[2] - apex[2]);
+	let (new_x, new_z) = (new_side[0] - apex[0], new_side[2] - apex[2]);
+	let (other_x, other_z) = (other[0] - apex[0], other[2] - apex[2]);
+	let away = new_x * other_x + new_z * other_z;
+	let cross = new_x * other_z - new_z * other_x;
+	away < 0.0 && new_x * side_x + new_z * side_z > 0.0 && cross.abs() <= STRAIGHT_FUNNEL_SINE * -away
+}
+
+//==============================================================================
 /// 다각형들의 길 안에서 끈을 당겨 꺾이는 점 뽑기. (깔때기, 시작점은 넣지 않는다)
 //==============================================================================
 pub(crate) fn pull_string(corridor: &NavigationCorridor3D, start: Vector3, end: Vector3) -> Vec<NavigationPathPoint3D> {
@@ -748,7 +762,7 @@ pub(crate) fn pull_string(corridor: &NavigationCorridor3D, start: Vector3, end: 
 			};
 			let mut corner = None;
 			if turn(apex, right, new_right) >= 0.0 {
-				if (apex[0] == right[0] && apex[2] == right[2]) || turn(apex, left, new_right) < 0.0 {
+				if (apex[0] == right[0] && apex[2] == right[2]) || turn(apex, left, new_right) < 0.0 || is_straight_funnel(apex, right, new_right, left) {
 					right = new_right;
 					right_index = index;
 				}
@@ -757,7 +771,7 @@ pub(crate) fn pull_string(corridor: &NavigationCorridor3D, start: Vector3, end: 
 				}
 			}
 			if corner.is_none() && turn(apex, left, new_left) <= 0.0 {
-				if (apex[0] == left[0] && apex[2] == left[2]) || turn(apex, right, new_left) > 0.0 {
+				if (apex[0] == left[0] && apex[2] == left[2]) || turn(apex, right, new_left) > 0.0 || is_straight_funnel(apex, left, new_left, right) {
 					left = new_left;
 					left_index = index;
 				}
@@ -849,6 +863,10 @@ pub(crate) fn cast_ray(mesh: &NavigationMesh3D, start: &NavigationPoint3D, end_x
 	// 꼭짓점에서 갈라진 다른 다각형.
 	let mut branch_list: Vec<u64> = Vec::new();
 	let mut branch_fraction = 0.0;
+	// 막힌 꼭짓점의 둘레를 돌아 찾은 다각형.
+	let mut around_list: Vec<u64> = Vec::new();
+	// 막힌 자리의 다각형과 법선. (둘레를 돌아도 길이 없으면 이것이 답)
+	let mut blocked: Option<(u64, f64, f64)> = None;
 	let mut reference = start.polygon;
 	let mut fraction = 0.0;
 	loop {
@@ -880,13 +898,15 @@ pub(crate) fn cast_ray(mesh: &NavigationMesh3D, start: &NavigationPoint3D, end_x
 		fraction = js_max(fraction, exit_amount);
 		if fraction > branch_fraction + amount_tolerance {
 			branch_list.clear();
+			blocked = None;
 			branch_fraction = fraction;
 		}
 		let point_x = start_x + (end_x - start_x) * fraction;
 		let point_z = start_z + (end_z - start_z) * fraction;
+		let is_around = blocked.is_some() && around_list.contains(&reference);
 		let mut blocked_edge = None;
 		for &(edge, amount) in &edge_list {
-			if amount > exit_amount + amount_tolerance {
+			if is_around || amount > exit_amount + amount_tolerance {
 				continue;
 			}
 			if blocked_edge.is_none() {
@@ -894,7 +914,7 @@ pub(crate) fn cast_ray(mesh: &NavigationMesh3D, start: &NavigationPoint3D, end_x
 			}
 			collect_crossings(mesh, tile, polygon, edge, point_x, point_z, tolerance, filter, &result.polygon_list, &mut branch_list);
 		}
-		if branch_list.is_empty() {
+		if branch_list.is_empty() && !is_around {
 			// 변을 따라가다 이쪽 다각형이 끝났으면 변 건너편으로 넘어간다.
 			for edge in tile.get_edges(polygon) {
 				let (from, to) = tile.get_edge_points(polygon, edge);
@@ -908,6 +928,27 @@ pub(crate) fn cast_ray(mesh: &NavigationMesh3D, start: &NavigationPoint3D, end_x
 				}
 			}
 		}
+		if branch_list.is_empty() && blocked.is_none() {
+			let (from, to) = tile.get_edge_points(polygon, blocked_edge.unwrap_or(edge_list[0].0));
+			let edge_x = to[0] - from[0];
+			let edge_z = to[2] - from[2];
+			let edge_length = (edge_x * edge_x + edge_z * edge_z).sqrt();
+			blocked = Some((reference, -edge_z / edge_length, edge_x / edge_length));
+		}
+		if blocked.is_some() {
+			// 벽의 꼭짓점에 선 광선은 그 꼭짓점을 둘러싼 다각형을 차례로 돌아 나갈 쪽을 찾는다.
+			for edge in tile.get_edges(polygon) {
+				let (from, to) = tile.get_edge_points(polygon, edge);
+				let edge_x = to[0] - from[0];
+				let edge_z = to[2] - from[2];
+				let side = edge_x * (point_z - from[2]) - edge_z * (point_x - from[0]);
+				if side.abs() <= tolerance * (edge_x * edge_x + edge_z * edge_z).sqrt() {
+					let count = branch_list.len();
+					collect_crossings(mesh, tile, polygon, edge, point_x, point_z, tolerance, filter, &result.polygon_list, &mut branch_list);
+					around_list.extend_from_slice(&branch_list[count..]);
+				}
+			}
+		}
 		let mut next = 0;
 		while let Some(target) = branch_list.pop() {
 			// 꼭짓점을 지날 때는 갈래가 여럿이다. 한쪽이 막히면 남은 갈래로 간다.
@@ -917,14 +958,13 @@ pub(crate) fn cast_ray(mesh: &NavigationMesh3D, start: &NavigationPoint3D, end_x
 			}
 		}
 		if next == 0 {
-			let (from, to) = tile.get_edge_points(polygon, blocked_edge.unwrap_or(edge_list[0].0));
-			let edge_x = to[0] - from[0];
-			let edge_z = to[2] - from[2];
-			let edge_length = (edge_x * edge_x + edge_z * edge_z).sqrt();
 			result.is_hit = true;
 			result.fraction = fraction;
-			result.normal_x = -edge_z / edge_length;
-			result.normal_z = edge_x / edge_length;
+			if let Some((blocked_polygon, normal_x, normal_z)) = blocked {
+				result.polygon = blocked_polygon;
+				result.normal_x = normal_x;
+				result.normal_z = normal_z;
+			}
 			return result;
 		}
 		reference = next;

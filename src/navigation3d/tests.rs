@@ -1337,6 +1337,44 @@ fn crowddoor() {
 }
 
 //==============================================================================
+/// 돌린 상자들 사이의 격자 자리에서: 길은 지나온 다각형들의 비용보다 길지 않고, 광선은 거꾸로 쏘아도 똑같이 닿는다.
+//==============================================================================
+#[test]
+fn gridpoints() {
+	let mesh = build_mesh(|source| {
+		add_floor(source, 12.0);
+		for index in 0..9 {
+			let amount = index as f64;
+			let rotation = PhysicsMath3D::compute_rotation(vector(0.0, 1.0, 0.0), amount * 0.7);
+			let position = vector(((index % 3) as f64 - 1.0) * 7.0 + amount * 0.3, 1.0, ((index / 3) as f64 - 1.0) * 7.0);
+			source.add_shape(Box3D::make_box(0.5 + amount * 0.2, 1.0, 0.6), position, rotation, WALKABLE);
+		}
+	});
+	let filter = NavigationQueryFilter3D::new();
+	let mut point_list = Vec::new();
+	for row in -11..=11 {
+		for column in -11..=11 {
+			let place = vector(column as f64, 0.0, row as f64);
+			if let Some(point) = mesh.find_nearest_point(place, &filter) {
+				if (point.position.x - place.x).hypot(point.position.z - place.z) < 0.000001 {
+					point_list.push(point);
+				}
+			}
+		}
+	}
+	assert!(point_list.len() > 300, "자리 수 {}", point_list.len());
+	for (first, start) in point_list.iter().enumerate() {
+		let path = mesh.find_path(start.position, point_list[(first * 37 + 11) % point_list.len()].position, &filter);
+		assert!(path.get_length() <= path.cost + 0.000001, "길이 {}, 비용 {}", path.get_length(), path.cost);
+		for step in 1..=60 {
+			let end = &point_list[(first + step) % point_list.len()];
+			let is_hit = mesh.raycast(start, end.position, &filter).expect("광선").is_hit;
+			assert_eq!(mesh.raycast(end, start.position, &filter).expect("광선").is_hit, is_hit, "광선 {:?} / {:?}", start.position, end.position);
+		}
+	}
+}
+
+//==============================================================================
 /// 벽 모서리를 돌기 바로 앞에서 출발해도 모서리에 걸려 멈추지 않는다.
 //==============================================================================
 #[test]
