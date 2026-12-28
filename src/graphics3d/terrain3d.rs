@@ -465,7 +465,7 @@ impl Terrain3D {
 		let mut vertex_input = VertexInputBuilder::new();
 		// 자리는 0, 노멀은 1 번 어트리뷰트다. 나머지는 값 하나짜리 버퍼에서 읽는다.
 		vertex_input.add_buffer(vertex_buffer, VERTEX_FLOAT_COUNT * 4, false, [(0, VertexFormat::Float3, 0), (1, VertexFormat::Float3, 12)]);
-		add_constant_attributes(&mut vertex_input, self.constant_attribute_buffer, None);
+		add_constant_attributes(&mut vertex_input, self.constant_attribute_buffer, None, false);
 		vertex_input.set_index(self.index_buffer, IndexFormat::Uint16);
 		let body_vertex_array = gl.create_device_vertex_input(&vertex_input.get_descriptor())?;
 		let mesh = ToonMesh {
@@ -503,6 +503,7 @@ impl Terrain3D {
 			probe_bounds: None,
 			// 섞어 담은 몸 꼭짓점 버퍼가 없어 인스턴스 여럿으로 묶지 않는다.
 			is_skinned_drawable: true,
+			drawable_input: None,
 			has_vertex_color: false,
 			is_pose_mirrored: false,
 		};
