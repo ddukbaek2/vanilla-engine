@@ -5,6 +5,8 @@
 //! - 단계: set_type_levels 가 종류의 단계마다 메시와 재질을 준다. 거리는 FoliageData 의 단계 end_distance 이고 엔진 전역 LOD 배율(Engine::set_lod_bias)이 곱해진다.
 //!   단계 사이와 끝 거리에서는 fade_ratio 만큼의 폭에서 엇갈린 디더로 바뀐다. (LodGroup 의 교차 페이드와 같은 디더, 그림자와 선의 판도 같이)
 //! - 그림자: 종류의 shadow_distance 안의 것만, 화면 밖의 칸도 드리운다. 그리기 줄에는 그림자만 드리우는 항목으로 따로 담는다. (is_shadow_only)
+//! - 점광: 장면의 점광과 스포트라이트가 여덟보다 많으면 칸마다 그 칸에 닿는 센 여덟을 고른다. 그리기 수는 늘지 않는다. (LightEnvironment 의 설명)
+//!   한 칸에 닿는 빛이 여덟보다 많으면 FoliageData 의 cell_size 를 줄인다.
 //! - 재질: LitMaterial, UnlitMaterial, 툰 재질을 모두 받는다. 부분마다의 꼴은 DrawQueue3D::add_mesh 와 같다. (바깥선, 알파 시험, 양면, 스텐실) 심은 것의 틴트는 바탕색에 곱한다.
 //! - 바람: set_wind 로 방향과 세기와 빠르기를 준다. 종류의 wind_influence 를 곱하고, 바람이 없거나 0 인 종류는 셈이 셰이더에 없다.
 //! - 자리: 심은 것의 자리는 set_position 이 정한 원점에서 잰다. Terrain3D::set_position 과 같은 값을 주면 지형 자료의 좌표로 심은 것이 지형 위에 놓인다.
@@ -23,6 +25,7 @@ use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::drawqueue3d::DrawQueue3D;
 use crate::graphics3d::foliagedata::{read_foliage_rotation, FoliageCell, FoliageData, FoliageType, FOLIAGE_VALUE_COUNT};
 use crate::graphics3d::materialbase::MeshMaterial;
+use crate::graphics3d::pointlightlist::{PointLightCell, PointLightCells};
 use crate::graphics3d::renderer3d::{extract_frustum_planes, InstanceLayout3D, Renderer3D, ToonInstanceBounds, ToonInstanceBuffer, ToonMesh};
 use crate::graphics3d::skinnedmodel::{MeshDescription, SkinnedModel};
 use crate::graphics3d::skinnedmodelmesh::encode_vertex_colors;
@@ -422,6 +425,30 @@ impl FoliageSlot {
 	}
 
 	//==============================================================================
+	/// 몸을 그릴 버퍼에 칸마다의 경계 구와 심은 수 적기. (장면의 점광이 많을 때 렌더러가 칸마다 빛을 고른다, 달라졌을 때만 다시 적는다)
+	///
+	/// # 인자
+	/// - `cells`: 버퍼에 담은 차례의 칸.
+	/// - `reach`: 배율 1 인 것이 심은 자리에서 닿는 거리. (바람에 옮겨지는 거리까지)
+	//==============================================================================
+	fn write_light_cells(&mut self, cells: &[(i64, &FoliageCell)], reach: f64) {
+		let Some(buffer) = self.buffer.as_mut() else {
+			return;
+		};
+		let light_cells = buffer.point_light_cells.get_or_insert_with(PointLightCells::default);
+		let read_light_cell = |cell: &FoliageCell| {
+			let bounds = read_cell_bounds(std::iter::once(cell));
+			PointLightCell { center: bounds.center, radius: bounds.radius + bounds.scale * reach, instance_count: cell.ids.len() }
+		};
+		let is_same = light_cells.cell_list.len() == cells.len() && light_cells.cell_list.iter().zip(cells).all(|(light_cell, (_, cell))| *light_cell == read_light_cell(cell));
+		if !is_same {
+			light_cells.cell_list.clear();
+			light_cells.cell_list.extend(cells.iter().map(|(_, cell)| read_light_cell(cell)));
+			light_cells.generation += 1;
+		}
+	}
+
+	//==============================================================================
 	/// 달라진 칸부터 버퍼에 올리기. (모자라면 늘려 전부, 절반이 넘게 바뀌어도 전부, 아니면 그 구간만)
 	//==============================================================================
 	fn upload(&mut self, gl: &GlContext, renderer: &ToonRenderer, cells: &[(i64, &FoliageCell)], first_instance: usize) -> Result<usize, String> {
@@ -554,6 +581,7 @@ impl FoliageTypeSlots {
 				];
 				slot.write_values(&values[..if is_windy { WIND_VECTOR_COUNT } else { PLAIN_VECTOR_COUNT } * 4]);
 			}
+			level.view.write_light_cells(&view_cells, self.reach + self.reach * wind_influence);
 		}
 		Ok(uploaded_count)
 	}
@@ -782,6 +810,9 @@ impl Foliage3D {
 					..part.options
 				};
 				if let Some(buffer) = level.view.buffer.as_ref().filter(|_| level.view.count > 0) {
+					if let Some(light_cells) = &buffer.point_light_cells {
+						light_cells.offset.set(self.position);
+					}
 					draw_queue.add_mesh_instance_buffer(&part.mesh, buffer, level.view.count, ToonDrawOptions { casts_shadow: false, ..options });
 				}
 				if let Some(buffer) = level.shadow.buffer.as_ref().filter(|_| level.shadow.count > 0 && part.options.casts_shadow) {
@@ -953,12 +984,15 @@ mod gltests {
 	use super::*;
 	use crate::graphics3d::foliagedata::{FoliageBrush, FoliageInstance, FoliageLevel, FoliageSurfacePoint};
 	use crate::graphics3d::foliagegeometry::{create_cross_plane_arrays, create_grass_tuft_arrays, CrossPlaneOptions, GrassTuftOptions};
+	use crate::graphics3d::lightenvironment::ToonPointLight;
 	use crate::graphics3d::litmaterial::{LitMaterial, LitMaterialOptions};
+	use crate::graphics3d::pointlightlist::tests::CELL_UPLOADS;
 	use crate::graphics3d::renderer3d::ToonTextureOptions;
 	use crate::graphics3d::screenoutline::{OutlineWidthUnit, ScreenOutline};
 	use crate::graphics3d::shadowmap::ShadowMap;
 	use crate::graphics3d::terrain3d::gltests::Screen;
 	use crate::graphics3d::toon::meshbuilder::{create_box_geometry, create_faceted_chunk_geometry, ToonPartOptions};
+	use crate::graphics3d::toon::toonmaterial::ToonMaterialChunks;
 	use crate::graphics3d::unlitmaterial::{UnlitMaterial, UnlitMaterialOptions};
 
 	const WIDTH: i32 = 320;
@@ -1372,5 +1406,231 @@ mod gltests {
 		assert_eq!(foliage.raycast(&foliage_data, Vector3::create(150.0, 30.0, 0.0), Vector3::create(0.0, -1.0, 0.0), f64::INFINITY), None);
 		assert_eq!(foliage.raycast(&foliage_data, origin, Vector3::create(0.0, -1.0, 0.0), 5.0), None);
 		assert_eq!(foliage.raycast(&foliage_data, origin, Vector3::create(0.0, 0.0, 0.0), f64::INFINITY), None);
+	}
+
+	//==============================================================================
+	/// 등불 7 x 7. (6 미터마다, 넷에 하나는 내려 비추는 스포트라이트, 원본 시험의 createLamps)
+	//==============================================================================
+	fn create_lamps(offset: [f64; 3]) -> Vec<ToonPointLight> {
+		(0..49usize)
+			.map(|index| {
+				let lamp = ToonPointLight { position: [(index % 7 * 6) as f64 - 18.0 + offset[0], 1.6 + offset[1], (index / 7 * 6) as f64 - 18.0 + offset[2]], color: [1.0, 0.9 - (index % 3) as f64 * 0.1, 0.6], intensity: 3.0, range: 2.8, ..ToonPointLight::default() };
+				if index % 4 == 1 { ToonPointLight { direction: Some([0.0, -1.0, 0.0]), inner_cone_angle: 0.5, outer_cone_angle: 0.9, ..lamp } } else { lamp }
+			})
+			.collect()
+	}
+
+	//==============================================================================
+	/// 풀밭 40 x 40. (1 미터마다 하나, 칸은 8 미터, 원본 시험의 foliageData)
+	//==============================================================================
+	fn create_field_data() -> FoliageData {
+		let mut foliage_data = FoliageData::create(8.0).unwrap();
+		let mut settings = FoliageType::new("a");
+		settings.levels = vec![FoliageLevel::new("", 500.0)];
+		settings.fade_ratio = 0.0;
+		settings.shadow_distance = 0.0;
+		settings.wind_influence = 1.0;
+		foliage_data.add_type(&settings);
+		for index in 0..1600usize {
+			let mut instance = FoliageInstance::new(Vector3::create((index % 40) as f64 - 19.5, 0.0, (index / 40) as f64 - 19.5));
+			instance.width_scale = 1.0 + (index % 3) as f64 * 0.1;
+			foliage_data.add_instance(0, &instance).unwrap();
+		}
+		foliage_data
+	}
+
+	//==============================================================================
+	/// 위에서 곧게 내려다보는 카메라. (화면의 위가 -z)
+	//==============================================================================
+	fn create_top_camera(center: [f64; 3]) -> Camera3D {
+		let mut camera = create_camera([0.0, 0.0, 1.0], [0.0; 3]);
+		camera.look_at(Vector3::create(center[0], center[1] + 38.0, center[2]), Vector3::create(center[0], center[1], center[2]), Vector3::create(0.0, 0.0, -1.0));
+		camera
+	}
+
+	//==============================================================================
+	/// 그 아래가 어두운 등불의 수. (등불 둘레 화소의 가장 밝은 초록으로 본다)
+	//==============================================================================
+	fn count_dark_lamps(pixels: &[u8], camera: &Camera3D, lamp_list: &[ToonPointLight]) -> usize {
+		let clip = camera.get_view_projection_matrix().elements.map(f64::from);
+		let is_dark = |lamp: &&ToonPointLight| {
+			let (x, z) = (lamp.position[0], lamp.position[2]);
+			let w = clip[3] * x + clip[11] * z + clip[15];
+			let column = (((clip[0] * x + clip[8] * z + clip[12]) / w * 0.5 + 0.5) * f64::from(WIDTH)).round() as i32;
+			let row = (((clip[1] * x + clip[9] * z + clip[13]) / w * 0.5 + 0.5) * f64::from(HEIGHT)).round() as i32;
+			(-2..=2).flat_map(|offset_y| (-2..=2).map(move |offset_x| (((row + offset_y) * WIDTH + column + offset_x) * 4 + 1) as usize)).map(|offset| pixels[offset]).max().unwrap() < 60
+		};
+		lamp_list.iter().filter(is_dark).count()
+	}
+
+	//==============================================================================
+	/// 뿌리기를 고르고 그리기. (화소와 칸마다의 번호를 올린 것들)
+	//==============================================================================
+	fn draw_field(screen: &Screen, renderer: &mut ToonRenderer, foliage: &mut Foliage3D, foliage_data: &FoliageData, camera: &Camera3D) -> (Vec<u8>, Vec<Vec<f32>>) {
+		foliage.update(screen.gl, renderer, foliage_data, camera).unwrap();
+		let mut draw_queue = DrawQueue3D::new();
+		foliage.add_to_draw_queue(&mut draw_queue);
+		CELL_UPLOADS.with(|uploads| uploads.borrow_mut().clear());
+		let pixels = screen.draw(renderer, camera, &draw_queue);
+		(pixels, CELL_UPLOADS.with(|uploads| uploads.borrow_mut().split_off(0)))
+	}
+
+	//==============================================================================
+	/// 심은 것을 하나씩 담아 그리기. (저마다 고른 빛을 받는다)
+	//==============================================================================
+	fn draw_field_singles(screen: &Screen, renderer: &mut ToonRenderer, parts: &[FoliagePart], foliage_data: &FoliageData, camera: &Camera3D, offset: [f32; 3]) -> Vec<u8> {
+		let mut draw_queue = DrawQueue3D::new();
+		for (matrix, tint_color) in read_single_list(foliage_data, offset) {
+			for part in parts {
+				draw_queue.add_mesh(&part.mesh, &matrix, ToonDrawOptions { mesh_material: part.mesh_material.as_deref(), material: part.material.as_deref(), tint_color, ..part.options });
+			}
+		}
+		screen.draw(renderer, camera, &draw_queue)
+	}
+
+	// 원본 tests/graphics3d/foliagelightschrome.test.mjs 와 같은 장면, 같은 차례, 같은 번호 표. (testdata/foliagelights.json 은 원본의 같은 이름 파일을 베낀 것)
+	#[test]
+	fn cells_receive_their_own_point_lights() {
+		let context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트");
+		crate::core::glstatecache::attach(&context);
+		let gl: &GlContext = &context;
+		let screen = Screen::new(gl, WIDTH, HEIGHT);
+		let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+		renderer.set_async_program_build(false);
+		renderer.set_light([-0.3, -1.0, -0.4], [0.0; 3], [0.03; 3], [0.03; 3]);
+		let mut builder = MeshBuilder::new();
+		let part_options = ToonPartOptions { has_outline: false, ..ToonPartOptions::default() };
+		builder.add_part(&create_faceted_chunk_geometry(0.45, &[1.0, 0.8, 1.1, 0.9], [1.3, 0.8, 0.8]), &Matrix4::create_translation(0.0, 0.3, 0.0), "#ffffff", part_options);
+		let rock_mesh = Rc::new(renderer.create_mesh(gl, &builder.read_arrays()).unwrap());
+		let mut tuft_options = GrassTuftOptions::default();
+		tuft_options.blade_width = 0.12;
+		tuft_options.height = 0.7;
+		let tuft_mesh = Rc::new(renderer.create_mesh(gl, &create_grass_tuft_arrays(&tuft_options)).unwrap());
+		let foliage_data = create_field_data();
+		let lamp_list = create_lamps([0.0; 3]);
+		let camera = create_top_camera([0.0; 3]);
+		let lit_part = create_part(&rock_mesh, Some(Rc::new(LitMaterial::new_with_options(LitMaterialOptions { roughness_factor: 0.8, ..LitMaterialOptions::default() }))), ToonDrawOptions::default());
+		let toon_part = FoliagePart { material: Some(Rc::new(ToonMaterial::new(ToonMaterialChunks { name: String::from("foliageLightToon"), ..ToonMaterialChunks::default() }))), ..FoliagePart::new(Rc::clone(&rock_mesh)) };
+		let chunk_material = ToonMaterial::new(ToonMaterialChunks { name: String::from("foliageLightChunk"), vertex_chunk: String::from("void applyVertex(inout ToonVertex vertex) { vertex.localPosition.y *= 1.0; }"), ..ToonMaterialChunks::default() });
+		let chunk_part = FoliagePart { material: Some(Rc::new(chunk_material)), ..FoliagePart::new(Rc::clone(&rock_mesh)) };
+		let unlit_part = create_part(&rock_mesh, Some(Rc::new(UnlitMaterial::new(UnlitMaterialOptions::default()))), ToonDrawOptions::default());
+		let create_foliage = |parts: &[FoliagePart]| {
+			let mut foliage = Foliage3D::new();
+			foliage.set_type_levels(gl, 0, Some(vec![parts.to_vec()]));
+			foliage
+		};
+
+		// 여덟 이하면 번호 버퍼가 없다.
+		let lit_parts = [lit_part.clone()];
+		let mut lit_foliage = create_foliage(&lit_parts);
+		renderer.set_point_lights(&lamp_list[..8]);
+		let (few_pixels, few_uploads) = draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &camera);
+		assert!(few_uploads.is_empty() && lit_foliage.type_list[0].as_ref().unwrap().levels[0].view.buffer.as_ref().unwrap().point_light_lists.borrow().is_empty(), "여덟 이하면 번호 버퍼가 없다");
+		assert_eq!(count_different(&few_pixels, &draw_field_singles(&screen, &mut renderer, &lit_parts, &foliage_data, &camera, [0.0; 3]), 2), 0, "여덟 이하는 낱개와 같은 화면");
+
+		// 등불 49 개. 낱개로 그린 것과 같고, 드로우콜 수가 그대로고, 등불마다 그 아래가 밝다.
+		for (name, part) in [("lit", lit_part.clone()), ("toon", toon_part.clone()), ("toon chunk", chunk_part), ("unlit", unlit_part)] {
+			let parts = [part];
+			let mut foliage = create_foliage(&parts);
+			renderer.set_point_lights(&lamp_list[..1]);
+			draw_field(&screen, &mut renderer, &mut foliage, &foliage_data, &camera);
+			let single_draw_call_count = renderer.get_frame_statistics().draw_call_count;
+			renderer.set_point_lights(&lamp_list);
+			let (pixels, _) = draw_field(&screen, &mut renderer, &mut foliage, &foliage_data, &camera);
+			assert_eq!(renderer.get_frame_statistics().draw_call_count, single_draw_call_count, "드로우콜 수가 그대로 {name}");
+			assert_eq!(count_dark_lamps(&pixels, &camera, &lamp_list), 0, "등불마다 그 아래가 밝다 {name}");
+			assert_eq!(count_different(&pixels, &draw_field_singles(&screen, &mut renderer, &parts, &foliage_data, &camera, [0.0; 3]), 2), 0, "낱개로 그린 것과 같은 화면 {name}");
+			foliage.destroy(gl);
+		}
+
+		// 부분 둘이 번호 버퍼 하나를 한 번 올린다.
+		let two_parts = [lit_part, FoliagePart { mesh: Rc::clone(&tuft_mesh), ..toon_part }];
+		let mut parts_foliage = create_foliage(&two_parts);
+		let (parts_pixels, parts_uploads) = draw_field(&screen, &mut renderer, &mut parts_foliage, &foliage_data, &camera);
+		assert_eq!((renderer.get_frame_statistics().draw_call_count, parts_uploads.len(), parts_uploads[0].len()), (2, 1, 1600 * 4), "부분 둘이 번호 버퍼 하나");
+		assert_eq!(count_different(&parts_pixels, &draw_field_singles(&screen, &mut renderer, &two_parts, &foliage_data, &camera, [0.0; 3]), 2), 0, "부분 둘도 낱개와 같은 화면");
+		parts_foliage.destroy(gl);
+
+		// 올리기와 원본의 번호 표.
+		let (first_pixels, first_uploads) = draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &camera);
+		assert!(renderer.get_frame_statistics().culled_point_light_count >= 41, "거른 점광 수");
+		assert_eq!(first_uploads.len(), 1);
+		let mut table = Vec::new();
+		let mut value_offset = 0;
+		for cell in foliage_data.read_type_cells(0).values() {
+			let list = &first_uploads[0][value_offset..value_offset + 4];
+			assert!(first_uploads[0][value_offset..value_offset + cell.ids.len() * 4].chunks_exact(4).all(|values| values == list), "한 칸은 같은 번호");
+			table.push(list.iter().flat_map(|value| [*value as u32 % 4096, *value as u32 / 4096]).filter(|index| *index != 4095).collect::<Vec<u32>>());
+			value_offset += cell.ids.len() * 4;
+		}
+		assert_eq!(table, serde_json::from_str::<Vec<Vec<u32>>>(include_str!("testdata/foliagelights.json")).unwrap(), "원본과 같은 번호");
+		assert!(draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &camera).1.is_empty(), "가만히 있으면 올리지 않는다");
+		renderer.set_point_lights(&lamp_list.iter().map(|lamp| ToonPointLight { intensity: lamp.intensity * 0.5, ..lamp.clone() }).collect::<Vec<_>>());
+		let (dim_pixels, dim_uploads) = draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &camera);
+		assert!(dim_uploads.is_empty() && count_different(&dim_pixels, &first_pixels, 2) > 0, "밝기만 바뀌면 올리지 않는다");
+		renderer.set_point_lights(&lamp_list.iter().map(|lamp| ToonPointLight { position: [lamp.position[0] + 3.0, lamp.position[1], lamp.position[2]], ..lamp.clone() }).collect::<Vec<_>>());
+		let (moved_pixels, moved_uploads) = draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &camera);
+		assert_eq!(moved_uploads.len(), 1, "빛이 옮겨지면 올린다");
+		assert_eq!(count_different(&moved_pixels, &draw_field_singles(&screen, &mut renderer, &lit_parts, &foliage_data, &camera, [0.0; 3]), 2), 0, "옮긴 뒤의 화면");
+		renderer.set_point_lights(&lamp_list);
+		let near_camera = create_camera([0.0, 5.0, 14.0], [0.0, 0.0, 2.0]);
+		let (near_pixels, near_uploads) = draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &near_camera);
+		let near_count = lit_foliage.get_statistics().instance_count;
+		assert!(near_count < 1600 && near_uploads.len() == 1 && near_uploads[0].len() == near_count * 4, "칸이 달라지면 그 수만큼 올린다");
+		assert_eq!(count_different(&near_pixels, &draw_field_singles(&screen, &mut renderer, &lit_parts, &foliage_data, &near_camera, [0.0; 3]), 2), 0, "칸이 달라진 뒤의 화면");
+
+		// 옮긴 뿌리기와 카메라 상대 그리기.
+		let reference = draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &camera).0;
+		let far_offset = [64.0, 4.0, -32.0];
+		lit_foliage.set_position(far_offset[0], far_offset[1], far_offset[2]);
+		renderer.set_point_lights(&create_lamps(far_offset));
+		let far_camera = create_top_camera(far_offset);
+		let far_pixels = draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &far_camera).0;
+		let far_single_pixels = draw_field_singles(&screen, &mut renderer, &lit_parts, &foliage_data, &far_camera, far_offset.map(|value| value as f32));
+		assert_eq!(count_different(&far_pixels, &far_single_pixels, 2), 0, "옮긴 뿌리기");
+		renderer.set_camera_relative_rendering(true);
+		assert_eq!(count_different(&draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &far_camera).0, &reference, 2), 0, "카메라 상대 그리기");
+		let shifted_camera = create_top_camera([far_offset[0] + 0.25, far_offset[1], far_offset[2]]);
+		let (shifted_pixels, shifted_uploads) = draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &shifted_camera);
+		assert!(shifted_uploads.is_empty(), "렌더 원점만 옮기면 올리지 않는다");
+		assert_eq!(count_different(&shifted_pixels, &draw_field_singles(&screen, &mut renderer, &lit_parts, &foliage_data, &shifted_camera, far_offset.map(|value| value as f32)), 2), 0, "카메라 상대 그리기에서 옮긴 카메라");
+		renderer.set_camera_relative_rendering(false);
+		lit_foliage.set_position(0.0, 0.0, 0.0);
+		renderer.set_point_lights(&lamp_list);
+
+		// 바람. (시각은 번호를 바꾸지 않는다)
+		let mut wind = FoliageWind::default();
+		wind.strength = 0.4;
+		lit_foliage.set_wind(Some(wind));
+		lit_foliage.set_time(Some(1.0));
+		assert_eq!(count_dark_lamps(&draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &camera).0, &camera, &lamp_list), 0, "바람이 불어도 등불마다 밝다");
+		lit_foliage.set_time(Some(2.0));
+		assert!(draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &camera).1.is_empty(), "바람의 시각은 번호를 올리지 않는다");
+		lit_foliage.set_wind(None);
+
+		// 빛 수 한도.
+		renderer.set_point_light_limit(1);
+		let (_, limited_uploads) = draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &camera);
+		assert!(limited_uploads.len() == 1 && limited_uploads[0].chunks_exact(4).all(|values| values[1..].iter().all(|value| *value == 4095.0 + 4095.0 * 4096.0)), "한도 1 이면 칸마다 하나");
+		renderer.set_point_light_limit(8);
+		assert_eq!(count_different(&draw_field(&screen, &mut renderer, &mut lit_foliage, &foliage_data, &camera).0, &reference, 0), 0, "되돌리면 처음 화면");
+		lit_foliage.destroy(gl);
+
+		// 프로그램을 맡겨 짓는 동안에도 그린다. (그때는 뿌리기 전체가 같은 여덟을 받는다) 다 지으면 모두 밝다.
+		renderer.set_async_program_build(true);
+		let async_material = ToonMaterial::new(ToonMaterialChunks { name: String::from("foliageLightAsync"), surface_chunk: String::from("void applySurface(inout ToonSurface surface) { surface.baseColor *= 0.99; }"), ..ToonMaterialChunks::default() });
+		let mut async_foliage = create_foliage(&[FoliagePart { material: Some(Rc::new(async_material)), ..FoliagePart::new(Rc::clone(&rock_mesh)) }]);
+		let mut dark_count = usize::MAX;
+		for _ in 0..300 {
+			let pixels = draw_field(&screen, &mut renderer, &mut async_foliage, &foliage_data, &camera).0;
+			assert!(count_drawn(&pixels) > 1000, "짓는 동안에도 보인다");
+			dark_count = count_dark_lamps(&pixels, &camera, &lamp_list);
+			if dark_count == 0 {
+				break;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		assert_eq!(dark_count, 0, "다 지으면 등불마다 밝다");
+		async_foliage.destroy(gl);
 	}
 }

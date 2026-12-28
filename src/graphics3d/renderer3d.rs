@@ -35,7 +35,7 @@ use std::collections::HashSet;
 use crate::core::gluniform::GlUniformF64;
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::lightenvironment::{LightEnvironment, BAKED_FILL_BIT, BAKED_SUN_BIT, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS, ToonPointLight};
-use crate::graphics3d::pointlightlist::InstancePointLights;
+use crate::graphics3d::pointlightlist::{CellPointLights, InstancePointLights, PointLightCells};
 use crate::graphics3d::materialbase::MaterialBase;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -1879,7 +1879,7 @@ impl Renderer3D {
 			}
 		};
 		let buffer = gl.create_device_buffer(&BufferDescriptor::new_filled("InstanceBuffer", BufferKind::Vertex, update, float_slice_to_bytes(data)))?;
-		Ok(ToonInstanceBuffer { layout: instance_layout.clone(), buffer, float_count: Cell::new(data.len()), vertex_array_list: RefCell::new(Vec::new()), id: NEXT_INSTANCE_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), generation: Cell::new(0), bounds: Cell::new(read_instance_bounds(instance_layout, data)), data: RefCell::new(if instance_layout.has_matrix() { Some(data.to_vec()) } else { None }), uniform_values: Vec::new() })
+		Ok(ToonInstanceBuffer { layout: instance_layout.clone(), buffer, float_count: Cell::new(data.len()), vertex_array_list: RefCell::new(Vec::new()), id: NEXT_INSTANCE_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), generation: Cell::new(0), bounds: Cell::new(read_instance_bounds(instance_layout, data)), data: RefCell::new(if instance_layout.has_matrix() { Some(data.to_vec()) } else { None }), uniform_values: Vec::new(), point_light_cells: None, point_light_lists: RefCell::new(Vec::new()) })
 	}
 
 	//==============================================================================
@@ -1983,6 +1983,9 @@ impl Renderer3D {
 			if let Some(outline_vertex_array) = outline_vertex_array {
 				gl.delete_device_vertex_input(*outline_vertex_array);
 			}
+		}
+		for list in instance_buffer.point_light_lists.into_inner() {
+			list.destroy(gl);
 		}
 		gl.delete_device_buffer(instance_buffer.buffer);
 	}
@@ -2926,6 +2929,18 @@ impl InstanceLayout3D {
 	}
 
 	//==============================================================================
+	/// 인스턴스마다의 점광 번호 어트리뷰트 자리 반환. (엔진의 뿌리기만 쓴다, 버퍼의 point_light_cells 로 고른 번호를 이 자리에 붙인다)
+	/// - 사용자 어트리뷰트의 마지막 자리다. (선 번호도, 셋째 사용자 어트리뷰트도 없을 때만 비어 있다)
+	///
+	/// # 돌려줌
+	/// 자리. 받지 않는 꼴이면 None. (버퍼 전체가 같은 번호를 유니폼으로 받는다)
+	//==============================================================================
+	pub(crate) fn get_point_light_location(&self) -> Option<u32> {
+		let is_used = self.attribute_list.iter().any(|attribute| attribute.location == Some(TOON_INSTANCE_LINE_ID_LOCATION));
+		(!self.matrix_chunk.is_empty() && !is_used).then_some(TOON_INSTANCE_LINE_ID_LOCATION)
+	}
+
+	//==============================================================================
 	/// 번호 반환. (꼴마다 다르다)
 	///
 	/// # 돌려줌
@@ -3322,6 +3337,10 @@ pub struct ToonInstanceBuffer {
 	pub(crate) data: RefCell<Option<Vec<f32>>>,
 	/// 행렬 조각이 읽는 유니폼 값. (vec4 를 이어 담은 수, 꼴에 조각이 있을 때만, 없으면 빈 것)
 	pub(crate) uniform_values: Vec<f32>,
+	/// 점광을 고를 칸들. (엔진의 뿌리기만 적는다, None 이면 버퍼 전체를 물체 하나로 보고 고른다)
+	pub(crate) point_light_cells: Option<PointLightCells>,
+	/// 칸마다 고른 점광 번호의 버퍼들. (CellPointLights::apply 가 짓는다)
+	pub(crate) point_light_lists: RefCell<Vec<CellPointLights>>,
 }
 
 // 인스턴스 버퍼마다 다른 번호를 주는 셈. (그림자 캐시가 버퍼를 알아본다, 지우고 다시 지은 것이 같은 주소에 와도 다르게 본다)

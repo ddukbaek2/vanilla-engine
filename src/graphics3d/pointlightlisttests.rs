@@ -185,3 +185,14 @@ fn listed_sources_match_the_original() {
 		}
 	}
 }
+
+#[test]
+fn only_foliage_layouts_have_a_light_location() {
+	let attributes = [("instancePlacement", 4), ("instanceTurn", 4), ("instanceTint", 4)];
+	let matrix_chunk = "mat4 readInstanceMatrix(mat4 objectMatrix, vec3 localPosition) { return objectMatrix; }";
+	let read_location = |extra: Option<(&'static str, usize)>, chunk: &str| ToonInstanceLayout::new_with_matrix_chunk(&attributes.into_iter().chain(extra).collect::<Vec<_>>(), String::from(chunk)).unwrap().get_point_light_location();
+	assert_eq!(read_location(None, matrix_chunk), Some(15), "행렬 조각을 단 꼴");
+	assert_eq!(read_location(None, ""), None, "사용자가 지은 꼴은 버퍼 전체가 같은 번호");
+	assert_eq!(read_location(Some(("instanceExtra", 1)), matrix_chunk), None, "마지막 자리를 쓰는 꼴");
+	assert_eq!(read_location(Some(("instanceLineId", 1)), matrix_chunk), None, "선 번호를 쓰는 꼴");
+}

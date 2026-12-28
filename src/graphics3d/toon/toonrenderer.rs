@@ -217,7 +217,7 @@ use crate::graphics3d::shadowregion::{CHARACTER_SHADOW_VERTEX_BODY_ANCHOR, CHARA
 use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix, create_shadow_depth_sampler, read_shadow_bias, read_shadow_depth_range, read_shadow_filter_radius, read_shadow_filter_settings, local_shadow_glsl, shadow_pcss_glsl, LightBasis, ShadowAtlas, ShadowAtlasLight, ShadowMap, ShadowTarget, DEFAULT_SHADOW_FILTER_SETTINGS, SHADOW_ATLAS_MAXIMUM_LIGHTS, DEFAULT_SHADOW_DEPTH_BIAS, DEFAULT_SHADOW_LIGHT_ANGULAR_RADIUS, DEFAULT_SHADOW_NORMAL_BIAS};
 use crate::graphics3d::lightenvironment::{LightEnvironment, ReceivedShadowAtlas, ReceivedShadowMap, ToonPointLight, BAKED_FILL_BIT, BAKED_POINT_LIGHT_MASK, BAKED_SUN_BIT};
 use crate::graphics3d::lightmap::Lightmap;
-use crate::graphics3d::pointlightlist::{self, InstancePointLightDraw, InstancePointLights, PointLightChoice, PointLightList, PointLightProgramState, POINT_LIGHT_LIST_KEYWORD_BIT, POINT_LIGHT_LIST_UNIFORM_NAME};
+use crate::graphics3d::pointlightlist::{self, CellPointLights, InstancePointLightDraw, InstancePointLights, PointLightChoice, PointLightList, PointLightProgramState, POINT_LIGHT_LIST_KEYWORD_BIT, POINT_LIGHT_LIST_UNIFORM_NAME};
 use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, float_slice_to_bytes, upload_light_environment, upload_point_lights, DirectPass3D, FrameCamera3D, FrameStatistics3D, Renderer3D, FRAME_BLOCK_BINDING, FRAME_BLOCK_FLOAT_COUNT};
 use crate::graphics3d::renderer3d::{bind_block, clear_block_cache, read_uniform_block, BlockCache, DrawBounds, LIGHT_UPLOAD_NO_POINT_DECAY, LIGHT_UPLOAD_NO_POINT_LIGHTS, LIGHT_UPLOAD_NO_POINT_RANGE, LIGHT_UPLOAD_NO_POINT_SPOT, MATERIAL_BLOCK_BINDING};
 pub(crate) use crate::graphics3d::renderer3d::MATERIAL_BLOCK_FLOAT_COUNT;
@@ -8563,7 +8563,8 @@ impl ToonRenderer {
 	/// 이 그리기에 걸 점광 고르기. (원본 applyDrawPointLights, 장면의 점광이 물체마다의 한도보다 많을 때, 몸 프로그램을 쓰는 중에 부른다)
 	/// - 번호 목록을 도는 프로그램: 보통 그리기는 고른 번호를 유니폼 하나로, 묶어 그린 인스턴스는 저마다 고른 번호를 인스턴스 어트리뷰트로 준다. 빛 값은 장면의 유니폼 블록에 한 번 올린다.
 	/// - 그 밖의 프로그램(짓는 동안 대신 그리는 몸, 점광 유니폼을 직접 읽는 재질): 고른 점광을 여덟 칸 유니폼에 모아 올린다. 묶어 그린 인스턴스는 모두를 두르는 구로 한 번 고른다.
-	/// - 영구 인스턴스 버퍼는 버퍼 전체를 물체 하나로 보고 고른다. 경계를 모르는 그리기는 카메라에 가까운 빛부터 고른다.
+	/// - 영구 인스턴스 버퍼는 버퍼 전체를 물체 하나로 보고 고른다. 뿌리기(Foliage3D)의 버퍼는 칸마다 고른 번호를 인스턴스 어트리뷰트로 준다. (CellPointLights::apply)
+	///   경계를 모르는 그리기는 카메라에 가까운 빛부터 고른다.
 	///
 	/// # 인자
 	/// - `program`: 쓰는 중인 몸 프로그램.
@@ -8612,6 +8613,12 @@ impl ToonRenderer {
 				return ((light_count - maximum_count) as u32, Some(vertex_array));
 			}
 			// 인스턴스 버퍼를 짓지 못했으면 묶음을 물체 하나로 보고 고른다.
+		}
+		if let Some(instance_buffer) = draw.instance_buffer.filter(|_| program_state.is_listed) {
+			if let Some((maximum_count, vertex_array)) = CellPointLights::apply(gl, record, draw.mesh, instance_buffer, draw.instance_count.max(0) as usize, &choice) {
+				self.write_uniform_floats(gl, program, POINT_LIGHT_LIST_UNIFORM_NAME, 4, [-1.0, 0.0, 0.0, 0.0]);
+				return ((light_count - maximum_count) as u32, Some(vertex_array));
+			}
 		}
 		let is_sphere_known = match draw.draw_bounds {
 			DrawBounds::Unknown => {

@@ -8,7 +8,7 @@
 use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, VertexFormat};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::lightenvironment::{LightBakeMode, LightEnvironment, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS, LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS};
-use crate::graphics3d::renderer3d::{float_slice_to_bytes, read_spot_cone, read_transformed_sphere, Renderer3D, ToonMesh};
+use crate::graphics3d::renderer3d::{float_slice_to_bytes, read_spot_cone, read_transformed_sphere, Renderer3D, ToonInstanceBuffer, ToonMesh};
 use crate::graphics3d::toon::toonrenderer::TOON_INSTANCE_FLOAT_COUNT;
 use crate::graphics3d::shader::{ShaderPassSources, ShaderProgramRequest};
 use crate::core::graphic::{GlBuffer, GlVertexArray};
@@ -20,7 +20,7 @@ pub(crate) const POINT_LIGHT_LIST_KEYWORD_BIT: u32 = 1 << 31;
 /// 장면 낱말에서 키워드도 목록 비트도 아닌 자리. (바깥에서 모든 비트를 켠 낱말을 주어도 목록으로 읽지 않게 본다)
 const UNUSED_KEYWORD_BITS: u32 = !(POINT_LIGHT_LIST_KEYWORD_BIT | ((1 << crate::graphics3d::shader::SHADER_SCENE_KEYWORD_BIT_COUNT) - 1));
 
-/// 인스턴스마다의 빛 번호 어트리뷰트 자리. (사용자 인스턴스 꼴의 첫 자리와 같다, 꼴이 있는 그리기는 유니폼으로 받는다)
+/// 인스턴스마다의 빛 번호 어트리뷰트 자리. (사용자 인스턴스 꼴의 첫 자리와 같다, 꼴이 있는 그리기는 InstanceLayout3D::get_point_light_location 의 자리나 유니폼으로 받는다)
 pub(crate) const POINT_LIGHT_LIST_ATTRIBUTE_LOCATION: u32 = 13;
 const POINT_LIGHT_LIST_ATTRIBUTE_NAME: &str = "instancePointLights";
 /// 그리기마다의 빛 번호 유니폼. (x 가 음수면 인스턴스 어트리뷰트를 읽는다)
@@ -156,13 +156,13 @@ pub(crate) fn insert_point_light_list(sources: &ShaderPassSources, request: &Sha
 		return None;
 	}
 	let mut attribute_locations = sources.attribute_locations.clone();
-	let is_instance_read = request.instance_layout.is_none() && !attribute_locations.iter().any(|(_, location)| *location == POINT_LIGHT_LIST_ATTRIBUTE_LOCATION);
+	let list_location = request.instance_layout.map_or(Some(POINT_LIGHT_LIST_ATTRIBUTE_LOCATION), |instance_layout| instance_layout.get_point_light_location()).filter(|list_location| !attribute_locations.iter().any(|(_, location)| location == list_location));
 	let mut declaration = format!("uniform highp vec4 {};\nflat out highp vec4 pointLightList;\n", POINT_LIGHT_LIST_UNIFORM_NAME);
 	let mut read_list = String::from(POINT_LIGHT_LIST_UNIFORM_NAME);
-	if is_instance_read {
+	if let Some(list_location) = list_location {
 		declaration.push_str(&format!("in highp vec4 {};\n", POINT_LIGHT_LIST_ATTRIBUTE_NAME));
 		read_list = format!("{}.x < -0.5 ? {} : {}", POINT_LIGHT_LIST_UNIFORM_NAME, POINT_LIGHT_LIST_ATTRIBUTE_NAME, POINT_LIGHT_LIST_UNIFORM_NAME);
-		attribute_locations.push((String::from(POINT_LIGHT_LIST_ATTRIBUTE_NAME), POINT_LIGHT_LIST_ATTRIBUTE_LOCATION));
+		attribute_locations.push((String::from(POINT_LIGHT_LIST_ATTRIBUTE_NAME), list_location));
 	}
 	let vertex_shader = format!("{}{}{}	pointLightList = {};\n{}", &sources.vertex_shader[..main_index], declaration, main_text, read_list, &sources.vertex_shader[main_index + main_text.len()..]);
 	Some(ShaderPassSources { vertex_shader, fragment_shader, attribute_locations })
@@ -693,5 +693,147 @@ impl InstancePointLights {
 			point_lights.key = key;
 		}
 		Some((point_lights.maximum_count, point_lights.vertex_array))
+	}
+}
+
+//==============================================================================
+/// 뿌리기의 칸 하나. (구는 버퍼의 좌표, 바람과 모형 크기까지 두른다)
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PointLightCell {
+	pub(crate) center: [f64; 3],
+	pub(crate) radius: f64,
+	pub(crate) instance_count: usize,
+}
+
+//==============================================================================
+/// 점광을 고를 뿌리기의 칸들. (원본 인스턴스 버퍼의 pointLightCells, 칸은 버퍼에 담은 차례)
+//==============================================================================
+#[derive(Debug, Default)]
+pub(crate) struct PointLightCells {
+	pub(crate) cell_list: Vec<PointLightCell>,
+	/// 버퍼 전체의 월드 옮김. (그리기 줄에 담을 때 적는다)
+	pub(crate) offset: Cell<[f64; 3]>,
+	/// 칸이 달라질 때마다 오르는 번호.
+	pub(crate) generation: u64,
+}
+
+//==============================================================================
+/// 뿌리기의 칸마다 고른 점광 번호를 인스턴스마다 펼친 버퍼. (원본 인스턴스 버퍼의 pointLightLists 의 칸)
+/// - 버퍼 하나를 여러 메시(줄기와 잎)가 같이 쓰므로 번호 버퍼도 같이 쓴다. 경계를 믿는지와 구운 점광을 빼는지가 다른 그리기만 번호 버퍼가 따로다.
+//==============================================================================
+pub(crate) struct CellPointLights {
+	buffer: GlBuffer,
+	is_bounds_trusted: bool,
+	is_baked_skipped: bool,
+	/// 마지막에 고른 꼴. (장면 빛의 번호와 점광의 판, 한도, 칸들의 번호, 옮김, 렌더 원점은 번호를 바꾸지 않는다)
+	key: Option<(u32, Option<u64>, usize, u64, [f64; 3])>,
+	/// 칸마다 고른 번호와 인스턴스 수.
+	value_list: Vec<([f32; 4], usize)>,
+	instance_count: usize,
+	/// 가장 많이 고른 칸의 수.
+	maximum_count: usize,
+	/// 메시마다 번호 버퍼까지 읽는 몸 버텍스 어레이.
+	vertex_array_list: Vec<(u64, GlVertexArray)>,
+}
+
+impl CellPointLights {
+	//==============================================================================
+	/// 지우기.
+	//==============================================================================
+	pub(crate) fn destroy(self, gl: &GlContext) {
+		for (_, vertex_array) in self.vertex_array_list {
+			gl.delete_device_vertex_input(vertex_array);
+		}
+		gl.delete_device_buffer(self.buffer);
+	}
+
+	//==============================================================================
+	/// 칸마다 점광을 골라 그 칸의 인스턴스에 인스턴스 어트리뷰트로 올리기. (원본 applyCellPointLights)
+	/// - 칸, 장면의 점광, 옮김이 그대로면 다시 고르지 않는다. 다시 골라도 칸마다의 인스턴스 수와 번호가 그대로면 올리지 않는다.
+	///
+	/// # 인자
+	/// - `record`: 장면 빛의 칸.
+	/// - `mesh`: 그리는 모형.
+	/// - `instance_buffer`: 그리는 인스턴스 버퍼. (point_light_cells 가 없으면 None)
+	/// - `instance_count`: 그리는 인스턴스 수.
+	/// - `choice`: 고르기 꼴.
+	///
+	/// # 돌려줌
+	/// (가장 많이 고른 칸의 수, 그릴 때 묶을 버텍스 어레이). 칸의 인스턴스 수가 그리는 수보다 적거나 버퍼를 짓지 못하면 None. (버퍼 전체로 고른다)
+	//==============================================================================
+	pub(crate) fn apply(gl: &GlContext, record: &PointLightRecord, mesh: &ToonMesh, instance_buffer: &ToonInstanceBuffer, instance_count: usize, choice: &PointLightChoice) -> Option<(usize, GlVertexArray)> {
+		let cells = instance_buffer.point_light_cells.as_ref()?;
+		let location = instance_buffer.layout.get_point_light_location()?;
+		let mut list_holder = instance_buffer.point_light_lists.borrow_mut();
+		let list_index = match list_holder.iter().position(|list| list.is_bounds_trusted == choice.is_bounds_trusted && list.is_baked_skipped == choice.is_baked_skipped) {
+			Some(list_index) => {
+				list_index
+			}
+			None => {
+				let buffer = gl.create_device_buffer(&BufferDescriptor::new_empty("CellPointLights", BufferKind::Vertex, BufferUpdate::Sometimes, 0)).ok()?;
+				list_holder.push(CellPointLights { buffer, is_bounds_trusted: choice.is_bounds_trusted, is_baked_skipped: choice.is_baked_skipped, key: None, value_list: Vec::new(), instance_count: 0, maximum_count: 0, vertex_array_list: Vec::new() });
+				list_holder.len() - 1
+			}
+		};
+		let list = &mut list_holder[list_index];
+		let key = Some((record.light_environment_id, record.point_light_version, choice.limit, cells.generation, cells.offset.get()));
+		if list.key != key {
+			list.key = key;
+			list.upload(gl, record, cells, choice);
+		}
+		if list.instance_count < instance_count {
+			return None;
+		}
+		if let Some((_, vertex_array)) = list.vertex_array_list.iter().find(|entry| entry.0 == mesh.mesh_id) {
+			return Some((list.maximum_count, *vertex_array));
+		}
+		let vertex_array = Renderer3D::create_body_vertex_array(gl, mesh, |vertex_input| {
+			Renderer3D::add_layout_attributes(vertex_input, &instance_buffer.layout, instance_buffer.buffer);
+			vertex_input.add_buffer(list.buffer, 16, true, [(location, VertexFormat::Float4, 0)]);
+		})?;
+		list.vertex_array_list.push((mesh.mesh_id, vertex_array));
+		Some((list.maximum_count, vertex_array))
+	}
+
+	//==============================================================================
+	/// 칸마다 점광을 고르고 달라졌으면 번호 버퍼 올리기. (원본 uploadCellPointLights)
+	//==============================================================================
+	fn upload(&mut self, gl: &GlContext, record: &PointLightRecord, cells: &PointLightCells, choice: &PointLightChoice) {
+		let offset = cells.offset.get();
+		let shift: [f64; 3] = std::array::from_fn(|axis| offset[axis] - record.render_origin[axis]);
+		let mut is_changed = self.value_list.len() != cells.cell_list.len();
+		self.value_list.resize(cells.cell_list.len(), ([0.0; 4], 0));
+		self.instance_count = 0;
+		self.maximum_count = 0;
+		for (value, cell) in self.value_list.iter_mut().zip(&cells.cell_list) {
+			let sphere = [cell.center[0] + shift[0], cell.center[1] + shift[1], cell.center[2] + shift[2], cell.radius];
+			let selected = record.select_point_lights(&sphere, choice.limit, choice.is_bounds_trusted, choice.is_baked_skipped);
+			let selected_value = (selected.read_list(), cell.instance_count);
+			is_changed = is_changed || *value != selected_value;
+			*value = selected_value;
+			self.instance_count += cell.instance_count;
+			self.maximum_count = self.maximum_count.max(selected.get_indices().len());
+		}
+		if !is_changed || self.instance_count == 0 {
+			return;
+		}
+		let mut list_values = Vec::with_capacity(self.instance_count * 4);
+		for (list, instance_count) in &self.value_list {
+			for _ in 0..*instance_count {
+				list_values.extend_from_slice(list);
+			}
+		}
+		gl.write_device_buffer(self.buffer, 0, float_slice_to_bytes(&list_values), true);
+		#[cfg(test)]
+		tests::CELL_UPLOADS.with(|uploads| uploads.borrow_mut().push(list_values));
+	}
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+	// 시험이 칸마다의 번호를 올린 횟수와 자료를 본다.
+	thread_local! {
+		pub(crate) static CELL_UPLOADS: std::cell::RefCell<Vec<Vec<f32>>> = const { std::cell::RefCell::new(Vec::new()) };
 	}
 }
