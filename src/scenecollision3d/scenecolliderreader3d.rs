@@ -11,6 +11,7 @@ use crate::graphics3d::scene3d::{Scene3D, SceneCollisionRecord, SceneObject3D};
 use crate::graphics3d::scene3dbounds::{read_fit_transform, SceneBounds3D};
 use crate::graphics3d::scene3ddocument::{read_foliage_types, read_given, read_scene_name};
 use crate::graphics3d::scene3dsettings::{create_scene_geometry, read_boolean, read_group, read_number, read_text, read_vector};
+use crate::graphics3d::sceneerror3d::create_scene_error;
 use crate::graphics3d::terraindata::TerrainData;
 use crate::physics3d::{Box3D, Capsule3D, ConvexHull3D, HeightField3D, ShapeGeometry3D, Sphere3D, TriangleMesh3D};
 use serde_json::{Map, Value};
@@ -446,7 +447,7 @@ fn read_mesh_settings(mesh: &Value) -> Value {
 /// 충돌을 짓지 못한 까닭의 글.
 //==============================================================================
 fn create_frame_error(name: &str) -> String {
-	format!("Scene3D: 물체 \"{}\" 의 충돌을 짓지 못했다. (배율이 0 인 축이 있거나 부모의 배율에 납작하게 눌렸다)", name)
+	create_scene_error("colliderFlat", format!("Scene3D: 물체 \"{}\" 의 충돌을 짓지 못했다. (배율이 0 인 축이 있거나 부모의 배율에 납작하게 눌렸다)", name), &[name], &[])
 }
 
 //==============================================================================
@@ -713,7 +714,7 @@ impl SceneColliderReader3D {
 		}
 		let source = self.read_source(record, &settings, used_source_set);
 		let Some(bounds) = source.bounds else {
-			return Err(format!("Scene3D: 물체 \"{}\" 의 모형에 메시가 없어 충돌의 크기를 재지 못했다. (collider 에 크기를 적는다)", read_scene_name(record.data)));
+			return Err(create_scene_error("colliderUnmeasured", format!("Scene3D: 물체 \"{}\" 의 모형에 메시가 없어 충돌의 크기를 재지 못했다. (collider 에 크기를 적는다)", read_scene_name(record.data)), &[read_scene_name(record.data)], &[]));
 		};
 		let (fit_scale, fit_translation) = read_fit(record.data, &source);
 		Ok((
@@ -787,7 +788,7 @@ fn create_vertex_geometry(name: &str, recipe: &VertexRecipe) -> Result<ShapeGeom
 	}).collect();
 	if recipe.is_hull {
 		return ConvexHull3D::make_hull_from_positions(&points, recipe.maximum_vertices).map(ShapeGeometry3D::from).ok_or_else(|| {
-			format!("Scene3D: 물체 \"{}\" 의 볼록 다면체를 짓지 못했다. (부피가 없거나 수가 너무 크다, 납작한 것은 triangleMesh 나 box 로 적는다)", name)
+			create_scene_error("convexHullFailed", format!("Scene3D: 물체 \"{}\" 의 볼록 다면체를 짓지 못했다. (부피가 없거나 수가 너무 크다, 납작한 것은 triangleMesh 나 box 로 적는다)", name), &[name], &[])
 		});
 	}
 	let geometry = if recipe.scale[8] < 0.0 {
@@ -799,7 +800,7 @@ fn create_vertex_geometry(name: &str, recipe: &VertexRecipe) -> Result<ShapeGeom
 	else {
 		TriangleMesh3D::create(&points, &recipe.source.indices, recipe.is_double_sided)
 	};
-	geometry.map(ShapeGeometry3D::from).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 의 충돌 메시를 짓지 못했다. (쓸 수 있는 세모가 없거나 수가 너무 크다)", name))
+	geometry.map(ShapeGeometry3D::from).ok_or_else(|| create_scene_error("triangleMeshFailed", format!("Scene3D: 물체 \"{}\" 의 충돌 메시를 짓지 못했다. (쓸 수 있는 세모가 없거나 수가 너무 크다)", name), &[name], &[]))
 }
 
 //==============================================================================

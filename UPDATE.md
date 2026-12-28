@@ -33,6 +33,7 @@
 - 지형에 구멍을 뚫는다. TerrainData::paint_holes 와 set_hole 로 뚫고 Terrain3D::update_holes, SceneObject3D::update_terrain_holes 로 올린다. 동굴과 지하의 입구에 쓴다. 뚫린 칸은 그림과 그림자, 광선, 충돌, 길 찾기, 뿌리기에서 모두 없는 땅이고, 구멍이 없는 지형의 그림과 파일은 전과 같다.
 - 만든 뒤에 지형의 해상도, 크기, 높이 범위를 바꾼다. TerrainData::create_resized 가 모양을 지켜 새 자료를 짓고, SceneObject3D::set_terrain_data 가 씬의 지형을 그것으로 바꾸고 심은 것을 새 높이에 다시 붙인다.
 - 심은 풀을 비울 자리를 찾는다. SceneObject3D::find_foliage_under 는 집이나 길 같은 물체의 아래와 속에 든 것, FoliageData::find_unsupported_instances 는 구멍처럼 땅이 없어진 자리의 것, FoliageData::find_unfit_instances 는 나중에 길을 칠해 종류의 조건에 맞지 않게 된 것의 번호를 준다. remove_instances 로 지우고 되돌릴 수 있다.
+- 씬 파일과 씬의 충돌, 길 찾기의 오류에 코드와 칸의 자리를 더했다. 돌려주는 Err 의 글과 형은 그대로이고, SceneError3D::find(글) 이 { code, name_list, path_list, text, cause } 를 준다. 게임과 도구가 화면의 언어로 옮겨 보일 수 있다.
   - 모듈 vanilla::graphicsdevice: 백엔드가 구현하는 트레이트 GraphicsDevice(뿌리에도 있다), 거기 드러나는 타입, 아무 장치나 감싸 약속을 보는 CheckDevice, 아무것도 그리지 않는 NullDevice.
     - 손잡이: TextureHandle, SamplerHandle, BufferHandle, VertexInputHandle, ProgramHandle, UniformLocationHandle, SurfaceHandle, RenderTargetHandle, TimerHandle 과 백엔드의 번호로 짓는 DeviceHandle, DeviceUniformLocation.
     - 자원: TextureFormat, TextureShape, TextureUsage, TextureDescriptor, TextureData, TextureRegion, TextureView, SamplerDescriptor, MipmapFilter, WrapMode, BufferKind, BufferUpdate, BufferDescriptor, VertexFormat, VertexAttribute, VertexBufferLayout, IndexFormat, VertexInputDescriptor, VertexInputBuilder, SurfaceDescriptor, RenderTargetAttachment, RenderTargetDescriptor, MAXIMUM_COLOR_ATTACHMENT_COUNT.

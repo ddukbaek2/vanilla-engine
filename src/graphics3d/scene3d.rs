@@ -127,6 +127,7 @@ use crate::graphics3d::scene3dfoliage::{create_foliage_mesh_arrays, create_folia
 use crate::graphics3d::scene3draycast::{intersect_ray_bounds, intersect_ray_sphere, raycast_parts, read_array_part, read_model_parts, ScenePosedParts, SceneRay, SceneRayHit, SceneRayPart};
 use crate::graphics3d::scene3dsettings::{apply_draw_options, apply_environment_settings, apply_light_settings, apply_point_lights, apply_post_process_settings, apply_screen_outline_settings, apply_sky_settings, apply_toon_settings, create_material_options, create_object_light, create_post_process, create_scene_geometry, encode_display_color, has_removed_setting, read_boolean, read_group, read_hair_shadow, read_integer, read_material_texture_entries, read_number, read_reflection_probe_options, read_scene_color_space, read_shadow_filter, read_shadow_update_mode, read_text, read_vector, FollowedMaterial, SceneDrawOptions, SceneTextureTable};
 use crate::graphics3d::scene3dterrain::{list_terrain_files, SceneTerrain, SceneTerrainPlan};
+use crate::graphics3d::sceneerror3d::{create_scene_error, create_scene_error_with_cause};
 use crate::graphics3d::screenoutline::{ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::shadowmap::{CharacterShadowBounds, ShadowAtlas, ShadowMap};
 use crate::graphics3d::skinnedmodel::SkinnedModel;
@@ -338,7 +339,7 @@ impl ScenePrefab {
 	/// 파일에서 읽기.
 	//==============================================================================
 	fn read(bytes: &[u8], file: &str) -> Result<ScenePrefab, String> {
-		let data = parse_scene_text(&String::from_utf8_lossy(bytes)).map_err(|error_message| format!("Scene3D: 프리팹 {} 을(를) 읽지 못했다. ({})", file, error_message))?;
+		let data = parse_scene_text(&String::from_utf8_lossy(bytes)).map_err(|error_message| create_scene_error_with_cause("prefabUnreadable", format!("Scene3D: 프리팹 {} 을(를) 읽지 못했다. ({})", file, error_message), &[file], &error_message))?;
 		let (material_list, object_list) = read_scene_prefab(&data, file);
 		Ok(ScenePrefab { color_space: read_scene_color_space(data.get("colorSpace").and_then(Value::as_str)), material_list, object_list })
 	}
@@ -1359,7 +1360,7 @@ impl SceneState {
 				let material_name_set = material_name_set.get_or_insert_with(|| read_scene_list(&self.data, "materials").iter().map(read_scene_name).collect());
 				for material_name in read_object_material_names(data) {
 					if !material_name_set.contains(material_name) {
-						return Err(format!("Scene3D: 물체 \"{}\" 의 재질 \"{}\" 이(가) 없다. 재질을 먼저 짓는다.", read_scene_name(data), material_name));
+						return Err(create_scene_error("materialMissing", format!("Scene3D: 물체 \"{}\" 의 재질 \"{}\" 이(가) 없다. 재질을 먼저 짓는다.", read_scene_name(data), material_name), &[material_name], &[&format!("objects \"{}\"", read_scene_name(data))]));
 					}
 				}
 			}
@@ -1504,16 +1505,16 @@ impl SceneState {
 	fn rename_material(&mut self, name: &str, new_name: &str) -> Result<(), String> {
 		let is_named = |material: &Value, material_name: &str| read_scene_name(material) == material_name;
 		if !read_scene_list(&self.data, "materials").iter().any(|material| is_named(material, name)) {
-			return Err(format!("Scene3D: 재질 \"{}\" 이(가) 없다.", name));
+			return Err(create_scene_error("materialMissing", format!("Scene3D: 재질 \"{}\" 이(가) 없다.", name), &[name], &[]));
 		}
 		if new_name.is_empty() {
-			return Err(String::from("Scene3D: 재질의 name 이(가) 없다."));
+			return Err(create_scene_error("nameMissing", String::from("Scene3D: 재질의 name 이(가) 없다."), &[], &[]));
 		}
 		if new_name == name {
 			return Ok(());
 		}
 		if read_scene_list(&self.data, "materials").iter().any(|material| is_named(material, new_name)) || self.prefab_material_table.contains_key(new_name) {
-			return Err(format!("Scene3D: 재질의 이름 \"{}\" 이(가) 겹친다.", new_name));
+			return Err(create_scene_error("nameRepeated", format!("Scene3D: 재질의 이름 \"{}\" 이(가) 겹친다.", new_name), &[new_name], &[]));
 		}
 		let rename_material = |data: &mut Value| {
 			replace_scene_text(data, "material", name, new_name);
@@ -1553,9 +1554,9 @@ impl SceneState {
 	/// 물체의 이름 바꾸기. (Scene3D::rename_object)
 	//==============================================================================
 	fn rename_object(&mut self, name: &str, new_name: &str) -> Result<(), String> {
-		let record_index = self.find_record_index(name).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 이(가) 없다.", name))?;
+		let record_index = self.find_record_index(name).ok_or_else(|| create_scene_error("objectMissing", format!("Scene3D: 물체 \"{}\" 이(가) 없다.", name), &[name], &[]))?;
 		if new_name.is_empty() {
-			return Err(String::from("Scene3D: 물체의 name 이(가) 없다."));
+			return Err(create_scene_error("nameMissing", String::from("Scene3D: 물체의 name 이(가) 없다."), &[], &[]));
 		}
 		if self.record_list[record_index].root_id.is_some() {
 			return Err(self.create_part_error(name));
@@ -1566,7 +1567,7 @@ impl SceneState {
 		let part_range = record_index + 1..record_index + 1 + self.record_list[record_index].part_count;
 		for next_name in std::iter::once(String::from(new_name)).chain(self.record_list[part_range.clone()].iter().map(|part| format!("{}/{}", new_name, part.part_name))) {
 			if self.find_record_index(&next_name).is_some() {
-				return Err(format!("Scene3D: 물체의 이름 \"{}\" 이(가) 겹친다.", next_name));
+				return Err(create_scene_error("nameRepeated", format!("Scene3D: 물체의 이름 \"{}\" 이(가) 겹친다.", next_name), &[&next_name], &[]));
 			}
 		}
 		let has_lightmap = self.read_section(SceneSection3D::Lightmap).is_string();
@@ -1614,7 +1615,7 @@ impl SceneState {
 		let mut moved_index_list: Vec<usize> = Vec::with_capacity(name_list.len());
 		let mut is_moved_list = vec![false; self.record_list.len()];
 		for name in name_list {
-			let record_index = self.find_record_index(name).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 이(가) 없다.", name))?;
+			let record_index = self.find_record_index(name).ok_or_else(|| create_scene_error("objectMissing", format!("Scene3D: 물체 \"{}\" 이(가) 없다.", name), &[name], &[]))?;
 			if self.record_list[record_index].root_id.is_some() {
 				return Err(self.create_part_error(name));
 			}
@@ -1709,7 +1710,7 @@ impl SceneState {
 		}
 		match &mut self.file_source {
 			SceneFileSource::None => {
-				Err(format!("Scene3D: 파일 {} 을(를) 읽을 함수가 없다. (Scene3DOptions 의 read_file 이나 set_file_bytes)", key))
+				Err(create_scene_error("fileUnreadable", format!("Scene3D: 파일 {} 을(를) 읽을 함수가 없다. (Scene3DOptions 의 read_file 이나 set_file_bytes)", key), &[], &[&key]))
 			}
 			SceneFileSource::Read(read_file) => {
 				read_file(&key).map(Rc::new)
@@ -1717,7 +1718,7 @@ impl SceneState {
 			SceneFileSource::Fetch(fetcher) => {
 				fetcher.request_files(std::slice::from_ref(&key));
 				let load_handle = &fetcher.table[&key];
-				load_handle.get_bytes().ok_or_else(|| format!("Scene3D: 파일을 받지 못했다. ({})", load_handle.get_error_message().unwrap_or(key)))
+				load_handle.get_bytes().ok_or_else(|| create_scene_error("fileUnreadable", format!("Scene3D: 파일을 받지 못했다. ({})", load_handle.get_error_message().unwrap_or_else(|| key.clone())), &[], &[&key]))
 			}
 		}
 	}
@@ -2436,7 +2437,7 @@ impl SceneState {
 		else {
 			Image::decode_texture_straight_pixels(&bytes).and_then(|(width, height, pixels)| renderer.create_texture(gl, width, height, &pixels, options))
 		};
-		let texture = result.map_err(|error_message| format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message))?;
+		let texture = result.map_err(|error_message| create_scene_error_with_cause("textureUnreadable", format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message), &[file], &error_message))?;
 		self.texture_table.insert(key.clone(), SceneTexture { texture, count: 1 });
 		Ok((key, texture))
 	}
@@ -2628,7 +2629,7 @@ impl SceneState {
 			return Ok(());
 		}
 		let bytes = self.read_bytes(file)?;
-		let create_error = |error_message: String| format!("Scene3D: 모형 {} 을(를) 읽지 못했다. ({})", file, error_message);
+		let create_error = |error_message: String| create_scene_error_with_cause("modelUnreadable", format!("Scene3D: 모형 {} 을(를) 읽지 못했다. ({})", file, error_message), &[file], &error_message);
 		let mut is_mtoon_used = false;
 		let (json, binary_buffer, image_bytes_list, warning_list, mut source) = match read_scene_model_format(&bytes).map_err(create_error)? {
 			SceneModelFormat::Fbx => {
@@ -2651,7 +2652,7 @@ impl SceneState {
 			}
 			Err(error_message) => {
 				source.destroy(gl);
-				return Err(format!("Scene3D: 모형 {} 의 툰 재질을 읽지 못했다. ({})", file, error_message));
+				return Err(create_scene_error_with_cause("modelToonUnreadable", format!("Scene3D: 모형 {} 의 툰 재질을 읽지 못했다. ({})", file, error_message), &[file], &error_message));
 			}
 		};
 		source.apply_pose(&[]);
@@ -2744,7 +2745,7 @@ impl SceneState {
 		let key = self.read_terrain_data_key(file);
 		if !self.terrain_data_table.contains_key(&key) {
 			let bytes = self.read_bytes(file)?;
-			let data = TerrainData::create_from_bytes(&bytes).ok_or_else(|| format!("Scene3D: 지형 {} 을(를) 읽지 못했다. (지형 자료의 꼴이 아니거나 깨졌다)", file))?;
+			let data = TerrainData::create_from_bytes(&bytes).ok_or_else(|| create_scene_error("terrainUnreadable", format!("Scene3D: 지형 {} 을(를) 읽지 못했다. (지형 자료의 꼴이 아니거나 깨졌다)", file), &[], &[file]))?;
 			self.terrain_data_table.insert(key.clone(), SceneFieldData { file: String::from(file), data: Rc::new(RefCell::new(data)), count: 0, is_edited: false, height_revision: 0 });
 		}
 		let data_entry = self.terrain_data_table.get_mut(&key).ok_or("Scene3D: 지형 자료가 없다.")?;
@@ -2776,7 +2777,7 @@ impl SceneState {
 		let key = self.read_terrain_data_key(file);
 		if !self.foliage_data_table.contains_key(&key) {
 			let bytes = self.read_bytes(file)?;
-			let data = FoliageData::create_from_bytes(&bytes).ok_or_else(|| format!("Scene3D: 뿌리기 {} 을(를) 읽지 못했다. (뿌리기 자료의 꼴이 아니거나 깨졌다)", file))?;
+			let data = FoliageData::create_from_bytes(&bytes).ok_or_else(|| create_scene_error("foliageUnreadable", format!("Scene3D: 뿌리기 {} 을(를) 읽지 못했다. (뿌리기 자료의 꼴이 아니거나 깨졌다)", file), &[], &[file]))?;
 			self.foliage_data_table.insert(key.clone(), SceneFieldData { file: String::from(file), data: Rc::new(RefCell::new(data)), count: 0, is_edited: false, height_revision: 0 });
 		}
 		let data_entry = self.foliage_data_table.get_mut(&key).ok_or("Scene3D: 뿌리기 자료가 없다.")?;
@@ -3165,7 +3166,7 @@ impl SceneState {
 				};
 				if !image_table.contains_key(file) {
 					let bytes = self.read_bytes(file)?;
-					let decoded = decode_image_bytes(&bytes).map_err(|error_message| format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message))?;
+					let decoded = decode_image_bytes(&bytes).map_err(|error_message| create_scene_error_with_cause("textureUnreadable", format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message), &[file], &error_message))?;
 					image_table.insert(file.clone(), Rc::new(decoded));
 				}
 				*image = image_table.get(file).cloned();
@@ -3359,7 +3360,7 @@ impl SceneState {
 			for name in expansion.record_list.iter().map(SceneRecord::get_name) {
 				if !name_set.insert(name) || self.find_record_index(name).is_some_and(|record_index| self.record_list[record_index].root_id != Some(expansion.root_id)) {
 					let file = self.find_record(expansion.root_id).and_then(|root| read_text(&root.data, "prefab")).unwrap_or("");
-					return Err(format!("Scene3D: 프리팹 {} 안의 물체의 이름 \"{}\" 이(가) 겹친다.", file, name));
+					return Err(create_scene_error("nameRepeated", format!("Scene3D: 프리팹 {} 안의 물체의 이름 \"{}\" 이(가) 겹친다.", file, name), &[name], &[file]));
 				}
 			}
 		}
@@ -3435,7 +3436,7 @@ impl SceneState {
 		let is_looped = chain_list.iter().any(|chain_file| chain_file == file);
 		chain_list.push(String::from(file));
 		if is_looped {
-			return Err(format!("Scene3D: 프리팹이 자신을 품고 있다. ({})", chain_list.join(" → ")));
+			return Err(create_scene_error("prefabCycle", format!("Scene3D: 프리팹이 자신을 품고 있다. ({})", chain_list.join(" → ")), &[], &chain_list.iter().map(|file| file.as_ref()).collect::<Vec<&str>>()));
 		}
 		let prefab = self.acquire_prefab(file)?;
 		if !expansion.file_list.iter().any(|read_file| read_file == file) {
@@ -3544,7 +3545,8 @@ impl SceneState {
 	//==============================================================================
 	fn create_part_error(&self, name: &str) -> String {
 		let root = self.find_record_index(name).and_then(|record_index| self.record_list[record_index].root_id).and_then(|root_id| self.find_record(root_id));
-		format!("Scene3D: 프리팹 안의 물체 \"{}\" 은(는) 고치지 못한다. (원본 파일 {} 을(를) 고친다)", name, root.and_then(|root| read_text(&root.data, "prefab")).unwrap_or(""))
+		let file = root.and_then(|root| read_text(&root.data, "prefab")).unwrap_or("");
+		create_scene_error("prefabReadOnly", format!("Scene3D: 프리팹 안의 물체 \"{}\" 은(는) 고치지 못한다. (원본 파일 {} 을(를) 고친다)", name, file), &[name], &[file])
 	}
 
 	//==============================================================================
@@ -4601,7 +4603,7 @@ impl SceneLoad {
 		}
 		let document = self.document.get_or_insert_with(|| match self.text_handle.get_bytes() {
 			Some(bytes) => parse_scene_text(&String::from_utf8_lossy(&bytes)),
-			None => Err(format!("Scene3D: 파일을 받지 못했다. ({})", self.text_handle.get_error_message().unwrap_or_default())),
+			None => Err(create_scene_error("fileUnreadable", format!("Scene3D: 파일을 받지 못했다. ({})", self.text_handle.get_error_message().unwrap_or_default()), &[], &[&self.text_handle.get_error_message().unwrap_or_default()])),
 		});
 		let Ok(data) = document else {
 			return true;
@@ -5884,7 +5886,7 @@ impl Scene3D {
 	//==============================================================================
 	pub fn set_active_camera(&self, name: &str) -> Result<(), String> {
 		if !self.get_camera_name_list().iter().any(|camera_name| camera_name == name) {
-			return Err(format!("Scene3D: 카메라 \"{}\" 이(가) 없다.", name));
+			return Err(create_scene_error("cameraMissing", format!("Scene3D: 카메라 \"{}\" 이(가) 없다.", name), &[name], &[]));
 		}
 		self.state.borrow_mut().data.insert(String::from("activeCamera"), Value::from(name));
 		Ok(())
@@ -6023,7 +6025,7 @@ impl Scene3D {
 		changes.insert(String::from("name"), Value::from(name));
 		edit_scene(&self.state, gl, |state, renderer| {
 			if state.prefab_material_table.contains_key(name) {
-				return Err(format!("Scene3D: 프리팹 안의 재질은 고치지 못한다. (\"{}\", 원본 파일을 고친다)", name));
+				return Err(create_scene_error("prefabReadOnly", format!("Scene3D: 프리팹 안의 재질은 고치지 못한다. (\"{}\", 원본 파일을 고친다)", name), &[name], &[]));
 			}
 			let previous = read_scene_list(&state.data, "materials").iter().find(|material| read_scene_name(material) == name).cloned().map(|material| (material, state.material_serial_table.get(name).copied().unwrap_or(0)));
 			let named_record = serde_json::json!({ "name": name });
@@ -6062,7 +6064,7 @@ impl Scene3D {
 	pub fn remove_material(&self, gl: &GlContext, name: &str) -> Result<(), String> {
 		edit_scene(&self.state, gl, |state, renderer| {
 			if let Some(user) = state.record_list.iter().find(|record| read_object_material_names(&record.data).contains(&name)) {
-				return Err(format!("Scene3D: 물체 \"{}\" 이(가) 재질 \"{}\" 을(를) 쓴다.", user.get_name(), name));
+				return Err(create_scene_error("materialInUse", format!("Scene3D: 물체 \"{}\" 이(가) 재질 \"{}\" 을(를) 쓴다.", user.get_name(), name), &[&user.get_name(), name], &[]));
 			}
 			state.replace_material_data(name, None);
 			state.delete_material_entry(gl, renderer, name);
@@ -6214,7 +6216,7 @@ impl Scene3D {
 		for settings in &settings_list {
 			let data = merge_scene_record(None, settings.as_object().ok_or("Scene3D: 물체의 값은 객체여야 한다.")?);
 			if read_scene_name(&data).is_empty() {
-				return Err(String::from("Scene3D: 물체의 name 이(가) 없다."));
+				return Err(create_scene_error("nameMissing", String::from("Scene3D: 물체의 name 이(가) 없다."), &[], &[]));
 			}
 			data_list.push(data);
 		}
@@ -6223,7 +6225,7 @@ impl Scene3D {
 			let mut name_set: HashSet<&str> = HashSet::with_capacity(data_list.len());
 			for name in data_list.iter().map(read_scene_name) {
 				if state.find_record_index(name).is_some() || !name_set.insert(name) {
-					return Err(format!("Scene3D: 물체의 이름 \"{}\" 이(가) 겹친다.", name));
+					return Err(create_scene_error("nameRepeated", format!("Scene3D: 물체의 이름 \"{}\" 이(가) 겹친다.", name), &[name], &[]));
 				}
 			}
 			state.check_objects(&data_list.iter().map(|data| (data, None)).collect::<Vec<(&Value, Option<&Value>)>>())?;
@@ -6278,7 +6280,7 @@ impl Scene3D {
 			for settings in &settings_list {
 				let changes = settings.as_object().ok_or("Scene3D: 물체의 값은 객체여야 한다.")?;
 				let name = read_scene_name(settings);
-				let record_index = state.find_record_index(name).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 이(가) 없다.", name))?;
+				let record_index = state.find_record_index(name).ok_or_else(|| create_scene_error("objectMissing", format!("Scene3D: 물체 \"{}\" 이(가) 없다.", name), &[name], &[]))?;
 				entry_list.push((state.record_list[record_index].id, changes));
 			}
 			state.change_objects(gl, renderer, entry_list, None)

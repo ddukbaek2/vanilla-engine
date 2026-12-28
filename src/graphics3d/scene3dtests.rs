@@ -381,6 +381,8 @@ fn fbx_models_stand_the_same_in_any_unit_and_axis() {
 	let text = scene.to_json_text();
 	let error_message = scene.find_object("model").expect("물체").set_model(gl, Some("ascii.fbx"), None).err().expect("글로 저장한 FBX");
 	assert!(error_message.contains("ascii.fbx") && error_message.contains("이진(Binary) FBX"), "{}", error_message);
+	let scene_error = crate::graphics3d::sceneerror3d::SceneError3D::find(&error_message).expect("코드");
+	assert_eq!((scene_error.code.as_str(), scene_error.path_list[0].as_str(), scene_error.cause.map(|cause| cause.code).as_deref()), ("modelUnreadable", "ascii.fbx", Some("asciiFbx")));
 	assert!(scene.to_json_text() == text && draw_scene(gl, framebuffer, &scene) == pixels);
 	scene.destroy(gl);
 

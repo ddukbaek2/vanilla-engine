@@ -307,6 +307,7 @@ pub use crate::graphics3d::toon::toonview3d::{ToonView3D, ToonViewDrawCallback, 
 pub use crate::graphics3d::scene3d::{Scene3D, Scene3DLoadHandle, Scene3DOptions, SceneModelWarning3D, SceneObject3D, SceneRaycastFilter3D, SceneRaycastHit3D, SceneRaycastOptions3D, SceneReadFile3D, SceneTask3D};
 pub use crate::graphics3d::scene3dbounds::SceneBounds3D;
 pub use crate::graphics3d::scene3ddocument::SceneSection3D;
+pub use crate::graphics3d::sceneerror3d::SceneError3D;
 pub use crate::graphics3d::toon::meshbuilder::{blend_sphere_normals, create_faceted_chunk_geometry, ToonMeshPiece, ToonOutlineVertexData};
 pub use crate::misc::graphicsqualitygovernor::{GraphicsQuality, GraphicsQualityGovernor};
 pub use crate::misc::fixedstepper::FixedStepper;

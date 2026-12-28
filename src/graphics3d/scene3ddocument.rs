@@ -24,6 +24,7 @@
 //! ```
 //==============================================================================
 use crate::graphics3d::foliagedata::{FOLIAGE_MAXIMUM_LEVELS, FOLIAGE_MAXIMUM_TYPES};
+use crate::graphics3d::sceneerror3d::create_scene_error;
 use crate::graphics3d::terraindata::TERRAIN_MAXIMUM_LAYERS;
 use crate::misc::storagetext::{self, read_array_index_key, JsonSurrogateTable};
 use serde_json::{Map, Value};
@@ -445,10 +446,89 @@ fn is_number_list(value: &Value) -> bool {
 }
 
 //==============================================================================
+/// 칸의 바란 꼴. (SceneError3D 의 코드와 글과 이름들을 낸다)
+//==============================================================================
+#[derive(Clone, Copy)]
+enum SceneExpectation {
+	Number,
+	Boolean,
+	Text,
+	/// 파일의 경로. (글)
+	File(&'static str),
+	Amount,
+	Drawable,
+	Array,
+	Object,
+	Numbers,
+	Weights,
+	Texture,
+	/// 수의 배열. (개수)
+	Vector(usize),
+	/// 정해진 글 가운데 하나.
+	Choice(&'static [&'static str]),
+	FoliageMeshType,
+	Positive,
+	/// 가장 작은 값.
+	Minimum(f64),
+	/// 가장 작은 값과 큰 값, 단위의 글.
+	Range(f64, f64, &'static str),
+	/// 가장 작은 정수와 큰 정수.
+	Integer(f64, f64),
+	/// 가장 작은 정수와 큰 정수, 글.
+	IntegerAs(f64, f64, &'static str),
+	PositiveVector,
+	/// 배열의 것의 이름과 가장 많은 수.
+	Count(&'static str, usize),
+	Color,
+	FoliageCollider,
+	FoliageLevel,
+}
+
+impl SceneExpectation {
+	//==============================================================================
+	/// 코드, 글, 이름들.
+	//==============================================================================
+	fn describe(self) -> (&'static str, String, Vec<String>) {
+		let describe_text = |code: &'static str, text: &str| (code, String::from(text), Vec::new());
+		let describe_range = |code: &'static str, minimum: f64, maximum: f64, text: String| (code, text, vec![minimum.to_string(), maximum.to_string()]);
+		match self {
+			SceneExpectation::Number => describe_text("numberExpected", "수"),
+			SceneExpectation::Boolean => describe_text("booleanExpected", "true 나 false"),
+			SceneExpectation::Text => describe_text("textExpected", "글"),
+			SceneExpectation::File(text) => describe_text("fileExpected", text),
+			SceneExpectation::Amount => describe_text("amountExpected", "0 ~ 1 의 수나 true, false"),
+			SceneExpectation::Drawable => describe_text("drawableExpected", "드로어블의 이름이나 번호"),
+			SceneExpectation::Array => describe_text("arrayExpected", "배열"),
+			SceneExpectation::Object => describe_text("objectExpected", "객체"),
+			SceneExpectation::Numbers => describe_text("numberArrayExpected", "수의 배열"),
+			SceneExpectation::Weights => describe_text("weightsExpected", "이름마다 수인 객체"),
+			SceneExpectation::Texture => describe_text("textureExpected", "그림 파일의 경로나 { file, isRepeated, isMipmapped, isFiltered, anisotropy }"),
+			SceneExpectation::Vector(length) => ("vectorExpected", format!("수 {} 개의 배열", length), vec![length.to_string()]),
+			SceneExpectation::Choice(choice_list) => {
+				let choice_text = choice_list.iter().map(|choice| format!("\"{}\"", choice)).collect::<Vec<String>>().join(", ");
+				("choiceExpected", format!("{} 가운데 하나", choice_text), choice_list.iter().copied().map(String::from).collect())
+			}
+			SceneExpectation::FoliageMeshType => ("choiceExpected", String::from("\"grassTuft\" 나 \"crossPlane\""), vec![String::from("grassTuft"), String::from("crossPlane")]),
+			SceneExpectation::Positive => describe_text("positiveNumberExpected", "0 보다 큰 수"),
+			SceneExpectation::Minimum(minimum) => ("minimumNumberExpected", format!("{} 이상의 수", minimum), vec![minimum.to_string()]),
+			SceneExpectation::Range(minimum, maximum, unit_text) => describe_range("numberRangeExpected", minimum, maximum, format!("{} ~ {} 의 {}", minimum, maximum, unit_text)),
+			SceneExpectation::Integer(minimum, maximum) => describe_range("integerRangeExpected", minimum, maximum, format!("{} ~ {} 의 정수", minimum, maximum)),
+			SceneExpectation::IntegerAs(minimum, maximum, text) => describe_range("integerRangeExpected", minimum, maximum, String::from(text)),
+			SceneExpectation::PositiveVector => ("positiveVectorExpected", String::from("0 보다 큰 수 3 개의 배열"), vec![String::from("3")]),
+			SceneExpectation::Count(item_text, maximum) => ("itemCountExpected", format!("{} {} 개까지의 배열", item_text, maximum), vec![maximum.to_string()]),
+			SceneExpectation::Color => describe_text("colorExpected", "\"#rrggbb\" 꼴의 글"),
+			SceneExpectation::FoliageCollider => describe_text("foliageColliderExpected", "size 를 적은 box, radius 를 적은 sphere, radius 와 height 를 적은 capsule, none 가운데 하나"),
+			SceneExpectation::FoliageLevel => describe_text("foliageLevelExpected", "model 이나 mesh 하나를 적은 객체"),
+		}
+	}
+}
+
+//==============================================================================
 /// 틀린 칸의 글. (자리와 바란 꼴)
 //==============================================================================
-fn create_invalid_error(path: &str, expectation: &str) -> String {
-	format!("Scene3D: {} 은(는) {} 이어야 한다.", path, expectation)
+fn create_invalid_error(path: &str, expectation: SceneExpectation) -> String {
+	let (code, expectation_text, name_list) = expectation.describe();
+	create_scene_error(code, format!("Scene3D: {} 은(는) {} 이어야 한다.", path, expectation_text), &name_list.iter().map(String::as_str).collect::<Vec<&str>>(), &[path])
 }
 
 //==============================================================================
@@ -470,36 +550,35 @@ pub(crate) fn check_scene_value(value: &Value, value_type: SceneValueType, path:
 		Choice(choice_list) => {
 			let is_valid = value.as_str().is_some_and(|text| choice_list.contains(&text));
 			if !is_valid {
-				let choice_text = choice_list.iter().map(|choice| format!("\"{}\"", choice)).collect::<Vec<String>>().join(", ");
-				return Err(create_invalid_error(path, &format!("{} 가운데 하나", choice_text)));
+				return Err(create_invalid_error(path, SceneExpectation::Choice(choice_list)));
 			}
-			(true, "")
+			return Ok(());
 		}
 		List(item_type) => {
 			let Some(items) = value.as_array() else {
-				return Err(create_invalid_error(path, "배열"));
+				return Err(create_invalid_error(path, SceneExpectation::Array));
 			};
 			for (index, item) in items.iter().enumerate() {
 				check_scene_value(item, *item_type, &format!("{}[{}]", path, index))?;
 			}
-			(true, "")
+			return Ok(());
 		}
 		Table(table) => {
 			let Some(record) = value.as_object() else {
-				return Err(create_invalid_error(path, "객체"));
+				return Err(create_invalid_error(path, SceneExpectation::Object));
 			};
 			check_scene_record(record, table, path)?;
-			(true, "")
+			return Ok(());
 		}
-		Number => (value.is_number(), "수"),
-		Boolean => (value.is_boolean(), "true 나 false"),
-		Text => (value.is_string(), "글"),
-		File => (value.as_str().is_some_and(|text| !text.is_empty()), "씬 파일에서 본 파일 경로"),
-		Amount => (value.is_number() || value.is_boolean(), "0 ~ 1 의 수나 true, false"),
-		Drawable => (value.is_string() || value.as_f64().is_some_and(|number| number >= 0.0 && number.fract() == 0.0), "드로어블의 이름이나 번호"),
-		Numbers => (is_number_list(value), "수의 배열"),
-		Weights => (value.as_object().is_some_and(|record| record.values().all(Value::is_number)), "이름마다 수인 객체"),
-		Record => (value.is_object(), "객체"),
+		Number => (value.is_number(), SceneExpectation::Number),
+		Boolean => (value.is_boolean(), SceneExpectation::Boolean),
+		Text => (value.is_string(), SceneExpectation::Text),
+		File => (value.as_str().is_some_and(|text| !text.is_empty()), SceneExpectation::File("씬 파일에서 본 파일 경로")),
+		Amount => (value.is_number() || value.is_boolean(), SceneExpectation::Amount),
+		Drawable => (value.is_string() || value.as_f64().is_some_and(|number| number >= 0.0 && number.fract() == 0.0), SceneExpectation::Drawable),
+		Numbers => (is_number_list(value), SceneExpectation::Numbers),
+		Weights => (value.as_object().is_some_and(|record| record.values().all(Value::is_number)), SceneExpectation::Weights),
+		Record => (value.is_object(), SceneExpectation::Object),
 		Texture => {
 			let is_valid = match value {
 				Value::Object(record) => {
@@ -510,17 +589,17 @@ pub(crate) fn check_scene_value(value: &Value, value_type: SceneValueType, path:
 					value.as_str().is_some_and(|text| !text.is_empty())
 				}
 			};
-			(is_valid, "그림 파일의 경로나 { file, isRepeated, isMipmapped, isFiltered, anisotropy }")
+			(is_valid, SceneExpectation::Texture)
 		}
 		Material => {
 			check_scene_material(value, path)?;
-			(true, "")
+			return Ok(());
 		}
 		Vector(length) => {
 			if !is_number_list(value) || value.as_array().map_or(0, Vec::len) != length {
-				return Err(create_invalid_error(path, &format!("수 {} 개의 배열", length)));
+				return Err(create_invalid_error(path, SceneExpectation::Vector(length)));
 			}
-			(true, "")
+			return Ok(());
 		}
 	};
 	if is_valid { Ok(()) } else { Err(create_invalid_error(path, expectation)) }
@@ -544,7 +623,7 @@ pub(crate) fn check_scene_record(record: &Map<String, Value>, table: SceneTable,
 //==============================================================================
 pub(crate) fn check_scene_material(material: &Value, path: &str) -> Result<(), String> {
 	let Some(record) = material.as_object() else {
-		return Err(create_invalid_error(path, "객체"));
+		return Err(create_invalid_error(path, SceneExpectation::Object));
 	};
 	check_scene_record(record, MATERIAL_HEAD_TABLE, path)?;
 	check_scene_record(record, MATERIAL_STATE_TABLE, path)?;
@@ -564,12 +643,12 @@ pub(crate) fn read_material_type(material: &Value) -> &str {
 pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), String> {
 	check_scene_value(object, Table(OBJECT_TABLE), path)?;
 	if object.get("model").is_some_and(Value::is_string) && object.get("mesh").is_some_and(Value::is_object) {
-		return Err(format!("Scene3D: {} 에 model 과 mesh 가 같이 있다. 하나만 적는다.", path));
+		return Err(create_scene_error("meshWithModel", format!("Scene3D: {} 에 model 과 mesh 가 같이 있다. 하나만 적는다.", path), &[], &[path]));
 	}
 	check_scene_mesh(object, path)?;
 	if object.get("prefab").is_some_and(Value::is_string) {
 		if let Some(excluded_name) = PREFAB_EXCLUDED_NAME_LIST.into_iter().find(|name| read_given(object, name).is_some()) {
-			return Err(format!("Scene3D: {} 에 prefab 과 {} 이(가) 같이 있다. 프리팹을 놓은 물체에는 자리와 보임, tag, userData 만 적는다.", path, excluded_name));
+			return Err(create_scene_error("excludedWithPrefab", format!("Scene3D: {} 에 prefab 과 {} 이(가) 같이 있다. 프리팹을 놓은 물체에는 자리와 보임, tag, userData 만 적는다.", path, excluded_name), &[excluded_name], &[path]));
 		}
 	}
 	if let Some(terrain) = object.get("terrain").filter(|terrain| terrain.is_object()) {
@@ -591,13 +670,13 @@ fn check_scene_mesh(object: &Value, path: &str) -> Result<(), String> {
 	};
 	let mesh_path = format!("{}.mesh", path);
 	for name in ["width", "height", "depth", "openingWidth", "openingHeight"] {
-		check_range(mesh, name, &mesh_path, &|value| value > 0.0, "0 보다 큰 수")?;
+		check_range(mesh, name, &mesh_path, &|value| value > 0.0, SceneExpectation::Positive)?;
 	}
 	for name in ["openingBottom", "archHeight"] {
-		check_range(mesh, name, &mesh_path, &|value| value >= 0.0, "0 이상의 수")?;
+		check_range(mesh, name, &mesh_path, &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
 	}
-	check_range(mesh, "stepCount", &mesh_path, &|value| value.fract() == 0.0 && (1.0..=256.0).contains(&value), "1 ~ 256 의 정수")?;
-	check_range(mesh, "archSegments", &mesh_path, &|value| value.fract() == 0.0 && (1.0..=64.0).contains(&value), "1 ~ 64 의 정수")
+	check_range(mesh, "stepCount", &mesh_path, &|value| value.fract() == 0.0 && (1.0..=256.0).contains(&value), SceneExpectation::Integer(1.0, 256.0))?;
+	check_range(mesh, "archSegments", &mesh_path, &|value| value.fract() == 0.0 && (1.0..=64.0).contains(&value), SceneExpectation::Integer(1.0, 64.0))
 }
 
 //==============================================================================
@@ -609,34 +688,34 @@ fn check_scene_collider(object: &Value, path: &str) -> Result<(), String> {
 	};
 	let collider_path = format!("{}.collider", path);
 	let collider_type = collider.get("type").and_then(Value::as_str).unwrap_or("");
-	let fail = |reason: &str| Err(format!("Scene3D: {} 을(를) 쓸 수 없다. {}", collider_path, reason));
+	let fail = |code: &str, reason: &str| Err(create_scene_error(code, format!("Scene3D: {} 을(를) 쓸 수 없다. {}", collider_path, reason), &[], &[&collider_path]));
 	let is_table = |name: &str| object.get(name).is_some_and(Value::is_object);
 	check_collider_values(collider, &collider_path)?;
-	check_range(collider, "maximumVertices", &collider_path, &|value| value.fract() == 0.0 && (4.0..=64.0).contains(&value), "4 ~ 64 의 정수")?;
+	check_range(collider, "maximumVertices", &collider_path, &|value| value.fract() == 0.0 && (4.0..=64.0).contains(&value), SceneExpectation::Integer(4.0, 64.0))?;
 	if collider_type == "none" {
 		return Ok(());
 	}
 	if object.get("prefab").is_some_and(Value::is_string) {
-		return fail("프리팹을 놓은 물체에는 type 이 none 인 것(안의 충돌을 모두 끄기)만 적는다. 모양은 원본 파일이 정한다.");
+		return fail("colliderOnPrefab", "프리팹을 놓은 물체에는 type 이 none 인 것(안의 충돌을 모두 끄기)만 적는다. 모양은 원본 파일이 정한다.");
 	}
 	if is_table("foliage") {
-		return fail("뿌리기의 충돌은 foliage.types 의 종류마다 collider 로 적는다.");
+		return fail("colliderOnFoliage", "뿌리기의 충돌은 foliage.types 의 종류마다 collider 로 적는다.");
 	}
 	if is_table("terrain") {
 		if !collider_type.is_empty() && collider_type != "heightField" {
-			return fail("지형의 충돌은 heightField 뿐이다.");
+			return fail("colliderOnTerrain", "지형의 충돌은 heightField 뿐이다.");
 		}
 		return Ok(());
 	}
 	if collider_type == "heightField" {
-		return fail("heightField 는 terrain 이 있는 물체에만 적는다.");
+		return fail("heightFieldWithoutTerrain", "heightField 는 terrain 이 있는 물체에만 적는다.");
 	}
 	if object.get("model").is_some_and(Value::is_string) || is_table("mesh") || object.get("isSlot").and_then(Value::as_bool) == Some(true) {
 		return Ok(());
 	}
 	// 모형도 도형도 없는 물체. (모양을 잴 것이 없어 크기를 모두 적어야 한다)
 	if !is_collider_sized(collider, collider_type) {
-		return fail("모형도 도형도 없는 물체에는 size 를 적은 box, radius 를 적은 sphere, radius 와 height 를 적은 capsule 만 된다.");
+		return fail("colliderSizeMissing", "모형도 도형도 없는 물체에는 size 를 적은 box, radius 를 적은 sphere, radius 와 height 를 적은 capsule 만 된다.");
 	}
 	Ok(())
 }
@@ -659,7 +738,7 @@ fn is_collider_sized(collider: &Value, collider_type: &str) -> bool {
 //==============================================================================
 fn check_size(record: &Value, record_path: &str) -> Result<(), String> {
 	match record.get("size").and_then(Value::as_array) {
-		Some(values) if !values.iter().all(|value| value.as_f64().is_some_and(|value| value > 0.0)) => Err(create_invalid_error(&format!("{}.size", record_path), "0 보다 큰 수 3 개의 배열")),
+		Some(values) if !values.iter().all(|value| value.as_f64().is_some_and(|value| value > 0.0)) => Err(create_invalid_error(&format!("{}.size", record_path), SceneExpectation::PositiveVector)),
 		_ => Ok(()),
 	}
 }
@@ -670,13 +749,13 @@ fn check_size(record: &Value, record_path: &str) -> Result<(), String> {
 fn check_collider_values(collider: &Value, path: &str) -> Result<(), String> {
 	let is_bits = |value: f64| value.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&value);
 	check_size(collider, path)?;
-	check_range(collider, "radius", path, &|value| value > 0.0, "0 보다 큰 수")?;
-	check_range(collider, "height", path, &|value| value > 0.0, "0 보다 큰 수")?;
-	check_range(collider, "friction", path, &|value| value >= 0.0, "0 이상의 수")?;
-	check_range(collider, "restitution", path, &|value| value >= 0.0, "0 이상의 수")?;
-	check_range(collider, "categoryBits", path, &is_bits, "0 ~ 4294967295 의 정수")?;
-	check_range(collider, "maskBits", path, &is_bits, "0 ~ 4294967295 의 정수")?;
-	check_range(collider, "groupIndex", path, &|value| value.fract() == 0.0 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value), "32 비트 정수")
+	check_range(collider, "radius", path, &|value| value > 0.0, SceneExpectation::Positive)?;
+	check_range(collider, "height", path, &|value| value > 0.0, SceneExpectation::Positive)?;
+	check_range(collider, "friction", path, &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
+	check_range(collider, "restitution", path, &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
+	check_range(collider, "categoryBits", path, &is_bits, SceneExpectation::Integer(0.0, 4294967295.0))?;
+	check_range(collider, "maskBits", path, &is_bits, SceneExpectation::Integer(0.0, 4294967295.0))?;
+	check_range(collider, "groupIndex", path, &|value| value.fract() == 0.0 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value), SceneExpectation::IntegerAs(f64::from(i32::MIN), f64::from(i32::MAX), "32 비트 정수"))
 }
 
 //==============================================================================
@@ -686,7 +765,7 @@ fn check_foliage_collider(collider: &Value, path: &str) -> Result<(), String> {
 	let collider_type = collider.get("type").and_then(Value::as_str).unwrap_or("");
 	check_collider_values(collider, path)?;
 	if collider_type != "none" && !is_collider_sized(collider, collider_type) {
-		return Err(create_invalid_error(path, "size 를 적은 box, radius 를 적은 sphere, radius 와 height 를 적은 capsule, none 가운데 하나"));
+		return Err(create_invalid_error(path, SceneExpectation::FoliageCollider));
 	}
 	Ok(())
 }
@@ -696,17 +775,17 @@ fn check_foliage_collider(collider: &Value, path: &str) -> Result<(), String> {
 //==============================================================================
 fn check_scene_object_navigation(object: &Value, path: &str) -> Result<(), String> {
 	let is_area = |value: f64| value.fract() == 0.0 && (0.0..NAVIGATION_AREA_COUNT as f64).contains(&value);
-	let area_text = format!("0 ~ {} 의 정수", NAVIGATION_AREA_COUNT - 1);
+	let area_expectation = SceneExpectation::Integer(0.0, (NAVIGATION_AREA_COUNT - 1) as f64);
 	if let Some(navigation) = object.get("navigation") {
-		check_range(navigation, "area", &format!("{}.navigation", path), &is_area, &area_text)?;
+		check_range(navigation, "area", &format!("{}.navigation", path), &is_area, area_expectation)?;
 	}
 	if let Some(volume) = object.get("navigationVolume").filter(|volume| volume.is_object()) {
 		let volume_path = format!("{}.navigationVolume", path);
 		if !volume.get("size").is_some_and(Value::is_array) {
-			return Err(create_invalid_error(&format!("{}.size", volume_path), "0 보다 큰 수 3 개의 배열"));
+			return Err(create_invalid_error(&format!("{}.size", volume_path), SceneExpectation::PositiveVector));
 		}
 		check_size(volume, &volume_path)?;
-		check_range(volume, "area", &volume_path, &is_area, &area_text)?;
+		check_range(volume, "area", &volume_path, &is_area, area_expectation)?;
 	}
 	Ok(())
 }
@@ -720,22 +799,22 @@ fn check_scene_object_navigation(object: &Value, path: &str) -> Result<(), Strin
 pub(crate) fn check_scene_navigation(navigation: &Value) -> Result<(), String> {
 	check_scene_value(navigation, Table(NAVIGATION_TABLE), "navigation")?;
 	for name in ["agentHeight", "cellSize"] {
-		check_range(navigation, name, "navigation", &|value| value > 0.0, "0 보다 큰 수")?;
+		check_range(navigation, name, "navigation", &|value| value > 0.0, SceneExpectation::Positive)?;
 	}
 	for name in ["agentRadius", "stepHeight", "minimumRegionArea", "edgeMaximumError", "detailSampleDistance", "detailMaximumError"] {
-		check_range(navigation, name, "navigation", &|value| value >= 0.0, "0 이상의 수")?;
+		check_range(navigation, name, "navigation", &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
 	}
-	check_range(navigation, "slopeLimit", "navigation", &|value| (0.0..=std::f64::consts::FRAC_PI_2).contains(&value), "0 ~ 1.5707963267948966 의 라디안")?;
-	check_range(navigation, "tileSize", "navigation", &|value| value.fract() == 0.0 && (16.0..=256.0).contains(&value), "16 ~ 256 의 정수")?;
+	check_range(navigation, "slopeLimit", "navigation", &|value| (0.0..=std::f64::consts::FRAC_PI_2).contains(&value), SceneExpectation::Range(0.0, std::f64::consts::FRAC_PI_2, "라디안"))?;
+	check_range(navigation, "tileSize", "navigation", &|value| value.fract() == 0.0 && (16.0..=256.0).contains(&value), SceneExpectation::Integer(16.0, 256.0))?;
 	let mut index_set: HashSet<u64> = HashSet::new();
 	for (position, area) in navigation.get("areas").and_then(Value::as_array).into_iter().flatten().enumerate() {
 		let area_path = format!("navigation.areas[{}]", position);
 		let index = area.get("index").and_then(Value::as_f64).filter(|index| index.fract() == 0.0 && (1.0..NAVIGATION_AREA_COUNT as f64).contains(index));
-		let index = index.ok_or_else(|| create_invalid_error(&format!("{}.index", area_path), &format!("1 ~ {} 의 정수", NAVIGATION_AREA_COUNT - 1)))? as u64;
+		let index = index.ok_or_else(|| create_invalid_error(&format!("{}.index", area_path), SceneExpectation::Integer(1.0, (NAVIGATION_AREA_COUNT - 1) as f64)))? as u64;
 		if !index_set.insert(index) {
-			return Err(format!("Scene3D: navigation.areas 에 구역 {} 이(가) 겹친다.", index));
+			return Err(create_scene_error("areaRepeated", format!("Scene3D: navigation.areas 에 구역 {} 이(가) 겹친다.", index), &[&index.to_string()], &["navigation.areas"]));
 		}
-		check_range(area, "cost", &area_path, &|value| value > 0.0, "0 보다 큰 수")?;
+		check_range(area, "cost", &area_path, &|value| value > 0.0, SceneExpectation::Positive)?;
 	}
 	Ok(())
 }
@@ -746,31 +825,31 @@ pub(crate) fn check_scene_navigation(navigation: &Value) -> Result<(), String> {
 fn check_scene_terrain(object: &Value, terrain: &Value, path: &str) -> Result<(), String> {
 	let terrain_path = format!("{}.terrain", path);
 	if let Some(excluded_name) = TERRAIN_EXCLUDED_NAME_LIST.into_iter().find(|name| read_given(object, name).is_some()) {
-		return Err(format!("Scene3D: {} 에 terrain 과 {} 이(가) 같이 있다. 지형의 모양과 재질은 terrain 에만 적는다.", path, excluded_name));
+		return Err(create_scene_error("excludedWithTerrain", format!("Scene3D: {} 에 terrain 과 {} 이(가) 같이 있다. 지형의 모양과 재질은 terrain 에만 적는다.", path, excluded_name), &[excluded_name], &[path]));
 	}
 	if !terrain.get("file").is_some_and(Value::is_string) {
-		return Err(create_invalid_error(&format!("{}.file", terrain_path), "지형 자료 파일의 경로"));
+		return Err(create_invalid_error(&format!("{}.file", terrain_path), SceneExpectation::File("지형 자료 파일의 경로")));
 	}
-	check_scene_upright(object, path, "지형은", "크기는 지형 자료의 가로와 세로로 정한다")?;
+	check_scene_upright(object, path, "terrain", "지형은", "크기는 지형 자료의 가로와 세로로 정한다")?;
 	let is_unit = |value: f64| (0.0..=1.0).contains(&value);
 	let layers = read_terrain_layers(terrain);
 	if layers.len() > TERRAIN_MAXIMUM_LAYERS {
-		return Err(create_invalid_error(&format!("{}.layers", terrain_path), &format!("레이어 {} 개까지의 배열", TERRAIN_MAXIMUM_LAYERS)));
+		return Err(create_invalid_error(&format!("{}.layers", terrain_path), SceneExpectation::Count("레이어", TERRAIN_MAXIMUM_LAYERS)));
 	}
-	check_range(terrain, "textureSize", &terrain_path, &|value| value.fract() == 0.0 && (1.0..=4096.0).contains(&value), "1 ~ 4096 의 정수")?;
-	check_range(terrain, "patchSize", &terrain_path, &|value| value >= 1.0, "1 이상의 수")?;
-	check_range(terrain, "anisotropy", &terrain_path, &|value| value >= 1.0, "1 이상의 수")?;
-	check_range(terrain, "pixelError", &terrain_path, &|value| value >= 0.0, "0 이상의 수")?;
-	check_range(terrain, "heightTransition", &terrain_path, &is_unit, "0 ~ 1 의 수")?;
-	check_range(terrain, "triplanarSharpness", &terrain_path, &|value| (1.0..=16.0).contains(&value), "1 ~ 16 의 수")?;
+	check_range(terrain, "textureSize", &terrain_path, &|value| value.fract() == 0.0 && (1.0..=4096.0).contains(&value), SceneExpectation::Integer(1.0, 4096.0))?;
+	check_range(terrain, "patchSize", &terrain_path, &|value| value >= 1.0, SceneExpectation::Minimum(1.0))?;
+	check_range(terrain, "anisotropy", &terrain_path, &|value| value >= 1.0, SceneExpectation::Minimum(1.0))?;
+	check_range(terrain, "pixelError", &terrain_path, &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
+	check_range(terrain, "heightTransition", &terrain_path, &is_unit, SceneExpectation::Range(0.0, 1.0, "수"))?;
+	check_range(terrain, "triplanarSharpness", &terrain_path, &|value| (1.0..=16.0).contains(&value), SceneExpectation::Range(1.0, 16.0, "수"))?;
 	for (index, layer) in layers.iter().enumerate() {
 		let layer_path = format!("{}.layers[{}]", terrain_path, index);
 		if !layer.is_object() {
-			return Err(create_invalid_error(&layer_path, "객체"));
+			return Err(create_invalid_error(&layer_path, SceneExpectation::Object));
 		}
-		check_range(layer, "tileSize", &layer_path, &|value| value > 0.0, "0 보다 큰 수")?;
-		check_range(layer, "roughness", &layer_path, &is_unit, "0 ~ 1 의 수")?;
-		check_range(layer, "metallic", &layer_path, &is_unit, "0 ~ 1 의 수")?;
+		check_range(layer, "tileSize", &layer_path, &|value| value > 0.0, SceneExpectation::Positive)?;
+		check_range(layer, "roughness", &layer_path, &is_unit, SceneExpectation::Range(0.0, 1.0, "수"))?;
+		check_range(layer, "metallic", &layer_path, &is_unit, SceneExpectation::Range(0.0, 1.0, "수"))?;
 	}
 	Ok(())
 }
@@ -778,13 +857,13 @@ fn check_scene_terrain(object: &Value, terrain: &Value, path: &str) -> Result<()
 //==============================================================================
 /// 옮기기만 하는 물체의 돌림과 크기 살피기. (지형, 뿌리기)
 //==============================================================================
-fn check_scene_upright(object: &Value, path: &str, subject: &str, size_text: &str) -> Result<(), String> {
+fn check_scene_upright(object: &Value, path: &str, kind: &str, subject: &str, size_text: &str) -> Result<(), String> {
 	let is_every_number = |name: &str, count: usize, expected: f64| object.get(name).and_then(Value::as_array).is_none_or(|values| values.iter().take(count).all(|value| value.as_f64() == Some(expected)));
 	if !is_every_number("rotation", 3, 0.0) {
-		return Err(format!("Scene3D: {}.rotation 이 돌아 있다. {} 옮기기만 하고 돌리지 못한다.", path, subject));
+		return Err(create_scene_error(&format!("{}Rotated", kind), format!("Scene3D: {}.rotation 이 돌아 있다. {} 옮기기만 하고 돌리지 못한다.", path, subject), &[], &[&format!("{}.rotation", path)]));
 	}
 	if !is_every_number("scale", 3, 1.0) {
-		return Err(format!("Scene3D: {}.scale 이 1 이 아니다. {} 늘리지 못한다. ({})", path, subject, size_text));
+		return Err(create_scene_error(&format!("{}Scaled", kind), format!("Scene3D: {}.scale 이 1 이 아니다. {} 늘리지 못한다. ({})", path, subject, size_text), &[], &[&format!("{}.scale", path)]));
 	}
 	Ok(())
 }
@@ -792,7 +871,7 @@ fn check_scene_upright(object: &Value, path: &str, subject: &str, size_text: &st
 //==============================================================================
 /// 적은 칸의 값이 되는 범위인지 살피기.
 //==============================================================================
-fn check_range(record: &Value, name: &str, record_path: &str, is_valid: &dyn Fn(f64) -> bool, expectation: &str) -> Result<(), String> {
+fn check_range(record: &Value, name: &str, record_path: &str, is_valid: &dyn Fn(f64) -> bool, expectation: SceneExpectation) -> Result<(), String> {
 	match record.get(name).and_then(Value::as_f64) {
 		Some(value) if !is_valid(value) => Err(create_invalid_error(&format!("{}.{}", record_path, name), expectation)),
 		_ => Ok(()),
@@ -805,36 +884,36 @@ fn check_range(record: &Value, name: &str, record_path: &str, is_valid: &dyn Fn(
 fn check_scene_foliage(object: &Value, foliage: &Value, path: &str) -> Result<(), String> {
 	let foliage_path = format!("{}.foliage", path);
 	if let Some(excluded_name) = FOLIAGE_EXCLUDED_NAME_LIST.into_iter().find(|name| read_given(object, name).is_some()) {
-		return Err(format!("Scene3D: {} 에 foliage 와 {} 이(가) 같이 있다. 뿌리기의 모양과 재질은 foliage 에만 적는다.", path, excluded_name));
+		return Err(create_scene_error("excludedWithFoliage", format!("Scene3D: {} 에 foliage 와 {} 이(가) 같이 있다. 뿌리기의 모양과 재질은 foliage 에만 적는다.", path, excluded_name), &[excluded_name], &[path]));
 	}
 	if !foliage.get("file").is_some_and(Value::is_string) {
-		return Err(create_invalid_error(&format!("{}.file", foliage_path), "뿌리기 자료 파일의 경로"));
+		return Err(create_invalid_error(&format!("{}.file", foliage_path), SceneExpectation::File("뿌리기 자료 파일의 경로")));
 	}
-	check_scene_upright(object, path, "뿌리기는", "크기는 심은 것마다 정한다")?;
+	check_scene_upright(object, path, "foliage", "뿌리기는", "크기는 심은 것마다 정한다")?;
 	if let Some(wind) = foliage.get("wind") {
-		check_range(wind, "strength", &format!("{}.wind", foliage_path), &|value| (0.0..=1.0).contains(&value), "0 ~ 1 의 수")?;
+		check_range(wind, "strength", &format!("{}.wind", foliage_path), &|value| (0.0..=1.0).contains(&value), SceneExpectation::Range(0.0, 1.0, "수"))?;
 	}
 	let types = read_foliage_types(foliage);
 	if types.len() > FOLIAGE_MAXIMUM_TYPES {
-		return Err(create_invalid_error(&format!("{}.types", foliage_path), &format!("종류 {} 개까지의 배열", FOLIAGE_MAXIMUM_TYPES)));
+		return Err(create_invalid_error(&format!("{}.types", foliage_path), SceneExpectation::Count("종류", FOLIAGE_MAXIMUM_TYPES)));
 	}
 	for (type_index, foliage_type) in types.iter().enumerate() {
 		let type_path = format!("{}.types[{}]", foliage_path, type_index);
 		if !foliage_type.is_object() {
-			return Err(create_invalid_error(&type_path, "객체"));
+			return Err(create_invalid_error(&type_path, SceneExpectation::Object));
 		}
 		if let Some(collider) = foliage_type.get("collider").filter(|collider| collider.is_object()) {
 			check_foliage_collider(collider, &format!("{}.collider", type_path))?;
 		}
 		let levels = read_foliage_levels(foliage_type);
 		if levels.len() > FOLIAGE_MAXIMUM_LEVELS {
-			return Err(create_invalid_error(&format!("{}.levels", type_path), &format!("단계 {} 개까지의 배열", FOLIAGE_MAXIMUM_LEVELS)));
+			return Err(create_invalid_error(&format!("{}.levels", type_path), SceneExpectation::Count("단계", FOLIAGE_MAXIMUM_LEVELS)));
 		}
 		for (level_index, level) in levels.iter().enumerate() {
 			let level_path = format!("{}.levels[{}]", type_path, level_index);
 			let mesh = level.get("mesh").filter(|mesh| mesh.is_object());
 			if level.get("model").is_some_and(Value::is_string) == mesh.is_some() {
-				return Err(create_invalid_error(&level_path, "model 이나 mesh 하나를 적은 객체"));
+				return Err(create_invalid_error(&level_path, SceneExpectation::FoliageLevel));
 			}
 			if let Some(mesh) = mesh {
 				check_foliage_mesh(mesh, &format!("{}.mesh", level_path))?;
@@ -849,23 +928,23 @@ fn check_scene_foliage(object: &Value, foliage: &Value, path: &str) -> Result<()
 //==============================================================================
 fn check_foliage_mesh(mesh: &Value, path: &str) -> Result<(), String> {
 	let Some(mesh_type) = mesh.get("type").and_then(Value::as_str) else {
-		return Err(create_invalid_error(&format!("{}.type", path), "\"grassTuft\" 나 \"crossPlane\""));
+		return Err(create_invalid_error(&format!("{}.type", path), SceneExpectation::FoliageMeshType));
 	};
 	for name in ["height", "bladeWidth", "width"] {
-		check_range(mesh, name, path, &|value| value > 0.0, "0 보다 큰 수")?;
+		check_range(mesh, name, path, &|value| value > 0.0, SceneExpectation::Positive)?;
 	}
 	for name in ["radius", "bend"] {
-		check_range(mesh, name, path, &|value| value >= 0.0, "0 이상의 수")?;
+		check_range(mesh, name, path, &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
 	}
 	for (name, maximum) in [("bladeCount", 256.0), ("planeCount", 8.0), ("segmentCount", if mesh_type == "grassTuft" { 8.0 } else { 16.0 })] {
-		check_range(mesh, name, path, &|value| value.fract() == 0.0 && (1.0..=maximum).contains(&value), &format!("1 ~ {} 의 정수", maximum))?;
+		check_range(mesh, name, path, &|value| value.fract() == 0.0 && (1.0..=maximum).contains(&value), SceneExpectation::Integer(1.0, maximum))?;
 	}
-	check_range(mesh, "groundNormal", path, &|value| (0.0..=1.0).contains(&value), "0 ~ 1 의 수")?;
-	check_range(mesh, "seed", path, &|value| value.fract() == 0.0 && (0.0..=f64::from(i32::MAX)).contains(&value), "0 이상의 정수")?;
+	check_range(mesh, "groundNormal", path, &|value| (0.0..=1.0).contains(&value), SceneExpectation::Range(0.0, 1.0, "수"))?;
+	check_range(mesh, "seed", path, &|value| value.fract() == 0.0 && (0.0..=f64::from(i32::MAX)).contains(&value), SceneExpectation::IntegerAs(0.0, f64::from(i32::MAX), "0 이상의 정수"))?;
 	for name in ["rootColor", "tipColor", "color"] {
 		let is_color = |color: &str| color.len() == 7 && color.starts_with('#') && color[1..].bytes().all(|digit| digit.is_ascii_hexdigit());
 		if mesh.get(name).and_then(Value::as_str).is_some_and(|color| !is_color(color)) {
-			return Err(create_invalid_error(&format!("{}.{}", path, name), "\"#rrggbb\" 꼴의 글"));
+			return Err(create_invalid_error(&format!("{}.{}", path, name), SceneExpectation::Color));
 		}
 	}
 	Ok(())
@@ -913,7 +992,7 @@ pub(crate) fn check_scene_section(section: SceneSection3D, values: &Value) -> Re
 	if section == SceneSection3D::Fog && values.is_object() {
 		for name in ["color", "startDistance", "endDistance"] {
 			if read_given(values, name).is_none() {
-				return Err(format!("Scene3D: fog.{} 이(가) 없다. 안개는 color, startDistance, endDistance 를 모두 적는다.", name));
+				return Err(create_scene_error("fogIncomplete", format!("Scene3D: fog.{} 이(가) 없다. 안개는 color, startDistance, endDistance 를 모두 적는다.", name), &[name], &[&format!("fog.{}", name)]));
 			}
 		}
 	}
@@ -928,10 +1007,10 @@ fn check_names(list: &[Value], path: &str) -> Result<(), String> {
 	for (index, item) in list.iter().enumerate() {
 		let name = item.get("name").and_then(Value::as_str).unwrap_or("");
 		if name.is_empty() {
-			return Err(format!("Scene3D: {}[{}].name 이(가) 없다.", path, index));
+			return Err(create_scene_error("nameMissing", format!("Scene3D: {}[{}].name 이(가) 없다.", path, index), &[], &[&format!("{}[{}].name", path, index)]));
 		}
 		if !name_set.insert(name) {
-			return Err(format!("Scene3D: {} 에 이름 \"{}\" 이(가) 겹친다.", path, name));
+			return Err(create_scene_error("nameRepeated", format!("Scene3D: {} 에 이름 \"{}\" 이(가) 겹친다.", path, name), &[name], &[&format!("{}[{}].name", path, index)]));
 		}
 	}
 	Ok(())
@@ -962,10 +1041,10 @@ pub(crate) fn check_scene_parents<'v>(object_list: &[&'v Value], find_object: im
 				break;
 			}
 			let Some(parent) = find_object(parent_name) else {
-				return Err(format!("Scene3D: 물체 \"{}\" 의 부모 \"{}\" 이(가) 없다.", read_scene_name(current), parent_name));
+				return Err(create_scene_error("parentMissing", format!("Scene3D: 물체 \"{}\" 의 부모 \"{}\" 이(가) 없다.", read_scene_name(current), parent_name), &[parent_name], &[&format!("objects \"{}\".parent", read_scene_name(current))]));
 			};
 			if !visited_set.insert(parent_name) {
-				return Err(format!("Scene3D: 물체 \"{}\" 의 부모가 돌고 돈다.", read_scene_name(object)));
+				return Err(create_scene_error("parentCycle", format!("Scene3D: 물체 \"{}\" 의 부모가 돌고 돈다.", read_scene_name(object)), &[read_scene_name(object)], &[&format!("objects \"{}\".parent", read_scene_name(object))]));
 			}
 			current = parent;
 		}
@@ -985,7 +1064,7 @@ pub(crate) fn check_scene_parents<'v>(object_list: &[&'v Value], find_object: im
 pub(crate) fn check_scene_attachments(list: &[Value], list_name: &str, has_object: impl Fn(&str) -> bool) -> Result<(), String> {
 	for (index, item) in list.iter().enumerate() {
 		if let Some(parent_name) = item.get("parent").and_then(Value::as_str).filter(|parent_name| !has_object(parent_name)) {
-			return Err(format!("Scene3D: {}[{}] 의 부모 \"{}\" 이(가) objects 에 없다.", list_name, index, parent_name));
+			return Err(create_scene_error("parentMissing", format!("Scene3D: {}[{}] 의 부모 \"{}\" 이(가) objects 에 없다.", list_name, index, parent_name), &[parent_name], &[&format!("{}[{}].parent", list_name, index)]));
 		}
 	}
 	Ok(())
@@ -1008,18 +1087,18 @@ pub(crate) fn read_scene_list<'v>(data: &'v Map<String, Value>, name: &str) -> &
 /// 씬 문서. (글이 JSON 이 아니거나, 3D 씬이 아니거나, 이 엔진보다 새 판이거나, 아는 칸의 꼴이 틀리면 Err)
 //==============================================================================
 pub(crate) fn parse_scene_text(json_text: &str) -> Result<Map<String, Value>, String> {
-	let data: Value = serde_json::from_str(json_text.strip_prefix('\u{feff}').unwrap_or(json_text)).map_err(|error| format!("Scene3D: 씬 파일이 JSON 이 아니다. ({})", error))?;
+	let data: Value = serde_json::from_str(json_text.strip_prefix('\u{feff}').unwrap_or(json_text)).map_err(|error| create_scene_error("fileNotJson", format!("Scene3D: 씬 파일이 JSON 이 아니다. ({})", error), &[&error.to_string()], &[]))?;
 	let data = match data {
 		Value::Object(data) if data.get("kind").and_then(Value::as_str) == Some(SCENE3D_KIND) => {
 			data
 		}
 		_ => {
-			return Err(format!("Scene3D: 3D 씬 파일이 아니다. (맨 위의 kind 가 \"{}\" 여야 한다)", SCENE3D_KIND));
+			return Err(create_scene_error("fileNotScene", format!("Scene3D: 3D 씬 파일이 아니다. (맨 위의 kind 가 \"{}\" 여야 한다)", SCENE3D_KIND), &[], &["kind"]));
 		}
 	};
-	let version = data.get("version").and_then(Value::as_f64).filter(|version| version.fract() == 0.0 && *version >= 1.0).ok_or("Scene3D: version 은 1 이상의 정수여야 한다.")?;
+	let version = data.get("version").and_then(Value::as_f64).filter(|version| version.fract() == 0.0 && *version >= 1.0).ok_or_else(|| create_scene_error("versionInvalid", String::from("Scene3D: version 은 1 이상의 정수여야 한다."), &[], &["version"]))?;
 	if version > SCENE3D_VERSION as f64 {
-		return Err(format!("Scene3D: 이 엔진이 읽는 씬 파일은 {} 판까지다. (파일은 {} 판)", SCENE3D_VERSION, version));
+		return Err(create_scene_error("versionTooNew", format!("Scene3D: 이 엔진이 읽는 씬 파일은 {} 판까지다. (파일은 {} 판)", SCENE3D_VERSION, version), &[&SCENE3D_VERSION.to_string(), &version.to_string()], &["version"]));
 	}
 	check_scene_record(&data, SCENE_TABLE, "")?;
 	for section in SceneSection3D::ALL {
@@ -1030,7 +1109,7 @@ pub(crate) fn parse_scene_text(json_text: &str) -> Result<Map<String, Value>, St
 	check_names(camera_list, "cameras")?;
 	if let Some(active_name) = data.get("activeCamera").and_then(Value::as_str) {
 		if !camera_list.iter().any(|camera| read_scene_name(camera) == active_name) {
-			return Err(format!("Scene3D: activeCamera \"{}\" 이(가) cameras 에 없다.", active_name));
+			return Err(create_scene_error("cameraMissing", format!("Scene3D: activeCamera \"{}\" 이(가) cameras 에 없다.", active_name), &[active_name], &["activeCamera"]));
 		}
 	}
 	let material_list = read_scene_list(&data, "materials");
@@ -1042,7 +1121,7 @@ pub(crate) fn parse_scene_text(json_text: &str) -> Result<Map<String, Value>, St
 		check_scene_object(object, &format!("objects[{}]", index))?;
 		for material_name in read_object_material_names(object) {
 			if !material_name_set.contains(material_name) {
-				return Err(format!("Scene3D: 물체 \"{}\" 의 재질 \"{}\" 이(가) materials 에 없다.", read_scene_name(object), material_name));
+				return Err(create_scene_error("materialMissing", format!("Scene3D: 물체 \"{}\" 의 재질 \"{}\" 이(가) materials 에 없다.", read_scene_name(object), material_name), &[material_name], &[&format!("objects \"{}\"", read_scene_name(object))]));
 			}
 		}
 	}

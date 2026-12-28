@@ -27,7 +27,7 @@ const readError = (callback) => {
 		return null;
 	}
 	catch (error) {
-		return error.message;
+		return { message: error.message, code: error.code, nameList: error.nameList, pathList: error.pathList };
 	}
 };
 
@@ -84,7 +84,7 @@ const errorList = [
 			{ navigation: { area: 64 } }, { navigation: { area: 1.5 } }, { navigationVolume: {} }, { navigationVolume: { size: [1, 1, -1] } }, { navigationVolume: { size: [1, 1, 1], area: -1 } },
 		].map((object) => ({ objects: [{ name: "a", ...object }] })),
 	].map((extra) => JSON.stringify({ kind: "scene3d", version: 1, ...extra })),
-].map((text) => ({ text: text, message: readError(() => parseSceneText(text)) }));
+].map((text) => ({ text: text, ...readError(() => parseSceneText(text)) }));
 const passList = [{ navigation: { file: "a.navigation", cellSize: 0.2, areas: [{ index: 2, name: "water", cost: 4 }, { index: 3, isBlocked: true }] }, objects: [{ name: "a", mesh: {}, collider: {}, navigation: { area: 2 } }, { name: "b", prefab: "a.scene3d.json", collider: { type: "none" } }, { name: "c", collider: { type: "sphere", radius: 1 }, navigationVolume: { size: [1, 2, 3] } }, { name: "d", isSlot: true, collider: {} }, { name: "e", terrain: { file: "a.terrain" }, collider: {} }, { name: "f", foliage: { file: "a.foliage", types: [{ collider: { type: "capsule", radius: 0.2, height: 3, maskBits: 4294967295 } }, {}] } }] }, { light: { sunDirection: null }, objects: [{ name: "a", mesh: null, model: null }] }, { objects: null, cameras: null, fog: null }, { objects: [{ name: "a", isMtoonFollowed: true, model: "a.vrm" }, { name: "b", rotation: [0, 0, 0, 1], scale: [1, 1, 1], terrain: { file: "a.terrain", layers: [{ name: "grass", tileSize: null }] } }] }].map((extra) => JSON.stringify({ kind: "scene3d", version: 1, ...extra }));
 passList.forEach((text) => parseSceneText(text));
 const joinList = [["", "textures/./a.png"], ["", "textures/../models/fox.glb"], ["", "../shared/fox.glb"], ["room/baked", "../lightmap0.ktx2"], ["", "textures\\skin.png"], ["room", "https://example.com/a.png"], ["room", "/assets/a.png"], ["room", "../../../a.png"], ["", "a//b/"], ["", "data:image/png;base64,AA=="], ["../x", "../y"]];
