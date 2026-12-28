@@ -107,6 +107,41 @@ fn selection_matches_sorting_and_the_original() {
 }
 
 //==============================================================================
+/// 빛 묶음이 기억할 자리보다 많아도 돌아가며 쓰면 칸과 버퍼를 다시 짓지 않는지. 한 번 쓰고 마는 것은 쌓이지 않는지. (MToon 모형은 재질마다 빛 묶음이 있다)
+//==============================================================================
+#[test]
+fn crowded_light_environments_keep_their_records() {
+	let gl = GlContext::new_installed(Box::new(NullDevice::new(1)), [4, 4]);
+	let light_list = create_random_lights(&mut Random { seed: 11 });
+	let mut point_light_list = PointLightList::default();
+	for count in [24, 70] {
+		let environment_list: Vec<LightEnvironment> = (0..count).map(|_| create_light_environment(&light_list[..12])).collect();
+		let mut read_all = || -> Vec<u64> {
+			environment_list
+				.iter()
+				.map(|environment| {
+					let record_index = point_light_list.read_record(&gl, environment, [0.0; 3], std::iter::empty());
+					point_light_list.bind(&gl, record_index, environment);
+					point_light_list.get_record(record_index).get_serial()
+				})
+				.collect()
+		};
+		for _ in 0..4 {
+			read_all();
+		}
+		let serial_list = read_all();
+		assert_eq!(read_all(), serial_list, "빛 묶음 {count} 개를 돌아가며 써도 다시 쓰지 않음");
+	}
+	point_light_list.destroy(&gl);
+	assert_eq!(point_light_list.get_record_count(), 0);
+	let mut passing_list = PointLightList::default();
+	for _ in 0..100 {
+		passing_list.read_record(&gl, &create_light_environment(&light_list[..12]), [0.0; 3], std::iter::empty());
+	}
+	assert_eq!(passing_list.get_record_count(), 16, "한 번 쓰고 마는 빛 묶음은 쌓이지 않음");
+}
+
+//==============================================================================
 /// 닿지 않는 빛, 끈 빛, 값이 수가 아닌 빛, 직접까지 구운 빛을 고르지 않는지. 경계를 믿지 못하면 닿지 않아 보이는 빛도 남는 자리에 넣는지.
 //==============================================================================
 #[test]
