@@ -127,6 +127,22 @@ pub(crate) fn unite_bounds(bounds: Option<SceneBounds3D>, other: Option<SceneBou
 }
 
 //==============================================================================
+/// 행렬로 옮긴 자리.
+//==============================================================================
+pub(crate) fn transform_position(matrix: &Matrix4, position: [f64; 3]) -> [f64; 3] {
+	let point = matrix.transform_point(position[0], position[1], position[2]);
+	[point.x, point.y, point.z]
+}
+
+//==============================================================================
+/// 행렬로 돌리고 늘인 쪽. (길이를 맞추지 않는다)
+//==============================================================================
+pub(crate) fn transform_direction(matrix: &Matrix4, direction: [f64; 3]) -> [f64; 3] {
+	let vector = matrix.transform_direction(direction[0], direction[1], direction[2]);
+	[vector.x, vector.y, vector.z]
+}
+
+//==============================================================================
 /// 스킨 모형의 지금 자세의 상자. (꼭짓점마다 관절 넷을 섞어 옮긴다, 모프는 보지 않는다)
 ///
 /// # 인자

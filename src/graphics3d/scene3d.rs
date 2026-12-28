@@ -20,6 +20,10 @@
 //! - 뿌리기(foliage): 심은 풀과 나무다. 심은 자리와 종류의 심는 값과 단계의 거리는 뿌리기 파일(FoliageData::write_bytes)에 있고, 종류마다 그릴 것(모형 파일이나 풀 다발과 엇갈린 판, 재질)과 바람과 심는 면은 씬 파일에 적는다.
 //!   types 와 levels 는 뿌리기 자료의 종류와 단계와 같은 차례다. 지형처럼 옮기기만 한다. 지형에 딸린 물체로 두면 지형과 같은 좌표로 심고 지형을 옮길 때 따라간다.
 //!   게임이 심고 지운 것은 update_foliage, 땅을 고친 뒤에는 snap_foliage 로 올린다.
+//! - 물체에 단 빛(light): 점광(point)이나 스포트라이트(spot)다. 이름과 부모를 물체가 주므로 등불을 든 물체를 옮기면 빛이 따라가고, 숨기면 꺼지고, 프리팹 안에 두면 놓은 자리마다 하나씩 켜진다. (유니티의 Light 컴포넌트)
+//!   스포트라이트는 물체의 -Z 쪽을 비춘다. (glTF 의 KHR_lights_punctual) 물체의 크기는 빛의 범위를 바꾸지 않는다. 모형이나 도형이 있는 물체에도 단다.
+//!   light 구역의 pointLights 는 이름도 부모도 없는 월드의 빛이다. 둘을 함께 쓸 수 있고, 걸리는 차례는 pointLights 가 앞이다.
+//! - 카메라와 반사 프로브의 parent: 물체의 이름을 적으면 그 물체를 따라간다. 카메라의 세 자리는 부모의 좌표로 읽고, 반사 프로브는 옮기기만 한다. (상자는 돌거나 커지지 않는다, 유니티와 같다)
 //! - 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.
 //! - 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.
 //! - VRM 의 툰 재질: isMtoonFollowed 를 켜면 모형 파일의 MToon 재질(1.0 과 0.x)로 그린다. 바깥선과 텍스처의 흐름까지 나온다. 물체나 드로어블에 재질을 적은 것은 그 재질이 먼저다. MToon 이 없는 파일이면 켜도 그대로다.
@@ -31,7 +35,7 @@
 //! - 품질 단계: 엔진이 있으면 파일에 적지 않은 품질 항목(그림자 해상도 같은 것)은 엔진의 품질 단계를 따른다. 어디서나 똑같아야 하는 값은 파일에 적는다.
 //! - 컨텍스트를 잃으면(웹) 되살아난 뒤 첫 그리기에서 문서와 파일로 다시 짓는다. (그동안 draw 는 아무것도 하지 않는다)
 //! - glTF 2.0 과 같은 뜻: 오른손 좌표와 +Y 위, 회전 쿼터니언 [x, y, z, w], 라디안, 선형 색, 세로 시야각, 스포트라이트의 안팎 각, 빛이 나아가는 쪽, Lit 재질의 인자.
-//!   다른 것: 이름이 겹치지 않아야 하고(부모와 재질을 이름으로 가리킨다), 카메라와 빛은 노드에 붙지 않는 월드 값이며, 바탕색의 알파는 opacity, 직교 카메라의 orthographicHeight 는 ymag 의 두 배다.
+//!   다른 것: 이름이 겹치지 않아야 하고(부모와 재질을 이름으로 가리킨다), 카메라는 parent 를 적지 않으면 월드 값이며, 바탕색의 알파는 opacity, 직교 카메라의 orthographicHeight 는 ymag 의 두 배다.
 //!   빛의 세기는 칸델라가 아니라 엔진의 배다. (light.isEnergyNormalized 를 켜면 바탕색을 π 로 나눠 칸델라와 같은 셈이 된다)
 //! - 원본과 다른 점: GL 을 쓰는 함수는 gl 을 받는다. 원본이 프로미스를 돌려주는 고침은 여기서 Result<SceneTask3D> 다. 꼴이 틀렸거나 그 자리에서 읽어 실패하면 바로 Err 이고(문서와 화면은 앞의 값으로 돌아간다),
 //!   웹처럼 파일을 받는 동안이면 아직 끝나지 않은 SceneTask3D 다. 받는 동안의 일은 draw 와 SceneTask3D 의 await 가 이어 간다.
@@ -112,13 +116,14 @@ use crate::graphics3d::lightprobegroup::{LightProbeGroup, LightProbeGroupOptions
 use crate::graphics3d::litmaterial::{decode_image_bytes, flip_pixel_rows, LitMaterial};
 use crate::graphics3d::postprocessstack::{read_cube_color_lookup, read_strip_color_lookup, ColorLookup, ColorLookupStripPixels, PostProcessStack};
 use crate::graphics3d::proceduralsky::ProceduralSky;
-use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeOptions, ReflectionProbeRefresh};
+use crate::graphics3d::lightenvironment::ToonPointLight;
+use crate::graphics3d::reflectionprobe::{ReflectionProbe, ReflectionProbeGroup, ReflectionProbeOptions, ReflectionProbeRefresh};
 use crate::graphics3d::renderer3d::{ToonMesh, ToonTextureOptions};
-use crate::graphics3d::scene3dbounds::{read_fit_shadow, read_fit_transform, read_fit_view, read_skinned_bounds, unite_bounds, FitViewSource, SceneBounds3D};
-use crate::graphics3d::scene3ddocument::{check_scene_camera, check_scene_material, check_scene_object, check_scene_parents, check_scene_section, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_foliage_levels, read_foliage_types, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, read_scene_prefab, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
+use crate::graphics3d::scene3dbounds::{read_fit_shadow, read_fit_transform, read_fit_view, read_skinned_bounds, transform_direction, transform_position, unite_bounds, FitViewSource, SceneBounds3D};
+use crate::graphics3d::scene3ddocument::{check_scene_attachments, check_scene_camera, check_scene_material, check_scene_object, check_scene_parents, check_scene_section, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_foliage_levels, read_foliage_types, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, read_scene_prefab, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
 use crate::graphics3d::scene3dfbx::{create_fbx_material_json, read_scene_fbx, read_scene_model_format, write_scene_fbx_texture, MissingTexture, SceneFbx, SceneModelFormat};
 use crate::graphics3d::scene3dfoliage::{create_foliage_mesh_part, delete_plan_meshes, list_foliage_files, list_plan_model_keys, read_foliage_surface_name, read_model_triangles, transform_triangles, SceneFoliage, SceneFoliageLevelPlan, SceneFoliagePlan, SceneTerrainSurface, SceneTriangleSurface};
-use crate::graphics3d::scene3dsettings::{apply_draw_options, apply_environment_settings, apply_light_settings, apply_post_process_settings, apply_screen_outline_settings, apply_sky_settings, apply_toon_settings, create_material_options, create_post_process, create_scene_geometry, encode_display_color, has_removed_setting, read_boolean, read_group, read_hair_shadow, read_integer, read_material_texture_entries, read_number, read_reflection_probe_options, read_scene_color_space, read_shadow_filter, read_shadow_update_mode, read_text, read_vector, FollowedMaterial, SceneDrawOptions, SceneTextureTable};
+use crate::graphics3d::scene3dsettings::{apply_draw_options, apply_environment_settings, apply_light_settings, apply_point_lights, apply_post_process_settings, apply_screen_outline_settings, apply_sky_settings, apply_toon_settings, create_material_options, create_object_light, create_post_process, create_scene_geometry, encode_display_color, has_removed_setting, read_boolean, read_group, read_hair_shadow, read_integer, read_material_texture_entries, read_number, read_reflection_probe_options, read_scene_color_space, read_shadow_filter, read_shadow_update_mode, read_text, read_vector, FollowedMaterial, SceneDrawOptions, SceneTextureTable};
 use crate::graphics3d::scene3dterrain::{list_terrain_files, SceneTerrain, SceneTerrainPlan};
 use crate::graphics3d::screenoutline::{ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::shadowmap::{CharacterShadowBounds, ShadowAtlas, ShadowMap};
@@ -634,6 +639,12 @@ struct SceneState {
 	is_layout_dirty: bool,
 	/// 월드 행렬을 다시 셈할 때마다 오르는 번호.
 	layout_serial: u64,
+	/// 물체에 단 빛의 월드 값.
+	object_light_list: Vec<ToonPointLight>,
+	/// 물체에 단 빛을 장면 빛에 걸지. (걸 때 내린다)
+	is_object_light_dirty: bool,
+	/// 물체에 달린 반사 프로브. (reflectionProbes 의 차례와 프로브, 물체가 움직이면 자리를 옮긴다)
+	attached_probe_list: Vec<(usize, ReflectionProbe)>,
 	caster_bounds: Option<SceneBounds3D>,
 	scene_bounds: Option<SceneBounds3D>,
 	/// 셰이더 시간 애니메이션의 시각.
@@ -1066,6 +1077,9 @@ impl SceneState {
 			record_id_table: HashMap::new(),
 			is_layout_dirty: true,
 			layout_serial: 0,
+			object_light_list: Vec::new(),
+			is_object_light_dirty: false,
+			attached_probe_list: Vec::new(),
 			caster_bounds: None,
 			scene_bounds: None,
 			elapsed_time: 0.0,
@@ -1428,6 +1442,9 @@ impl SceneState {
 				replace_scene_text(fit_settings, "object", name, new_name);
 			}
 		}
+		for list_name in ["cameras", "reflectionProbes"] {
+			self.data.get_mut(list_name).and_then(Value::as_array_mut).into_iter().flatten().for_each(|attached| replace_scene_text(attached, "parent", name, new_name));
+		}
 		let record = &mut self.record_list[record_index];
 		let object_name = Rc::new(SceneObjectName { name: String::from(new_name), next: OnceCell::new() });
 		let previous_name = std::mem::replace(&mut record.object_name, object_name.clone());
@@ -1496,6 +1513,7 @@ impl SceneState {
 		changes.insert(String::from("name"), Value::from(name));
 		let next_camera = merge_scene_record(Some(index.map_or(&named_record, |index| &camera_list[index])), &changes);
 		check_scene_camera(&next_camera, &format!("cameras \"{}\"", name))?;
+		check_scene_attachments(std::slice::from_ref(&next_camera), "cameras", |object_name| self.is_parent_name(object_name))?;
 		match index {
 			Some(index) => {
 				camera_list[index] = next_camera;
@@ -1885,7 +1903,8 @@ impl SceneState {
 		self.is_probe_dirty = true;
 		match section {
 			SceneSection3D::Light | SceneSection3D::Fog => {
-				apply_light_settings(renderer.get_light_set_mut(), self.read_section(SceneSection3D::Light), self.read_section(SceneSection3D::Fog));
+				apply_light_settings(renderer.get_light_set_mut(), self.read_section(SceneSection3D::Light), self.read_section(SceneSection3D::Fog), &self.object_light_list);
+				self.is_object_light_dirty = false;
 			}
 			SceneSection3D::Environment => {
 				self.apply_environment(gl, renderer)?;
@@ -2184,29 +2203,32 @@ impl SceneState {
 	/// 반사 프로브 짓기. (여섯 면의 파일을 적었으면 그것으로 채우고, 아니면 그릴 때 장면을 찍는다)
 	//==============================================================================
 	fn load_reflection_probes(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) -> Result<(), String> {
-		let mut probe_list: Vec<(ReflectionProbeOptions, Option<Vec<(usize, Vec<f32>)>>)> = Vec::new();
+		let mut probe_list: Vec<(bool, ReflectionProbeOptions, Option<Vec<(usize, Vec<f32>)>>)> = Vec::new();
 		for settings in self.read_section(SceneSection3D::ReflectionProbes).as_array().cloned().unwrap_or_default() {
-			let mut options = read_reflection_probe_options(&settings, DEFAULT_PROBE_EXTENT);
+			let options = self.create_probe_options(&settings);
 			let face_list = match read_given(&settings, "faceFiles").and_then(Value::as_array) {
 				Some(face_files) => {
 					let mut face_list: Vec<(usize, Vec<f32>)> = Vec::new();
 					for file in face_files.iter().filter_map(Value::as_str) {
 						face_list.push(read_face_pixels(&*self.read_bytes(file)?)?);
 					}
-					options.refresh = ReflectionProbeRefresh::Manual;
 					Some(face_list)
 				}
 				None => {
 					None
 				}
 			};
-			probe_list.push((options, face_list));
+			probe_list.push((read_given(&settings, "parent").is_some(), options, face_list));
 		}
 		let resolution = self.read_reflection_probe_resolution();
 		let reflection_probes = if probe_list.is_empty() { None } else { Some(ReflectionProbeGroup::new(gl, resolution)?) };
+		let mut attached_probe_list: Vec<(usize, ReflectionProbe)> = Vec::new();
 		if let Some(reflection_probes) = &reflection_probes {
-			for (options, face_list) in probe_list {
+			for (probe_index, (is_attached, options, face_list)) in probe_list.into_iter().enumerate() {
 				let probe = reflection_probes.add_probe(options);
+				if is_attached {
+					attached_probe_list.push((probe_index, probe.clone()));
+				}
 				if let Some(face_list) = face_list {
 					let size = face_list.first().map_or(0, |(size, _)| *size);
 					let face_data_list: Vec<Vec<f32>> = face_list.into_iter().map(|(_, data)| data).collect();
@@ -2218,6 +2240,7 @@ impl SceneState {
 			}
 		}
 		self.reflection_probe_resolution = resolution;
+		self.attached_probe_list = attached_probe_list;
 		renderer.get_light_set_mut().get_light_environment_mut().set_reflection_probes(reflection_probes.as_ref());
 		if let Some(previous_probes) = std::mem::replace(&mut self.reflection_probes, reflection_probes) {
 			previous_probes.destroy(gl);
@@ -3420,7 +3443,7 @@ impl SceneState {
 	}
 
 	//==============================================================================
-	/// 물체들 빼기. (딸린 물체도 같이 뺀다, 없는 이름은 건너뛴다)
+	/// 물체들 빼기. (딸린 물체와 카메라와 반사 프로브도 같이 뺀다, 없는 이름은 건너뛴다)
 	//==============================================================================
 	fn delete_objects<'n>(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, name_list: impl Iterator<Item = &'n str>) {
 		let mut removed_index_list: Vec<usize> = name_list.filter_map(|name| self.find_record_index(name)).filter(|record_index| self.record_list[*record_index].root_id.is_none()).collect();
@@ -3439,8 +3462,10 @@ impl SceneState {
 				removed_index_list.extend(child_table.get(self.record_list[record_index].get_name()).into_iter().flatten());
 			}
 		}
+		let mut removed_name_set: HashSet<String> = HashSet::new();
 		for (record, is_removed) in std::mem::take(&mut self.record_list).into_iter().zip(is_removed_list) {
 			if is_removed {
+				removed_name_set.insert(String::from(record.get_name()));
 				self.release_source(gl, renderer, record.source);
 			}
 			else {
@@ -3450,6 +3475,30 @@ impl SceneState {
 		self.refresh_record_tables();
 		self.is_layout_dirty = true;
 		self.is_probe_dirty = true;
+		let is_attached = |attached: &Value| read_text(attached, "parent").is_some_and(|parent_name| removed_name_set.contains(parent_name));
+		let removed_camera_list: Vec<String> = read_scene_list(&self.data, "cameras").iter().filter(|camera| is_attached(camera)).map(|camera| String::from(read_scene_name(camera))).collect();
+		removed_camera_list.iter().for_each(|name| self.remove_camera(name));
+		let previous = self.data.get("reflectionProbes").cloned();
+		let probe_list = read_scene_list(&self.data, "reflectionProbes");
+		let kept_probe_list: Vec<Value> = probe_list.iter().filter(|probe| !is_attached(probe)).cloned().collect();
+		if kept_probe_list.len() < probe_list.len() {
+			let next = (!kept_probe_list.is_empty()).then_some(Value::Array(kept_probe_list));
+			self.write_section(SceneSection3D::ReflectionProbes, next.clone());
+			if let Err(error_message) = self.submit_task(gl, renderer, SceneTaskKind::Section { section: SceneSection3D::ReflectionProbes, previous, next }) {
+				self.report_error(error_message);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 카메라 빼기. (Scene3D::remove_camera)
+	//==============================================================================
+	fn remove_camera(&mut self, name: &str) {
+		let camera_list: Vec<Value> = read_scene_list(&self.data, "cameras").iter().filter(|camera| read_scene_name(camera) != name).cloned().collect();
+		self.write_list("cameras", camera_list);
+		if self.data.get("activeCamera").and_then(Value::as_str) == Some(name) {
+			self.data.shift_remove("activeCamera");
+		}
 	}
 
 	//==============================================================================
@@ -3487,6 +3536,68 @@ impl SceneState {
 				(record.world_bounds, record.world_motion_bounds) = bounds;
 			}
 		}
+		let object_light_list: Vec<ToonPointLight> = self.record_list.iter().filter(|record| record.is_shown).filter_map(|record| read_given(&record.data, "light").map(|settings| create_object_light(settings, &record.world_matrix))).collect();
+		if object_light_list != self.object_light_list {
+			self.object_light_list = object_light_list;
+			self.is_object_light_dirty = true;
+			self.is_probe_dirty = true;
+		}
+		for (probe_index, probe) in self.attached_probe_list.clone() {
+			let Some(settings) = read_scene_list(&self.data, "reflectionProbes").get(probe_index).cloned() else {
+				continue;
+			};
+			let options = self.create_probe_options(&settings);
+			if options.position != probe.get_options().position {
+				probe.set_options(options);
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 물체에 단 빛을 장면 빛에 걸기. (빛이나 물체의 자리가 바뀐 때만)
+	//==============================================================================
+	fn apply_object_lights(&mut self, renderer: &mut ToonRenderer) {
+		self.refresh_layout();
+		if std::mem::take(&mut self.is_object_light_dirty) {
+			apply_point_lights(renderer.get_light_set_mut().get_light_environment_mut(), self.read_section(SceneSection3D::Light), &self.object_light_list);
+		}
+	}
+
+	//==============================================================================
+	/// 카메라나 반사 프로브가 달릴 수 있는 물체의 이름인지. (씬 문서에 적힌 물체만)
+	//==============================================================================
+	fn is_parent_name(&self, name: &str) -> bool {
+		self.find_record_index(name).is_some_and(|record_index| self.record_list[record_index].root_id.is_none())
+	}
+
+	//==============================================================================
+	/// 카메라나 반사 프로브가 달린 물체의 월드 행렬. (달리지 않았으면 None)
+	//==============================================================================
+	fn read_attached_matrix(&mut self, settings: &Value) -> Option<Matrix4> {
+		let record_index = read_text(settings, "parent").and_then(|parent_name| self.find_record_index(parent_name))?;
+		self.refresh_layout();
+		Some(self.record_list[record_index].world_matrix)
+	}
+
+	//==============================================================================
+	/// 반사 프로브의 월드 값. (물체에 달렸으면 자리와 상자를 함께 옮긴다)
+	//==============================================================================
+	fn create_probe_options(&mut self, settings: &Value) -> ReflectionProbeOptions {
+		let mut options = read_reflection_probe_options(settings, DEFAULT_PROBE_EXTENT);
+		if read_given(settings, "faceFiles").is_some() {
+			options.refresh = ReflectionProbeRefresh::Manual;
+		}
+		if let Some(matrix) = self.read_attached_matrix(settings) {
+			let world_position = transform_position(&matrix, options.position);
+			let offset: [f64; 3] = std::array::from_fn(|axis| world_position[axis] - options.position[axis]);
+			let move_position = |position: [f64; 3]| -> [f64; 3] { std::array::from_fn(|axis| position[axis] + offset[axis]) };
+			options.position = move_position(options.position);
+			options.minimum = move_position(options.minimum);
+			options.maximum = move_position(options.maximum);
+			options.projection_minimum = options.projection_minimum.map(move_position);
+			options.projection_maximum = options.projection_maximum.map(move_position);
+		}
+		options
 	}
 
 	//==============================================================================
@@ -3580,7 +3691,12 @@ impl SceneState {
 		let read_position = |name: &str, default_value: Vector3| read_vector(settings, name).unwrap_or([default_value.x, default_value.y, default_value.z]);
 		let mut eye_position = read_position("eyePosition", defaults.get_eye_position());
 		let mut target_position = read_position("targetPosition", defaults.get_target_position());
-		let up_direction = read_position("upDirection", defaults.get_up_direction());
+		let mut up_direction = read_position("upDirection", defaults.get_up_direction());
+		if let Some(parent_matrix) = self.read_attached_matrix(settings) {
+			eye_position = transform_position(&parent_matrix, eye_position);
+			target_position = transform_position(&parent_matrix, target_position);
+			up_direction = transform_direction(&parent_matrix, up_direction);
+		}
 		let is_orthographic = read_boolean(settings, "isOrthographic") == Some(true);
 		let field_of_view = read_number(settings, "fieldOfView").unwrap_or(defaults.get_field_of_view());
 		let mut orthographic_height = read_number(settings, "orthographicHeight").unwrap_or(defaults.get_orthographic_height());
@@ -3833,7 +3949,7 @@ impl SceneState {
 		unsafe {
 			crate::core::glstatecache::get_parameter_i32_slice(gl, glow::VIEWPORT, &mut previous_viewport);
 		}
-		self.refresh_layout();
+		self.apply_object_lights(renderer);
 		let camera_settings = self.read_active_camera().cloned().unwrap_or(Value::Null);
 		let result = self.refresh_post_process(gl, width, height).and_then(|_| self.refresh_screen_outline(gl)).and_then(|_| {
 			self.apply_camera(&camera_settings, width as f64 / height as f64);
@@ -5139,6 +5255,9 @@ impl Scene3D {
 				_ => Some(values.clone()),
 			};
 			check_scene_section(section, next.as_ref().unwrap_or(&EMPTY_VALUE))?;
+			if section == SceneSection3D::ReflectionProbes {
+				check_scene_attachments(next.as_ref().and_then(Value::as_array).map_or(&[], Vec::as_slice), section.get_name(), |name| state.is_parent_name(name))?;
+			}
 			state.write_section(section, next.clone());
 			if let Err(error_message) = state.apply_section(gl, renderer, section) {
 				state.write_section(section, previous);
@@ -5203,11 +5322,11 @@ impl Scene3D {
 
 	//==============================================================================
 	/// 카메라의 값 고치기. (준 칸만, null 인 칸은 지워 처음 값으로, 없는 이름이면 새로 짓는다)
-	/// - 값은 월드의 자리다. fit 을 적은 카메라는 보는 쪽(eyePosition 에서 targetPosition)만 쓰고 거리와 보는 곳은 물체에 맞춘다.
+	/// - 값은 월드의 자리다. parent 에 물체의 이름을 적으면 그 물체의 좌표로 읽고 물체를 따라간다. fit 을 적은 카메라는 보는 쪽(eyePosition 에서 targetPosition)만 쓰고 거리와 보는 곳은 물체에 맞춘다.
 	///
 	/// # 인자
 	/// - `name`: 카메라의 이름.
-	/// - `values`: 고칠 칸의 객체. (isOrthographic, fieldOfView 세로 시야각 라디안, orthographicHeight, nearDistance, farDistance, eyePosition, targetPosition, upDirection, fit)
+	/// - `values`: 고칠 칸의 객체. (isOrthographic, fieldOfView 세로 시야각 라디안, orthographicHeight, nearDistance, farDistance, eyePosition, targetPosition, upDirection, parent, fit)
 	///
 	/// # 돌려줌
 	/// 꼴이 틀리면 앞의 값으로 두고 Err.
@@ -5236,12 +5355,7 @@ impl Scene3D {
 	/// - `name`: 카메라의 이름. (없으면 아무것도 하지 않는다)
 	//==============================================================================
 	pub fn remove_camera(&self, name: &str) {
-		let mut state = self.state.borrow_mut();
-		let camera_list: Vec<Value> = read_scene_list(&state.data, "cameras").iter().filter(|camera| read_scene_name(camera) != name).cloned().collect();
-		state.write_list("cameras", camera_list);
-		if state.data.get("activeCamera").and_then(Value::as_str) == Some(name) {
-			state.data.shift_remove("activeCamera");
-		}
+		self.state.borrow_mut().remove_camera(name);
 	}
 
 	//==============================================================================
@@ -5274,7 +5388,12 @@ impl Scene3D {
 		let aspect_ratio = state.camera.borrow().get_aspect_ratio();
 		state.apply_camera(&Value::Object(settings), aspect_ratio);
 		let camera = state.camera.borrow().clone();
-		let read_position = |position: Vector3| [position.x, position.y, position.z];
+		let active_settings = state.read_active_camera().cloned().unwrap_or(Value::Null);
+		let inverse_matrix = state.read_attached_matrix(&active_settings).map(|matrix| Matrix4::create_inverse(&matrix));
+		let read_position = |position: Vector3| {
+			let position = [position.x, position.y, position.z];
+			inverse_matrix.as_ref().map_or(position, |inverse_matrix| transform_position(inverse_matrix, position))
+		};
 		let mut values = serde_json::json!({ "eyePosition": read_position(camera.get_eye_position()), "targetPosition": read_position(camera.get_target_position()), "nearDistance": camera.get_near_distance(), "farDistance": camera.get_far_distance(), "fit": null });
 		if camera.is_orthographic() {
 			values["orthographicHeight"] = Value::from(camera.get_orthographic_height());
@@ -5584,7 +5703,7 @@ impl Scene3D {
 	}
 
 	//==============================================================================
-	/// 물체의 이름 바꾸기. (딸린 물체의 parent 와 카메라의 fit.object 가 따라 바뀐다, 화면은 그대로, 앞서 받은 손잡이의 get_name 도 새 이름이다)
+	/// 물체의 이름 바꾸기. (딸린 물체와 카메라와 반사 프로브의 parent, 카메라의 fit.object 가 따라 바뀐다, 화면은 그대로, 앞서 받은 손잡이의 get_name 도 새 이름이다)
 	/// - 구운 라이트맵은 구울 때의 이름으로 찾으므로, 라이트맵이 걸린 씬이면 앞의 이름을 lightmapName 에 적어 둔다.
 	///
 	/// # 인자
@@ -5646,7 +5765,7 @@ impl Scene3D {
 	}
 
 	//==============================================================================
-	/// 물체 빼기. (딸린 물체도 같이 뺀다)
+	/// 물체 빼기. (딸린 물체와 카메라와 반사 프로브도 같이 뺀다)
 	///
 	/// # 인자
 	/// - `gl`: 씬을 지은 GL 컨텍스트.
@@ -5657,7 +5776,7 @@ impl Scene3D {
 	}
 
 	//==============================================================================
-	/// 물체 여럿 빼기. (딸린 물체도 같이 뺀다)
+	/// 물체 여럿 빼기. (딸린 물체와 카메라와 반사 프로브도 같이 뺀다)
 	///
 	/// # 인자
 	/// - `gl`: 씬을 지은 GL 컨텍스트.
@@ -5730,6 +5849,15 @@ impl Scene3D {
 	/// 렌더러. (지웠으면 None, 빌린 동안 씬을 고치거나 그리지 않는다)
 	//==============================================================================
 	pub fn get_renderer(&self) -> Option<Rc<RefCell<ToonRenderer>>> {
+		// 물체에 단 빛까지 걸린 렌더러를 준다. (부르는 쪽이 빌린 동안이면 다음 그리기에서 건다)
+		if let Ok(mut state) = self.state.try_borrow_mut() {
+			let renderer = state.renderer.clone();
+			if !state.is_destroyed && state.is_context_alive() {
+				if let Ok(mut renderer) = renderer.try_borrow_mut() {
+					state.apply_object_lights(&mut renderer);
+				}
+			}
+		}
 		let state = self.state.borrow();
 		(!state.is_destroyed).then(|| state.renderer.clone())
 	}
