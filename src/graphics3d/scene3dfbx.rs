@@ -12,6 +12,7 @@ use crate::graphics3d::fbxpivot::FBX_PIVOT_NODE_NAME;
 use crate::graphics3d::fbxproperty::{find_property, read_fbx_object_name, read_number_property, read_vector_property};
 use crate::graphics3d::scene3d::SceneModelWarning3D;
 use crate::graphics3d::scene3ddocument::{is_absolute_path, join_scene_path, read_scene_directory};
+use crate::graphics3d::sceneerror3d::create_scene_error;
 use crate::graphics3d::skinnedmodel::{create_quaternion_from_fbx_euler, AnimationPath, MORPH_TARGET_MAXIMUM};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -95,9 +96,9 @@ pub(super) fn read_scene_model_format(bytes: &[u8]) -> Result<SceneModelFormat, 
 	}
 	let head_text = String::from_utf8_lossy(&bytes[..bytes.len().min(HEAD_BYTE_COUNT)]);
 	if head_text.contains("FBXHeaderExtension") || (head_text.trim_start().starts_with(';') && head_text.contains("FBX")) {
-		return Err(String::from("글로 저장한 FBX 는 읽지 않는다. 이진(Binary) FBX 로 다시 내보낸다"));
+		return Err(create_scene_error("asciiFbx", String::from("글로 저장한 FBX 는 읽지 않는다. 이진(Binary) FBX 로 다시 내보낸다"), &[], &[]));
 	}
-	Err(String::from("GLB(.glb, .vrm)도 이진 FBX(.fbx)도 아니다"))
+	Err(create_scene_error("unknownFormat", String::from("GLB(.glb, .vrm)도 이진 FBX(.fbx)도 아니다"), &[], &[]))
 }
 
 //==============================================================================

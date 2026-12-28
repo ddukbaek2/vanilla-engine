@@ -33,7 +33,7 @@ src/graphics3d/      LitMaterial(옛 이름 Material), SkinMaterial(사람 피�
                      BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect, Camera3D (FullscreenPass 는 core),
                      LightEnvironment, EnvironmentMap(HdrImage, SphericalHarmonics, ProceduralSky, cubemapfilter, skyrenderer),
                      ReflectionProbeGroup, LightProbeGroup(probecapture), Lightmap 과 LightmapBake(구운 빛), LightBakeScene(굽는 도구에 줄 자료),
-                     Scene3D(씬 파일 .scene3d.json, scene3ddocument, scene3dsettings, scene3dbounds, scene3dfbx)
+                     Scene3D(씬 파일 .scene3d.json, scene3ddocument, scene3dsettings, scene3dbounds, scene3dfbx, sceneerror3d)
 src/graphics3d/toon/ 툰 3D: MeshBuilder, glbmeshreader, MtoonMaterialSet, ToonRenderer, ToonLightSet, ToonMaterial, ToonDrawQueue, ToonScreenOutline, ToonVfx, ToonPostProcess, ToonView3D
 src/ui/              UIView, UIControl, UILabel, UIButton, UIToggleButton, UISlider, UIProgressView, UIProgressRing, UIImageView, UIScrollView, UIScrollBar,
                      TouchRecognizer, UIInputField(데스크탑 winit IME, 웹 숨긴 DOM input, 클립보드 arboard, 데스크탑 터치 빠른 메뉴 uiinputfieldmenu), UIListView, UISnapScrollView, UIDropdown,
@@ -238,6 +238,7 @@ Scene3D (scene3d.rs)          문서(serde_json 의 Value)를 쥐고 엔진 객�
   scene3ddocument.rs          꼴의 표, 살피기, 글 쓰기, 상대 경로 (GL 없음)
   scene3dsettings.rs          씬 파일의 값을 엔진 객체에 거는 자리 (처음 값은 갓 지은 엔진 객체에서 읽는다)
   scene3dbounds.rs            경계 상자(SceneBounds3D)와 저절로 맞추기 (GL 없음)
+  sceneerror3d.rs             Err 글의 코드와 이름과 칸의 자리(SceneError3D). 글은 그대로 돌려주고 SceneError3D::find 로 찾는다
   scene3dfbx.rs               모형 파일의 꼴 가르기, FBX 의 단위와 축과 스킨 없는 메시와 바깥 텍스처를 씬의 약속으로 (GL 없음)
   SceneObject3D               물체의 손잡이 (모형은 SkinnedModel 인스턴스, 기본 도형은 MeshBuilder)
   SceneTask3D                 고침 하나의 손잡이 (원본이 돌려주는 프로미스)

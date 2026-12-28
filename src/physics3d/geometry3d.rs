@@ -501,6 +501,7 @@ impl HeightField3D {
 				cell_width,
 				cell_depth,
 				heights: heights.to_vec(),
+				holes: None,
 				minimum_height,
 				maximum_height,
 			}),
@@ -510,6 +511,7 @@ impl HeightField3D {
 	//==============================================================================
 	/// 지형 자료로 만들기. (원본 createFromTerrain, 충돌과 길 찾기가 그리는 땅과 같은 면을 쓴다)
 	/// - 원본은 높이 배열을 나눠 쓰고 이쪽은 베낀다. (지형은 f32, 높이판은 f64 다) 지형을 고친 뒤에는 어느 쪽이든 다시 만들어 모양을 바꿔 붙인다.
+	/// - 뚫린 칸(TerrainData::paint_holes)에는 부딪히지 않고 길 찾기의 면도 없다.
 	/// - 몸은 지형의 첫 점(Terrain3D::get_position)에 둔다. 길 찾기는 NavigationMeshSource3D::add_shape 에 같은 자리로 넣는다.
 	///
 	/// # 인자
@@ -551,6 +553,7 @@ impl HeightField3D {
 				cell_width: terrain_data.get_cell_width(),
 				cell_depth: terrain_data.get_cell_depth(),
 				heights,
+				holes: terrain_data.get_holes().map(<[u8]>::to_vec),
 				minimum_height,
 				maximum_height,
 			}),
@@ -593,6 +596,21 @@ impl HeightField3D {
 		}
 		self.data.heights[row * self.data.column_count + column]
 	}
+
+	//==============================================================================
+	/// 칸이 뚫렸는지. (create_from_terrain 으로 지은 것만 뚫릴 수 있다)
+	///
+	/// # 인자
+	/// - `column`: x 쪽 칸 번호. (0 ~ get_column_count() - 2)
+	/// - `row`: z 쪽 칸 번호.
+	///
+	/// # 돌려줌
+	/// 뚫렸으면 true. (밖이면 false)
+	//==============================================================================
+	pub fn is_hole(&self, column: usize, row: usize) -> bool {
+		let cell_column_count = self.data.column_count - 1;
+		column < cell_column_count && row < self.data.row_count - 1 && self.data.is_hole(row * cell_column_count + column)
+	}
 }
 
 //==============================================================================
@@ -605,8 +623,19 @@ pub(crate) struct HeightFieldData3D {
 	pub(crate) cell_width: f64,
 	pub(crate) cell_depth: f64,
 	pub(crate) heights: Vec<f64>,
+	/// 칸마다 하나, 뚫렸으면 1. (뚫린 칸이 없으면 None)
+	pub(crate) holes: Option<Vec<u8>>,
 	pub(crate) minimum_height: f64,
 	pub(crate) maximum_height: f64,
+}
+
+impl HeightFieldData3D {
+	//==============================================================================
+	/// 칸이 뚫렸는지. (칸 번호는 줄 차례)
+	//==============================================================================
+	pub(crate) fn is_hole(&self, cell: usize) -> bool {
+		self.holes.as_ref().is_some_and(|holes| holes[cell] != 0)
+	}
 }
 
 //==============================================================================

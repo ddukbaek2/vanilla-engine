@@ -898,6 +898,14 @@ fn shapes() {
 	for position in terrain_mesh.sample_path(&terrain_path, 0.5) {
 		check_near(position.y, terrain_data.read_height(position.x + 16.0, position.z + 16.0), 0.1);
 	}
+	// 뚫린 칸에는 면이 없다. (길이 구멍을 돌아간다)
+	terrain_data.paint_holes(&create_brush(16.0, 16.0, 5.0, 1.0, 0.5), true);
+	let holed_mesh = build_mesh(|source| {
+		add_plain(source, HeightField3D::create_from_terrain(&terrain_data), vector(-16.0, 0.0, -16.0));
+	});
+	let holed_path = find_path(&holed_mesh, vector(-10.0, 0.0, 0.0), vector(10.0, 0.0, 0.0));
+	assert_eq!(holed_path.status, NavigationPathStatus3D::Complete);
+	assert!(holed_mesh.sample_path(&holed_path, 0.5).iter().all(|position| !terrain_data.is_hole_at(position.x + 16.0, position.z + 16.0)));
 	let triangle_mesh = TriangleMesh3D::create(&[-5.0, 0.0, -5.0, -5.0, 0.0, 5.0, 5.0, 0.0, 5.0, 5.0, 0.0, -5.0], &[0, 1, 2, 0, 2, 3], false).expect("메시");
 	let flat_mesh = build_mesh(|source| {
 		add_plain(source, triangle_mesh, Vector3::zero());

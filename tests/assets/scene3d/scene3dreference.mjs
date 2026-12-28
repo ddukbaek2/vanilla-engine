@@ -27,7 +27,7 @@ const readError = (callback) => {
 		return null;
 	}
 	catch (error) {
-		return error.message;
+		return { message: error.message, code: error.code, nameList: error.nameList, pathList: error.pathList };
 	}
 };
 
@@ -76,6 +76,7 @@ const errorList = [
 			{ foliage: { file: "a.foliage", types: [{ levels: [{ mesh: { type: "crossPlane", segmentCount: 17 } }] }] } }, { foliage: { file: "a.foliage", types: [{ levels: [{ mesh: { type: "crossPlane", planeCount: 0 } }] }] } }, { foliage: { file: "a.foliage", types: [{ levels: [{ mesh: { type: "grassTuft", height: 0 } }] }] } }, { foliage: { file: "a.foliage", types: [{ levels: [{ mesh: { type: "grassTuft", bend: -1 } }] }] } },
 			{ foliage: { file: "a.foliage", types: [{ levels: [{ mesh: { type: "grassTuft", groundNormal: 2 } }] }] } }, { foliage: { file: "a.foliage", types: [{ levels: [{ mesh: { type: "grassTuft", seed: -1 } }] }] } }, { foliage: { file: "a.foliage", types: [{ levels: [{ mesh: { type: "grassTuft", tipColor: "green" } }] }] } }, { foliage: { file: "a.foliage", types: [{ levels: [{ mesh: { type: "crossPlane", color: "#12345g" } }] }] } },
 			{ foliage: { file: "a.foliage", types: [{ levels: [{ mesh: { type: "crossPlane" }, material: "leaf" }] }] } },
+			{ mesh: { type: "stairs", stepCount: 257 } }, { mesh: { type: "stairs", stepCount: 1.5 } }, { mesh: { type: "wedge", height: 0 } }, { mesh: { type: "doorway", archSegments: 0 } }, { mesh: { type: "doorway", openingBottom: -1 } }, { mesh: { type: "doorway", openingWidth: "wide" } },
 			{ mesh: { type: "box" }, collider: { type: "mesh" } }, { mesh: { type: "box" }, collider: { size: [1, 0, 1] } }, { mesh: { type: "box" }, collider: { radius: 0 } }, { mesh: { type: "box" }, collider: { friction: -1 } }, { mesh: { type: "box" }, collider: { center: [1, 2] } },
 			{ mesh: { type: "box" }, collider: { categoryBits: 4294967296 } }, { mesh: { type: "box" }, collider: { maskBits: -1 } }, { mesh: { type: "box" }, collider: { groupIndex: 0.5 } }, { mesh: { type: "box" }, collider: { type: "convexHull", maximumVertices: 65 } },
 			{ mesh: { type: "box" }, collider: { type: "heightField" } }, { terrain: { file: "a.terrain" }, collider: { type: "box" } }, { prefab: "a.scene3d.json", collider: {} }, { foliage: { file: "a.foliage" }, collider: {} }, { collider: {} }, { collider: { type: "capsule", radius: 1 } },
@@ -83,7 +84,7 @@ const errorList = [
 			{ navigation: { area: 64 } }, { navigation: { area: 1.5 } }, { navigationVolume: {} }, { navigationVolume: { size: [1, 1, -1] } }, { navigationVolume: { size: [1, 1, 1], area: -1 } },
 		].map((object) => ({ objects: [{ name: "a", ...object }] })),
 	].map((extra) => JSON.stringify({ kind: "scene3d", version: 1, ...extra })),
-].map((text) => ({ text: text, message: readError(() => parseSceneText(text)) }));
+].map((text) => ({ text: text, ...readError(() => parseSceneText(text)) }));
 const passList = [{ navigation: { file: "a.navigation", cellSize: 0.2, areas: [{ index: 2, name: "water", cost: 4 }, { index: 3, isBlocked: true }] }, objects: [{ name: "a", mesh: {}, collider: {}, navigation: { area: 2 } }, { name: "b", prefab: "a.scene3d.json", collider: { type: "none" } }, { name: "c", collider: { type: "sphere", radius: 1 }, navigationVolume: { size: [1, 2, 3] } }, { name: "d", isSlot: true, collider: {} }, { name: "e", terrain: { file: "a.terrain" }, collider: {} }, { name: "f", foliage: { file: "a.foliage", types: [{ collider: { type: "capsule", radius: 0.2, height: 3, maskBits: 4294967295 } }, {}] } }] }, { light: { sunDirection: null }, objects: [{ name: "a", mesh: null, model: null }] }, { objects: null, cameras: null, fog: null }, { objects: [{ name: "a", isMtoonFollowed: true, model: "a.vrm" }, { name: "b", rotation: [0, 0, 0, 1], scale: [1, 1, 1], terrain: { file: "a.terrain", layers: [{ name: "grass", tileSize: null }] } }] }].map((extra) => JSON.stringify({ kind: "scene3d", version: 1, ...extra }));
 passList.forEach((text) => parseSceneText(text));
 const joinList = [["", "textures/./a.png"], ["", "textures/../models/fox.glb"], ["", "../shared/fox.glb"], ["room/baked", "../lightmap0.ktx2"], ["", "textures\\skin.png"], ["room", "https://example.com/a.png"], ["room", "/assets/a.png"], ["room", "../../../a.png"], ["", "a//b/"], ["", "data:image/png;base64,AA=="], ["../x", "../y"]];
@@ -100,7 +101,7 @@ const viewList = [
 	[bounds, { eyePosition: [0, 9, 0], targetPosition: [0, 0, 0], upDirection: [0, 1, 0], isOrthographic: false, fieldOfView: 0.45, aspectRatio: 1.7777777777777777, margin: 1.2 }],
 	[{ minimum: [-0.3, 0, -0.9], maximum: [0.31, 1.2, 0.77] }, { eyePosition: [1, 1, 1], targetPosition: [1, 1, 1], upDirection: [0, 1, 0], isOrthographic: false, fieldOfView: 0.62, aspectRatio: 0.4, margin: 1.05 }],
 ];
-const geometryList = [{}, { type: "roundedBox", segments: 2 }, { type: "sphere", widthSegments: 9, heightSegments: 6 }, { type: "cylinder", radiusTop: 0.02, radialSegments: 5 }, { type: "capsule", capSegments: 3, radialSegments: 7 }, { type: "torus", radialSegments: 4, tubularSegments: 6 }, { type: "plane", width: 3 }];
+const geometryList = [{}, { type: "roundedBox", segments: 2 }, { type: "sphere", widthSegments: 9, heightSegments: 6 }, { type: "cylinder", radiusTop: 0.02, radialSegments: 5 }, { type: "capsule", capSegments: 3, radialSegments: 7 }, { type: "torus", radialSegments: 4, tubularSegments: 6 }, { type: "plane", width: 3 }, { type: "wedge", height: 2 }, { type: "prism", depth: 3 }, { type: "pyramid" }, { type: "stairs" }, { type: "doorway" }, { type: "doorway", openingBottom: 0.8, openingHeight: 1.2, archHeight: 0.3, archSegments: 5 }];
 const textureMaterialList = [
 	{ name: "a", baseColorTexture: "a.png", normalTexture: { file: "b.png", isRepeated: false, anisotropy: 8 }, occlusionTexture: { file: "c.png", isMipmapped: false, isFiltered: null } },
 	{ name: "b", type: "toon", outlineWidthTexture: "w.png", maskTexture: "m.png", matcapTexture: "mc.png" }, { name: "c", type: "skin", irisNormalTexture: "i.png", baseColorTexture: "s.png", detailTexture: "d.png" }, { name: "d", type: "unlit", normalTexture: "no.png", baseColorTexture: "u.png" },

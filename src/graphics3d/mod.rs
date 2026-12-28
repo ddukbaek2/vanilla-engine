@@ -60,6 +60,7 @@ mod scene3dfbx;
 mod scene3dfoliage;
 mod scene3draycast;
 mod scene3dterrain;
+pub mod sceneerror3d;
 pub(crate) mod scene3dsettings;
 pub mod screenoutline;
 pub(crate) mod screenreflection;

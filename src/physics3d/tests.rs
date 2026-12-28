@@ -1100,6 +1100,19 @@ fn physics3d_terrain_height_field() {
 	terrain_data.raise_heights(&create_brush(24.0, 20.0, 5.0, 9.0, 0.5));
 	let highest = terrain_data.get_heights().iter().copied().fold(f32::NEG_INFINITY, f32::max);
 	assert_eq!(HeightField3D::create_from_terrain(&terrain_data).data.maximum_height, f64::from(highest));
+	// 뚫린 칸은 광선도 공도 지나간다.
+	terrain_data.paint_holes(&create_brush(24.0, 20.0, 3.0, 1.0, 0.5), true);
+	let holed = HeightField3D::create_from_terrain(&terrain_data);
+	assert_eq!([holed.is_hole(16, 16), holed.is_hole(3, 3), holed.is_hole(32, 0)], [true, false, false]);
+	let mut holed_world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	create_body(&mut holed_world, BodyType3D::Static, vector(-24.0, 3.0, -20.0), holed, &Options::default());
+	assert!(holed_world.cast_ray_closest(vector(0.0, 50.0, 0.0), vector(0.0, -100.0, 0.0), &QueryFilter3D::new()).is_none());
+	assert!(holed_world.cast_ray_closest(vector(10.0, 50.0, 0.0), vector(0.0, -100.0, 0.0), &QueryFilter3D::new()).is_some());
+	let faller = create_body(&mut holed_world, BodyType3D::Dynamic, vector(0.0, 20.0, 0.0), Sphere3D::create(Vector3::zero(), 0.5), &Options::default()).0;
+	for _ in 0..240 {
+		holed_world.step(STEP, 4);
+	}
+	assert!(holed_world.get_body(faller).expect("공").get_position().y < -10.0, "구멍으로 떨어진다");
 }
 
 //==============================================================================

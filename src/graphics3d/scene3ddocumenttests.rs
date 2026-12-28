@@ -9,6 +9,7 @@ use crate::graphics3d::materialbase::MaterialBase;
 use crate::graphics3d::scene3dbounds::{read_fit_shadow, read_fit_transform, read_fit_view, FitViewSource, SceneBounds3D};
 use crate::graphics3d::scene3ddocument::{check_scene_section, is_data_texture_name, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_material_table, read_scene_directory, read_scene_file_url, write_scene_text, SceneSection3D, SceneTable, SceneValueType, COMMON_DRAW_OPTION_TABLE, LIT_MATERIAL_TABLE, MATERIAL_STATE_TABLE, SCENE_TABLE};
 use crate::graphics3d::scene3dsettings::{apply_draw_texture, apply_draw_value, apply_lit_value, apply_material_state_value, apply_unlit_value, create_scene_geometry, has_removed_setting, read_material_texture_entries};
+use crate::graphics3d::sceneerror3d::SceneError3D;
 use crate::graphics3d::toon::toonmaterial::ToonMaterialChunks;
 use crate::graphics3d::toon::toonrenderer::ToonDrawOptions;
 use crate::graphics3d::unlitmaterial::{UnlitMaterial, UnlitMaterialOptions};
@@ -138,19 +139,25 @@ fn default_scenes_survive_round_trip() {
 }
 
 //==============================================================================
-/// 잘못된 글의 오류가 원본과 같은 글이다. (자리와 바란 꼴)
+/// 잘못된 글의 오류가 원본과 같은 글, 같은 코드와 이름과 자리다.
 //==============================================================================
 #[test]
 fn errors_match_original() {
 	let reference = read_reference();
 	for item in read_items(&reference, "errors") {
 		let text = item["text"].as_str().expect("text");
-		assert_eq!(parse_scene_text(text).expect_err(text), item["message"].as_str().expect(text));
+		let error_message = parse_scene_text(text).expect_err(text);
+		assert_eq!(error_message, item["message"].as_str().expect(text));
+		let error = SceneError3D::find(&error_message).expect(text);
+		assert_eq!(json!([error.code, error.name_list, error.path_list]), json!([item["code"], item["nameList"], item["pathList"]]), "{}", text);
 	}
 	for item in read_items(&reference, "passes") {
 		parse_scene_text(item.as_str().expect("text")).expect("통과");
 	}
-	assert!(parse_scene_text("{ kind: 1 }").expect_err("JSON").starts_with("Scene3D: 씬 파일이 JSON 이 아니다."));
+	let error_message = parse_scene_text("{ kind: 1 }").expect_err("JSON");
+	assert!(error_message.starts_with("Scene3D: 씬 파일이 JSON 이 아니다."));
+	assert_eq!(SceneError3D::find(&error_message).expect("JSON").code, "fileNotJson");
+	assert_eq!(SceneError3D::find("Scene3D: 모르는 글"), None);
 	assert!(check_scene_section(SceneSection3D::Fog, &Value::Null).is_ok());
 	assert!(check_scene_section(SceneSection3D::Light, &json!([1])).is_err());
 }

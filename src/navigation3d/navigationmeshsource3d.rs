@@ -439,6 +439,9 @@ fn write_height_field_triangles(height_field: &HeightField3D, entry: &mut Naviga
 	let mut indices = Vec::with_capacity((column_count - 1) * (row_count - 1) * 6);
 	for row in 0..row_count - 1 {
 		for column in 0..column_count - 1 {
+			if data.is_hole(row * (column_count - 1) + column) {
+				continue;
+			}
 			let first = row * column_count + column;
 			indices.extend_from_slice(&[first, first + column_count, first + column_count + 1, first, first + column_count + 1, first + 1]);
 		}

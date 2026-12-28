@@ -3,7 +3,7 @@
 // 쓰는 법: node geometryuvprobe.mjs <원본 저장소 경로>
 const root = process.argv[2];
 const { pathToFileURL } = await import("node:url");
-const { createBoxGeometry, createRoundedBoxGeometry, createCylinderGeometry, createSphereGeometry, createLatheGeometry, createCapsuleGeometry, createTorusGeometry, createOctahedronGeometry, createFacetedChunkGeometry } = await import(pathToFileURL(root + "/import.js").href);
+const { createBoxGeometry, createRoundedBoxGeometry, createCylinderGeometry, createSphereGeometry, createLatheGeometry, createCapsuleGeometry, createTorusGeometry, createOctahedronGeometry, createFacetedChunkGeometry, createWedgeGeometry, createPrismGeometry, createPyramidGeometry, createStairsGeometry, createDoorwayGeometry } = await import(pathToFileURL(root + "/import.js").href);
 const output = [
 	["box", createBoxGeometry(1, 2, 3)],
 	["roundedbox", createRoundedBoxGeometry(1, 0.6, 0.8, 2, 0.1)],
@@ -18,6 +18,24 @@ const output = [
 	["octahedron", createOctahedronGeometry(1)],
 	["chunk", createFacetedChunkGeometry(0.5, [1, 0.85, 1.1, 0.9], [1.2, 0.6, 1])],
 ];
-for (const [name, geometry] of output) {
+// 맵용 도형은 자리와 노멀까지 찍는다. (이름.positions, 이름.normals)
+const mapOutput = [
+	["wedge", createWedgeGeometry(2, 1, 4)],
+	["prism", createPrismGeometry(4, 1.5, 6)],
+	["pyramid", createPyramidGeometry(3, 2, 5)],
+	["stairs", createStairsGeometry(1.5, 2, 3, 7)],
+	["door", createDoorwayGeometry(3, 2.6, 0.2, 1, 2.1)],
+	["archdoor", createDoorwayGeometry(3, 2.6, 0.3, 1.2, 2.2, 0, 0.6, 9)],
+	["window", createDoorwayGeometry(3, 2.6, 0.2, 1.4, 1.2, 0.9)],
+	["archwindow", createDoorwayGeometry(3, 2.6, 0.2, 1.4, 1.2, 0.9, 0.4, 8)],
+	["lintel", createDoorwayGeometry(2, 2, 0.2, 5, 1.5)],
+	["gap", createDoorwayGeometry(2, 2, 0.2, 1, 9, 0.5)],
+];
+for (const [name, geometry] of [...output, ...mapOutput]) {
 	console.log(name + "\t" + geometry.uvs.map((value) => String(value)).join(" "));
+	console.log(name + ".indices\t" + geometry.indices.join(" "));
+}
+for (const [name, geometry] of mapOutput) {
+	console.log(name + ".positions\t" + geometry.positions.map((value) => String(value)).join(" "));
+	console.log(name + ".normals\t" + geometry.normals.map((value) => String(value)).join(" "));
 }

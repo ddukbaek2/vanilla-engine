@@ -9,7 +9,11 @@
 //!   편집 함수는 바뀐 네모(TerrainRegion)를 돌려준다. (바뀐 것이 없으면 None) 높이는 Terrain3D::update_heights, 무게는 Terrain3D::update_weights 에 그대로 넘긴다.
 //! - 되돌리기: 편집 앞에 read_heights(네모)나 read_weights(네모)로 떠 두고 write_heights, write_weights 로 되돌린다. (붓이 닿을 네모는 read_brush_region)
 //! - 파일: write_bytes 와 create_from_bytes. 두 엔진이 같은 꼴을 읽고 쓴다. 모두 리틀 엔디언이다.
-//!   0 "VTER", 4 판 번호(u32, 지금 1), 8 resolution(u32), 12 layerCount(u32), 16 weightResolution(u32), 20 비움(u32, 0), 24 width(f64), 32 depth(f64), 40 높이(f32 x resolution^2), 그 뒤 무게(u8 x weightResolution^2 x 4 x 장 수).
+//!   0 "VTER", 4 판 번호(u32, 지금 1), 8 resolution(u32), 12 layerCount(u32), 16 weightResolution(u32), 20 깃발(u32, 구멍이 있으면 1, 없으면 0), 24 width(f64), 32 depth(f64), 40 높이(f32 x resolution^2), 그 뒤 무게(u8 x weightResolution^2 x 4 x 장 수).
+//!   깃발이 1 이면 그 뒤에 구멍이 이어진다. 칸 (resolution - 1)^2 개를 줄 차례로 비트 하나씩, 여덟 칸이 한 바이트이고 낮은 비트가 앞의 칸이다.
+//! - 구멍: 칸 하나하나를 뚫을 수 있다. (동굴과 지하의 입구, 유니티의 Paint Holes) 뚫린 칸은 그리지 않고, 광선과 충돌과 길 찾기와 뿌리기가 그 칸의 면을 없는 것으로 본다.
+//!   높이는 그대로 남는다. (read_height 는 구멍에서도 높이를 주니, 면이 있는지는 is_hole_at 으로 본다)
+//! - 크기와 해상도 바꾸기: create_resized 가 모양을 지킨 새 자료를 준다. 이미 지은 자료의 점 수와 크기는 바뀌지 않는다.
 //! - 노이즈와 붓의 셈은 사칙과 제곱근만 써서 두 엔진이 같은 값을 낸다.
 //! - 원본과 다른 것: 지형 값, 붓, 네모, 맞은 결과가 구조체(TerrainDataOptions, TerrainBrush, TerrainRegion, TerrainRaycastHit)이고, 원본의 null 은 None 이다.
 //==============================================================================
@@ -28,6 +32,8 @@ const BYTES_MAGIC: [u8; 4] = *b"VTER";
 const BYTES_VERSION: u32 = 1;
 /// 바이트 꼴의 머리 길이.
 const BYTES_HEADER_LENGTH: usize = 40;
+/// 머리의 깃발. (무게 뒤에 구멍의 비트가 이어진다, 구멍이 없는 파일은 깃발이 0 이다)
+const BYTES_FLAG_HOLES: u32 = 1;
 /// 노이즈 붓의 옥타브 수. (한 옥타브마다 두 배 촘촘하고 반만큼 낮다)
 const NOISE_OCTAVE_COUNT: i32 = 4;
 /// 노이즈의 기울기 여덟 쪽.
@@ -211,6 +217,51 @@ impl TerrainRegion {
 }
 
 //==============================================================================
+/// 지형의 크기, 해상도, 높이 범위를 바꿀 때의 값. (원본 TerrainData.createResized 의 options, None 인 칸은 지금 값)
+///
+/// # 예제
+/// 모양은 제자리에 두고 두 배로 넓히기
+/// ```rust
+/// use vanilla::{TerrainData, TerrainDataOptions, TerrainResizeOptions};
+///
+/// let terrain_data = TerrainData::create(&TerrainDataOptions::default()).unwrap();
+/// let mut options = TerrainResizeOptions::default();
+/// options.resolution = Some(257);
+/// options.width = Some(256.0);
+/// options.depth = Some(256.0);
+/// options.is_stretched = false;
+/// assert_eq!(terrain_data.create_resized(&options).unwrap().get_cell_width(), 1.0);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct TerrainResizeOptions {
+	/// 한 변의 점 수. (2^n + 1)
+	pub resolution: Option<usize>,
+	/// x 쪽 크기. (미터)
+	pub width: Option<f64>,
+	/// z 쪽 크기. (미터)
+	pub depth: Option<f64>,
+	/// 무게 그림 한 변의 칸 수. (None 이면 resolution 과 같은 배율로)
+	pub weight_resolution: Option<usize>,
+	/// 땅 모양이 새 크기에 맞춰 늘고 줄어드는지. (false 면 미터가 그대로라 넓어진 쪽은 가장자리가 이어지고 좁아진 쪽은 잘린다, 기본 true)
+	pub is_stretched: bool,
+	/// 높이에 곱할 값. (기본 1)
+	pub height_scale: f64,
+	/// 곱한 뒤 더할 높이. (미터, 기본 0)
+	pub height_offset: f64,
+}
+
+impl Default for TerrainResizeOptions {
+	//==============================================================================
+	/// 기본값. (아무것도 바꾸지 않는다)
+	//==============================================================================
+	fn default() -> Self {
+		Self { resolution: None, width: None, depth: None, weight_resolution: None, is_stretched: true, height_scale: 1.0, height_offset: 0.0 }
+	}
+}
+
+//==============================================================================
 /// 광선이 지형에 맞은 결과. (원본 TerrainData.raycast 가 돌려주는 객체)
 ///
 /// # 예제
@@ -274,6 +325,9 @@ pub struct TerrainData {
 	heights: Vec<f32>,
 	/// 레이어 넷이 RGBA 한 장, 장이 차례로 이어진다.
 	weights: Vec<u8>,
+	/// 칸마다 하나, 뚫렸으면 1. (뚫린 칸이 없으면 None)
+	holes: Option<Vec<u8>>,
+	hole_count: usize,
 }
 
 impl TerrainData {
@@ -317,7 +371,7 @@ impl TerrainData {
 		for texel in 0..texel_count {
 			weights[texel * 4] = 255;
 		}
-		Some(Self { resolution, width: options.width, depth: options.depth, layer_count: options.layer_count, weight_resolution, heights: vec![0.0; resolution * resolution], weights })
+		Some(Self { resolution, width: options.width, depth: options.depth, layer_count: options.layer_count, weight_resolution, heights: vec![0.0; resolution * resolution], weights, holes: None, hole_count: 0 })
 	}
 
 	//==============================================================================
@@ -411,7 +465,13 @@ impl TerrainData {
 		// 자리를 잡기 전에 길이부터 견준다. (큰 수가 넘치지 않게 u128)
 		let height_length = u128::from(resolution) * u128::from(resolution) * 4;
 		let weight_length = u128::from(weight_resolution) * u128::from(weight_resolution) * 4 * u128::from(layer_count.div_ceil(4));
-		if bytes.len() as u128 != BYTES_HEADER_LENGTH as u128 + height_length + weight_length {
+		let flags = read_u32(20);
+		if flags != 0 && flags != BYTES_FLAG_HOLES {
+			return None;
+		}
+		let cell_count = u128::from(resolution.saturating_sub(1)) * u128::from(resolution.saturating_sub(1));
+		let hole_length = if flags == BYTES_FLAG_HOLES { cell_count.div_ceil(8) } else { 0 };
+		if bytes.len() as u128 != BYTES_HEADER_LENGTH as u128 + height_length + weight_length + hole_length {
 			return None;
 		}
 		let options = TerrainDataOptions { resolution: resolution as usize, width: read_f64(24), depth: read_f64(32), layer_count: layer_count as usize, weight_resolution: Some(weight_resolution as usize) };
@@ -423,8 +483,107 @@ impl TerrainData {
 				return None;
 			}
 		}
-		terrain_data.weights.copy_from_slice(&bytes[weight_offset..]);
+		let hole_offset = weight_offset + terrain_data.weights.len();
+		terrain_data.weights.copy_from_slice(&bytes[weight_offset..hole_offset]);
+		if flags == BYTES_FLAG_HOLES {
+			for cell in 0..(terrain_data.resolution - 1) * (terrain_data.resolution - 1) {
+				if bytes[hole_offset + (cell >> 3)] >> (cell & 7) & 1 != 0 {
+					terrain_data.write_hole_cell(cell, true);
+				}
+			}
+		}
 		Some(terrain_data)
+	}
+
+	//==============================================================================
+	/// 크기, 해상도, 높이 범위를 바꾼 새 자료 짓기. (이 자료는 그대로다, 유니티 Terrain Settings 의 Mesh Resolution 자리)
+	/// - 높이는 그리는 면(칸마다 삼각형 둘) 위에서 다시 읽는다. 그래서 해상도를 두 배, 네 배로 올리면 면이 꼭 그대로다. 레이어 무게는 부드럽게 다시 뽑고 칸마다의 합은 255 로 남는다. 구멍은 새 칸의 가운데가 든 칸을 따른다.
+	/// - is_stretched 가 true(기본)면 땅 모양이 새 크기에 맞춰 늘고 줄어든다. false 면 미터가 그대로라 모양이 제자리에 남고, 넓어진 +x 와 +z 쪽은 가장자리의 높이와 무게가 이어지며, 좁아진 쪽은 잘린다.
+	/// - 그 위에 심은 것은 FoliageData::snap_to_surface 로 새 높이에 다시 붙인다. 그리는 Terrain3D 와 충돌 모양은 새로 짓는다.
+	///
+	/// # 인자
+	/// - `options`: 바꿀 값.
+	///
+	/// # 돌려줌
+	/// 새 지형 자료. (값이 맞지 않으면 None)
+	///
+	/// # 예제
+	/// 두 배 촘촘하게
+	/// ```rust
+	/// use vanilla::{TerrainBrush, TerrainData, TerrainDataOptions, TerrainResizeOptions};
+	///
+	/// let mut terrain_data = TerrainData::create(&TerrainDataOptions::default()).unwrap();
+	/// terrain_data.raise_heights(&TerrainBrush::new(20.0, 20.0, 10.0));
+	/// let mut options = TerrainResizeOptions::default();
+	/// options.resolution = Some(257);
+	/// let fine_data = terrain_data.create_resized(&options).unwrap();
+	/// assert_eq!(fine_data.read_height(23.3, 20.0), terrain_data.read_height(23.3, 20.0));
+	/// ```
+	//==============================================================================
+	pub fn create_resized(&self, options: &TerrainResizeOptions) -> Option<Self> {
+		let resolution = options.resolution.unwrap_or(self.resolution);
+		let width = options.width.unwrap_or(self.width);
+		let depth = options.depth.unwrap_or(self.depth);
+		// 점 수가 맞지 않는 값은 create 가 거른다. (여기 셈은 넘치지 않는 만큼만)
+		let scaled_weight_resolution = self.weight_resolution.saturating_mul(resolution.saturating_sub(1)) / (self.resolution - 1);
+		let weight_resolution = options.weight_resolution.unwrap_or(scaled_weight_resolution.clamp(1, TERRAIN_MAXIMUM_RESOLUTION));
+		let mut terrain_data = Self::create(&TerrainDataOptions { resolution, width, depth, layer_count: self.layer_count, weight_resolution: Some(weight_resolution) })?;
+		if !options.height_scale.is_finite() || !options.height_offset.is_finite() {
+			return None;
+		}
+		// 새 자료의 길이 1 이 앞 자료의 몇인지. (늘이면 크기의 비를 뺀 것, 촘촘함의 비만)
+		let span_x = if options.is_stretched { 1.0 } else { width / self.width };
+		let span_z = if options.is_stretched { 1.0 } else { depth / self.depth };
+		let last_point = (self.resolution - 1) as f64;
+		let point_ratio = last_point / (resolution - 1) as f64;
+		for row in 0..resolution {
+			let grid_z = (row as f64 * point_ratio * span_z).min(last_point);
+			for column in 0..resolution {
+				let height = (self.read_surface_height((column as f64 * point_ratio * span_x).min(last_point), grid_z) * options.height_scale + options.height_offset) as f32;
+				if !height.is_finite() {
+					return None;
+				}
+				terrain_data.heights[row * resolution + column] = height;
+			}
+		}
+		self.write_resized_weights(&mut terrain_data, span_x, span_z);
+		if self.holes.is_some() {
+			for row in 0..resolution - 1 {
+				let previous_row = ((row as f64 + 0.5) * point_ratio * span_z) as usize;
+				for column in 0..resolution - 1 {
+					if self.is_hole(((column as f64 + 0.5) * point_ratio * span_x) as usize, previous_row) {
+						terrain_data.write_hole_cell(row * (resolution - 1) + column, true);
+					}
+				}
+			}
+		}
+		Some(terrain_data)
+	}
+
+	//==============================================================================
+	/// 새 자료의 무게를 다시 뽑아 쓰기. (칸 가운데끼리 부드럽게, 칸마다의 합은 255)
+	//==============================================================================
+	fn write_resized_weights(&self, terrain_data: &mut Self, span_x: f64, span_z: f64) {
+		let weight_resolution = terrain_data.weight_resolution;
+		if self.weight_resolution == weight_resolution && span_x == 1.0 && span_z == 1.0 {
+			terrain_data.weights.copy_from_slice(&self.weights);
+			return;
+		}
+		let last_texel = (self.weight_resolution - 1) as f64;
+		let texel_ratio = self.weight_resolution as f64 / weight_resolution as f64;
+		let mut values = [0.0; TERRAIN_MAXIMUM_LAYERS];
+		for row in 0..weight_resolution {
+			let texel_z = ((row as f64 + 0.5) * texel_ratio * span_z - 0.5).max(0.0).min(last_texel);
+			for column in 0..weight_resolution {
+				let texel_x = ((column as f64 + 0.5) * texel_ratio * span_x - 0.5).max(0.0).min(last_texel);
+				let mut sum = 0.0;
+				for (layer, value) in values.iter_mut().enumerate().take(self.layer_count) {
+					*value = self.read_texel_weight(layer, texel_x, texel_z);
+					sum += *value;
+				}
+				terrain_data.write_shared_weights(row * weight_resolution + column, &values[..self.layer_count], None, sum, WEIGHT_TOTAL);
+			}
+		}
 	}
 
 	//==============================================================================
@@ -717,6 +876,157 @@ impl TerrainData {
 	}
 
 	//==============================================================================
+	/// 뚫린 칸이 있는지.
+	///
+	/// # 돌려줌
+	/// 하나라도 있으면 true.
+	//==============================================================================
+	pub fn has_holes(&self) -> bool {
+		self.hole_count > 0
+	}
+
+	//==============================================================================
+	/// 구멍 전체 반환. (고치는 것은 set_hole, write_holes, paint_holes 로 한다)
+	///
+	/// # 돌려줌
+	/// 칸마다 하나, 뚫렸으면 1. (칸 (column, row) 는 row * (resolution - 1) + column, 뚫린 칸이 없으면 None)
+	//==============================================================================
+	pub fn get_holes(&self) -> Option<&[u8]> {
+		self.holes.as_deref()
+	}
+
+	//==============================================================================
+	/// 칸이 뚫렸는지.
+	///
+	/// # 인자
+	/// - `column`: x 쪽 칸 번호. (0 ~ resolution - 2)
+	/// - `row`: z 쪽 칸 번호.
+	///
+	/// # 돌려줌
+	/// 뚫렸으면 true. (밖이면 false)
+	//==============================================================================
+	pub fn is_hole(&self, column: usize, row: usize) -> bool {
+		let cell_count = self.resolution - 1;
+		column < cell_count && row < cell_count && self.holes.as_ref().is_some_and(|holes| holes[row * cell_count + column] != 0)
+	}
+
+	//==============================================================================
+	/// 자리가 뚫렸는지. (그 자리에 땅의 면이 없는지)
+	///
+	/// # 인자
+	/// - `x`: 지형 기준 x. (미터)
+	/// - `z`: 지형 기준 z. (미터)
+	///
+	/// # 돌려줌
+	/// 뚫렸으면 true. (지형 밖이면 false)
+	///
+	/// # 예제
+	/// 지하로 들어가는 자리인지
+	/// ```rust
+	/// use vanilla::{TerrainBrush, TerrainData, TerrainDataOptions};
+	///
+	/// let mut terrain_data = TerrainData::create(&TerrainDataOptions::default()).unwrap();
+	/// terrain_data.paint_holes(&TerrainBrush::new(32.0, 32.0, 3.0), true);
+	/// assert!(terrain_data.is_hole_at(32.0, 32.0) && !terrain_data.is_hole_at(10.0, 10.0));
+	/// ```
+	//==============================================================================
+	pub fn is_hole_at(&self, x: f64, z: f64) -> bool {
+		if self.holes.is_none() || !self.contains(x, z) {
+			return false;
+		}
+		let cell_count = (self.resolution - 1) as f64;
+		let last_cell = self.resolution - 2;
+		self.is_hole(((x / self.width * cell_count) as usize).min(last_cell), ((z / self.depth * cell_count) as usize).min(last_cell))
+	}
+
+	//==============================================================================
+	/// 칸 하나 뚫거나 메우기.
+	///
+	/// # 인자
+	/// - `column`: x 쪽 칸 번호. (0 ~ resolution - 2)
+	/// - `row`: z 쪽 칸 번호.
+	/// - `is_hole`: 뚫으면 true, 메우면 false.
+	///
+	/// # 돌려줌
+	/// 칸의 네모. (Terrain3D::update_holes 에 넘긴다, 밖이면 None)
+	//==============================================================================
+	pub fn set_hole(&mut self, column: usize, row: usize, is_hole: bool) -> Option<TerrainRegion> {
+		let cell_count = self.resolution - 1;
+		if column >= cell_count || row >= cell_count {
+			return None;
+		}
+		self.write_hole_cell(row * cell_count + column, is_hole);
+		Some(TerrainRegion { column, row, column_count: 1, row_count: 1 })
+	}
+
+	//==============================================================================
+	/// 네모의 구멍 떠 두기. (되돌리기에 쓴다)
+	///
+	/// # 인자
+	/// - `region`: 칸의 네모.
+	///
+	/// # 돌려줌
+	/// 줄마다 이어 담은 구멍. (뚫렸으면 1, 격자 밖의 칸은 0)
+	//==============================================================================
+	pub fn read_holes(&self, region: TerrainRegion) -> Vec<u8> {
+		let mut holes = Vec::with_capacity(region.column_count * region.row_count);
+		for row in region.row..region.row + region.row_count {
+			for column in region.column..region.column + region.column_count {
+				holes.push(u8::from(self.is_hole(column, row)));
+			}
+		}
+		holes
+	}
+
+	//==============================================================================
+	/// 네모의 구멍 쓰기.
+	///
+	/// # 인자
+	/// - `region`: 칸의 네모.
+	/// - `holes`: 줄마다 이어 담은 구멍. (0 이 아니면 뚫는다)
+	///
+	/// # 돌려줌
+	/// 바뀐 네모. (격자를 벗어나거나 수가 모자라면 쓰지 않고 None)
+	//==============================================================================
+	pub fn write_holes(&mut self, region: TerrainRegion, holes: &[u8]) -> Option<TerrainRegion> {
+		let cell_count = self.resolution - 1;
+		if !region.is_inside(cell_count) || holes.len() < region.column_count * region.row_count {
+			return None;
+		}
+		for row in 0..region.row_count {
+			for column in 0..region.column_count {
+				self.write_hole_cell((region.row + row) * cell_count + region.column + column, holes[row * region.column_count + column] != 0);
+			}
+		}
+		Some(region)
+	}
+
+	//==============================================================================
+	/// 칸 하나의 구멍 쓰기. (처음 뚫을 때 배열을 짓고, 마지막 구멍을 메우면 버린다, 바뀌었으면 true)
+	//==============================================================================
+	fn write_hole_cell(&mut self, cell: usize, is_hole: bool) -> bool {
+		if self.holes.is_none() && !is_hole {
+			return false;
+		}
+		let cell_count = (self.resolution - 1) * (self.resolution - 1);
+		let holes = self.holes.get_or_insert_with(|| vec![0; cell_count]);
+		if (holes[cell] != 0) == is_hole {
+			return false;
+		}
+		holes[cell] = u8::from(is_hole);
+		if is_hole {
+			self.hole_count += 1;
+		}
+		else {
+			self.hole_count -= 1;
+		}
+		if self.hole_count == 0 {
+			self.holes = None;
+		}
+		true
+	}
+
+	//==============================================================================
 	/// 레이어 수 바꾸기. (늘리면 새 레이어의 무게는 0, 줄이면 빠진 레이어의 몫을 남은 레이어가 나눠 갖는다)
 	/// - 줄여서 남은 무게가 없는 칸은 레이어 0 이 덮는다.
 	///
@@ -837,7 +1147,18 @@ impl TerrainData {
 	/// ```
 	//==============================================================================
 	pub fn read_height(&self, x: f64, z: f64) -> f64 {
-		let (column, row, offset_x, offset_z) = self.read_cell(x, z);
+		let cell_count = (self.resolution - 1) as f64;
+		self.read_surface_height((x / self.width).max(0.0).min(1.0) * cell_count, (z / self.depth).max(0.0).min(1.0) * cell_count)
+	}
+
+	//==============================================================================
+	/// 격자 자리의 높이 읽기. (점의 번호로 잰 자리, 0 ~ resolution - 1, 칸마다 삼각형 둘)
+	//==============================================================================
+	fn read_surface_height(&self, grid_x: f64, grid_z: f64) -> f64 {
+		let column = (grid_x as usize).min(self.resolution - 2);
+		let row = (grid_z as usize).min(self.resolution - 2);
+		let offset_x = grid_x - column as f64;
+		let offset_z = grid_z - row as f64;
 		let first = self.read_grid_height(column, row);
 		let last = self.read_grid_height(column + 1, row + 1);
 		if offset_z >= offset_x {
@@ -971,6 +1292,14 @@ impl TerrainData {
 		let last_texel = self.weight_resolution - 1;
 		let texel_x = (x / self.width * self.weight_resolution as f64 - 0.5).max(0.0).min(last_texel as f64);
 		let texel_z = (z / self.depth * self.weight_resolution as f64 - 0.5).max(0.0).min(last_texel as f64);
+		self.read_texel_weight(layer_index, texel_x, texel_z) / WEIGHT_TOTAL
+	}
+
+	//==============================================================================
+	/// 무게 그림의 자리의 무게 읽기. (칸 가운데의 번호로 잰 자리, 0 ~ weight_resolution - 1, 네 칸을 부드럽게, 0 ~ 255)
+	//==============================================================================
+	fn read_texel_weight(&self, layer_index: usize, texel_x: f64, texel_z: f64) -> f64 {
+		let last_texel = self.weight_resolution - 1;
 		let column = texel_x as usize;
 		let row = texel_z as usize;
 		let blend_x = texel_x - column as f64;
@@ -980,7 +1309,7 @@ impl TerrainData {
 		let read_weight = |column: usize, row: usize| f64::from(self.get_layer_weight(layer_index, column, row));
 		let top = read_weight(column, row) * (1.0 - blend_x) + read_weight(next_column, row) * blend_x;
 		let bottom = read_weight(column, next_row) * (1.0 - blend_x) + read_weight(next_column, next_row) * blend_x;
-		(top * (1.0 - blend_z) + bottom * blend_z) / WEIGHT_TOTAL
+		top * (1.0 - blend_z) + bottom * blend_z
 	}
 
 	//==============================================================================
@@ -1009,6 +1338,7 @@ impl TerrainData {
 	//==============================================================================
 	/// 광선으로 맞히기. (위에서 내려오는 쪽만, 처음 맞은 자리)
 	/// - 광선을 칸의 가장자리와 대각선마다 끊어 가며 높이와의 차가 0 을 지나는 곳을 찾는다. 이웃한 칸이 같은 점을 나눠 봐서 틈으로 새지 않는다.
+	/// - 뚫린 칸은 지나간다. (땅 밑으로 내려간 광선은 땅을 아래에서 위로 지나는 것이라 다시 맞지 않는다)
 	///
 	/// # 인자
 	/// - `origin`: 지형 기준 시작 자리.
@@ -1029,6 +1359,40 @@ impl TerrainData {
 	/// ```
 	//==============================================================================
 	pub fn raycast(&self, origin: Vector3, direction: Vector3, maximum_distance: f64) -> Option<TerrainRaycastHit> {
+		self.raycast_surface(origin, direction, maximum_distance, false)
+	}
+
+	//==============================================================================
+	/// 구멍도 막힌 땅으로 보고 광선으로 맞히기. (뚫린 자리를 메우는 붓처럼 구멍이 있는 자리를 집을 때)
+	///
+	/// # 인자
+	/// - `origin`: 지형 기준 시작 자리.
+	/// - `direction`: 방향. (길이는 상관없다)
+	/// - `maximum_distance`: 볼 거리. (미터, 끝없이 보려면 f64::INFINITY)
+	///
+	/// # 돌려줌
+	/// raycast 와 같은 것.
+	///
+	/// # 예제
+	/// 구멍을 집어 메우기
+	/// ```rust
+	/// use vanilla::{TerrainBrush, TerrainData, TerrainDataOptions, Vector3};
+	///
+	/// let mut terrain_data = TerrainData::create(&TerrainDataOptions::default()).unwrap();
+	/// terrain_data.paint_holes(&TerrainBrush::new(8.0, 8.0, 2.0), true);
+	/// let hit = terrain_data.raycast_including_holes(Vector3::create(8.0, 10.0, 8.0), Vector3::create(0.0, -1.0, 0.0), f64::INFINITY).unwrap();
+	/// terrain_data.paint_holes(&TerrainBrush::new(hit.position.x, hit.position.z, 3.0), false);
+	/// assert!(!terrain_data.has_holes());
+	/// ```
+	//==============================================================================
+	pub fn raycast_including_holes(&self, origin: Vector3, direction: Vector3, maximum_distance: f64) -> Option<TerrainRaycastHit> {
+		self.raycast_surface(origin, direction, maximum_distance, true)
+	}
+
+	//==============================================================================
+	/// 광선으로 맞히기의 본체. (is_hole_included 면 뚫린 칸도 맞힌다)
+	//==============================================================================
+	fn raycast_surface(&self, origin: Vector3, direction: Vector3, maximum_distance: f64, is_hole_included: bool) -> Option<TerrainRaycastHit> {
 		let direction_length = (direction.x * direction.x + direction.y * direction.y + direction.z * direction.z).sqrt();
 		if !(direction_length > 0.0) || !direction_length.is_finite() {
 			return None;
@@ -1054,12 +1418,12 @@ impl TerrainData {
 		}
 		if ray.direction.x == 0.0 && ray.direction.z == 0.0 {
 			let drop = ray.origin.y - self.read_height(ray.origin.x, ray.origin.z);
-			if ray.direction.y < 0.0 && drop >= 0.0 && drop <= maximum_distance {
+			if ray.direction.y < 0.0 && drop >= 0.0 && drop <= maximum_distance && (is_hole_included || !self.is_hole_at(ray.origin.x, ray.origin.z)) {
 				return Some(self.create_raycast_hit(&ray, drop));
 			}
 			return None;
 		}
-		self.raycast_cells(&ray, enter_distance, exit_distance)
+		self.raycast_cells(&ray, enter_distance, exit_distance, is_hole_included)
 	}
 
 	//==============================================================================
@@ -1108,6 +1472,98 @@ impl TerrainData {
 			((brush.z + brush.radius) / texel_depth - 0.5).floor(),
 			self.weight_resolution,
 		)
+	}
+
+	//==============================================================================
+	/// 붓이 닿는 칸의 네모. (구멍을 뚫기 앞에 떠 둘 때)
+	///
+	/// # 인자
+	/// - `brush`: 붓.
+	///
+	/// # 돌려줌
+	/// 네모. (지형 밖이거나 쓸 수 없는 붓이면 None)
+	//==============================================================================
+	pub fn read_brush_hole_region(&self, brush: &TerrainBrush) -> Option<TerrainRegion> {
+		if !brush.is_valid() {
+			return None;
+		}
+		let center_x = brush.x / self.get_cell_width();
+		let center_z = brush.z / self.get_cell_depth();
+		let radius_x = brush.radius / self.get_cell_width();
+		let radius_z = brush.radius / self.get_cell_depth();
+		// 칸보다 작은 붓도 가운데가 든 칸에는 닿는다.
+		TerrainRegion::create_clipped(
+			(center_x - radius_x - 0.5).ceil().min(center_x.floor()),
+			(center_z - radius_z - 0.5).ceil().min(center_z.floor()),
+			(center_x + radius_x - 0.5).floor().max(center_x.floor()),
+			(center_z + radius_z - 0.5).floor().max(center_z.floor()),
+			self.resolution - 1,
+		)
+	}
+
+	//==============================================================================
+	/// 구멍 뚫기와 메우기. (칸의 가운데가 붓의 원 안에 들면, 칸보다 작은 붓이면 붓의 가운데가 든 칸)
+	///
+	/// # 인자
+	/// - `brush`: 붓. (strength 와 falloff 는 쓰지 않는다)
+	/// - `is_hole`: 뚫으면 true, 메우면 false.
+	///
+	/// # 돌려줌
+	/// 칸의 네모. (Terrain3D::update_holes 에 넘긴다, 바뀐 칸이 없으면 None)
+	///
+	/// # 예제
+	/// 동굴의 입구를 뚫고 저장하기
+	/// ```rust
+	/// use vanilla::{TerrainBrush, TerrainData, TerrainDataOptions, Vector3};
+	///
+	/// let mut terrain_data = TerrainData::create(&TerrainDataOptions::default()).unwrap();
+	/// assert!(terrain_data.paint_holes(&TerrainBrush::new(32.0, 32.0, 3.0), true).is_some());
+	/// let hit = terrain_data.raycast(Vector3::create(32.0, 10.0, 32.0), Vector3::create(0.0, -1.0, 0.0), f64::INFINITY);
+	/// assert!(hit.is_none());
+	/// assert!(TerrainData::create_from_bytes(&terrain_data.write_bytes()).unwrap().has_holes());
+	/// ```
+	//==============================================================================
+	pub fn paint_holes(&mut self, brush: &TerrainBrush, is_hole: bool) -> Option<TerrainRegion> {
+		let region = self.read_brush_hole_region(brush)?;
+		let cell_width = self.get_cell_width();
+		let cell_depth = self.get_cell_depth();
+		let center_column = (brush.x / cell_width).floor();
+		let center_row = (brush.z / cell_depth).floor();
+		let mut is_changed = false;
+		for row in region.row..region.row + region.row_count {
+			for column in region.column..region.column + region.column_count {
+				let delta_x = (column as f64 + 0.5) * cell_width - brush.x;
+				let delta_z = (row as f64 + 0.5) * cell_depth - brush.z;
+				if delta_x * delta_x + delta_z * delta_z <= brush.radius * brush.radius || (column as f64 == center_column && row as f64 == center_row) {
+					is_changed = self.write_hole_cell(row * (self.resolution - 1) + column, is_hole) || is_changed;
+				}
+			}
+		}
+		is_changed.then_some(region)
+	}
+
+	//==============================================================================
+	/// 높이의 범위 읽기.
+	///
+	/// # 돌려줌
+	/// 가장 낮은 높이와 가장 높은 높이. (미터)
+	///
+	/// # 예제
+	/// 가장 높은 곳을 100 미터로 맞추기
+	/// ```rust
+	/// use vanilla::{TerrainBrush, TerrainData, TerrainDataOptions, TerrainResizeOptions};
+	///
+	/// let mut terrain_data = TerrainData::create(&TerrainDataOptions::default()).unwrap();
+	/// terrain_data.raise_heights(&TerrainBrush::new(32.0, 32.0, 20.0));
+	/// let (minimum, maximum) = terrain_data.read_height_range();
+	/// let mut options = TerrainResizeOptions::default();
+	/// options.height_scale = 100.0 / (maximum - minimum);
+	/// assert_eq!(terrain_data.create_resized(&options).unwrap().read_height_range(), (0.0, 100.0));
+	/// ```
+	//==============================================================================
+	pub fn read_height_range(&self) -> (f64, f64) {
+		let (minimum, maximum) = self.heights.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(minimum, maximum), height| (minimum.min(*height), maximum.max(*height)));
+		(f64::from(minimum), f64::from(maximum))
 	}
 
 	//==============================================================================
@@ -1318,9 +1774,10 @@ impl TerrainData {
 	/// 바이트.
 	//==============================================================================
 	pub fn write_bytes(&self) -> Vec<u8> {
-		let mut bytes = Vec::with_capacity(BYTES_HEADER_LENGTH + self.heights.len() * 4 + self.weights.len());
+		let mut bytes = Vec::with_capacity(BYTES_HEADER_LENGTH + self.heights.len() * 4 + self.weights.len() + self.holes.as_ref().map_or(0, |holes| holes.len().div_ceil(8)));
+		let flags = if self.holes.is_some() { BYTES_FLAG_HOLES } else { 0 };
 		bytes.extend_from_slice(&BYTES_MAGIC);
-		for value in [BYTES_VERSION, self.resolution as u32, self.layer_count as u32, self.weight_resolution as u32, 0] {
+		for value in [BYTES_VERSION, self.resolution as u32, self.layer_count as u32, self.weight_resolution as u32, flags] {
 			bytes.extend_from_slice(&value.to_le_bytes());
 		}
 		bytes.extend_from_slice(&self.width.to_le_bytes());
@@ -1329,6 +1786,9 @@ impl TerrainData {
 			bytes.extend_from_slice(&height.to_le_bytes());
 		}
 		bytes.extend_from_slice(&self.weights);
+		if let Some(holes) = &self.holes {
+			bytes.extend(holes.chunks(8).map(|cells| cells.iter().enumerate().fold(0, |byte, (bit, hole)| byte | hole << bit)));
+		}
 		bytes
 	}
 
@@ -1354,7 +1814,7 @@ impl TerrainData {
 	//==============================================================================
 	/// 광선이 지나는 칸을 차례로 보기.
 	//==============================================================================
-	fn raycast_cells(&self, ray: &TerrainRay, enter_distance: f64, exit_distance: f64) -> Option<TerrainRaycastHit> {
+	fn raycast_cells(&self, ray: &TerrainRay, enter_distance: f64, exit_distance: f64, is_hole_included: bool) -> Option<TerrainRaycastHit> {
 		let cell_width = self.get_cell_width();
 		let cell_depth = self.get_cell_depth();
 		let last_cell = (self.resolution - 2) as f64;
@@ -1375,7 +1835,7 @@ impl TerrainData {
 			let is_diagonal_crossed = diagonal_distance > distance && diagonal_distance < next_distance;
 			for stop_distance in is_diagonal_crossed.then_some(diagonal_distance).into_iter().chain([next_distance]) {
 				let next_gap = self.read_ray_gap(ray, stop_distance);
-				if gap >= 0.0 && next_gap < 0.0 {
+				if gap >= 0.0 && next_gap < 0.0 && (is_hole_included || !self.is_hole(column as usize, row as usize)) {
 					return Some(self.create_raycast_hit(ray, distance + (stop_distance - distance) * gap / (gap - next_gap)));
 				}
 				distance = stop_distance;
@@ -1715,6 +2175,94 @@ pub(crate) mod tests {
 	/// 두 엔진 공통의 바이트. (tests/assets/terraindata.bin 은 원본이 낸 tests/graphics3d/testdata/terraindata.bin 과 같은 파일)
 	//==============================================================================
 	#[test]
+	fn holes_open_the_ground() {
+		let mut terrain_data = create_fixture_terrain();
+		let plain_bytes = terrain_data.write_bytes();
+		assert!(!terrain_data.has_holes() && terrain_data.get_holes().is_none() && !terrain_data.is_hole(3, 3));
+		let brush = TerrainBrush::new(20.0, 12.0, 3.0);
+		assert_eq!(terrain_data.paint_holes(&brush, true), Some(TerrainRegion { column: 14, row: 12, column_count: 4, row_count: 8 }));
+		assert_eq!([terrain_data.is_hole(16, 16), terrain_data.is_hole(14, 12), terrain_data.is_hole_at(20.0, 12.0), terrain_data.is_hole_at(5.0, 5.0), terrain_data.is_hole_at(-1.0, 5.0)], [true, false, true, false, false]);
+		assert!(terrain_data.paint_holes(&brush, true).is_none());
+		assert_eq!(terrain_data.paint_holes(&TerrainBrush::new(1.0, 1.0, 0.01), true), Some(TerrainRegion { column: 0, row: 1, column_count: 1, row_count: 1 }));
+		assert!(terrain_data.paint_holes(&TerrainBrush::new(90.0, 12.0, 3.0), true).is_none() && terrain_data.paint_holes(&TerrainBrush::new(f64::NAN, 12.0, 3.0), true).is_none() && terrain_data.set_hole(32, 0, true).is_none());
+		let bytes = terrain_data.write_bytes();
+		assert_eq!((bytes.len(), bytes[20]), (plain_bytes.len() + 128, 1));
+		// 원본 시험과 같은 FNV-1a 값.
+		assert_eq!(hash_bytes(&bytes), 0x19700003);
+		assert_eq!(TerrainData::create_from_bytes(&bytes).unwrap(), terrain_data);
+		assert!(TerrainData::create_from_bytes(&bytes[..bytes.len() - 1]).is_none());
+		for (source, flags) in [(&plain_bytes, 1), (&bytes, 2)] {
+			let mut broken = source.clone();
+			broken[20] = flags;
+			assert!(TerrainData::create_from_bytes(&broken).is_none());
+		}
+		// 광선은 구멍을 지나간다.
+		let down = Vector3::create(0.0, -1.0, 0.0);
+		assert!(terrain_data.raycast(Vector3::create(20.0, 50.0, 12.0), down, f64::INFINITY).is_none() && terrain_data.raycast(Vector3::create(30.0, 50.0, 12.0), down, f64::INFINITY).is_some());
+		let mut square = create_square(33, 1);
+		let origin = Vector3::create(4.0, 2.0, 16.5);
+		let slanted = Vector3::create(1.0, -0.5, 0.0);
+		assert!((square.raycast(origin, slanted, f64::INFINITY).unwrap().position.x - 8.0).abs() < 1e-9);
+		square.paint_holes(&TerrainBrush::new(8.0, 16.5, 2.0), true);
+		assert!(square.raycast(origin, slanted, f64::INFINITY).is_none());
+		assert!((square.raycast_including_holes(origin, slanted, f64::INFINITY).unwrap().position.x - 8.0).abs() < 1e-9);
+		assert!(square.raycast(Vector3::create(8.0, 50.0, 16.5), down, f64::INFINITY).is_none() && square.raycast_including_holes(Vector3::create(8.0, 50.0, 16.5), down, f64::INFINITY).is_some());
+		// 되돌리기.
+		let wide_brush = TerrainBrush::new(20.0, 12.0, 6.0);
+		let region = terrain_data.read_brush_hole_region(&wide_brush).unwrap();
+		let saved = terrain_data.read_holes(region);
+		terrain_data.paint_holes(&wide_brush, true);
+		terrain_data.write_holes(region, &saved);
+		assert!(terrain_data.write_bytes() == bytes);
+		terrain_data.paint_holes(&wide_brush, false);
+		terrain_data.set_hole(0, 1, false);
+		assert!(!terrain_data.has_holes() && terrain_data.get_holes().is_none() && terrain_data.write_bytes() == plain_bytes);
+	}
+
+	#[test]
+	fn resizing_keeps_the_shape() {
+		let mut terrain_data = create_fixture_terrain();
+		terrain_data.paint_holes(&TerrainBrush::new(20.0, 12.0, 3.0), true);
+		assert_eq!(terrain_data.create_resized(&TerrainResizeOptions::default()).unwrap(), terrain_data);
+		let fine = terrain_data.create_resized(&TerrainResizeOptions { resolution: Some(65), ..TerrainResizeOptions::default() }).unwrap();
+		assert_eq!((fine.get_resolution(), fine.get_weight_resolution(), fine.get_width(), fine.get_depth()), (65, 64, 40.0, 24.0));
+		for index in 0..400 {
+			let (x, z) = (f64::from(index) * 7.31 % 40.0, f64::from(index) * 3.17 % 24.0);
+			assert!((fine.read_height(x, z) - terrain_data.read_height(x, z)).abs() < 1e-5 && fine.is_hole_at(x, z) == terrain_data.is_hole_at(x, z), "{x} {z}");
+		}
+		assert!(is_weight_total_kept(&fine));
+		let wide = terrain_data.create_resized(&TerrainResizeOptions { resolution: Some(65), width: Some(80.0), depth: Some(48.0), is_stretched: false, ..TerrainResizeOptions::default() }).unwrap();
+		assert_eq!((wide.read_height(12.5, 9.0), wide.is_hole_at(20.0, 12.0), wide.is_hole_at(60.0, 36.0)), (terrain_data.read_height(12.5, 9.0), true, false));
+		assert_eq!(wide.read_height(70.0, 9.0), terrain_data.read_height(40.0, 9.0));
+		let stretched = terrain_data.create_resized(&TerrainResizeOptions { width: Some(80.0), depth: Some(48.0), height_scale: 2.0, height_offset: -3.0, ..TerrainResizeOptions::default() }).unwrap();
+		assert!((stretched.read_height(25.0, 18.0) - (terrain_data.read_height(12.5, 9.0) * 2.0 - 3.0)).abs() < 1e-5 && stretched.is_hole_at(40.0, 24.0));
+		let small = terrain_data.create_resized(&TerrainResizeOptions { resolution: Some(17), width: Some(20.0), depth: Some(12.0), weight_resolution: Some(24), is_stretched: false, ..TerrainResizeOptions::default() }).unwrap();
+		assert!(is_weight_total_kept(&small));
+		// 원본 시험과 같은 FNV-1a 값.
+		assert_eq!([&fine, &wide, &stretched, &small].map(|data| hash_bytes(&data.write_bytes())), [0x8134ac78, 0x30ab2d52, 0xea2a8055, 0x89d6189b]);
+		for options in [
+			TerrainResizeOptions { resolution: Some(100), ..TerrainResizeOptions::default() },
+			TerrainResizeOptions { width: Some(0.0), ..TerrainResizeOptions::default() },
+			TerrainResizeOptions { depth: Some(f64::INFINITY), ..TerrainResizeOptions::default() },
+			TerrainResizeOptions { height_scale: f64::NAN, ..TerrainResizeOptions::default() },
+			TerrainResizeOptions { height_offset: f64::INFINITY, ..TerrainResizeOptions::default() },
+			TerrainResizeOptions { height_scale: 1e39, ..TerrainResizeOptions::default() },
+			TerrainResizeOptions { weight_resolution: Some(0), ..TerrainResizeOptions::default() },
+		] {
+			assert!(terrain_data.create_resized(&options).is_none(), "{options:?}");
+		}
+		let heights = terrain_data.get_heights().iter().map(|height| f64::from(*height));
+		assert_eq!(terrain_data.read_height_range(), (heights.clone().fold(f64::INFINITY, f64::min), heights.fold(f64::NEG_INFINITY, f64::max)));
+	}
+
+	//==============================================================================
+	/// 바이트의 FNV-1a 값. (원본 시험의 hashBytes)
+	//==============================================================================
+	fn hash_bytes(bytes: &[u8]) -> u32 {
+		bytes.iter().fold(0x811c9dc5, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(0x01000193))
+	}
+
+	#[test]
 	fn bytes_match_the_original_engine() {
 		let fixture_bytes: &[u8] = include_bytes!("../../tests/assets/terraindata.bin");
 		let terrain_data = create_fixture_terrain();
@@ -1728,7 +2276,7 @@ pub(crate) mod tests {
 		// 레이어를 뺀 바이트도 원본과 같다. (원본 시험과 같은 FNV-1a 값)
 		let mut removed = loaded.clone();
 		assert!(removed.remove_layer(1));
-		assert_eq!(removed.write_bytes().iter().fold(0x811c9dc5u32, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(0x01000193)), 0x8fc6dcd6);
+		assert_eq!(hash_bytes(&removed.write_bytes()), 0x8fc6dcd6);
 		let mut broken = bytes.clone();
 		broken[4] = 2;
 		assert!(TerrainData::create_from_bytes(&broken).is_none());

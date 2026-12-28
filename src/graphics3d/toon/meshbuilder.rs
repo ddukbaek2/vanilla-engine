@@ -570,7 +570,13 @@ pub fn create_box_geometry(width: f64, height: f64, depth: f64) -> ToonGeometry 
 				geometry.push_point(point, normal);
 				geometry.push_uv((first_sign + 1.0) * 0.5, (1.0 - second_sign) * 0.5);
 			}
-			geometry.indices.extend_from_slice(&[start_index, start_index + 1, start_index + 2, start_index, start_index + 2, start_index + 3]);
+			// 감는 방향은 노멀 쪽이다. (- 쪽 면은 거꾸로 돈다)
+			if sign > 0.0 {
+				geometry.indices.extend_from_slice(&[start_index, start_index + 1, start_index + 2, start_index, start_index + 2, start_index + 3]);
+			}
+			else {
+				geometry.indices.extend_from_slice(&[start_index, start_index + 2, start_index + 1, start_index, start_index + 3, start_index + 2]);
+			}
 		}
 	}
 	geometry
@@ -637,7 +643,12 @@ pub fn create_rounded_box_geometry(width: f64, height: f64, depth: f64, segments
 			for second_index in 0..(second_samples.len() as u32 - 1) {
 				for first_index in 0..(row_length - 1) {
 					let corner = start_index + second_index * row_length + first_index;
-					geometry.indices.extend_from_slice(&[corner, corner + 1, corner + row_length + 1, corner, corner + row_length + 1, corner + row_length]);
+					if sign > 0.0 {
+						geometry.indices.extend_from_slice(&[corner, corner + 1, corner + row_length + 1, corner, corner + row_length + 1, corner + row_length]);
+					}
+					else {
+						geometry.indices.extend_from_slice(&[corner, corner + row_length + 1, corner + 1, corner, corner + row_length, corner + row_length + 1]);
+					}
 				}
 			}
 		}
@@ -693,7 +704,12 @@ pub fn create_cylinder_geometry(radius_top: f64, radius_bottom: f64, height: f64
 			geometry.push_uv(0.5 + cosine * 0.5, 0.5 - sine * 0.5 * sign);
 		}
 		for segment_index in 0..radial_segments {
-			geometry.indices.extend_from_slice(&[center_index, center_index + 1 + segment_index, center_index + 2 + segment_index]);
+			if sign > 0.0 {
+				geometry.indices.extend_from_slice(&[center_index, center_index + 1 + segment_index, center_index + 2 + segment_index]);
+			}
+			else {
+				geometry.indices.extend_from_slice(&[center_index, center_index + 2 + segment_index, center_index + 1 + segment_index]);
+			}
 		}
 	}
 	geometry
@@ -860,8 +876,323 @@ pub fn create_torus_geometry(radius: f64, tube: f64, radial_segments: u32, tubul
 	for radial_index in 0..radial_segments {
 		for tubular_index in 0..tubular_segments {
 			let corner = radial_index * row_length + tubular_index;
-			geometry.indices.extend_from_slice(&[corner, corner + row_length, corner + row_length + 1, corner, corner + row_length + 1, corner + 1]);
+			geometry.indices.extend_from_slice(&[corner, corner + row_length + 1, corner + row_length, corner, corner + 1, corner + row_length + 1]);
 		}
+	}
+	geometry
+}
+
+//==============================================================================
+/// 평평한 면 하나 담기. (점은 면마다 따로 두고, UV 는 면 위에서 잰 실제 길이라 1 이 길이 1 이다)
+///
+/// - 밖에서 바로 선 채 본 꼴로 펼친다. u 는 오른쪽, v 는 아래쪽이고 면을 두르는 네모의 왼쪽 위가 (0, 0) 이다.
+///   윗면은 u 가 +X, v 가 +Z 이고 밑면은 u 가 +X, v 가 -Z 다. (씬의 plane 과 같은 쪽)
+/// - 세모는 노멀 쪽으로 감고, 넓이가 없는 세모는 뺀다.
+///
+/// # 인자
+/// - `geometry`: 담을 도형.
+/// - `corners`: 면의 점 [x, y, z] 들.
+/// - `triangles`: 세모마다 점 번호 셋. (감는 방향은 상관없다)
+/// - `normal`: 면의 단위 노멀.
+//==============================================================================
+fn push_flat_face(geometry: &mut ToonGeometry, corners: &[[f64; 3]], triangles: &[u32], normal: [f64; 3]) {
+	let horizontal = (normal[0] * normal[0] + normal[2] * normal[2]).sqrt();
+	let right = if horizontal > 1e-9 { [normal[2] / horizontal, 0.0, -normal[0] / horizontal] } else { [1.0, 0.0, 0.0] };
+	// 아래쪽은 오른쪽과 노멀의 외적이다.
+	let down = [right[1] * normal[2] - right[2] * normal[1], right[2] * normal[0] - right[0] * normal[2], right[0] * normal[1] - right[1] * normal[0]];
+	let read_length = |corner: &[f64; 3], axis: &[f64; 3]| corner[0] * axis[0] + corner[1] * axis[1] + corner[2] * axis[2];
+	let mut left = f64::INFINITY;
+	let mut top = f64::INFINITY;
+	for corner in corners {
+		left = left.min(read_length(corner, &right));
+		top = top.min(read_length(corner, &down));
+	}
+	let start_index = geometry.get_point_count();
+	for corner in corners {
+		geometry.push_point(*corner, normal);
+		geometry.push_uv(read_length(corner, &right) - left, read_length(corner, &down) - top);
+	}
+	for triangle in triangles.chunks_exact(3) {
+		let [first, second, third] = [corners[triangle[0] as usize], corners[triangle[1] as usize], corners[triangle[2] as usize]];
+		let edge = [second[0] - first[0], second[1] - first[1], second[2] - first[2]];
+		let other = [third[0] - first[0], third[1] - first[1], third[2] - first[2]];
+		let facing = (edge[1] * other[2] - edge[2] * other[1]) * normal[0] + (edge[2] * other[0] - edge[0] * other[2]) * normal[1] + (edge[0] * other[1] - edge[1] * other[0]) * normal[2];
+		if facing > 0.0 {
+			geometry.indices.extend_from_slice(&[start_index + triangle[0], start_index + triangle[1], start_index + triangle[2]]);
+		}
+		else if facing < 0.0 {
+			geometry.indices.extend_from_slice(&[start_index + triangle[0], start_index + triangle[2], start_index + triangle[1]]);
+		}
+	}
+}
+
+/// 네모 면의 세모 둘. (점은 둘레 차례)
+const QUAD_TRIANGLES: [u32; 6] = [0, 1, 2, 0, 2, 3];
+
+//==============================================================================
+/// 쐐기. (경사로, 앞(+Z)의 바닥에서 뒤(-Z)의 꼭대기로 오른다)
+///
+/// # 인자
+/// - `width`: X 축 길이.
+/// - `height`: Y 축 길이.
+/// - `depth`: Z 축 길이.
+///
+/// # 돌려줌
+/// { positions, normals, indices, uvs } 도형. (UV 는 면마다 왼쪽 위가 0 이고 실제 길이로 는다)
+///
+/// # 예제
+/// ```
+/// use vanilla::{create_wedge_geometry, Matrix4, MeshBuilder, ToonPartOptions};
+///
+/// let mut builder = MeshBuilder::new();
+/// builder.add_part(&create_wedge_geometry(2.0, 1.0, 4.0), &Matrix4::create_translation(0.0, 0.5, 0.0), "#a0a0a0", ToonPartOptions::default());
+/// assert_eq!(builder.get_index_count() / 3, 8);
+/// ```
+//==============================================================================
+pub fn create_wedge_geometry(width: f64, height: f64, depth: f64) -> ToonGeometry {
+	let mut geometry = ToonGeometry::default();
+	let [x, y, z] = [width * 0.5, height * 0.5, depth * 0.5];
+	let slope_length = (height * height + depth * depth).sqrt();
+	push_flat_face(&mut geometry, &[[-x, y, -z], [-x, -y, z], [x, -y, z], [x, y, -z]], &QUAD_TRIANGLES, [0.0, depth / slope_length, height / slope_length]);
+	push_flat_face(&mut geometry, &[[-x, y, -z], [x, y, -z], [x, -y, -z], [-x, -y, -z]], &QUAD_TRIANGLES, [0.0, 0.0, -1.0]);
+	push_flat_face(&mut geometry, &[[-x, -y, -z], [x, -y, -z], [x, -y, z], [-x, -y, z]], &QUAD_TRIANGLES, [0.0, -1.0, 0.0]);
+	for sign in [-1.0, 1.0] {
+		push_flat_face(&mut geometry, &[[x * sign, y, -z], [x * sign, -y, -z], [x * sign, -y, z]], &[0, 1, 2], [sign, 0.0, 0.0]);
+	}
+	geometry
+}
+
+//==============================================================================
+/// 삼각기둥. (박공지붕, 마루가 Z 축을 따라 놓인다)
+///
+/// # 인자
+/// - `width`: X 축 길이. (바닥의 폭)
+/// - `height`: Y 축 길이. (바닥에서 마루까지)
+/// - `depth`: Z 축 길이. (마루의 길이)
+///
+/// # 돌려줌
+/// { positions, normals, indices, uvs } 도형. (UV 는 면마다 왼쪽 위가 0 이고 실제 길이로 는다, 지붕면의 v 는 비탈을 따라 잰 길이)
+///
+/// # 예제
+/// ```
+/// use vanilla::{create_box_geometry, create_prism_geometry, Matrix4, MeshBuilder, ToonPartOptions};
+///
+/// // A box with a gable roof on top.
+/// let mut builder = MeshBuilder::new();
+/// builder.add_part(&create_box_geometry(4.0, 2.5, 6.0), &Matrix4::create_translation(0.0, 1.25, 0.0), "#e0d0b0", ToonPartOptions::default());
+/// builder.add_part(&create_prism_geometry(4.6, 1.6, 6.6), &Matrix4::create_translation(0.0, 3.3, 0.0), "#a04030", ToonPartOptions::default());
+/// assert_eq!(builder.get_index_count() / 3, 12 + 8);
+/// ```
+//==============================================================================
+pub fn create_prism_geometry(width: f64, height: f64, depth: f64) -> ToonGeometry {
+	let mut geometry = ToonGeometry::default();
+	let [x, y, z] = [width * 0.5, height * 0.5, depth * 0.5];
+	let slope_length = (height * height + x * x).sqrt();
+	for sign in [-1.0, 1.0] {
+		push_flat_face(&mut geometry, &[[0.0, y, -z], [0.0, y, z], [x * sign, -y, z], [x * sign, -y, -z]], &QUAD_TRIANGLES, [height / slope_length * sign, x / slope_length, 0.0]);
+	}
+	push_flat_face(&mut geometry, &[[-x, -y, -z], [x, -y, -z], [x, -y, z], [-x, -y, z]], &QUAD_TRIANGLES, [0.0, -1.0, 0.0]);
+	for sign in [-1.0, 1.0] {
+		push_flat_face(&mut geometry, &[[0.0, y, z * sign], [-x, -y, z * sign], [x, -y, z * sign]], &[0, 1, 2], [0.0, 0.0, sign]);
+	}
+	geometry
+}
+
+//==============================================================================
+/// 피라미드. (모임지붕, 바닥이 네모이고 꼭대기가 가운데)
+///
+/// # 인자
+/// - `width`: X 축 길이.
+/// - `height`: Y 축 길이.
+/// - `depth`: Z 축 길이.
+///
+/// # 돌려줌
+/// { positions, normals, indices, uvs } 도형. (UV 는 면마다 왼쪽 위가 0 이고 실제 길이로 는다, 옆면의 v 는 비탈을 따라 잰 길이)
+///
+/// # 예제
+/// ```
+/// use vanilla::{create_box_geometry, create_pyramid_geometry, Matrix4, MeshBuilder, ToonPartOptions};
+///
+/// let mut builder = MeshBuilder::new();
+/// builder.add_part(&create_box_geometry(2.0, 5.0, 2.0), &Matrix4::create_translation(0.0, 2.5, 0.0), "#c0b8a8", ToonPartOptions::default());
+/// builder.add_part(&create_pyramid_geometry(2.6, 1.8, 2.6), &Matrix4::create_translation(0.0, 5.9, 0.0), "#405070", ToonPartOptions::default());
+/// assert_eq!(builder.get_index_count() / 3, 12 + 6);
+/// ```
+//==============================================================================
+pub fn create_pyramid_geometry(width: f64, height: f64, depth: f64) -> ToonGeometry {
+	let mut geometry = ToonGeometry::default();
+	let [x, y, z] = [width * 0.5, height * 0.5, depth * 0.5];
+	let side_length = (height * height + x * x).sqrt();
+	let front_length = (height * height + z * z).sqrt();
+	for sign in [-1.0, 1.0] {
+		push_flat_face(&mut geometry, &[[0.0, y, 0.0], [x * sign, -y, -z], [x * sign, -y, z]], &[0, 1, 2], [height / side_length * sign, x / side_length, 0.0]);
+	}
+	for sign in [-1.0, 1.0] {
+		push_flat_face(&mut geometry, &[[0.0, y, 0.0], [-x, -y, z * sign], [x, -y, z * sign]], &[0, 1, 2], [0.0, z / front_length, height / front_length * sign]);
+	}
+	push_flat_face(&mut geometry, &[[-x, -y, -z], [x, -y, -z], [x, -y, z], [-x, -y, z]], &QUAD_TRIANGLES, [0.0, -1.0, 0.0]);
+	geometry
+}
+
+//==============================================================================
+/// 계단. (앞(+Z)의 바닥에서 뒤(-Z)의 꼭대기로 오르고 속이 찬 덩어리, 마지막 디딤면이 꼭대기)
+///
+/// # 인자
+/// - `width`: X 축 길이. (디딤면의 폭)
+/// - `height`: Y 축 길이. (단 하나의 높이는 height / step_count)
+/// - `depth`: Z 축 길이. (디딤면 하나의 깊이는 depth / step_count)
+/// - `step_count`: 단 수.
+///
+/// # 돌려줌
+/// { positions, normals, indices, uvs } 도형. (UV 는 면마다 왼쪽 위가 0 이고 실제 길이로 는다)
+///
+/// # 예제
+/// ```
+/// use vanilla::{create_stairs_geometry, Matrix4, MeshBuilder, ToonPartOptions};
+///
+/// // Ten steps, 0.2 high each.
+/// let mut builder = MeshBuilder::new();
+/// builder.add_part(&create_stairs_geometry(1.5, 2.0, 3.0, 10), &Matrix4::create_translation(0.0, 1.0, 0.0), "#b0a898", ToonPartOptions::default());
+/// assert_eq!(builder.get_index_count() / 3, 10 * 4 + 4 + 20 * 2);
+/// ```
+//==============================================================================
+pub fn create_stairs_geometry(width: f64, height: f64, depth: f64, step_count: u32) -> ToonGeometry {
+	let mut geometry = ToonGeometry::default();
+	let [x, y, z] = [width * 0.5, height * 0.5, depth * 0.5];
+	let read_height = |step: u32| -y + height * f64::from(step) / f64::from(step_count);
+	let read_depth = |step: u32| z - depth * f64::from(step) / f64::from(step_count);
+	// 옆에서 본 꼴. (뒤 바닥에서 부채꼴로 나눈다, 계단의 모든 점이 거기서 보이고 이웃한 면과 점을 나눠 써 틈이 없다)
+	let mut profile = vec![[-y, -z], [-y, z]];
+	for step in 0..step_count {
+		push_flat_face(&mut geometry, &[[-x, read_height(step + 1), read_depth(step)], [-x, read_height(step), read_depth(step)], [x, read_height(step), read_depth(step)], [x, read_height(step + 1), read_depth(step)]], &QUAD_TRIANGLES, [0.0, 0.0, 1.0]);
+		push_flat_face(&mut geometry, &[[-x, read_height(step + 1), read_depth(step + 1)], [-x, read_height(step + 1), read_depth(step)], [x, read_height(step + 1), read_depth(step)], [x, read_height(step + 1), read_depth(step + 1)]], &QUAD_TRIANGLES, [0.0, 1.0, 0.0]);
+		profile.push([read_height(step + 1), read_depth(step)]);
+		profile.push([read_height(step + 1), read_depth(step + 1)]);
+	}
+	push_flat_face(&mut geometry, &[[-x, y, -z], [x, y, -z], [x, -y, -z], [-x, -y, -z]], &QUAD_TRIANGLES, [0.0, 0.0, -1.0]);
+	push_flat_face(&mut geometry, &[[-x, -y, -z], [x, -y, -z], [x, -y, z], [-x, -y, z]], &QUAD_TRIANGLES, [0.0, -1.0, 0.0]);
+	let fan: Vec<u32> = (1..profile.len() as u32 - 1).flat_map(|index| [0, index, index + 1]).collect();
+	for sign in [-1.0, 1.0] {
+		let corners: Vec<[f64; 3]> = profile.iter().map(|[point_y, point_z]| [x * sign, *point_y, *point_z]).collect();
+		push_flat_face(&mut geometry, &corners, &fan, [sign, 0.0, 0.0]);
+	}
+	geometry
+}
+
+//==============================================================================
+/// 문이나 창이 뚫린 벽. (벽은 XY 평면에 서고 뚫린 자리는 가로의 가운데, 위를 아치로 둥글릴 수 있다)
+///
+/// # 인자
+/// - `width`: 벽의 X 축 길이.
+/// - `height`: 벽의 Y 축 길이.
+/// - `depth`: 벽의 두께. (Z 축)
+/// - `opening_width`: 뚫린 자리의 폭. (벽보다 넓으면 벽의 폭)
+/// - `opening_height`: 뚫린 자리의 높이. (아치의 꼭대기까지, 벽을 넘으면 벽의 위까지)
+/// - `opening_bottom`: 벽의 밑에서 뚫린 자리까지. (0 이면 문, 0 보다 크면 창)
+/// - `arch_height`: 뚫린 자리의 위쪽 가운데 아치인 높이. (0 이면 네모, opening_width / 2 면 반원, 뚫린 높이를 넘지 않는다)
+/// - `arch_segments`: 아치의 마디 수.
+///
+/// # 돌려줌
+/// { positions, normals, indices, uvs } 도형. (UV 는 면마다 왼쪽 위가 0 이고 실제 길이로 는다, 아치 안쪽의 v 는 왼쪽부터 호를 따라 잰 길이)
+///
+/// # 예제
+/// ```
+/// use vanilla::{create_doorway_geometry, Matrix4, MeshBuilder, ToonPartOptions};
+///
+/// // A door, then a window with an arched top.
+/// let mut builder = MeshBuilder::new();
+/// builder.add_part(&create_doorway_geometry(3.0, 2.6, 0.2, 1.0, 2.1, 0.0, 0.0, 12), &Matrix4::create_translation(0.0, 1.3, 0.0), "#d8d0c0", ToonPartOptions::default());
+/// builder.add_part(&create_doorway_geometry(3.0, 2.6, 0.2, 1.2, 1.4, 0.8, 0.6, 16), &Matrix4::create_translation(3.0, 1.3, 0.0), "#d8d0c0", ToonPartOptions::default());
+/// assert!(builder.get_index_count() > 0);
+/// ```
+//==============================================================================
+#[allow(clippy::too_many_arguments)]
+pub fn create_doorway_geometry(width: f64, height: f64, depth: f64, opening_width: f64, opening_height: f64, opening_bottom: f64, arch_height: f64, arch_segments: u32) -> ToonGeometry {
+	let mut geometry = ToonGeometry::default();
+	let [x, y, z] = [width * 0.5, height * 0.5, depth * 0.5];
+	let side = opening_width.max(0.0).min(width) * 0.5;
+	let bottom = -y + opening_bottom.max(0.0).min(height);
+	let top = (bottom + opening_height.max(0.0)).min(y);
+	let arch = arch_height.max(0.0).min(top - bottom);
+	let spring = top - arch; // 아치가 시작하는 높이.
+	// 뚫린 자리의 위쪽 테두리. (왼쪽부터, [x, y, 각])
+	let mut rim = vec![[-side, spring, PI]];
+	if arch > 0.0 {
+		for segment_index in 1..arch_segments {
+			let angle = PI * (1.0 - f64::from(segment_index) / f64::from(arch_segments));
+			rim.push([angle.cos() * side, spring + angle.sin() * arch, angle]);
+		}
+	}
+	rim.push([side, spring, 0.0]);
+	// 앞과 뒤. (0 ~ 3 은 벽의 네 귀, 4 와 5 는 뚫린 자리의 밑, 6 부터 위쪽 테두리. 이웃한 면과 점을 나눠 써 틈이 없다)
+	let rim_count = rim.len() as u32;
+	let middle = rim_count / 2;
+	let mut face_triangles = vec![0, 4, 6, 0, 6, 3, 1, 2, 5 + rim_count, 1, 5 + rim_count, 5];
+	if bottom > -y {
+		face_triangles.extend_from_slice(&[0, 1, 5, 0, 5, 4]);
+	}
+	for index in 0..rim_count - 1 {
+		face_triangles.extend_from_slice(&[if index < middle { 3 } else { 2 }, 6 + index, 7 + index]);
+	}
+	face_triangles.extend_from_slice(&[3, 6 + middle, 2]);
+	for sign in [-1.0, 1.0] {
+		let mut corners = vec![[-x, -y, z * sign], [x, -y, z * sign], [x, y, z * sign], [-x, y, z * sign], [-side, bottom, z * sign], [side, bottom, z * sign]];
+		corners.extend(rim.iter().map(|point| [point[0], point[1], z * sign]));
+		push_flat_face(&mut geometry, &corners, &face_triangles, [0.0, 0.0, sign]);
+	}
+	// 벽의 양옆과 위와 밑. (뚫린 자리가 벽의 옆이나 위까지 닿으면 그 자리는 막 없이 트인다)
+	let is_side_open = side >= x;
+	let is_top_open = arch <= 0.0 && top >= y;
+	let side_ranges: &[[f64; 2]] = if is_side_open { &[[y, spring], [bottom, -y]] } else { &[[y, -y]] };
+	for sign in [-1.0, 1.0] {
+		for [upper, lower] in side_ranges {
+			push_flat_face(&mut geometry, &[[x * sign, *upper, -z], [x * sign, *upper, z], [x * sign, *lower, z], [x * sign, *lower, -z]], &QUAD_TRIANGLES, [sign, 0.0, 0.0]);
+		}
+	}
+	let top_ranges: &[[f64; 2]] = if is_top_open { &[[-x, -side], [side, x]] } else { &[[-x, x]] };
+	for [left, right] in top_ranges {
+		push_flat_face(&mut geometry, &[[*left, y, -z], [*left, y, z], [*right, y, z], [*right, y, -z]], &QUAD_TRIANGLES, [0.0, 1.0, 0.0]);
+	}
+	if bottom > -y {
+		push_flat_face(&mut geometry, &[[-x, -y, -z], [x, -y, -z], [x, -y, z], [-x, -y, z]], &QUAD_TRIANGLES, [0.0, -1.0, 0.0]);
+		push_flat_face(&mut geometry, &[[-side, bottom, -z], [-side, bottom, z], [side, bottom, z], [side, bottom, -z]], &QUAD_TRIANGLES, [0.0, 1.0, 0.0]);
+	}
+	else {
+		push_flat_face(&mut geometry, &[[-x, -y, -z], [-side, -y, -z], [-side, -y, z], [-x, -y, z]], &QUAD_TRIANGLES, [0.0, -1.0, 0.0]);
+		push_flat_face(&mut geometry, &[[side, -y, -z], [x, -y, -z], [x, -y, z], [side, -y, z]], &QUAD_TRIANGLES, [0.0, -1.0, 0.0]);
+	}
+	// 뚫린 자리의 양옆.
+	if !is_side_open {
+		for sign in [-1.0, 1.0] {
+			push_flat_face(&mut geometry, &[[side * sign, spring, -z], [side * sign, spring, z], [side * sign, bottom, z], [side * sign, bottom, -z]], &QUAD_TRIANGLES, [-sign, 0.0, 0.0]);
+		}
+	}
+	// 뚫린 자리의 위. (네모면 평평한 면, 아치면 호를 따라 매끈한 노멀)
+	if arch <= 0.0 {
+		if !is_top_open {
+			push_flat_face(&mut geometry, &[[-side, top, -z], [side, top, -z], [side, top, z], [-side, top, z]], &QUAD_TRIANGLES, [0.0, -1.0, 0.0]);
+		}
+		return geometry;
+	}
+	let start_index = geometry.get_point_count();
+	let mut length = 0.0;
+	for (index, point) in rim.iter().enumerate() {
+		if index > 0 {
+			let [delta_x, delta_y] = [point[0] - rim[index - 1][0], point[1] - rim[index - 1][1]];
+			length += (delta_x * delta_x + delta_y * delta_y).sqrt();
+		}
+		// 타원의 안쪽 노멀.
+		let [normal_x, normal_y] = if index == 0 { [1.0, 0.0] } else if index == rim.len() - 1 { [-1.0, 0.0] } else { [-point[2].cos() * arch, -point[2].sin() * side] };
+		let normal_length = (normal_x * normal_x + normal_y * normal_y).sqrt();
+		let normal = if normal_length > 0.0 { [normal_x / normal_length, normal_y / normal_length, 0.0] } else { [0.0, -1.0, 0.0] };
+		for (point_z, u) in [(z, 0.0), (-z, depth)] {
+			geometry.push_point([point[0], point[1], point_z], normal);
+			geometry.push_uv(u, length);
+		}
+	}
+	for index in 0..rim_count - 1 {
+		let corner = start_index + index * 2;
+		geometry.indices.extend_from_slice(&[corner, corner + 1, corner + 3, corner, corner + 3, corner + 2]);
 	}
 	geometry
 }
@@ -892,7 +1223,12 @@ pub fn create_octahedron_geometry(radius: f64) -> ToonGeometry {
 				for uv in read_face_sphere_uvs(corners) {
 					geometry.push_uv(uv[0], uv[1]);
 				}
-				geometry.indices.extend_from_slice(&[start_index, start_index + 1, start_index + 2]);
+				if sign_x * sign_y * sign_z > 0.0 {
+					geometry.indices.extend_from_slice(&[start_index, start_index + 1, start_index + 2]);
+				}
+				else {
+					geometry.indices.extend_from_slice(&[start_index, start_index + 2, start_index + 1]);
+				}
 			}
 		}
 	}
@@ -2711,6 +3047,53 @@ mod tests {
 	}
 
 	//==============================================================================
+	/// 맵용 도형들. (이름과 도형, tests/assets/geometryuvprobe.mjs 와 같은 인자)
+	//==============================================================================
+	fn read_map_geometry_list() -> Vec<(&'static str, ToonGeometry)> {
+		vec![
+			("wedge", create_wedge_geometry(2.0, 1.0, 4.0)),
+			("prism", create_prism_geometry(4.0, 1.5, 6.0)),
+			("pyramid", create_pyramid_geometry(3.0, 2.0, 5.0)),
+			("stairs", create_stairs_geometry(1.5, 2.0, 3.0, 7)),
+			("door", create_doorway_geometry(3.0, 2.6, 0.2, 1.0, 2.1, 0.0, 0.0, 12)),
+			("archdoor", create_doorway_geometry(3.0, 2.6, 0.3, 1.2, 2.2, 0.0, 0.6, 9)),
+			("window", create_doorway_geometry(3.0, 2.6, 0.2, 1.4, 1.2, 0.9, 0.0, 12)),
+			("archwindow", create_doorway_geometry(3.0, 2.6, 0.2, 1.4, 1.2, 0.9, 0.4, 8)),
+			("lintel", create_doorway_geometry(2.0, 2.0, 0.2, 5.0, 1.5, 0.0, 0.0, 4)),
+			("gap", create_doorway_geometry(2.0, 2.0, 0.2, 1.0, 9.0, 0.5, 0.0, 4)),
+		]
+	}
+
+	//==============================================================================
+	/// 도형의 세모가 모두 노멀 쪽으로 감겨 있고, 맵용 도형은 틈 없이 닫혀 있는지. (모서리마다 반대로 도는 세모가 짝을 이룬다)
+	//==============================================================================
+	#[test]
+	fn geometry_winding_follows_normals() {
+		let map_name_list: Vec<&str> = read_map_geometry_list().iter().map(|(name, _)| *name).collect();
+		for (name, geometry) in read_uv_geometry_list().into_iter().chain(read_map_geometry_list()) {
+			let read = |values: &[f64], index: u32| -> [f64; 3] { std::array::from_fn(|axis| values[index as usize * 3 + axis]) };
+			let mut edge_table: std::collections::HashMap<([i64; 3], [i64; 3]), i32> = std::collections::HashMap::new();
+			for triangle in geometry.indices.chunks_exact(3) {
+				let points = [read(&geometry.positions, triangle[0]), read(&geometry.positions, triangle[1]), read(&geometry.positions, triangle[2])];
+				let edge: [f64; 3] = std::array::from_fn(|axis| points[1][axis] - points[0][axis]);
+				let other: [f64; 3] = std::array::from_fn(|axis| points[2][axis] - points[0][axis]);
+				let cross = [edge[1] * other[2] - edge[2] * other[1], edge[2] * other[0] - edge[0] * other[2], edge[0] * other[1] - edge[1] * other[0]];
+				let normals: [f64; 3] = std::array::from_fn(|axis| triangle.iter().map(|index| read(&geometry.normals, *index)[axis]).sum());
+				assert!(cross[0] * normals[0] + cross[1] * normals[1] + cross[2] * normals[2] >= -1e-9, "{} 의 세모가 거꾸로 감김", name);
+				let keys = points.map(|point| point.map(|value| (value * 1e6).round() as i64));
+				for corner in 0..3 {
+					let (start, end) = (keys[corner], keys[(corner + 1) % 3]);
+					if start != end {
+						*edge_table.entry((start, end)).or_insert(0) += 1;
+						*edge_table.entry((end, start)).or_insert(0) -= 1;
+					}
+				}
+			}
+			assert!(!map_name_list.contains(&name) || edge_table.values().all(|count| *count == 0), "{} 에 틈이 있음", name);
+		}
+	}
+
+	//==============================================================================
 	/// 기본 도형의 UV 가 원본과 같은지. (tests/assets/geometryuvprobe.mjs 를 node 로 불러 견줌, 삼각 함수의 끝자리 차이만 1e-12 까지 봐줌)
 	/// - 원본 저장소가 없으면(VANILLA_JS_PATH, 기본 ../vanilla.js) 건너뛴다.
 	//==============================================================================
@@ -2732,6 +3115,22 @@ mod tests {
 			for (value_index, (value, original_value)) in geometry.uvs.iter().zip(original.iter()).enumerate() {
 				assert!((value - original_value).abs() <= 1e-12, "{} 의 {} 번째 UV {} 가 원본 {} 과 같음", name, value_index, value, original_value);
 			}
+		}
+		// 감는 방향은 모든 도형을, 맵용 도형은 자리와 노멀까지 견준다.
+		let mut value_list: Vec<(String, Vec<f64>)> = Vec::new();
+		for (name, geometry) in read_uv_geometry_list().into_iter().chain(read_map_geometry_list()) {
+			value_list.push((format!("{}.indices", name), geometry.indices.iter().map(|index| f64::from(*index)).collect()));
+		}
+		for (name, geometry) in read_map_geometry_list() {
+			value_list.push((String::from(name), geometry.uvs));
+			value_list.push((format!("{}.positions", name), geometry.positions));
+			value_list.push((format!("{}.normals", name), geometry.normals));
+		}
+		for (name, values) in value_list {
+			let line = text.lines().find(|line| line.starts_with(&format!("{}\t", name))).unwrap_or_else(|| panic!("{} 줄 없음", name));
+			let original: Vec<f64> = line[name.len() + 1..].split(' ').filter(|value| !value.is_empty()).map(|value| value.parse::<f64>().unwrap()).collect();
+			assert_eq!(values.len(), original.len(), "{} 의 수가 원본과 같음", name);
+			assert!(values.iter().zip(original.iter()).all(|(value, original_value)| (value - original_value).abs() <= 1e-12), "{} 이 원본과 같음", name);
 		}
 	}
 }

@@ -194,7 +194,7 @@ pub(crate) fn load_height_field_triangle(triangle: &mut TriangleWork3D, field: &
 	}
 	for side in 0..3 {
 		let neighbor = find_height_field_neighbor(field, index, side);
-		if neighbor == NO_INDEX {
+		if neighbor == NO_INDEX || field.is_hole(neighbor / 2) {
 			triangle.edge_kinds[side] = TRIANGLE_EDGE_BOUNDARY;
 			continue;
 		}
@@ -808,6 +808,9 @@ pub(crate) fn query_height_field_triangles(triangle: &mut TriangleWork3D, field:
 			let height01 = field.heights[(row + 1) * field.column_count + column];
 			let height11 = field.heights[(row + 1) * field.column_count + column + 1];
 			let cell = row * (field.column_count - 1) + column;
+			if field.is_hole(cell) {
+				continue;
+			}
 			let low_shared = js_min(height00, height11);
 			let high_shared = js_max(height00, height11);
 			if js_min(low_shared, height01) <= max_y && js_max(high_shared, height01) >= min_y {

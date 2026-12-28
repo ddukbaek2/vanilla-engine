@@ -7,6 +7,7 @@ use crate::base::quaternion::Quaternion;
 use crate::base::vector3::Vector3;
 use crate::graphics3d::scene3d::Scene3D;
 use crate::graphics3d::scene3dsettings::{read_boolean, read_number, read_text};
+use crate::graphics3d::sceneerror3d::create_scene_error;
 use crate::navigation3d::{NavigationMesh3D, NavigationMeshSettings3D, NavigationMeshSource3D, NavigationQueryFilter3D};
 use crate::physics3d::{Box3D, ShapeGeometry3D};
 use serde_json::{json, Value};
@@ -230,7 +231,7 @@ impl SceneNavigation3D {
 	//==============================================================================
 	pub fn store_baked(&mut self, mesh: &NavigationMesh3D, file: Option<&str>) -> Result<Vec<u8>, String> {
 		let values = self.read_values();
-		let path = file.or_else(|| read_text(&values, "file")).ok_or("Scene3D: 구운 길 찾기 메시를 둘 파일의 경로가 없다. (store_baked 의 file 이나 씬 파일의 navigation.file)")?;
+		let path = file.or_else(|| read_text(&values, "file")).ok_or_else(|| create_scene_error("navigationFileMissing", String::from("Scene3D: 구운 길 찾기 메시를 둘 파일의 경로가 없다. (store_baked 의 file 이나 씬 파일의 navigation.file)"), &[], &["navigation.file"]))?;
 		let source_hash = self.compute_source_hash()?;
 		let bytes = mesh.to_bytes();
 		let scene = self.reader.get_scene();
@@ -251,7 +252,7 @@ impl SceneNavigation3D {
 			return Ok(None);
 		};
 		let bytes = self.reader.get_scene().read_file_bytes(file)?;
-		NavigationMesh3D::from_bytes(&bytes).map(Some).ok_or_else(|| format!("Scene3D: 구운 길 찾기 메시 {} 을(를) 읽지 못했다. (꼴이 아니거나 깨졌다)", file))
+		NavigationMesh3D::from_bytes(&bytes).map(Some).ok_or_else(|| create_scene_error("navigationUnreadable", format!("Scene3D: 구운 길 찾기 메시 {} 을(를) 읽지 못했다. (꼴이 아니거나 깨졌다)", file), &[], &[file]))
 	}
 
 	//==============================================================================
