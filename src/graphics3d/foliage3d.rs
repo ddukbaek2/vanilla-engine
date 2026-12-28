@@ -336,6 +336,8 @@ pub struct FoliageStatistics {
 	pub shadow_instance_count: usize,
 	/// 그리기 수. (부분마다 하나, 그림자까지)
 	pub draw_count: usize,
+	/// 화면에 담은 세모의 수.
+	pub triangle_count: usize,
 	/// 이번에 올린 심은 것의 수.
 	pub uploaded_instance_count: usize,
 }
@@ -809,7 +811,7 @@ impl Foliage3D {
 	/// 마지막 update 의 통계.
 	///
 	/// # 돌려줌
-	/// 화면과 그림자에 담은 수, 그리기 수, 이번에 올린 수.
+	/// 화면과 그림자에 담은 수, 그리기 수, 화면의 세모 수, 이번에 올린 수.
 	//==============================================================================
 	pub fn get_statistics(&self) -> FoliageStatistics {
 		let mut statistics = FoliageStatistics { uploaded_instance_count: self.uploaded_instance_count, ..FoliageStatistics::default() };
@@ -817,6 +819,7 @@ impl Foliage3D {
 			statistics.instance_count += level.view.count;
 			statistics.shadow_instance_count += level.shadow.count;
 			statistics.draw_count += if level.view.count > 0 { level.parts.len() } else { 0 };
+			statistics.triangle_count += level.parts.iter().map(|part| part.mesh.get_index_counts().0 / 3).sum::<usize>() * level.view.count;
 			statistics.draw_count += if level.shadow.count > 0 { level.parts.iter().filter(|part| part.options.casts_shadow).count() } else { 0 };
 		}
 		statistics

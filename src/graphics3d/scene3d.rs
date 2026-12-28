@@ -4653,7 +4653,7 @@ impl SceneObject3D {
 	/// # 예제
 	/// 게임 중에 풀을 심고 지나간 자리는 지우기
 	/// ```rust
-	/// use vanilla::serde_json::json;
+	/// use serde_json::json;
 	/// use vanilla::{FoliageBrush, FoliageData, FoliageLevel, FoliageType, GlContext, Scene3D, Scene3DOptions};
 	///
 	/// fn plant_field(gl: &GlContext) -> Result<(), String> {
