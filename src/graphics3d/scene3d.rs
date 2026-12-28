@@ -111,7 +111,7 @@ use crate::graphics3d::drawqueue3d::DrawQueue3D;
 use crate::graphics3d::environmentmap::{EnvironmentMap, EnvironmentMapOptions};
 use crate::graphics3d::hdrimage::HdrImage;
 use crate::graphics3d::foliage3d::Foliage3D;
-use crate::graphics3d::foliagedata::{FoliageArea, FoliageChange, FoliageData, FoliageSurface};
+use crate::graphics3d::foliagedata::{FoliageArea, FoliageChange, FoliageCover, FoliageData, FoliageSurface};
 use crate::graphics3d::lightmap::LightmapBake;
 use crate::graphics3d::lightprobegroup::{LightProbeGroup, LightProbeGroupOptions};
 use crate::graphics3d::litmaterial::{decode_image_bytes, flip_pixel_rows, LitMaterial};
@@ -2946,8 +2946,16 @@ impl SceneState {
 			let surface_origin = read_matrix_position(&surface_record.world_matrix);
 			return Some(Box::new(SceneTerrainSurface { data: Rc::clone(terrain.get_data()), offset: std::array::from_fn(|axis| origin[axis] - surface_origin[axis]) }));
 		}
+		let triangles_list = self.read_object_triangles(gl, surface_index, origin);
+		if triangles_list.is_empty() { None } else { Some(Box::new(SceneTriangleSurface::new(&triangles_list))) }
+	}
+
+	//==============================================================================
+	/// 물체의 도형과 모형의 세모들. (프리팹이면 안의 것까지, origin 을 원점으로)
+	//==============================================================================
+	fn read_object_triangles(&mut self, gl: &GlContext, record_index: usize, origin: [f64; 3]) -> Vec<Vec<f64>> {
 		let mut triangles_list: Vec<Vec<f64>> = Vec::new();
-		for part_index in surface_index..=surface_index + surface_record.part_count {
+		for part_index in record_index..=record_index + self.record_list[record_index].part_count {
 			let mut matrix = Matrix4::create_translation(-origin[0], -origin[1], -origin[2]);
 			matrix.multiply(&self.record_list[part_index].model_matrix);
 			let part = &mut self.record_list[part_index];
@@ -2969,7 +2977,24 @@ impl SceneState {
 				}
 			}
 		}
-		if triangles_list.is_empty() { None } else { Some(Box::new(SceneTriangleSurface::new(&triangles_list))) }
+		triangles_list
+	}
+
+	//==============================================================================
+	/// 물체의 아래와 속에 든 심은 것 찾기. (SceneObject3D 가 부른다)
+	//==============================================================================
+	fn find_object_foliage_under(&mut self, gl: &GlContext, record_id: u64, target_id: u64, cover: &FoliageCover, type_indexes: Option<&[usize]>) -> Vec<u32> {
+		self.refresh_layout();
+		let Some((data, origin)) = self.find_record(record_id).and_then(|record| record.source.foliage.as_ref().map(|foliage| (Rc::clone(foliage.get_data()), read_matrix_position(&record.world_matrix)))) else {
+			return Vec::new();
+		};
+		let Some(target_index) = self.record_list.iter().position(|record| record.id == target_id) else {
+			return Vec::new();
+		};
+		// 드로어블을 하나로 이어야 여러 드로어블로 나뉜 닫힌 모형의 속을 가릴 수 있다.
+		let triangles = self.read_object_triangles(gl, target_index, origin).concat();
+		let ids = data.borrow().find_instances_under_triangles(&triangles, cover, type_indexes);
+		ids
 	}
 
 	//==============================================================================
@@ -3198,6 +3223,44 @@ impl SceneState {
 				self.is_layout_dirty = true;
 			}
 		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 지형 자료를 통째로 바꿔 끼우기. (SceneObject3D::set_terrain_data 가 부른다, 짓지 못하면 앞의 것 그대로)
+	//==============================================================================
+	fn replace_terrain_data(&mut self, gl: &GlContext, record_id: u64, terrain_data: TerrainData) -> Result<(), String> {
+		let key = self.find_record(record_id).and_then(|record| record.source.terrain.as_ref()).map(|terrain| String::from(terrain.get_data_key())).ok_or("Scene3D: 지형이 아니거나 아직 읽는 중이다.")?;
+		let data_entry = self.terrain_data_table.get(&key).ok_or("Scene3D: 지형이 아니거나 아직 읽는 중이다.")?;
+		if data_entry.data.borrow().get_layer_count() != terrain_data.get_layer_count() {
+			return Err(String::from("Scene3D: 새 지형 자료의 레이어 수가 지금 자료와 같아야 한다."));
+		}
+		let is_user = |record: &SceneRecord| record.source.terrain.as_ref().is_some_and(|terrain| terrain.get_data_key() == key);
+		let mut terrain_list: Vec<(usize, Terrain3D)> = Vec::new();
+		for (index, record) in self.record_list.iter().enumerate().filter(|(_, record)| is_user(record)) {
+			match record.source.terrain.as_ref().map_or(Ok(None), |terrain| terrain.create_replaced_terrain(gl, &terrain_data)) {
+				Ok(terrain) => terrain_list.extend(terrain.map(|terrain| (index, terrain))),
+				Err(error) => {
+					terrain_list.into_iter().for_each(|(_, terrain)| terrain.destroy(gl));
+					return Err(error);
+				}
+			}
+		}
+		for (index, terrain) in terrain_list {
+			let record = &mut self.record_list[index];
+			record.source.rest_bounds = Some(terrain.get_bounds());
+			record.is_layout_dirty = true;
+			if let Some(scene_terrain) = &mut record.source.terrain {
+				scene_terrain.replace_terrain(gl, terrain);
+			}
+		}
+		if let Some(data_entry) = self.terrain_data_table.get_mut(&key) {
+			data_entry.data.replace(terrain_data);
+			data_entry.is_edited = true;
+			data_entry.height_revision += 1;
+		}
+		self.is_layout_dirty = true;
+		self.is_probe_dirty = true;
 		Ok(())
 	}
 
@@ -5091,6 +5154,39 @@ impl SceneObject3D {
 	}
 
 	//==============================================================================
+	/// 지형 자료를 통째로 바꿔 끼우기. (TerrainData::create_resized 로 크기와 해상도를 바꾼 것이나 게임이 그 자리에서 지은 땅, 같은 지형 자료를 쓰는 물체 모두)
+	/// - 물체의 자리와 레이어와 재질은 그대로다. 충돌과 길 찾기는 ScenePhysics3D 와 SceneNavigation3D 가 다음에 맞출 때 따라오고, 심은 것은 snap_foliage 로 새 땅에 다시 붙인다.
+	/// - get_terrain_data 로 받아 둔 것도 새 자료를 본다.
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `terrain_data`: 새 지형 자료. (레이어 수가 지금 자료와 같아야 한다)
+	///
+	/// # 돌려줌
+	/// 지형이 아니거나 아직 읽는 중이거나 레이어 수가 다르거나 버퍼를 짓지 못하면 Err(까닭). (그때는 앞의 땅 그대로다)
+	///
+	/// # 예제
+	/// 땅을 두 배로 넓히기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, SceneObject3D, TerrainResizeOptions};
+	///
+	/// fn widen(gl: &GlContext, ground: &SceneObject3D) -> Result<(), String> {
+	/// 	let terrain_data = ground.get_terrain_data().ok_or("not a terrain")?;
+	/// 	let mut options = TerrainResizeOptions::default();
+	/// 	options.resolution = Some(257);
+	/// 	options.width = Some(256.0);
+	/// 	options.depth = Some(256.0);
+	/// 	options.is_stretched = false;
+	/// 	let wide_data = terrain_data.borrow().create_resized(&options).ok_or("wrong size")?;
+	/// 	ground.set_terrain_data(gl, wide_data)
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_terrain_data(&self, gl: &GlContext, terrain_data: TerrainData) -> Result<(), String> {
+		self.state.borrow_mut().replace_terrain_data(gl, self.record_id, terrain_data)
+	}
+
+	//==============================================================================
 	/// 그리는 뿌리기 반환. (물체의 foliage, 광선으로 하나 집기와 그린 수 같은 것을 볼 때)
 	///
 	/// # 돌려줌
@@ -5201,6 +5297,39 @@ impl SceneObject3D {
 	//==============================================================================
 	pub fn snap_foliage_in(&self, gl: &GlContext, region: TerrainRegion) -> Option<FoliageChange> {
 		self.state.borrow_mut().snap_object_foliage(gl, self.record_id, Some(region))
+	}
+
+	//==============================================================================
+	/// 다른 물체의 아래와 속에 든 심은 것 찾기. (풀밭에 집이나 길을 놓은 뒤, FoliageData::remove_instances 로 지우고 update_foliage 를 부른다)
+	/// - 도형과 모형의 지금 놓인 모습으로 본다. (프리팹이면 안의 것까지, 딸린 물체는 따로 부른다) 지형과 뿌리기에는 든 것이 없다.
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `object`: 볼 물체. (같은 씬의 것)
+	/// - `cover`: 볼 높이와 깊이와 넓힐 폭. (FoliageData::find_instances_under_triangles)
+	/// - `type_indexes`: 볼 종류들. (None 이면 모두)
+	///
+	/// # 돌려줌
+	/// 번호들. (작은 것부터)
+	///
+	/// # 예제
+	/// 풀밭에 놓은 집 자리의 풀 비우기
+	/// ```rust
+	/// use vanilla::{FoliageCover, GlContext, SceneObject3D};
+	///
+	/// fn clear_ground(gl: &GlContext, field: &SceneObject3D, house: &SceneObject3D) {
+	/// 	let mut cover = FoliageCover::default();
+	/// 	cover.margin = 0.3;
+	/// 	let ids = field.find_foliage_under(gl, house, &cover, None);
+	/// 	if let Some(foliage_data) = field.get_foliage_data() {
+	/// 		foliage_data.borrow_mut().remove_instances(&ids);
+	/// 		field.update_foliage();
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn find_foliage_under(&self, gl: &GlContext, object: &SceneObject3D, cover: &FoliageCover, type_indexes: Option<&[usize]>) -> Vec<u32> {
+		self.state.borrow_mut().find_object_foliage_under(gl, self.record_id, object.record_id, cover, type_indexes)
 	}
 
 	//==============================================================================

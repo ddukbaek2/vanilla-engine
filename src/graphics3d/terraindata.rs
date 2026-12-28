@@ -1348,6 +1348,40 @@ impl TerrainData {
 	/// ```
 	//==============================================================================
 	pub fn raycast(&self, origin: Vector3, direction: Vector3, maximum_distance: f64) -> Option<TerrainRaycastHit> {
+		self.raycast_surface(origin, direction, maximum_distance, false)
+	}
+
+	//==============================================================================
+	/// 구멍도 막힌 땅으로 보고 광선으로 맞히기. (뚫린 자리를 메우는 붓처럼 구멍이 있는 자리를 집을 때)
+	///
+	/// # 인자
+	/// - `origin`: 지형 기준 시작 자리.
+	/// - `direction`: 방향. (길이는 상관없다)
+	/// - `maximum_distance`: 볼 거리. (미터, 끝없이 보려면 f64::INFINITY)
+	///
+	/// # 돌려줌
+	/// raycast 와 같은 것.
+	///
+	/// # 예제
+	/// 구멍을 집어 메우기
+	/// ```rust
+	/// use vanilla::{TerrainBrush, TerrainData, TerrainDataOptions, Vector3};
+	///
+	/// let mut terrain_data = TerrainData::create(&TerrainDataOptions::default()).unwrap();
+	/// terrain_data.paint_holes(&TerrainBrush::new(8.0, 8.0, 2.0), true);
+	/// let hit = terrain_data.raycast_including_holes(Vector3::create(8.0, 10.0, 8.0), Vector3::create(0.0, -1.0, 0.0), f64::INFINITY).unwrap();
+	/// terrain_data.paint_holes(&TerrainBrush::new(hit.position.x, hit.position.z, 3.0), false);
+	/// assert!(!terrain_data.has_holes());
+	/// ```
+	//==============================================================================
+	pub fn raycast_including_holes(&self, origin: Vector3, direction: Vector3, maximum_distance: f64) -> Option<TerrainRaycastHit> {
+		self.raycast_surface(origin, direction, maximum_distance, true)
+	}
+
+	//==============================================================================
+	/// 광선으로 맞히기의 본체. (is_hole_included 면 뚫린 칸도 맞힌다)
+	//==============================================================================
+	fn raycast_surface(&self, origin: Vector3, direction: Vector3, maximum_distance: f64, is_hole_included: bool) -> Option<TerrainRaycastHit> {
 		let direction_length = (direction.x * direction.x + direction.y * direction.y + direction.z * direction.z).sqrt();
 		if !(direction_length > 0.0) || !direction_length.is_finite() {
 			return None;
@@ -1373,12 +1407,12 @@ impl TerrainData {
 		}
 		if ray.direction.x == 0.0 && ray.direction.z == 0.0 {
 			let drop = ray.origin.y - self.read_height(ray.origin.x, ray.origin.z);
-			if ray.direction.y < 0.0 && drop >= 0.0 && drop <= maximum_distance && !self.is_hole_at(ray.origin.x, ray.origin.z) {
+			if ray.direction.y < 0.0 && drop >= 0.0 && drop <= maximum_distance && (is_hole_included || !self.is_hole_at(ray.origin.x, ray.origin.z)) {
 				return Some(self.create_raycast_hit(&ray, drop));
 			}
 			return None;
 		}
-		self.raycast_cells(&ray, enter_distance, exit_distance)
+		self.raycast_cells(&ray, enter_distance, exit_distance, is_hole_included)
 	}
 
 	//==============================================================================
@@ -1769,7 +1803,7 @@ impl TerrainData {
 	//==============================================================================
 	/// 광선이 지나는 칸을 차례로 보기.
 	//==============================================================================
-	fn raycast_cells(&self, ray: &TerrainRay, enter_distance: f64, exit_distance: f64) -> Option<TerrainRaycastHit> {
+	fn raycast_cells(&self, ray: &TerrainRay, enter_distance: f64, exit_distance: f64, is_hole_included: bool) -> Option<TerrainRaycastHit> {
 		let cell_width = self.get_cell_width();
 		let cell_depth = self.get_cell_depth();
 		let last_cell = (self.resolution - 2) as f64;
@@ -1790,7 +1824,7 @@ impl TerrainData {
 			let is_diagonal_crossed = diagonal_distance > distance && diagonal_distance < next_distance;
 			for stop_distance in is_diagonal_crossed.then_some(diagonal_distance).into_iter().chain([next_distance]) {
 				let next_gap = self.read_ray_gap(ray, stop_distance);
-				if gap >= 0.0 && next_gap < 0.0 && !self.is_hole(column as usize, row as usize) {
+				if gap >= 0.0 && next_gap < 0.0 && (is_hole_included || !self.is_hole(column as usize, row as usize)) {
 					return Some(self.create_raycast_hit(ray, distance + (stop_distance - distance) * gap / (gap - next_gap)));
 				}
 				distance = stop_distance;
@@ -2157,6 +2191,8 @@ pub(crate) mod tests {
 		assert!((square.raycast(origin, slanted, f64::INFINITY).unwrap().position.x - 8.0).abs() < 1e-9);
 		square.paint_holes(&TerrainBrush::new(8.0, 16.5, 2.0), true);
 		assert!(square.raycast(origin, slanted, f64::INFINITY).is_none());
+		assert!((square.raycast_including_holes(origin, slanted, f64::INFINITY).unwrap().position.x - 8.0).abs() < 1e-9);
+		assert!(square.raycast(Vector3::create(8.0, 50.0, 16.5), down, f64::INFINITY).is_none() && square.raycast_including_holes(Vector3::create(8.0, 50.0, 16.5), down, f64::INFINITY).is_some());
 		// 되돌리기.
 		let wide_brush = TerrainBrush::new(20.0, 12.0, 6.0);
 		let region = terrain_data.read_brush_hole_region(&wide_brush).unwrap();

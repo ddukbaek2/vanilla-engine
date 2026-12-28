@@ -8,7 +8,7 @@ use super::{SceneNavigation3D, ScenePhysics3D};
 use crate::base::vector3::Vector3;
 use crate::graphics3d::foliagedata::{FoliageBrush, FoliageData, FoliageInstance, FoliageType};
 use crate::graphics3d::scene3d::{Scene3D, Scene3DOptions};
-use crate::graphics3d::terraindata::{TerrainBrush, TerrainData, TerrainDataOptions};
+use crate::graphics3d::terraindata::{TerrainBrush, TerrainData, TerrainDataOptions, TerrainResizeOptions};
 use crate::navigation3d::NavigationMesh3D;
 use crate::physics3d::{PhysicsWorld3D, QueryFilter3D, WorldDefinition3D};
 use crate::GlContext;
@@ -171,6 +171,19 @@ fn write_dump() -> Vec<String> {
 	ground.update_terrain_holes_in(&gl, region.expect("바뀐 칸")).expect("구멍");
 	synchronize(&mut line_list, "holed", &scene, &mut world, &mut scene_physics, &mut navigation);
 	write_navigation(&mut line_list, "holed", &mut navigation);
+
+	// 지형의 크기와 해상도 바꾸기. (모양과 구멍은 제자리, 심은 것은 새 땅에 붙는다)
+	let terrain_data = ground.get_terrain_data().expect("지형 자료");
+	let wide_data = {
+		let terrain_data = terrain_data.borrow();
+		terrain_data.create_resized(&TerrainResizeOptions { resolution: Some((terrain_data.get_resolution() - 1) * 2 + 1), width: Some(terrain_data.get_width() * 1.5), depth: Some(terrain_data.get_depth() * 1.5), is_stretched: false, height_scale: 1.25, ..TerrainResizeOptions::default() }).expect("크기 바꾸기")
+	};
+	let is_resized = ground.set_terrain_data(&gl, wide_data).is_ok();
+	let other_data = TerrainData::create(&TerrainDataOptions { layer_count: 16, ..TerrainDataOptions::default() }).expect("지형");
+	let triangle_count = ground.get_terrain().expect("지형").get_triangle_count();
+	line_list.push(format!("resized {} {} {} {}", is_resized, terrain_data.borrow().get_resolution(), triangle_count, ground.set_terrain_data(&gl, other_data).is_ok()));
+	woods.snap_foliage(&gl);
+	synchronize(&mut line_list, "resized", &scene, &mut world, &mut scene_physics, &mut navigation);
 
 	// 프리팹의 원본 바꾸기.
 	let hut_text = String::from_utf8(read_fixture_file("hut.scene3d.json").expect("프리팹")).expect("글").replacen("\"width\": 3,", "\"width\": 4,", 1);

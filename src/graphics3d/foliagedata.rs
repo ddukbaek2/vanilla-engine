@@ -641,6 +641,97 @@ fn read_surface_point(surface: &dyn FoliageSurface, x: f64, z: f64, layer_index:
 }
 
 //==============================================================================
+/// 면의 한 자리가 종류의 기울기, 높이, 레이어의 조건에 맞는지.
+//==============================================================================
+fn is_surface_allowed(settings: &FoliageType, point: &FoliageSurfacePoint) -> bool {
+	let normal = point.normal;
+	let normal_length = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+	if !(normal_length > 0.0) {
+		return false;
+	}
+	// 기울기는 코사인으로 견준다. (아주 조금의 셈 차이로 평지가 걸리지 않게 여유를 둔다)
+	let cosine = normal.y / normal_length;
+	let is_slope_allowed = cosine <= read_sine_cosine(settings.minimum_slope).1 + 1e-9 && cosine >= read_sine_cosine(settings.maximum_slope).1 - 1e-9;
+	let is_layer_allowed = settings.layer_index.is_none() || point.layer_weight >= settings.minimum_layer_weight;
+	is_slope_allowed && is_layer_allowed && point.height >= settings.minimum_height && point.height <= settings.maximum_height
+}
+
+//==============================================================================
+/// 모양에 덮였는지 볼 심은 것 하나.
+//==============================================================================
+struct CoverCandidate {
+	/// 번호.
+	id: u32,
+	/// 심은 자리.
+	position: [f64; 3],
+	/// 볼 높이 안에 면이 있는지.
+	is_covered: bool,
+	/// 위로 지나는 면의 앞면 수에서 뒷면 수를 뺀 것. (닫힌 모양의 속이면 위와 아래가 모두 0 이 아니다)
+	winding_above: i32,
+	/// 아래로 지나는 면의 앞면 수에서 뒷면 수를 뺀 것.
+	winding_below: i32,
+}
+
+//==============================================================================
+/// 세모 하나가 덮는 것 표시하기. (candidate_list 는 x 의 차례)
+//==============================================================================
+fn cover_candidates(candidate_list: &mut [CoverCandidate], triangle: &[f64; 9], cover: &FoliageCover) {
+	let corners: [[f64; 3]; 3] = std::array::from_fn(|corner| std::array::from_fn(|axis| triangle[corner * 3 + axis]));
+	let read_minimum = |axis: usize| corners[0][axis].min(corners[1][axis]).min(corners[2][axis]) - cover.margin;
+	let read_maximum = |axis: usize| corners[0][axis].max(corners[1][axis]).max(corners[2][axis]) + cover.margin;
+	let (minimum_x, maximum_x, minimum_z, maximum_z) = (read_minimum(0), read_maximum(0), read_minimum(2), read_maximum(2));
+	let [first, second, third] = corners;
+	let determinant = (second[0] - first[0]) * (third[2] - first[2]) - (third[0] - first[0]) * (second[2] - first[2]);
+	let start = candidate_list.partition_point(|candidate| candidate.position[0] < minimum_x);
+	for candidate in candidate_list[start..].iter_mut().take_while(|candidate| candidate.position[0] <= maximum_x) {
+		let [x, y, z] = candidate.position;
+		if candidate.is_covered || z < minimum_z || z > maximum_z {
+			continue;
+		}
+		let mut lowest = f64::INFINITY;
+		let mut highest = f64::NEG_INFINITY;
+		let mut is_crossed = false;
+		for corner_index in 0..3 {
+			// 맞닿은 세모가 같은 모서리를 같은 셈으로 보게 z 가 작은 꼭짓점부터 잇는다.
+			let corner = corners[corner_index];
+			let next_corner = corners[(corner_index + 1) % 3];
+			let (from, to) = if corner[2] <= next_corner[2] { (corner, next_corner) } else { (next_corner, corner) };
+			if (from[2] > z) != (to[2] > z) && x < from[0] + (to[0] - from[0]) * (z - from[2]) / (to[2] - from[2]) {
+				is_crossed = !is_crossed;
+			}
+			// 위에서 보아 margin 안에 드는 모서리의 가장 가까운 점.
+			let edge_x = to[0] - from[0];
+			let edge_z = to[2] - from[2];
+			let length_squared = edge_x * edge_x + edge_z * edge_z;
+			let amount = if length_squared > 0.0 { (((x - from[0]) * edge_x + (z - from[2]) * edge_z) / length_squared).clamp(0.0, 1.0) } else { 0.0 };
+			let delta_x = from[0] + edge_x * amount - x;
+			let delta_z = from[2] + edge_z * amount - z;
+			if delta_x * delta_x + delta_z * delta_z <= cover.margin * cover.margin {
+				let height = from[1] + (to[1] - from[1]) * amount;
+				let other_height = if length_squared > 0.0 { height } else { to[1] }; // 곧게 선 모서리는 두 끝을 다 본다.
+				lowest = lowest.min(height).min(other_height);
+				highest = highest.max(height).max(other_height);
+			}
+		}
+		if is_crossed && determinant != 0.0 {
+			let second_amount = ((x - first[0]) * (third[2] - first[2]) - (third[0] - first[0]) * (z - first[2])) / determinant;
+			let third_amount = ((second[0] - first[0]) * (z - first[2]) - (x - first[0]) * (second[2] - first[2])) / determinant;
+			let height = first[1] + (second[1] - first[1]) * second_amount + (third[1] - first[1]) * third_amount;
+			let winding = if determinant > 0.0 { 1 } else { -1 };
+			if height > y {
+				candidate.winding_above += winding;
+			}
+			else {
+				candidate.winding_below += winding;
+			}
+			lowest = lowest.min(height);
+			highest = highest.max(height);
+		}
+		candidate.is_covered = lowest <= y + cover.height_above && highest >= y - cover.depth_below;
+	}
+}
+
+//==============================================================================
 /// 심은 것 하나.
 ///
 /// # 예제
@@ -758,6 +849,34 @@ pub struct FoliageArea {
 	pub width: f64,
 	/// z 쪽 크기. (미터)
 	pub depth: f64,
+}
+
+//==============================================================================
+/// 모양의 아래와 속을 보는 값. (원본 findInstancesUnderTriangles 의 options)
+///
+/// # 예제
+/// 둘레를 30 센티미터 넓혀 보기
+/// ```rust
+/// let mut cover = vanilla::FoliageCover::default();
+/// cover.margin = 0.3;
+/// assert_eq!(cover.height_above, 2.0);
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct FoliageCover {
+	/// 심은 자리에서 위로 볼 높이. (미터, 0 이상, 기본 2, 끝없이 보려면 f64::INFINITY)
+	pub height_above: f64,
+	/// 심은 자리에서 아래로 볼 깊이. (미터, 0 이상, 기본 0.05)
+	pub depth_below: f64,
+	/// 모양의 둘레를 넓힐 폭. (미터, 0 이상, 기본 0)
+	pub margin: f64,
+}
+
+impl Default for FoliageCover {
+	fn default() -> Self {
+		Self { height_above: 2.0, depth_below: 0.05, margin: 0.0 }
+	}
 }
 
 //==============================================================================
@@ -1599,15 +1718,10 @@ impl FoliageData {
 		if !(normal_length > 0.0) {
 			return None;
 		}
-		let unit_normal = [normal.x / normal_length, normal.y / normal_length, normal.z / normal_length];
-		if is_filtered {
-			// 기울기는 코사인으로 견준다. (아주 조금의 셈 차이로 평지가 걸리지 않게 여유를 둔다)
-			let is_slope_allowed = unit_normal[1] <= read_sine_cosine(settings.minimum_slope).1 + 1e-9 && unit_normal[1] >= read_sine_cosine(settings.maximum_slope).1 - 1e-9;
-			let is_layer_allowed = settings.layer_index.is_none() || point.layer_weight >= settings.minimum_layer_weight;
-			if !is_slope_allowed || !is_layer_allowed || point.height < settings.minimum_height || point.height > settings.maximum_height {
-				return None;
-			}
+		if is_filtered && !is_surface_allowed(settings, &point) {
+			return None;
 		}
+		let unit_normal = [normal.x / normal_length, normal.y / normal_length, normal.z / normal_length];
 		let seed = placement.seed;
 		let yaw = placement.yaw.unwrap_or_else(|| settings.minimum_yaw + (settings.maximum_yaw - settings.minimum_yaw) * read_random(seed, index, RANDOM_YAW));
 		let scale = placement.scale.unwrap_or_else(|| settings.minimum_scale + (settings.maximum_scale - settings.minimum_scale) * read_random(seed, index, RANDOM_SCALE));
@@ -1853,6 +1967,155 @@ impl FoliageData {
 	}
 
 	//==============================================================================
+	/// 모양의 아래와 속에 든 심은 것 찾기. (집, 길, 바위를 놓은 자리의 풀을 비울 때, remove_instances 에 준다)
+	/// - 심은 자리에서 위로 height_above, 아래로 depth_below 사이에 모양의 면이 있거나, 닫힌 모양의 속이면 든 것이다. (높은 처마나 다리 아래는 남는다)
+	///
+	/// # 인자
+	/// - `triangles`: 모양의 세모. (이 자료의 좌표, 세모마다 꼭짓점 셋의 아홉 수)
+	/// - `cover`: 볼 높이와 깊이와 넓힐 폭. (맞지 않는 값이면 든 것이 없다)
+	/// - `type_indexes`: 볼 종류들. (None 이면 모두)
+	///
+	/// # 돌려줌
+	/// 번호들. (작은 것부터)
+	///
+	/// # 예제
+	/// 네모난 바닥을 깐 자리 비우기
+	/// ```rust
+	/// use vanilla::{FoliageBrush, FoliageCover, FoliageData, FoliageSurfacePoint, FoliageType, Vector3};
+	///
+	/// let ground = |_x: f64, _z: f64| Some(FoliageSurfacePoint::new(0.0, Vector3::up()));
+	/// let mut foliage_data = FoliageData::create(32.0).unwrap();
+	/// foliage_data.add_type(&FoliageType::new("Grass"));
+	/// foliage_data.scatter(0, &FoliageBrush::new(0.0, 0.0, 10.0), &ground);
+	/// let floor = [-3.0, 0.1, -3.0, -3.0, 0.1, 3.0, 3.0, 0.1, 3.0, -3.0, 0.1, -3.0, 3.0, 0.1, 3.0, 3.0, 0.1, -3.0];
+	/// let ids = foliage_data.find_instances_under_triangles(&floor, &FoliageCover::default(), None);
+	/// assert!(foliage_data.remove_instances(&ids).is_some());
+	/// assert!(foliage_data.find_instances(0.0, 0.0, 3.0, None).is_empty());
+	/// ```
+	//==============================================================================
+	pub fn find_instances_under_triangles(&self, triangles: &[f64], cover: &FoliageCover, type_indexes: Option<&[usize]>) -> Vec<u32> {
+		if !(cover.height_above >= 0.0) || !(cover.depth_below >= 0.0) || !(cover.margin >= 0.0 && cover.margin <= COORDINATE_LIMIT) {
+			return Vec::new();
+		}
+		let triangles = triangles.as_chunks::<9>().0;
+		let mut minimum = [f64::INFINITY; 2];
+		let mut maximum = [f64::NEG_INFINITY; 2];
+		for triangle in triangles {
+			for corner in triangle.as_chunks::<3>().0 {
+				for (axis, value) in [corner[0], corner[2]].into_iter().enumerate() {
+					if !value.is_finite() {
+						return Vec::new();
+					}
+					minimum[axis] = minimum[axis].min(value - cover.margin);
+					maximum[axis] = maximum[axis].max(value + cover.margin);
+				}
+			}
+		}
+		let area = FoliageArea { x: minimum[0], z: minimum[1], width: maximum[0] - minimum[0], depth: maximum[1] - minimum[1] };
+		if triangles.is_empty() || !area.width.is_finite() || !area.depth.is_finite() {
+			return Vec::new();
+		}
+		// 모양의 네모 안의 것만 x 의 차례로 늘어놓고, 세모마다 제 x 범위의 것만 본다.
+		let mut candidate_list: Vec<CoverCandidate> = Vec::new();
+		for type_index in self.read_type_indexes(type_indexes) {
+			self.visit_area(type_index, Some(&area), &mut |cell, index| {
+				let position = std::array::from_fn(|axis| f64::from(cell.read_values(index)[axis]));
+				candidate_list.push(CoverCandidate { id: cell.ids[index], position, is_covered: false, winding_above: 0, winding_below: 0 });
+			});
+		}
+		candidate_list.sort_by(|first, second| first.position[0].total_cmp(&second.position[0]));
+		for triangle in triangles {
+			cover_candidates(&mut candidate_list, triangle, cover);
+		}
+		let mut ids: Vec<u32> = candidate_list.iter().filter(|candidate| candidate.is_covered || (candidate.winding_above != 0 && candidate.winding_below != 0)).map(|candidate| candidate.id).collect();
+		ids.sort_unstable();
+		ids
+	}
+
+	//==============================================================================
+	/// 아래에 면이 없는 심은 것 찾기. (지형에 구멍을 뚫거나 지형을 줄인 뒤, remove_instances 에 준다)
+	///
+	/// # 인자
+	/// - `surface`: 면.
+	/// - `area`: 볼 네모. (None 이면 모두, 지형이면 FoliageData::read_terrain_area)
+	/// - `type_indexes`: 볼 종류들. (None 이면 모두)
+	///
+	/// # 돌려줌
+	/// 번호들. (작은 것부터)
+	///
+	/// # 예제
+	/// 구멍을 뚫고 그 위에 뜬 것 지우기
+	/// ```rust
+	/// use vanilla::{FoliageBrush, FoliageData, FoliageType, TerrainBrush, TerrainData, TerrainDataOptions};
+	///
+	/// let mut terrain_data = TerrainData::create(&TerrainDataOptions::default()).unwrap();
+	/// let mut foliage_data = FoliageData::create(32.0).unwrap();
+	/// foliage_data.add_type(&FoliageType::new("Grass"));
+	/// foliage_data.scatter(0, &FoliageBrush::new(64.0, 64.0, 10.0), &terrain_data);
+	/// terrain_data.paint_holes(&TerrainBrush::new(64.0, 64.0, 5.0), true);
+	/// let ids = foliage_data.find_unsupported_instances(&terrain_data, None, None);
+	/// foliage_data.remove_instances(&ids);
+	/// assert!(foliage_data.find_instances(64.0, 64.0, 3.0, None).is_empty());
+	/// ```
+	//==============================================================================
+	pub fn find_unsupported_instances(&self, surface: &dyn FoliageSurface, area: Option<&FoliageArea>, type_indexes: Option<&[usize]>) -> Vec<u32> {
+		self.find_surface_instances(surface, area, type_indexes, &|point, _| point.is_none())
+	}
+
+	//==============================================================================
+	/// 종류의 조건에 맞지 않는 심은 것 찾기. (심은 뒤에 길을 칠하거나 땅을 깎은 자리, remove_instances 에 준다)
+	/// - 뿌릴 때와 같은 조건(기울기, 높이, 레이어)으로 지금의 면을 본다. 아래에 면이 없는 것도 든다.
+	///
+	/// # 인자
+	/// - `surface`: 면.
+	/// - `area`: 볼 네모. (None 이면 모두, 지형이면 FoliageData::read_terrain_area)
+	/// - `type_indexes`: 볼 종류들. (None 이면 모두)
+	///
+	/// # 돌려줌
+	/// 번호들. (작은 것부터)
+	///
+	/// # 예제
+	/// 풀밭에 길을 칠하고 길 위의 풀 지우기
+	/// ```rust
+	/// use vanilla::{FoliageBrush, FoliageData, FoliageType, TerrainBrush, TerrainData, TerrainDataOptions};
+	///
+	/// let mut terrain_data = TerrainData::create(&TerrainDataOptions::default()).unwrap();
+	/// let mut foliage_data = FoliageData::create(32.0).unwrap();
+	/// let mut grass = FoliageType::new("Grass");
+	/// grass.layer_index = Some(0);
+	/// grass.minimum_layer_weight = 0.5;
+	/// foliage_data.add_type(&grass);
+	/// foliage_data.scatter(0, &FoliageBrush::new(64.0, 64.0, 10.0), &terrain_data);
+	/// terrain_data.paint_layer(&TerrainBrush::new(64.0, 64.0, 4.0), 1);
+	/// let ids = foliage_data.find_unfit_instances(&terrain_data, None, None);
+	/// foliage_data.remove_instances(&ids);
+	/// assert!(foliage_data.find_instances(64.0, 64.0, 1.0, None).is_empty());
+	/// ```
+	//==============================================================================
+	pub fn find_unfit_instances(&self, surface: &dyn FoliageSurface, area: Option<&FoliageArea>, type_indexes: Option<&[usize]>) -> Vec<u32> {
+		self.find_surface_instances(surface, area, type_indexes, &|point, settings| point.is_none_or(|point| !is_surface_allowed(settings, point)))
+	}
+
+	//==============================================================================
+	/// 제 자리의 면으로 고른 심은 것 찾기.
+	//==============================================================================
+	fn find_surface_instances(&self, surface: &dyn FoliageSurface, area: Option<&FoliageArea>, type_indexes: Option<&[usize]>, is_chosen: &dyn Fn(Option<&FoliageSurfacePoint>, &FoliageType) -> bool) -> Vec<u32> {
+		let mut ids = Vec::new();
+		for type_index in self.read_type_indexes(type_indexes) {
+			let settings = &self.types[type_index].settings;
+			self.visit_area(type_index, area, &mut |cell, index| {
+				let values = cell.read_values(index);
+				let point = read_surface_point(surface, f64::from(values[0]), f64::from(values[2]), settings.layer_index);
+				if is_chosen(point.as_ref(), settings) {
+					ids.push(cell.ids[index]);
+				}
+			});
+		}
+		ids.sort_unstable();
+		ids
+	}
+
+	//==============================================================================
 	/// 가장 가까운 심은 것 찾기. (위에서 본 거리, 화면에서 눌러 고를 때는 Foliage3D::raycast)
 	///
 	/// # 인자
@@ -1909,6 +2172,24 @@ impl FoliageData {
 	//==============================================================================
 	fn read_type_indexes(&self, type_indexes: Option<&[usize]>) -> Vec<usize> {
 		(0..self.types.len()).filter(|type_index| type_indexes.is_none_or(|type_indexes| type_indexes.contains(type_index))).collect()
+	}
+
+	//==============================================================================
+	/// 네모 안의 한 종류를 차례로 돌기. (칸의 차례, 칸 안에서는 번호의 차례, 네모가 None 이면 모두)
+	//==============================================================================
+	fn visit_area(&self, type_index: usize, area: Option<&FoliageArea>, visit: &mut dyn FnMut(&FoliageCell, usize)) {
+		for cell in self.types[type_index].cells.values() {
+			if area.is_some_and(|area| cell.maximum[0] < area.x || cell.minimum[0] > area.x + area.width || cell.maximum[2] < area.z || cell.minimum[2] > area.z + area.depth) {
+				continue;
+			}
+			for index in 0..cell.ids.len() {
+				let values = cell.read_values(index);
+				let (x, z) = (f64::from(values[0]), f64::from(values[2]));
+				if area.is_none_or(|area| x >= area.x && x <= area.x + area.width && z >= area.z && z <= area.z + area.depth) {
+					visit(cell, index);
+				}
+			}
+		}
 	}
 
 	//==============================================================================
@@ -2018,7 +2299,8 @@ impl FoliageData {
 pub(crate) mod tests {
 	use super::*;
 	use crate::graphics3d::terraindata::tests::{create_brush, create_fixture_terrain};
-	use crate::graphics3d::terraindata::TerrainDataOptions;
+	use crate::graphics3d::terraindata::{TerrainBrush, TerrainDataOptions};
+	use crate::graphics3d::toon::meshbuilder::{create_box_geometry, create_sphere_geometry, ToonGeometry};
 
 	//==============================================================================
 	/// 높이 0 의 평평한 면.
@@ -2227,6 +2509,67 @@ pub(crate) mod tests {
 		holed_foliage.scatter(0, &FoliageBrush::new(64.0, 64.0, 20.0), &terrain_data);
 		let ids = holed_foliage.find_instances(64.0, 64.0, 100.0, None);
 		assert!(ids.len() > 100 && ids.iter().all(|id| holed_foliage.get_instance(*id).is_some_and(|instance| !terrain_data.is_hole_at(instance.position.x, instance.position.z))));
+	}
+
+	//==============================================================================
+	/// 도형을 옮겨 세모로.
+	//==============================================================================
+	fn create_triangles(geometry: &ToonGeometry, offset: [f64; 3]) -> Vec<f64> {
+		geometry.indices.iter().flat_map(|index| std::array::from_fn::<f64, 3, _>(|axis| geometry.positions[*index as usize * 3 + axis] + offset[axis])).collect()
+	}
+
+	//==============================================================================
+	/// 번호들의 수와 지문. (원본의 시험과 같은 꼴)
+	//==============================================================================
+	fn read_ids_hash(ids: &[u32]) -> String {
+		format!("{} {:x}", ids.len(), ids.iter().fold(0x811C_9DC5_u32, |hash, id| (hash ^ id).wrapping_mul(0x0100_0193)))
+	}
+
+	#[test]
+	fn finds_instances_to_clear() {
+		// 원본 tests/graphics3d/foliagedata.test.mjs 와 같은 자료와 같은 지문.
+		let mut foliage_data = FoliageData::create(8.0).unwrap();
+		foliage_data.add_type(&FoliageType { density: 4.0, ..FoliageType::default() });
+		foliage_data.add_type(&FoliageType { density: 1.0, layer_index: Some(0), minimum_layer_weight: 0.5, maximum_slope: 0.5, ..FoliageType::default() });
+		let mut terrain_data = TerrainData::create(&TerrainDataOptions { resolution: 65, width: 32.0, depth: 32.0, ..TerrainDataOptions::default() }).unwrap();
+		foliage_data.scatter(0, &create_foliage_brush(16.0, 16.0, 12.0, 1.0, 0.0, 0), &terrain_data);
+		foliage_data.scatter(1, &create_foliage_brush(16.0, 16.0, 14.0, 1.0, 0.0, 3), &terrain_data);
+		let read_expected = |is_inside: &dyn Fn(f64, f64) -> bool| {
+			let mut ids: Vec<u32> = foliage_data.find_instances(16.0, 16.0, 100.0, None).into_iter().filter(|id| foliage_data.get_instance(*id).is_some_and(|instance| is_inside(instance.position.x, instance.position.z))).collect();
+			ids.sort_unstable();
+			ids
+		};
+		let find = |triangles: &[f64], cover: FoliageCover| foliage_data.find_instances_under_triangles(triangles, &cover, None);
+		let tower = create_triangles(&create_box_geometry(6.0, 40.0, 4.0), [16.0, 0.0, 16.0]);
+		let inside = read_expected(&|x, z| (x - 16.0).abs() < 3.0 && (z - 16.0).abs() < 2.0);
+		assert!(inside.len() > 80);
+		assert_eq!(find(&tower, FoliageCover::default()), inside);
+		let united = [tower.clone(), create_triangles(&create_box_geometry(5.0, 30.0, 3.0), [16.0, 0.0, 16.0])].concat();
+		assert_eq!(find(&united, FoliageCover::default()), inside);
+		let wide = read_expected(&|x, z| ((x - 16.0).abs() - 3.0).max(0.0).hypot(((z - 16.0).abs() - 2.0).max(0.0)) <= 0.75);
+		assert_eq!(find(&tower, FoliageCover { margin: 0.75, ..FoliageCover::default() }), wide);
+		for (height, is_covered) in [(-0.2, false), (0.0, true), (1.9, true), (2.2, false)] {
+			assert_eq!(!find(&create_triangles(&create_box_geometry(6.0, 0.1, 4.0), [16.0, height, 16.0]), FoliageCover::default()).is_empty(), is_covered, "{height}");
+		}
+		assert_eq!(find(&create_triangles(&create_box_geometry(6.0, 0.1, 4.0), [16.0, 9.0, 16.0]), FoliageCover { height_above: f64::INFINITY, ..FoliageCover::default() }), inside);
+		let sphere = create_triangles(&create_sphere_geometry(5.0, 24, 16, std::f64::consts::PI), [14.0, 1.0, 17.0]);
+		assert_eq!(read_ids_hash(&find(&sphere, FoliageCover { margin: 0.1, ..FoliageCover::default() })), "386 9e5e100b");
+		for cover in [FoliageCover { height_above: -1.0, ..FoliageCover::default() }, FoliageCover { depth_below: f64::NAN, ..FoliageCover::default() }, FoliageCover { margin: f64::INFINITY, ..FoliageCover::default() }] {
+			assert!(find(&tower, cover).is_empty());
+		}
+		assert!(find(&[], FoliageCover::default()).is_empty() && find(&[f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], FoliageCover::default()).is_empty());
+		let region = terrain_data.paint_holes(&TerrainBrush::new(10.0, 16.0, 3.0), true).unwrap();
+		let holed = foliage_data.find_unsupported_instances(&terrain_data, None, None);
+		assert!(holed.len() > 60);
+		assert_eq!(holed, read_expected(&|x, z| terrain_data.is_hole_at(x, z)));
+		assert_eq!(foliage_data.find_unsupported_instances(&terrain_data, Some(&FoliageData::read_terrain_area(&terrain_data, &region)), None), holed);
+		terrain_data.paint_layer(&create_brush(20.0, 16.0, 4.0, 1.0, 0.5), 1);
+		let unfit = foliage_data.find_unfit_instances(&terrain_data, None, None);
+		assert_eq!(read_ids_hash(&unfit), "150 261fb675");
+		let before = foliage_data.write_bytes();
+		let change = foliage_data.remove_instances(&unfit).unwrap();
+		assert!(foliage_data.find_unfit_instances(&terrain_data, None, None).is_empty());
+		assert!(foliage_data.revert_change(&change) && foliage_data.write_bytes() == before);
 	}
 
 	#[test]

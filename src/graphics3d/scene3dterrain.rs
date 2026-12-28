@@ -166,6 +166,30 @@ impl SceneTerrain {
 	}
 
 	//==============================================================================
+	/// 새 자료로 지형만 짓기. (레이어와 재질은 그대로 이어 쓴다, 아직 걸지 않는다)
+	//==============================================================================
+	pub(crate) fn create_replaced_terrain(&self, gl: &GlContext, terrain_data: &TerrainData) -> Result<Option<Terrain3D>, String> {
+		let Some(previous_terrain) = &self.terrain else {
+			return Ok(None);
+		};
+		let default_options = Terrain3DOptions::default();
+		let mut terrain = Terrain3D::new(gl, terrain_data, &Terrain3DOptions { patch_size: if self.patch_size > 0 { self.patch_size } else { default_options.patch_size }, pixel_error: previous_terrain.get_pixel_error(), ..default_options })?;
+		let position = previous_terrain.get_position();
+		terrain.set_position(position.x, position.y, position.z);
+		terrain.set_material(self.material.clone());
+		Ok(Some(terrain))
+	}
+
+	//==============================================================================
+	/// 지은 지형 걸기. (앞의 것은 지운다)
+	//==============================================================================
+	pub(crate) fn replace_terrain(&mut self, gl: &GlContext, terrain: Terrain3D) {
+		if let Some(previous_terrain) = self.terrain.replace(terrain) {
+			previous_terrain.destroy(gl);
+		}
+	}
+
+	//==============================================================================
 	/// 레이어의 값과 그림 걸기.
 	//==============================================================================
 	fn apply_layers(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, settings: &Value, plan: &SceneTerrainPlan) -> Result<(), String> {
