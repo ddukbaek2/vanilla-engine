@@ -12,6 +12,8 @@ use crate::experimental::physics2d::physicsmath2d::PhysicsMath2D;
 use crate::experimental::physics3d::{
 	BodyDefinition3D, Box3D, Capsule3D, CharacterController3D, ConvexHull3D, HeightField3D, PhysicsMath3D, PhysicsWorld3D, ShapeDefinition3D, ShapeGeometry3D, Sphere3D, TriangleMesh3D, WorldDefinition3D,
 };
+use crate::graphics3d::terraindata::tests::create_brush;
+use crate::graphics3d::terraindata::{TerrainData, TerrainDataOptions};
 use std::f64::consts::PI;
 
 const STEP: f64 = 1.0 / 60.0;
@@ -707,6 +709,17 @@ fn shapes() {
 		for position in mesh.sample_path(&path, 0.5) {
 			check_near(position.y, 0.05 * (position.x + 10.0), 0.02);
 		}
+	}
+	// 지형 자료로 지은 높이판 위의 길은 지형의 높이를 따라간다.
+	let mut terrain_data = TerrainData::create(&TerrainDataOptions { resolution: 33, width: 32.0, depth: 32.0, ..TerrainDataOptions::default() }).expect("지형");
+	terrain_data.raise_heights(&create_brush(16.0, 16.0, 12.0, 2.0, 1.0));
+	let terrain_mesh = build_mesh(|source| {
+		add_plain(source, HeightField3D::create_from_terrain(&terrain_data), vector(-16.0, 0.0, -16.0));
+	});
+	let terrain_path = find_path(&terrain_mesh, vector(-10.0, 0.0, 0.0), vector(10.0, 0.0, 0.0));
+	assert_eq!(terrain_path.status, NavigationPathStatus3D::Complete);
+	for position in terrain_mesh.sample_path(&terrain_path, 0.5) {
+		check_near(position.y, terrain_data.read_height(position.x + 16.0, position.z + 16.0), 0.1);
 	}
 	let triangle_mesh = TriangleMesh3D::create(&[-5.0, 0.0, -5.0, -5.0, 0.0, 5.0, 5.0, 0.0, 5.0, 5.0, 0.0, -5.0], &[0, 1, 2, 0, 2, 3], false).expect("메시");
 	let flat_mesh = build_mesh(|source| {
