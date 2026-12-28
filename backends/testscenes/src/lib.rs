@@ -18,6 +18,7 @@
 mod album;
 mod drawing;
 mod extras;
+mod freshtargets;
 pub mod graphics;
 #[cfg(target_os = "macos")]
 pub mod opengl;
@@ -29,6 +30,7 @@ pub mod space;
 
 pub use album::{compare_albums, Album, Picture};
 pub use extras::{IMAGE_LIST_SOURCE, SHIFTED_VERTEX_SOURCE};
+pub use freshtargets::check_fresh_targets;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use vanilla::graphicsdevice::*;

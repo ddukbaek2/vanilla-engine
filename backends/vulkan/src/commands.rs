@@ -508,6 +508,31 @@ impl CommandStream {
 	}
 
 	//==============================================================================
+	/// 막 지은 판의 모든 단계와 층을 비우기. (색 0, 깊이 1, 스텐실 0. 앞 명령에 적는다. 나눠 받은 메모리에는 앞서 놓인 것이 남아 있다)
+	///
+	/// # 인자
+	/// - `texture`: 막 지은 이미지.
+	/// - `next_state`: 비운 뒤의 상태. (뒤따르는 올리기가 비우기와 차례를 지키게 옮겨 쓰는 상태로 두지 않는다)
+	//==============================================================================
+	pub(crate) fn clear_fresh_target(&mut self, texture: &TextureResource, next_state: ImageState) {
+		let selection = texture.select_all();
+		self.transition(texture, selection, ImageState::CopyTarget, true, false);
+		let buffer = self.open_ready_prelude();
+		let range = vk::ImageSubresourceRange { aspect_mask: texture.aspects, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
+		// SAFETY: 모든 단계와 층을 옮겨 쓰는 상태로 바꾸었고, 이미지는 무덤이 이 묶음이 끝날 때까지 붙든다.
+		unsafe {
+			if texture.is_depth {
+				self.gpu.device.cmd_clear_depth_stencil_image(buffer, texture.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 }, &[range]);
+			}
+			else {
+				self.gpu.device.cmd_clear_color_image(buffer, texture.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue::default(), &[range]);
+			}
+		}
+		add_count(&self.monitor.command_count, 1);
+		self.transition(texture, selection, next_state, true, false);
+	}
+
+	//==============================================================================
 	/// 버퍼에서 버퍼로 옮기기. (앞 명령에서)
 	///
 	/// # 인자

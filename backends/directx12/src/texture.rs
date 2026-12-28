@@ -76,6 +76,13 @@ impl TextureResource {
 	}
 
 	//==============================================================================
+	/// 면의 수. (스텐실이 붙은 깊이는 둘)
+	//==============================================================================
+	pub(crate) fn plane_count(&self) -> u32 {
+		self.plane_count
+	}
+
+	//==============================================================================
 	/// 하위 자원의 수.
 	//==============================================================================
 	pub(crate) fn count_subresources(&self) -> u32 {
@@ -395,6 +402,42 @@ impl TextureBuilder {
 		// SAFETY: 위와 같다.
 		attachment.view = Some(self.target_pool.create(|device, handle| unsafe { device.CreateRenderTargetView(resource.get_resource(), Some(&description), handle) })?);
 		Ok(attachment)
+	}
+
+	//==============================================================================
+	/// 막 지은 판을 비울 때 쓰는 보기들. (단계마다 그 단계의 모든 층을 덮는 것 하나. 명령을 적는 순간에 읽히므로 적은 뒤에 버린다)
+	///
+	/// # 인자
+	/// - `resource`: 판에 붙일 수 있게 지은 텍스처.
+	/// - `format`: 형식.
+	/// - `shape`: 꼴.
+	/// - `level_count`: 밉 단계 수.
+	/// - `sample_count`: 표본 수.
+	//==============================================================================
+	pub(crate) fn create_clear_views(&mut self, resource: &TextureResource, format: TextureFormat, shape: TextureShape, level_count: u32, sample_count: u32) -> Result<Vec<Rc<Descriptor>>, String> {
+		let format_set: FormatSet = find_format_set(format).ok_or_else(|| format!("DirectX 12 장치: 형식 {:?} 이 없습니다.", format))?;
+		(0..level_count).map(|level| {
+			let layer_count = read_layer_count(shape, level);
+			if format.is_depth() {
+				let (dimension, anonymous) = if sample_count > 1 {
+					(D3D12_DSV_DIMENSION_TEXTURE2DMS, D3D12_DEPTH_STENCIL_VIEW_DESC_0::default())
+				}
+				else {
+					(D3D12_DSV_DIMENSION_TEXTURE2DARRAY, D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_DSV { MipSlice: level, FirstArraySlice: 0, ArraySize: layer_count } })
+				};
+				let description = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: format_set.target, ViewDimension: dimension, Flags: D3D12_DSV_FLAG_NONE, Anonymous: anonymous };
+				// SAFETY: 서술자는 이 자원의 단계와 층 안이고, 칸은 막 받은 것이다.
+				return self.depth_pool.create(|device, handle| unsafe { device.CreateDepthStencilView(resource.get_resource(), Some(&description), handle) });
+			}
+			let (dimension, anonymous) = match (sample_count > 1, shape) {
+				(true, _) => (D3D12_RTV_DIMENSION_TEXTURE2DMS, D3D12_RENDER_TARGET_VIEW_DESC_0::default()),
+				(false, TextureShape::Volume(_)) => (D3D12_RTV_DIMENSION_TEXTURE3D, D3D12_RENDER_TARGET_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_RTV { MipSlice: level, FirstWSlice: 0, WSize: layer_count } }),
+				(false, _) => (D3D12_RTV_DIMENSION_TEXTURE2DARRAY, D3D12_RENDER_TARGET_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_RTV { MipSlice: level, FirstArraySlice: 0, ArraySize: layer_count, PlaneSlice: 0 } }),
+			};
+			let description = D3D12_RENDER_TARGET_VIEW_DESC { Format: format_set.target, ViewDimension: dimension, Anonymous: anonymous };
+			// SAFETY: 위와 같다.
+			self.target_pool.create(|device, handle| unsafe { device.CreateRenderTargetView(resource.get_resource(), Some(&description), handle) })
+		}).collect()
 	}
 
 	//==============================================================================

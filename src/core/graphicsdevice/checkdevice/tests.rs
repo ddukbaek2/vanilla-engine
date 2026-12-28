@@ -422,6 +422,14 @@ fn kept_contracts_are_silent() {
 	let stage = Stage::new();
 	let device = &stage.device;
 	let copied_texture = device.create_texture(&TextureDescriptor { usage: TextureUsage { is_sampled: true, is_copied: true, is_mipmap_generated: true, ..TextureUsage::default() }, level_count: 4, ..TextureDescriptor::new_plane("Copied", TextureFormat::Rgba8Unorm, [SIZE, SIZE], NEAREST) }).unwrap();
+	// 막 지은 판은 장치가 비워 둔 것이라 바로 이어 그리고 읽어도 된다.
+	device.begin_frame([SIZE, SIZE]).unwrap();
+	for target in [stage.target, stage.multisample_target] {
+		device.begin_pass(&create_pass(Some(target), LoadAction::Load));
+		device.end_pass();
+	}
+	device.read_target(Some(stage.create_color_target(copied_texture)), 0, FULL_RECT, TextureFormat::Rgba8Unorm, &mut [0; 256]).unwrap();
+	device.end_frame().unwrap();
 	for _ in 0..2 {
 		stage.draw_target();
 		// 패스 안의 버퍼와 유니폼과 읽지 않은 텍스처 쓰기.
@@ -1095,7 +1103,14 @@ fn doubtful_calls_are_noted_as_warnings() {
 		device.resolve_target(&ResolveDescriptor { is_source_discarded: true, ..ResolveDescriptor::new_color(stage.multisample_target, Some(stage.target), [SIZE, SIZE]) });
 		device.begin_pass(&create_pass(Some(stage.multisample_target), LoadAction::Load));
 	});
-	check("정해지지 않은 내용을 읽는다", &|stage, device| { in_frame(device); device.read_target(Some(stage.target), 0, FULL_RECT, TextureFormat::Rgba8Unorm, &mut [0; 256]).unwrap(); });
+	check("정해지지 않은 내용을 읽는다", &|stage, device| {
+		in_frame(device);
+		let mut descriptor = create_pass(Some(stage.target), LoadAction::Clear);
+		descriptor.color_actions[0].1 = StoreAction::Discard;
+		device.begin_pass(&descriptor);
+		device.end_pass();
+		device.read_target(Some(stage.target), 0, FULL_RECT, TextureFormat::Rgba8Unorm, &mut [0; 256]).unwrap();
+	});
 	check("조각 셰이더의 출력이 없는 색 판에 그린다", &|stage, device| {
 		let second = device.create_texture(&COLOR).unwrap();
 		let target = device.create_render_target(&RenderTargetDescriptor { label: "Two", colors: &[Some(RenderTargetAttachment::new_plane(stage.color_texture)), Some(RenderTargetAttachment::new_plane(second))], depth_stencil: None, resolve_source: None }).unwrap();
@@ -1107,7 +1122,7 @@ fn doubtful_calls_are_noted_as_warnings() {
 	});
 	check("어느 기기에서나 되는 읽기의 형식이 아니다", &|stage, device| { in_frame(device); stage.clear_target(stage.target); device.read_target(Some(stage.target), 0, FULL_RECT, TextureFormat::Rgba32Float, &mut [0; 1024]).unwrap(); });
 	check("빈 유닛을 읽는다", &|stage, device| { stage.open_pass(None); stage.choose(None); device.set_texture(2, None, None); device.draw(&INDEXED_DRAW); });
-	check("쓴 적이 없는 텍스처를 읽는다", &|stage, device| { stage.open_pass(None); stage.choose(None); device.set_texture(0, Some(stage.color_texture), None); device.draw(&INDEXED_DRAW); });
+	check("쓴 적이 없는 텍스처를 읽는다", &|stage, device| { let texture = device.create_texture(&plain).unwrap(); stage.open_pass(None); stage.choose(None); device.set_texture(0, Some(texture), None); device.draw(&INDEXED_DRAW); });
 	check("쓴 적이 없는 텍스처를 읽는다", &|stage, device| {
 		// 0 단계만 쓴 텍스처를 밉맵까지 읽는다.
 		let texture = device.create_texture(&TextureDescriptor { level_count: 2, sampler: SamplerDescriptor::new(true, MipmapFilter::Linear, WrapMode::Repeat), initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&[0; 256]] }), ..plain }).unwrap();

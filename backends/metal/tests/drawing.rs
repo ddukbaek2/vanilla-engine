@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use testscenes::opengl::create_opengl;
 use testscenes::painter::*;
-use testscenes::{compare_albums, create_state, to_bytes, Album, NumberSequence};
+use testscenes::{check_fresh_targets, compare_albums, create_state, to_bytes, Album, NumberSequence};
 use vanilla::graphicsdevice::*;
 
 //==============================================================================
@@ -193,4 +193,27 @@ void main() {
 	assert_eq!(device.read_error_count(), 0, "GPU 의 오류");
 	let failure_list = compare_albums("판의 밖", &reference, &album);
 	assert!(failure_list.is_empty(), "\n{}", failure_list.join("\n"));
+}
+
+//==============================================================================
+/// 막 지은 렌더 판의 처음 내용은 WebGL 과 같다. (색 0, 깊이 1, 스텐실 0, 모든 단계와 층과 표본)
+//==============================================================================
+#[test]
+fn fresh_targets_are_cleared() {
+	if !has_shader_tools() {
+		return;
+	}
+	let device = create_metal();
+	let failure_list = check_fresh_targets(&device);
+	assert_eq!(device.read_error_count(), 0, "GPU 의 오류");
+	assert!(failure_list.is_empty(), "\n{} 가지가 다르다.\n{}", failure_list.len(), failure_list.join("\n"));
+}
+
+//==============================================================================
+/// 견주는 기준인 OpenGL 도 같다. (데스크탑의 GL 은 규격으로 정하지 않아 장치가 비운다)
+//==============================================================================
+#[test]
+fn fresh_opengl_targets_are_cleared() {
+	let failure_list = check_fresh_targets(&vanilla::graphicsdevice::gldevice::GlDevice::new(create_opengl()));
+	assert!(failure_list.is_empty(), "\n{} 가지가 다르다.\n{}", failure_list.len(), failure_list.join("\n"));
 }

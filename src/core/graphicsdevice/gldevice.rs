@@ -1735,6 +1735,91 @@ impl GlDevice {
 	}
 
 	//==============================================================================
+	/// 막 지은 판의 장들을 비우기. (색 0, 깊이 1, 스텐실 0)
+	/// - 브라우저의 WebGL2 는 스스로 비우지만 데스크탑과 모바일의 GL 은 정하지 않아, 앞서 놓인 메모리의 값이 보인다.
+	/// - 임시 판에 하나씩 붙여 비운다. 비우기에 걸리는 상태(묶인 판, 가위, 쓰기 가리개, 래스터 버리기)는 GL 에 물어 막는 것만 잠시 풀고 그대로 되돌리므로, 장치의 기억과 앞단의 기억이 어긋나지 않는다.
+	/// - 그릴 수 없는 형식이나 크기가 0 인 판은 온전하지 않아 넘어간다.
+	///
+	/// # 인자
+	/// - `format`: 형식.
+	/// - `attachment_list`: 비울 장들.
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	fn clear_fresh_target(&self, format: TextureFormat, attachment_list: impl Iterator<Item = RenderTargetAttachment>) {
+		let context = &self.context;
+		unsafe {
+			let Ok(render_target) = context.create_framebuffer() else {
+				return;
+			};
+			let [draw_target, read_target] = [glow::DRAW_FRAMEBUFFER_BINDING, glow::READ_FRAMEBUFFER_BINDING].map(|parameter| context.get_parameter_framebuffer(parameter));
+			let blocking_list = [glow::SCISSOR_TEST, glow::RASTERIZER_DISCARD].map(|feature| (feature, context.is_enabled(feature)));
+			let color_mask = context.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK);
+			let is_depth_written = context.get_parameter_bool(glow::DEPTH_WRITEMASK);
+			let stencil_mask = context.get_parameter_i32(glow::STENCIL_WRITEMASK) as u32;
+			let is_color_blocked = !format.is_depth() && color_mask != [true; 4];
+			let is_depth_blocked = format.is_depth() && !is_depth_written;
+			let is_stencil_blocked = format.has_stencil() && stencil_mask & 0xFF != 0xFF;
+			for (feature, _) in blocking_list.iter().filter(|(_, is_enabled)| *is_enabled) {
+				context.disable(*feature);
+			}
+			if is_color_blocked {
+				context.color_mask(true, true, true, true);
+			}
+			if is_depth_blocked {
+				context.depth_mask(true);
+			}
+			if is_stencil_blocked {
+				context.stencil_mask_separate(glow::FRONT, 0xFF);
+			}
+			context.bind_framebuffer(glow::FRAMEBUFFER, Some(render_target));
+			let attachment_point = match (format.is_depth(), format.has_stencil()) {
+				(false, _) => glow::COLOR_ATTACHMENT0,
+				(true, false) => glow::DEPTH_ATTACHMENT,
+				(true, true) => glow::DEPTH_STENCIL_ATTACHMENT,
+			};
+			if format.is_depth() {
+				// 데스크탑 GL 은 색이 없는 판에서 읽고 그릴 색 버퍼를 꺼야 온전한 판으로 본다.
+				context.draw_buffers(&[glow::NONE]);
+				context.read_buffer(glow::NONE);
+			}
+			for attachment in attachment_list {
+				self.attach_to_bound_target(attachment_point, Some(&attachment));
+				if context.check_framebuffer_status(glow::DRAW_FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+					continue;
+				}
+				if format.has_stencil() {
+					context.clear_buffer_depth_stencil(glow::DEPTH_STENCIL, 0, 1.0, 0);
+				}
+				else if format.is_depth() {
+					context.clear_buffer_f32_slice(glow::DEPTH, 0, &[1.0]);
+				}
+				else if format.is_integer() {
+					context.clear_buffer_u32_slice(glow::COLOR, 0, &[0; 4]);
+				}
+				else {
+					context.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0; 4]);
+				}
+			}
+			context.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw_target);
+			context.bind_framebuffer(glow::READ_FRAMEBUFFER, read_target);
+			context.delete_framebuffer(render_target);
+			if is_stencil_blocked {
+				context.stencil_mask_separate(glow::FRONT, stencil_mask);
+			}
+			if is_depth_blocked {
+				context.depth_mask(false);
+			}
+			if is_color_blocked {
+				let [red, green, blue, alpha] = color_mask;
+				context.color_mask(red, green, blue, alpha);
+			}
+			for (feature, _) in blocking_list.iter().filter(|(_, is_enabled)| *is_enabled) {
+				context.enable(*feature);
+			}
+		}
+	}
+
+	//==============================================================================
 	/// 지을 렌더 판의 꼴 모으기. (붙인 것의 자리와 형식이 맞는지도 살핀다)
 	///
 	/// # 인자
@@ -2511,11 +2596,22 @@ impl GraphicsDevice for GlDevice {
 	}
 
 	//==============================================================================
-	/// 텍스처 짓기. (활성 유닛에 묶은 채 둔다)
+	/// 텍스처 짓기. (활성 유닛에 묶은 채 둔다, 판에 붙이는 텍스처의 빈 단계는 비운다)
 	//==============================================================================
 	fn create_texture(&self, descriptor: &TextureDescriptor) -> Result<TextureHandle, String> {
 		check_texture_descriptor(descriptor)?;
-		self.create_texture_with(descriptor, || unsafe { self.define_storage(descriptor) })
+		let texture = self.create_texture_with(descriptor, || unsafe { self.define_storage(descriptor) })?;
+		#[cfg(not(target_arch = "wasm32"))]
+		if descriptor.needs_clear() {
+			let level_image_count = if descriptor.shape == TextureShape::Cube { 6 } else { 1 };
+			let filled_level_count = descriptor.initial_data.map_or(0, |initial_data| initial_data.image_list.len() as u32 / level_image_count);
+			let view_list = (filled_level_count..read_defined_level_count(descriptor)).flat_map(|level| {
+				let (image_target_range, depth) = list_level_images(descriptor.shape, level);
+				(0..depth.unwrap_or(image_target_range.len() as u32)).map(move |layer| RenderTargetAttachment::Texture(TextureView { texture, level, layer }))
+			});
+			self.clear_fresh_target(descriptor.format, view_list);
+		}
+		Ok(texture)
 	}
 
 	//==============================================================================
@@ -2792,7 +2888,7 @@ impl GraphicsDevice for GlDevice {
 	}
 
 	//==============================================================================
-	/// 표면 짓기. (RENDERBUFFER 의 묶음을 푼 채 둔다)
+	/// 표면 짓기. (RENDERBUFFER 의 묶음을 푼 채 둔다, 비워 둔다)
 	//==============================================================================
 	fn create_surface(&self, descriptor: &SurfaceDescriptor) -> Result<SurfaceHandle, String> {
 		let internal_format = find_internal_format(descriptor.format).ok_or_else(|| format!("GraphicsDevice::create_surface: '{}' 의 형식 {:?} 은 표면으로 짓지 못합니다.", descriptor.label, descriptor.format))?;
@@ -2810,6 +2906,8 @@ impl GraphicsDevice for GlDevice {
 			context.bind_renderbuffer(glow::RENDERBUFFER, None);
 		}
 		self.borrow_render_target_table().surface_table.insert(surface, GlSurfaceRecord { format: descriptor.format, sample_count: descriptor.sample_count, built_sample_count: None });
+		#[cfg(not(target_arch = "wasm32"))]
+		self.clear_fresh_target(descriptor.format, std::iter::once(RenderTargetAttachment::Surface(surface)));
 		Ok(surface)
 	}
 

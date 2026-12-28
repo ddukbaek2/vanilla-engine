@@ -715,12 +715,15 @@ impl GraphicsDevice for MetalDevice {
 	}
 
 	//==============================================================================
-	/// 텍스처 짓기. (처음 바이트는 고리 버퍼를 거쳐 올린다)
+	/// 텍스처 짓기. (처음 바이트는 고리 버퍼를 거쳐 올린다, 판에 붙이는 텍스처는 먼저 비운다)
 	//==============================================================================
 	fn create_texture(&self, descriptor: &TextureDescriptor) -> Result<TextureHandle, String> {
 		let state = &mut *self.state.borrow_mut();
 		let record = autoreleasepool(|_| TextureRecord::new(&self.metal_device, &mut state.samplers, descriptor, &self.limits))?;
 		let level_count = record.level_count;
+		if descriptor.needs_clear() {
+			state.commands.clear_fresh_target(&record.texture, record.format, record.shape, level_count);
+		}
 		let texture = TextureHandle::from_index(state.texture_table.insert(record));
 		let Some(initial_data) = descriptor.initial_data else {
 			return Ok(texture);
@@ -898,11 +901,13 @@ impl GraphicsDevice for MetalDevice {
 	}
 
 	//==============================================================================
-	/// 표면 짓기.
+	/// 표면 짓기. (비워 둔다)
 	//==============================================================================
 	fn create_surface(&self, descriptor: &SurfaceDescriptor) -> Result<SurfaceHandle, String> {
+		let state = &mut *self.state.borrow_mut();
 		let record = autoreleasepool(|_| SurfaceRecord::new(&self.metal_device, descriptor, &self.limits))?;
-		Ok(SurfaceHandle::from_index(self.state.borrow_mut().surface_table.insert(record)))
+		state.commands.clear_fresh_target(&record.texture, record.format, TextureShape::Flat, 1);
+		Ok(SurfaceHandle::from_index(state.surface_table.insert(record)))
 	}
 
 	//==============================================================================
