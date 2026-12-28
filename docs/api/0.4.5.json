@@ -182496,6 +182496,25 @@
 						},
 						{
 							"kind": "field",
+							"name": "is_shadow_only",
+							"signature": "pub is_shadow_only: bool",
+							"params": [],
+							"returns": {
+								"type": "bool",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "그림자만 드리울지. (기본 false, 몸, 바깥선, 선의 판에는 그리지 않는다, 그림자용으로 가벼운 메시를 따로 줄 때, 유니티 ShadowCastingMode.ShadowsOnly 와 같다, 원본 isShadowOnly)",
+								"en": "Whether to only cast a shadow. (default false, not drawn in the body, the outline or the line target, for giving a separate light mesh for shadows, same as Unity ShadowCastingMode.ShadowsOnly, isShadowOnly in the original)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/toon/toonrenderer.rs"
+						},
+						{
+							"kind": "field",
 							"name": "is_body_drawn",
 							"signature": "pub is_body_drawn: bool",
 							"params": [],
@@ -207210,6 +207229,3756 @@
 			]
 		},
 		{
+			"name": "graphics3d/foliage3d",
+			"summary": {
+				"ko": "뿌리기 그리기. (vanilla.js graphics3d/foliage3d.js 의 Foliage3D, FoliageData 의 나무, 풀, 바위를 칸 단위로 골라 종류와 단계마다 인스턴스 그리기 한 번으로, 유니티 Terrain 의 나무와 디테일, 언리얼 Foliage 자리)\n- 고르기: 칸마다 절두체와 단계의 거리로 거른다. 심은 것 하나하나는 정점 셰이더가 거리로 단계를 고르고 바람을 준다. 매 프레임 CPU 가 심은 것마다 돌지 않는다.\n- 올리기: 보이는 칸의 목록이나 칸의 내용이 바뀐 단계만, 바뀐 칸부터 뒤로 다시 올린다. 카메라가 멈춰 있으면 아무것도 올리지 않는다.\n- 단계: set_type_levels 가 종류의 단계마다 메시와 재질을 준다. 거리는 FoliageData 의 단계 end_distance 이고 엔진 전역 LOD 배율(Engine::set_lod_bias)이 곱해진다.\n  단계 사이와 끝 거리에서는 fade_ratio 만큼의 폭에서 엇갈린 디더로 바뀐다. (LodGroup 의 교차 페이드와 같은 디더, 그림자와 선의 판도 같이)\n- 그림자: 종류의 shadow_distance 안의 것만, 화면 밖의 칸도 드리운다. 그리기 줄에는 그림자만 드리우는 항목으로 따로 담는다. (is_shadow_only)\n- 재질: LitMaterial, UnlitMaterial, 툰 재질을 모두 받는다. 부분마다의 꼴은 DrawQueue3D::add_mesh 와 같다. (바깥선, 알파 시험, 양면, 스텐실) 심은 것의 틴트는 바탕색에 곱한다.\n- 바람: set_wind 로 방향과 세기와 빠르기를 준다. 종류의 wind_influence 를 곱하고, 바람이 없거나 0 인 종류는 셈이 셰이더에 없다.\n- 자리: 심은 것의 자리는 set_position 이 정한 원점에서 잰다. Terrain3D::set_position 과 같은 값을 주면 지형 자료의 좌표로 심은 것이 지형 위에 놓인다.\n- 칸은 update 에 준 카메라로 고른다. 반사 프로브나 거울처럼 다른 카메라로 그리는 것에는 그 칸만 보인다.\n- 원본과 다른 것: GL 컨텍스트와 렌더러를 함수마다 받는다. 메시와 재질은 Rc 로 나눠 쥔다. (메시는 부른 쪽이 지운다) 부분은 구조체(FoliagePart)이고 원본의 material 칸은 툰 재질(material)과 셰이더를 든 재질(mesh_material)로 나뉜다.",
+				"en": "Foliage drawing. (Foliage3D of vanilla.js graphics3d/foliage3d.js, selects the trees, grass and rocks of FoliageData cell by cell and draws them with one instanced draw per type and level, the place of Unity Terrain trees and details and of Unreal Foliage)\n- Selection: each cell is culled by the frustum and the level distance. For each placed object, the vertex shader picks the level by distance and applies the wind. The CPU does not run over every placed object each frame.\n- Uploading: only the levels whose list of visible cells or cell contents changed are uploaded again, from the changed cell onward. While the camera is still, nothing is uploaded.\n- Levels: set_type_levels gives a mesh and a material for each level of a type. The distance is the level end_distance of FoliageData, multiplied by the engine-wide LOD bias (Engine::set_lod_bias).\n  Between levels and at the end distance, it changes with interleaved dithering over a width of fade_ratio. (the same dithering as the LodGroup cross fade, the shadow and the line target too)\n- Shadows: only objects within the shadow_distance of the type cast them, including cells off screen. They are put in the draw queue separately as items that only cast shadows. (is_shadow_only)\n- Materials: LitMaterial, UnlitMaterial and toon materials are all accepted. The style of each part is the same as DrawQueue3D::add_mesh. (outline, alpha test, double sided, stencil) The tint of a placed object is multiplied with the base color.\n- Wind: give the direction, strength and speed with set_wind. It is multiplied by the wind_influence of the type, and with no wind, or for a type where it is 0, the math is not in the shader.\n- Position: positions of placed objects are measured from the origin set by set_position. Give it the same value as Terrain3D::set_position and objects placed in the coordinates of the terrain data sit on the terrain.\n- Cells are selected with the camera given to update. Anything drawn with another camera, such as a reflection probe or a mirror, shows only those cells.\n- Differences from the original: each function takes the GL context and the renderer. Meshes and materials are shared with Rc. (the caller deletes the meshes) A part is a struct (FoliagePart), and the material field of the original is split into the toon material (material) and the material that carries a shader (mesh_material)."
+			},
+			"classes": [
+				{
+					"name": "FoliagePart",
+					"kind": "struct",
+					"summary": {
+						"ko": "단계 하나의 부분. (줄기와 잎처럼 재질이 다른 메시마다 하나, 부분마다 그리기 한 번이다)\n- 메시의 y 0 이 뿌리다. (바람이 그 위를 눕힌다)",
+						"en": "One part of a level. (one for each mesh with a different material, such as trunk and leaves, each part is one draw call)\n- y 0 of the mesh is the root. (the wind leans what is above it)"
+					},
+					"traits": [
+						"Clone"
+					],
+					"source": "src/graphics3d/foliage3d.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "mesh",
+							"signature": "pub mesh: Rc<ToonMesh>",
+							"params": [],
+							"returns": {
+								"type": "Rc<ToonMesh>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "그릴 메시. (부른 쪽이 지운다)",
+								"en": "Mesh to draw. (the caller deletes it)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "mesh_material",
+							"signature": "pub mesh_material: Option<Rc<dyn MeshMaterial>>",
+							"params": [],
+							"returns": {
+								"type": "Option<Rc<dyn MeshMaterial>>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "셰이더를 든 재질. (LitMaterial, UnlitMaterial 같은 것, None 이면 툰)",
+								"en": "Material that carries a shader. (such as LitMaterial or UnlitMaterial, toon if None)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "material",
+							"signature": "pub material: Option<Rc<ToonMaterial>>",
+							"params": [],
+							"returns": {
+								"type": "Option<Rc<ToonMaterial>>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "툰 재질. (mesh_material 이 None 일 때, 둘 다 None 이면 툰 기본 재질)",
+								"en": "Toon material. (used when mesh_material is None, the toon default material if both are None)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "options",
+							"signature": "pub options: ToonDrawOptions<'static>",
+							"params": [],
+							"returns": {
+								"type": "ToonDrawOptions<'static>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "그리기 꼴. (DrawQueue3D::add_mesh 와 같다, casts_shadow 가 false 면 그림자를 드리우지 않는다, 재질 칸은 위의 둘이 먼저다)",
+								"en": "Draw style. (same as DrawQueue3D::add_mesh, it casts no shadow if casts_shadow is false, the two above come before the material fields)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "constructor",
+							"name": "new",
+							"signature": "pub fn new(mesh: Rc<ToonMesh>) -> Self",
+							"params": [
+								{
+									"name": "mesh",
+									"type": "Rc<ToonMesh>",
+									"description": {
+										"ko": "그릴 메시.",
+										"en": "Mesh to draw."
+									}
+								}
+							],
+							"returns": {
+								"type": "Self",
+								"description": {
+									"ko": "부분.",
+									"en": "Part."
+								}
+							},
+							"description": {
+								"ko": "부분 짓기. (툰 기본 재질과 기본 꼴)",
+								"en": "Builds a part. (toon default material and default style)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "그림자를 드리우지 않는 풀",
+								"en": "Grass that casts no shadow"
+							},
+							"code": "use std::rc::Rc;\nuse vanilla::{FoliagePart, LitMaterial, ToonMesh};\n\nfn create_grass_part(mesh: Rc<ToonMesh>, material: Rc<LitMaterial>) -> FoliagePart {\n\tlet mut part = FoliagePart::new(mesh);\n\tpart.mesh_material = Some(material);\n\tpart.options.casts_shadow = false;\n\tpart\n}",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "FoliageWind",
+					"kind": "struct",
+					"summary": {
+						"ko": "바람. (Foliage3D::set_wind 가 읽는다)",
+						"en": "Wind. (Foliage3D::set_wind reads it)"
+					},
+					"traits": [
+						"Clone",
+						"Copy",
+						"Debug",
+						"PartialEq",
+						"Default"
+					],
+					"source": "src/graphics3d/foliage3d.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "direction",
+							"signature": "pub direction: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "부는 쪽의 각도. (라디안, 0 이면 +x 이고 늘면 +z 쪽, 기본 0)",
+								"en": "Angle the wind blows toward. (radians, 0 is +x and increasing goes toward +z, default 0)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "strength",
+							"signature": "pub strength: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "끝이 눕는 정도. (1 이면 키만큼, 1 까지, 0 이하면 바람이 없다, 기본 0.3)",
+								"en": "How far the tip leans. (1 is as much as the height, up to 1, there is no wind if 0 or less, default 0.3)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "speed",
+							"signature": "pub speed: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "물결의 빠르기. (기본 1)",
+								"en": "Speed of the waves. (default 1)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "약한 옆바람",
+								"en": "Light crosswind"
+							},
+							"code": "use vanilla::FoliageWind;\n\nlet mut wind = FoliageWind::default();\nwind.direction = std::f64::consts::FRAC_PI_2;\nwind.strength = 0.15;\nassert_eq!(wind.speed, 1.0);",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "FoliageStatistics",
+					"kind": "struct",
+					"summary": {
+						"ko": "마지막 update 의 통계.",
+						"en": "Statistics of the last update."
+					},
+					"traits": [
+						"Clone",
+						"Copy",
+						"Debug",
+						"Default",
+						"PartialEq",
+						"Eq"
+					],
+					"source": "src/graphics3d/foliage3d.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "instance_count",
+							"signature": "pub instance_count: usize",
+							"params": [],
+							"returns": {
+								"type": "usize",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "화면에 담은 심은 것의 수. (단계 사이에 걸친 칸은 두 단계에서 센다)",
+								"en": "Number of placed objects put on the screen. (a cell that spans two levels is counted in both)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "shadow_instance_count",
+							"signature": "pub shadow_instance_count: usize",
+							"params": [],
+							"returns": {
+								"type": "usize",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "그림자에 담은 심은 것의 수.",
+								"en": "Number of placed objects put in the shadows."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "draw_count",
+							"signature": "pub draw_count: usize",
+							"params": [],
+							"returns": {
+								"type": "usize",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "그리기 수. (부분마다 하나, 그림자까지)",
+								"en": "Number of draws. (one per part, shadows included)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "uploaded_instance_count",
+							"signature": "pub uploaded_instance_count: usize",
+							"params": [],
+							"returns": {
+								"type": "usize",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "이번에 올린 심은 것의 수.",
+								"en": "Number of placed objects uploaded this time."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "그릴 것이 없을 때",
+								"en": "When there is nothing to draw"
+							},
+							"code": "use vanilla::Foliage3D;\n\nlet statistics = Foliage3D::new().get_statistics();\nassert_eq!((statistics.instance_count, statistics.draw_count), (0, 0));",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "FoliageRaycastHit",
+					"kind": "struct",
+					"summary": {
+						"ko": "광선에 맞은 심은 것. (Foliage3D::raycast 의 결과)",
+						"en": "Placed object hit by a ray. (result of Foliage3D::raycast)"
+					},
+					"traits": [
+						"Clone",
+						"Copy",
+						"Debug",
+						"PartialEq"
+					],
+					"source": "src/graphics3d/foliage3d.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "id",
+							"signature": "pub id: u32",
+							"params": [],
+							"returns": {
+								"type": "u32",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "심은 것의 번호.",
+								"en": "Number of the placed object."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "type_index",
+							"signature": "pub type_index: usize",
+							"params": [],
+							"returns": {
+								"type": "usize",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "종류 번호.",
+								"en": "Type number."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "field",
+							"name": "distance",
+							"signature": "pub distance: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "경계 구에 닿는 거리. (미터, 구 안에서 시작하면 0)",
+								"en": "Distance to where it touches the bounding sphere. (meters, 0 if the start is inside the sphere)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "집은 것을 지우기",
+								"en": "Erasing what was picked"
+							},
+							"code": "use vanilla::{FoliageChange, FoliageData, FoliageRaycastHit};\n\nfn remove_picked(foliage_data: &mut FoliageData, hit: &FoliageRaycastHit) -> Option<FoliageChange> {\n\tfoliage_data.remove_instances(&[hit.id])\n}",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "Foliage3D",
+					"kind": "struct",
+					"summary": {
+						"ko": "뿌리기 그리기. (모듈 머리말)",
+						"en": "Foliage drawing. (module header comment)"
+					},
+					"traits": [
+						"Default"
+					],
+					"source": "src/graphics3d/foliage3d.rs",
+					"members": [
+						{
+							"kind": "constructor",
+							"name": "new",
+							"signature": "pub fn new() -> Self",
+							"params": [],
+							"returns": {
+								"type": "Self",
+								"description": {
+									"ko": "빈 뿌리기 그리기.",
+									"en": "Empty foliage drawing."
+								}
+							},
+							"description": {
+								"ko": "생성. (종류의 메시는 set_type_levels 로 준다)",
+								"en": "Creates it. (give the meshes of a type with set_type_levels)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "method",
+							"name": "set_type_levels",
+							"signature": "pub fn set_type_levels(&mut self, gl: &GlContext, type_index: usize, levels: Option<Vec<Vec<FoliagePart>>>)",
+							"params": [
+								{
+									"name": "gl",
+									"type": "&GlContext",
+									"description": {
+										"ko": "GL 컨텍스트. (앞서 준 단계의 버퍼를 지운다)",
+										"en": "GL context. (deletes the buffers of the levels given earlier)"
+									}
+								},
+								{
+									"name": "type_index",
+									"type": "usize",
+									"description": {
+										"ko": "종류 번호. (FOLIAGE_MAXIMUM_TYPES 이상이면 아무것도 하지 않는다)",
+										"en": "Type number. (nothing is done if it is FOLIAGE_MAXIMUM_TYPES or more)"
+									}
+								},
+								{
+									"name": "levels",
+									"type": "Option<Vec<Vec<FoliagePart>>>",
+									"description": {
+										"ko": "단계마다 부분의 배열. (None 이면 그 종류를 그리지 않는다)",
+										"en": "An array of parts for each level. (the type is not drawn if None)"
+									}
+								}
+							],
+							"description": {
+								"ko": "종류의 단계마다 그릴 메시 정하기. (자료의 단계와 같은 차례, 모자란 단계는 그리지 않는다)\n- 단계 하나는 부분의 배열이다. (줄기와 잎처럼 재질이 다른 메시들) 부분마다 그리기 한 번이다.",
+								"en": "Sets the meshes to draw for each level of a type. (same order as the levels of the data, missing levels are not drawn)\n- One level is an array of parts. (meshes with different materials, such as trunk and leaves) Each part is one draw call."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "가까운 바위와 먼 바위",
+										"en": "Near rock and far rock"
+									},
+									"code": "use std::rc::Rc;\nuse vanilla::{Foliage3D, FoliagePart, ToonMesh};\n\nfn set_rock_levels(gl: &vanilla::GlContext, foliage: &mut Foliage3D, near_mesh: Rc<ToonMesh>, far_mesh: Rc<ToonMesh>) {\n\tfoliage.set_type_levels(gl, 0, Some(vec![vec![FoliagePart::new(near_mesh)], vec![FoliagePart::new(far_mesh)]]));\n}",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "method",
+							"name": "set_position",
+							"signature": "pub fn set_position(&mut self, x: f64, y: f64, z: f64)",
+							"params": [
+								{
+									"name": "x",
+									"type": "f64",
+									"description": {
+										"ko": ", `y`, `z`: 월드 자리.",
+										"en": ", `y`, `z`: world position."
+									}
+								},
+								{
+									"name": "y",
+									"type": "f64",
+									"description": {
+										"ko": "",
+										"en": ""
+									}
+								},
+								{
+									"name": "z",
+									"type": "f64",
+									"description": {
+										"ko": "",
+										"en": ""
+									}
+								}
+							],
+							"description": {
+								"ko": "심은 자리의 원점 바꾸기.",
+								"en": "Changes the origin of the placed positions."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "method",
+							"name": "get_position",
+							"signature": "pub fn get_position(&self) -> Vector3",
+							"params": [],
+							"returns": {
+								"type": "Vector3",
+								"description": {
+									"ko": "월드 자리.",
+									"en": "World position."
+								}
+							},
+							"description": {
+								"ko": "심은 자리의 원점 반환.",
+								"en": "Returns the origin of the placed positions."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "method",
+							"name": "set_wind",
+							"signature": "pub fn set_wind(&mut self, wind: Option<FoliageWind>)",
+							"params": [
+								{
+									"name": "wind",
+									"type": "Option<FoliageWind>",
+									"description": {
+										"ko": "바람. (None 이거나 세기가 0 이하면 바람이 없다)",
+										"en": "Wind. (there is no wind if None or if the strength is 0 or less)"
+									}
+								}
+							],
+							"description": {
+								"ko": "바람 바꾸기.",
+								"en": "Changes the wind."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "method",
+							"name": "set_time",
+							"signature": "pub fn set_time(&mut self, time: Option<f64>)",
+							"params": [
+								{
+									"name": "time",
+									"type": "Option<f64>",
+									"description": {
+										"ko": "초. (None 이면 다시 엔진의 시각)",
+										"en": "Seconds. (the engine time again if None)"
+									}
+								}
+							],
+							"description": {
+								"ko": "바람의 시각 바꾸기. (주지 않으면 엔진의 시각)",
+								"en": "Changes the time of the wind. (the engine time if not given)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "method",
+							"name": "update",
+							"signature": "pub fn update(&mut self, gl: &GlContext, renderer: &ToonRenderer, foliage_data: &FoliageData, camera: &Camera3D) -> Result<(), String>",
+							"params": [
+								{
+									"name": "gl",
+									"type": "&GlContext",
+									"description": {
+										"ko": "GL 컨텍스트.",
+										"en": "GL context."
+									}
+								},
+								{
+									"name": "renderer",
+									"type": "&ToonRenderer",
+									"description": {
+										"ko": "그릴 렌더러.",
+										"en": "Renderer to draw with."
+									}
+								},
+								{
+									"name": "foliage_data",
+									"type": "&FoliageData",
+									"description": {
+										"ko": "뿌리기 자료.",
+										"en": "Foliage data."
+									}
+								},
+								{
+									"name": "camera",
+									"type": "&Camera3D",
+									"description": {
+										"ko": "주 카메라. (그림자의 거리도 이 카메라로 잰다)",
+										"en": "Main camera. (the shadow distance is also measured from this camera)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Result<(), String>",
+								"description": {
+									"ko": "버퍼를 짓거나 고치지 못하면 Err(GL 의 오류 글).",
+									"en": "Err (GL error string) if a buffer cannot be built or changed."
+								}
+							},
+							"description": {
+								"ko": "이번 프레임에 그릴 칸 고르고 올리기. (프레임마다 한 번, add_to_draw_queue 앞에)",
+								"en": "Selects and uploads the cells to draw this frame. (once per frame, before add_to_draw_queue)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "method",
+							"name": "add_to_draw_queue",
+							"signature": "pub fn add_to_draw_queue<'a>(&'a self, draw_queue: &mut DrawQueue3D<'a>)",
+							"params": [
+								{
+									"name": "draw_queue",
+									"type": "&mut DrawQueue3D<'a>",
+									"description": {
+										"ko": "그리기 줄. (clear 뒤)",
+										"en": "Draw queue. (after clear)"
+									}
+								}
+							],
+							"description": {
+								"ko": "그리기 줄에 담기. (update 가 고른 것, 종류와 단계와 부분마다 하나, 그림자는 따로 하나)",
+								"en": "Puts into the draw queue. (what update selected, one per type, level and part, shadows separately as one)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "method",
+							"name": "get_statistics",
+							"signature": "pub fn get_statistics(&self) -> FoliageStatistics",
+							"params": [],
+							"returns": {
+								"type": "FoliageStatistics",
+								"description": {
+									"ko": "화면과 그림자에 담은 수, 그리기 수, 이번에 올린 수.",
+									"en": "Number put in the screen and the shadows, number of draws, and number uploaded this time."
+								}
+							},
+							"description": {
+								"ko": "마지막 update 의 통계.",
+								"en": "Statistics of the last update."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "method",
+							"name": "raycast",
+							"signature": "pub fn raycast(&self, foliage_data: &FoliageData, origin: Vector3, direction: Vector3, maximum_distance: f64) -> Option<FoliageRaycastHit>",
+							"params": [
+								{
+									"name": "foliage_data",
+									"type": "&FoliageData",
+									"description": {
+										"ko": "뿌리기 자료.",
+										"en": "Foliage data."
+									}
+								},
+								{
+									"name": "origin",
+									"type": "Vector3",
+									"description": {
+										"ko": "월드 시작 자리.",
+										"en": "World start position."
+									}
+								},
+								{
+									"name": "direction",
+									"type": "Vector3",
+									"description": {
+										"ko": "방향. (길이는 상관없다)",
+										"en": "Direction. (the length does not matter)"
+									}
+								},
+								{
+									"name": "maximum_distance",
+									"type": "f64",
+									"description": {
+										"ko": "볼 거리. (미터, 끝없이 보려면 f64::INFINITY)",
+										"en": "Distance to look. (meters, f64::INFINITY to look endlessly)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageRaycastHit>",
+								"description": {
+									"ko": "가장 가까운 것. (맞지 않으면 None)",
+									"en": "The nearest one. (None if nothing is hit)"
+								}
+							},
+							"description": {
+								"ko": "월드의 광선으로 심은 것 고르기. (가장 고운 단계 메시의 경계 구로 맞힌다, 편집기에서 하나를 집을 때)",
+								"en": "Picks a placed object with a ray in world space. (hit tested with the bounding sphere of the mesh of the finest level, for picking one in an editor)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "화면의 광선에 맞은 것의 번호",
+										"en": "Number of what was hit by the ray from the screen"
+									},
+									"code": "use vanilla::{Foliage3D, FoliageData, Vector3};\n\nfn pick(foliage: &Foliage3D, foliage_data: &FoliageData, origin: Vector3, direction: Vector3) -> Option<u32> {\n\tfoliage.raycast(foliage_data, origin, direction, 200.0).map(|hit| hit.id)\n}",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "static",
+							"name": "create_model_parts",
+							"signature": "pub fn create_model_parts(gl: &GlContext, renderer: &ToonRenderer, model: &SkinnedModel) -> Result<Vec<FoliagePart>, String>",
+							"params": [
+								{
+									"name": "gl",
+									"type": "&GlContext",
+									"description": {
+										"ko": "GL 컨텍스트.",
+										"en": "GL context."
+									}
+								},
+								{
+									"name": "renderer",
+									"type": "&ToonRenderer",
+									"description": {
+										"ko": "메시를 지을 렌더러.",
+										"en": "Renderer that builds the meshes."
+									}
+								},
+								{
+									"name": "model",
+									"type": "&SkinnedModel",
+									"description": {
+										"ko": "불러온 모형.",
+										"en": "Loaded model."
+									}
+								}
+							],
+							"returns": {
+								"type": "Result<Vec<FoliagePart>, String>",
+								"description": {
+									"ko": "set_type_levels 에 줄 단계 하나. (메시는 부른 쪽이 delete_mesh 로 지운다) 메시를 짓지 못하면 Err.",
+									"en": "One level to give to set_type_levels. (the caller deletes the meshes with delete_mesh) Err if a mesh cannot be built."
+								}
+							},
+							"description": {
+								"ko": "스킨 없는 모형에서 단계의 부분 만들기. (불러온 GLB 와 FBX 를 뿌릴 메시로, 드로어블마다 부분 하나)\n- 지금 자세의 꼭짓점을 굳혀 새 메시를 짓는다. 재질은 드로어블의 것을 그대로 쓴다. 꼭짓점 색은 rgb 만 옮긴다. (뼈와 모프는 움직이지 않는다)",
+								"en": "Makes the parts of a level from a model without a skin. (turns a loaded GLB and FBX into meshes to scatter, one part per drawable)\n- Builds new meshes by baking the vertices of the current pose. The materials of the drawables are used as they are. Only rgb of the vertex colors is carried over. (bones and morphs do not move)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "모형 파일을 나무로 쓰기",
+										"en": "Using a model file as a tree"
+									},
+									"code": "use vanilla::{Foliage3D, SkinnedModel, ToonRenderer};\n\nfn set_tree(gl: &vanilla::GlContext, renderer: &ToonRenderer, foliage: &mut Foliage3D, tree_model: &SkinnedModel) -> Result<(), String> {\n\tlet parts = Foliage3D::create_model_parts(gl, renderer, tree_model)?;\n\tfoliage.set_type_levels(gl, 0, Some(vec![parts]));\n\tOk(())\n}",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "method",
+							"name": "destroy",
+							"signature": "pub fn destroy(self, gl: &GlContext)",
+							"params": [
+								{
+									"name": "gl",
+									"type": "&GlContext",
+									"description": {
+										"ko": "GL 컨텍스트.",
+										"en": "GL context."
+									}
+								}
+							],
+							"description": {
+								"ko": "파괴. (인스턴스 버퍼를 지운다, 메시와 재질은 남긴다)",
+								"en": "Destroys it. (deletes the instance buffers, meshes and materials are kept)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "지형 없이 땅 하나에 풀 뿌리기",
+								"en": "Scattering grass on a single ground without a terrain"
+							},
+							"code": "use std::rc::Rc;\nuse vanilla::{create_grass_tuft_arrays, Camera3D, DrawQueue3D, Foliage3D, FoliageBrush, FoliageData, FoliageLevel, FoliagePart, FoliageSurfacePoint, FoliageType, FoliageWind, GrassTuftOptions, LitMaterial, LitMaterialOptions, ToonRenderer, Vector3};\n\nfn draw_grass(gl: &vanilla::GlContext, renderer: &mut ToonRenderer, camera: &Camera3D) -> Result<(), String> {\n\tlet mut foliage_data = FoliageData::create(16.0).ok_or(\"cell size\")?;\n\tlet mut grass = FoliageType::new(\"Grass\");\n\tgrass.levels = vec![FoliageLevel::new(\"\", 40.0)];\n\tgrass.density = 4.0;\n\tgrass.wind_influence = 1.0;\n\tlet grass_index = foliage_data.add_type(&grass).ok_or(\"grass type\")?;\n\tfoliage_data.scatter(grass_index, &FoliageBrush::new(0.0, 0.0, 10.0), &|_: f64, _: f64| Some(FoliageSurfacePoint::new(0.0, Vector3::up())));\n\tlet mesh = Rc::new(renderer.create_mesh(gl, &create_grass_tuft_arrays(&GrassTuftOptions::default())).ok_or(\"grass mesh\")?);\n\tlet mut part = FoliagePart::new(mesh);\n\tpart.mesh_material = Some(Rc::new(LitMaterial::new_with_options(LitMaterialOptions::default())));\n\tlet mut foliage = Foliage3D::new();\n\tfoliage.set_type_levels(gl, grass_index, Some(vec![vec![part]]));\n\tfoliage.set_wind(Some(FoliageWind::default()));\n\tfoliage.update(gl, renderer, &foliage_data, camera)?;\n\tlet mut draw_queue = DrawQueue3D::new();\n\tfoliage.add_to_draw_queue(&mut draw_queue);\n\tdraw_queue.draw(gl, renderer, camera);\n\tdrop(draw_queue);\n\tfoliage.destroy(gl);\n\tOk(())\n}",
+							"language": "rust"
+						}
+					]
+				}
+			],
+			"functions": [],
+			"enums": []
+		},
+		{
+			"name": "graphics3d/foliagedata",
+			"summary": {
+				"ko": "뿌리기 자료. (vanilla.js graphics3d/foliagedata.js 의 FoliageData, 나무, 풀, 바위의 종류와 심은 것들, 유니티 TerrainData 의 Tree 와 Detail, 언리얼 Foliage 자리)\n- 좌표는 놓일 면의 기준이다. 지형에 심으면 TerrainData 와 같은 지형 기준 좌표(미터)다. 그리기는 Foliage3D 가 맡고, 옮긴 지형이면 Foliage3D::set_position 을 지형과 같게 준다.\n- 종류(FoliageType): 이름, 단계(source 는 모델이나 메시를 가리키는 글로 엔진은 풀이하지 않는다, end_distance 는 그 단계를 그리는 끝 거리), 뿌릴 때의 값, 그리는 거리의 값이다.\n- 심은 것(FoliageInstance): 번호(id)와 자리, 돌림, 너비 배율, 높이 배율, 틴트. 번호는 이 자료 안에서 늘어나기만 하고 되돌려도 그대로다. 파일에는 담지 않는다. (읽으면 1 부터 다시 매긴다)\n- 편집: 붓(FoliageBrush)으로 뿌리고(scatter) 지우고(erase), 하나씩 놓고(place_instance, add_instance) 고치고(update_instance) 뺀다(remove_instances).\n  면은 부르는 쪽이 준다. TerrainData 를 그대로 주거나, (x, z) 를 받아 Option<FoliageSurfacePoint> 를 돌려주는 함수, 또는 FoliageSurface 를 구현한 것을 준다.\n- 되돌리기: 편집 함수는 모두 바뀐 것(FoliageChange)을 돌려준다. (바뀐 것이 없으면 None) revert_change 로 되돌리고 apply_change 로 다시 한다. 붓질 하나로 모을 때는 FoliageData::unite_changes.\n- 지형의 높이를 고친 뒤에는 snap_to_surface 로 그 네모 안의 것을 땅에 다시 붙인다. (네모는 FoliageData::read_terrain_area)\n- 파일: write_bytes 와 create_from_bytes. 두 엔진이 같은 꼴을 읽고 쓴다. 모두 리틀 엔디언이다.\n  0 \"VFOL\", 4 판 번호(u32, 지금 1), 8 칸 크기(f64), 16 종류 수(u32), 20 비움(u32, 0). 그 뒤 종류마다\n  이름(u32 바이트 수와 UTF-8), 단계 수(u32), 단계마다 source(u32 바이트 수와 UTF-8)와 endDistance(f64), 수 칸 18 개(f64, fadeRatio, shadowDistance, density, minimumSpacing, minimumScale, maximumScale, heightVariation, minimumYaw, maximumYaw, surfaceAlign, minimumSlope, maximumSlope, minimumHeight, maximumHeight, layerIndex, minimumLayerWeight, verticalOffset, windInfluence),\n  minimumTint 와 maximumTint(f64 x 6), 심은 수(u32), 심은 것마다 36 바이트(f32 x 8 자리 셋, 너비 배율, 돌림 x, y, z, 높이 배율, u8 x 4 틴트).\n- 뿌리기의 셈은 정수와 사칙과 제곱근만 써서, 씨앗이 같으면 두 엔진이 같은 자리에 심는다.\n- 원본과 다른 것: 종류, 붓, 심은 것, 놓기 값, 네모, 바뀐 것이 구조체이고, 원본의 null 과 레이어 번호 -1 은 None 이다. update_instance 는 심은 것의 값을 통째로 받는다. (get_instance 로 얻어 고칠 칸만 바꾼다)",
+				"en": "Foliage data. (FoliageData of vanilla.js graphics3d/foliagedata.js, the types of trees, grass and rocks and the placed objects, the place of Unity TerrainData Tree and Detail and of Unreal Foliage)\n- Coordinates are relative to the surface they are placed on. When placed on a terrain, they are the same terrain-local coordinates (meters) as TerrainData. Foliage3D does the drawing, and for a moved terrain give Foliage3D::set_position the same value as the terrain.\n- Type (FoliageType): name, levels (source is a string that points to a model or a mesh and the engine does not interpret it, end_distance is the end distance up to which that level is drawn), values for scattering, and values for the drawing distances.\n- Placed object (FoliageInstance): number (id), position, rotation, width scale, height scale and tint. Numbers only increase within this data and stay the same after undo. They are not stored in the file. (on read they are numbered again from 1)\n- Editing: scatter (scatter) and erase (erase) with a brush (FoliageBrush), place one at a time (place_instance, add_instance), change (update_instance) and remove (remove_instances).\n  The caller gives the surface. Give a TerrainData as it is, a function that takes (x, z) and returns Option<FoliageSurfacePoint>, or something that implements FoliageSurface.\n- Undo: every editing function returns what changed (FoliageChange). (None when nothing changed) Undo it with revert_change and redo it with apply_change. To gather them into one brush stroke, use FoliageData::unite_changes.\n- After you edit the height of the terrain, attach the objects in that rectangle to the ground again with snap_to_surface. (the rectangle comes from FoliageData::read_terrain_area)\n- File: write_bytes and create_from_bytes. Both engines read and write the same format. Everything is little endian.\n  0 \"VFOL\", 4 version number (u32, currently 1), 8 cell size (f64), 16 type count (u32), 20 reserved (u32, 0). After that, for each type\n  name (u32 byte count and UTF-8), level count (u32), for each level source (u32 byte count and UTF-8) and endDistance (f64), 18 number fields (f64, fadeRatio, shadowDistance, density, minimumSpacing, minimumScale, maximumScale, heightVariation, minimumYaw, maximumYaw, surfaceAlign, minimumSlope, maximumSlope, minimumHeight, maximumHeight, layerIndex, minimumLayerWeight, verticalOffset, windInfluence),\n  minimumTint and maximumTint (f64 x 6), placed object count (u32), 36 bytes for each placed object (f32 x 8 three for position, width scale, rotation x, y, z, height scale, u8 x 4 tint).\n- The scattering math uses only integers, the four basic operations and square roots, so with the same seed both engines place at the same positions.\n- Differences from the original: the type, brush, placed object, placing values, rectangle and change are structs, and null and the layer number -1 of the original are None. update_instance takes all the values of a placed object. (get it with get_instance and change only the fields you need)"
+			},
+			"classes": [
+				{
+					"name": "FoliageLevel",
+					"kind": "struct",
+					"summary": {
+						"ko": "종류의 그리기 단계 하나.",
+						"en": "One draw level of a type."
+					},
+					"traits": [
+						"Clone",
+						"Debug",
+						"PartialEq"
+					],
+					"source": "src/graphics3d/foliagedata.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "source",
+							"signature": "pub source: String",
+							"params": [],
+							"returns": {
+								"type": "String",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "모델이나 메시를 가리키는 글. (엔진은 풀이하지 않는다)",
+								"en": "String that points to a model or a mesh. (the engine does not interpret it)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "end_distance",
+							"signature": "pub end_distance: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "이 단계를 그리는 끝 거리. (미터, 단계마다 커지기만 한다)",
+								"en": "End distance up to which this level is drawn. (meters, only increases from level to level)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "constructor",
+							"name": "new",
+							"signature": "pub fn new(source: &str, end_distance: f64) -> Self",
+							"params": [
+								{
+									"name": "source",
+									"type": "&str",
+									"description": {
+										"ko": "모델이나 메시를 가리키는 글.",
+										"en": "String that points to a model or a mesh."
+									}
+								},
+								{
+									"name": "end_distance",
+									"type": "f64",
+									"description": {
+										"ko": "끝 거리. (미터)",
+										"en": "End distance. (meters)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Self",
+								"description": {
+									"ko": "단계.",
+									"en": "Phase."
+								}
+							},
+							"description": {
+								"ko": "단계 만들기.",
+								"en": "Making a level."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "가까운 모델과 먼 모델",
+								"en": "Near model and far model"
+							},
+							"code": "use vanilla::{FoliageLevel, FoliageType};\n\nlet mut pine = FoliageType::new(\"Pine\");\npine.levels = vec![FoliageLevel::new(\"pine_near.glb\", 30.0), FoliageLevel::new(\"pine_far.glb\", 120.0)];\nassert_eq!(pine.levels[1].end_distance, 120.0);",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "FoliageType",
+					"kind": "struct",
+					"summary": {
+						"ko": "뿌리기의 종류. (원본 FoliageData.addType 의 settings)",
+						"en": "Type of foliage. (settings of FoliageData.addType in the original)"
+					},
+					"traits": [
+						"Clone",
+						"Debug",
+						"PartialEq",
+						"Default"
+					],
+					"source": "src/graphics3d/foliagedata.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "name",
+							"signature": "pub name: String",
+							"params": [],
+							"returns": {
+								"type": "String",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "이름.",
+								"en": "Name."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "levels",
+							"signature": "pub levels: Vec<FoliageLevel>",
+							"params": [],
+							"returns": {
+								"type": "Vec<FoliageLevel>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "단계. (1 ~ 8, 끝 거리는 커지기만 한다, 기본은 100 미터 한 단계)",
+								"en": "Levels. (1 to 8, end distances only increase, the default is one level of 100 meters)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "fade_ratio",
+							"signature": "pub fade_ratio: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "끝 거리 앞에서 흩어지며 바뀌는 몫. (0 ~ 1, 기본 0.1)",
+								"en": "Share before the end distance over which it scatters and changes. (0 to 1, default 0.1)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "shadow_distance",
+							"signature": "pub shadow_distance: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "그림자를 그리는 거리. (미터, 0 이면 없음, 기본 50)",
+								"en": "Distance up to which shadows are drawn. (meters, none at 0, default 50)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "density",
+							"signature": "pub density: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "제곱미터마다 심는 수. (기본 0.1)",
+								"en": "Number placed per square meter. (default 0.1)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "minimum_spacing",
+							"signature": "pub minimum_spacing: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "같은 종류끼리의 최소 간격. (미터, 기본 0)",
+								"en": "Minimum spacing between objects of the same type. (meters, default 0)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "minimum_scale",
+							"signature": "pub minimum_scale: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "가장 작은 배율. (기본 1)",
+								"en": "Smallest scale. (default 1)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "maximum_scale",
+							"signature": "pub maximum_scale: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "가장 큰 배율. (기본 1)",
+								"en": "Largest scale. (default 1)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "height_variation",
+							"signature": "pub height_variation: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "높이만 더 바뀌는 몫. (0 ~ 0.9, 기본 0)",
+								"en": "Share by which only the height varies further. (0 to 0.9, default 0)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "minimum_yaw",
+							"signature": "pub minimum_yaw: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "가장 작은 돌림. (라디안, 기본 0)",
+								"en": "Smallest rotation. (radians, default 0)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "maximum_yaw",
+							"signature": "pub maximum_yaw: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "가장 큰 돌림. (라디안, 기본 한 바퀴)",
+								"en": "Largest rotation. (radians, default one full turn)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "surface_align",
+							"signature": "pub surface_align: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "면의 기울기에 눕는 몫. (0 ~ 1, 기본 0)",
+								"en": "Share by which it tilts with the slope of the surface. (0 to 1, default 0)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "minimum_slope",
+							"signature": "pub minimum_slope: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "심을 수 있는 가장 작은 기울기. (라디안, 기본 0)",
+								"en": "Smallest slope it can be placed on. (radians, default 0)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "maximum_slope",
+							"signature": "pub maximum_slope: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "심을 수 있는 가장 큰 기울기. (라디안, 기본 파이)",
+								"en": "Largest slope it can be placed on. (radians, default pi)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "minimum_height",
+							"signature": "pub minimum_height: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "심을 수 있는 가장 낮은 높이. (미터)",
+								"en": "Lowest height it can be placed at. (meters)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "maximum_height",
+							"signature": "pub maximum_height: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "심을 수 있는 가장 높은 높이. (미터)",
+								"en": "Highest height it can be placed at. (meters)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "layer_index",
+							"signature": "pub layer_index: Option<usize>",
+							"params": [],
+							"returns": {
+								"type": "Option<usize>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "심을 지형 레이어. (0 ~ 255, None 이면 가리지 않음)",
+								"en": "Terrain layer to place on. (0 to 255, does not filter if None)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "minimum_layer_weight",
+							"signature": "pub minimum_layer_weight: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "심을 수 있는 레이어의 가장 작은 무게. (기본 0.5)",
+								"en": "Smallest weight of the layer it can be placed on. (default 0.5)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "vertical_offset",
+							"signature": "pub vertical_offset: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "땅에서 띄우는 높이. (미터, 기본 0)",
+								"en": "Height raised from the ground. (meters, default 0)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "wind_influence",
+							"signature": "pub wind_influence: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "바람을 받는 몫. (기본 0, 0 이면 바람의 셈이 셰이더에서 빠진다)",
+								"en": "Share of the wind it receives. (default 0, at 0 the wind math is left out of the shader)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "minimum_tint",
+							"signature": "pub minimum_tint: [f64; 3]",
+							"params": [],
+							"returns": {
+								"type": "[f64; 3]",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "심을 때 고르는 틴트의 한쪽 끝. (기본 흰색)",
+								"en": "One end of the tint picked when placing. (default white)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "maximum_tint",
+							"signature": "pub maximum_tint: [f64; 3]",
+							"params": [],
+							"returns": {
+								"type": "[f64; 3]",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "심을 때 고르는 틴트의 다른 쪽 끝. (기본 흰색)",
+								"en": "The other end of the tint picked when placing. (default white)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "constructor",
+							"name": "new",
+							"signature": "pub fn new(name: &str) -> Self",
+							"params": [
+								{
+									"name": "name",
+									"type": "&str",
+									"description": {
+										"ko": "이름.",
+										"en": "Name."
+									}
+								}
+							],
+							"returns": {
+								"type": "Self",
+								"description": {
+									"ko": "종류.",
+									"en": "Kind."
+								}
+							},
+							"description": {
+								"ko": "종류 만들기. (이름만 정하고 나머지는 기본값)",
+								"en": "Makes a type. (sets only the name, the rest are default values)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "비탈에는 나지 않는 풀",
+								"en": "Grass that does not grow on slopes"
+							},
+							"code": "use vanilla::{FoliageData, FoliageLevel, FoliageType};\n\nlet mut foliage_data = FoliageData::create(32.0).unwrap();\nlet mut grass = FoliageType::new(\"Grass\");\ngrass.levels = vec![FoliageLevel::new(\"\", 40.0)];\ngrass.density = 4.0;\ngrass.maximum_slope = 0.6;\ngrass.surface_align = 1.0;\ngrass.wind_influence = 1.0;\nassert_eq!(foliage_data.add_type(&grass), Some(0));\ngrass.density = -1.0;\nassert_eq!(foliage_data.add_type(&grass), None);",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "FoliageBrush",
+					"kind": "struct",
+					"summary": {
+						"ko": "뿌리기 붓. (원 모양, 원본 scatter 와 erase 의 brush)",
+						"en": "Scatter brush. (circle shape, the brush of scatter and erase in the original)"
+					},
+					"traits": [
+						"Clone",
+						"Copy",
+						"Debug",
+						"PartialEq",
+						"Default"
+					],
+					"source": "src/graphics3d/foliagedata.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "x",
+							"signature": "pub x: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "가운데 x. (미터)",
+								"en": "Center x. (meters)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "z",
+							"signature": "pub z: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "가운데 z. (미터)",
+								"en": "Center z. (meters)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "radius",
+							"signature": "pub radius: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "반지름. (미터, 0 보다 커야 한다)",
+								"en": "Radius. (meters, must be greater than 0)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "strength",
+							"signature": "pub strength: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "세기. (뿌리기는 density 에 곱하는 몫, 지우기는 지우는 몫, 0 ~ 1, 기본 1)",
+								"en": "Strength. (for scattering the share multiplied by density, for erasing the share to erase, 0 to 1, default 1)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "falloff",
+							"signature": "pub falloff: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "가장자리로 갈수록 드물게. (0 ~ 1, 기본 0)",
+								"en": "Sparser toward the edge. (0 to 1, default 0)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "seed",
+							"signature": "pub seed: u32",
+							"params": [],
+							"returns": {
+								"type": "u32",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "씨앗. (같으면 같은 자리, 기본 0)",
+								"en": "Seed. (same value, same positions, default 0)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "constructor",
+							"name": "new",
+							"signature": "pub fn new(x: f64, z: f64, radius: f64) -> Self",
+							"params": [
+								{
+									"name": "x",
+									"type": "f64",
+									"description": {
+										"ko": "가운데 x. (미터)",
+										"en": "Center x. (meters)"
+									}
+								},
+								{
+									"name": "z",
+									"type": "f64",
+									"description": {
+										"ko": "가운데 z. (미터)",
+										"en": "Center z. (meters)"
+									}
+								},
+								{
+									"name": "radius",
+									"type": "f64",
+									"description": {
+										"ko": "반지름. (미터)",
+										"en": "Radius. (meters)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Self",
+								"description": {
+									"ko": "붓.",
+									"en": "Brush."
+								}
+							},
+							"description": {
+								"ko": "붓 만들기. (세기 1, 풀림 없음)",
+								"en": "Makes a brush. (strength 1, no falloff)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "가장자리로 갈수록 드문 붓",
+								"en": "Brush that gets sparser toward the edge"
+							},
+							"code": "use vanilla::FoliageBrush;\n\nlet mut brush = FoliageBrush::new(10.0, 12.0, 4.0);\nbrush.falloff = 1.0;\nbrush.seed = 7;\nassert_eq!(brush.strength, 1.0);",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "FoliageSurfacePoint",
+					"kind": "struct",
+					"summary": {
+						"ko": "면 위의 한 자리. (FoliageSurface 가 돌려준다)",
+						"en": "One point on a surface. (FoliageSurface returns it)"
+					},
+					"traits": [
+						"Clone",
+						"Copy",
+						"Debug",
+						"PartialEq"
+					],
+					"source": "src/graphics3d/foliagedata.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "height",
+							"signature": "pub height: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "높이. (미터)",
+								"en": "Height. (meters)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "normal",
+							"signature": "pub normal: Vector3",
+							"params": [],
+							"returns": {
+								"type": "Vector3",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "노멀. (길이는 1 이 아니어도 된다)",
+								"en": "Normal. (the length does not have to be 1)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "layer_weight",
+							"signature": "pub layer_weight: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "물은 레이어의 무게. (0 ~ 1, 레이어가 없는 면은 1)",
+								"en": "Weight of the layer asked for. (0 to 1, 1 for a surface without layers)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "constructor",
+							"name": "new",
+							"signature": "pub fn new(height: f64, normal: Vector3) -> Self",
+							"params": [
+								{
+									"name": "height",
+									"type": "f64",
+									"description": {
+										"ko": "높이. (미터)",
+										"en": "Height. (meters)"
+									}
+								},
+								{
+									"name": "normal",
+									"type": "Vector3",
+									"description": {
+										"ko": "노멀.",
+										"en": "Normal."
+									}
+								}
+							],
+							"returns": {
+								"type": "Self",
+								"description": {
+									"ko": "자리. (레이어 무게 1)",
+									"en": "Position. (layer weight 1)"
+								}
+							},
+							"description": {
+								"ko": "레이어가 없는 면의 자리.",
+								"en": "Point of a surface without layers."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "둥근 언덕의 면",
+								"en": "Surface of a round hill"
+							},
+							"code": "use vanilla::{FoliageBrush, FoliageData, FoliageSurfacePoint, FoliageType, Vector3};\n\nlet mut foliage_data = FoliageData::create(32.0).unwrap();\nlet mut bush = FoliageType::new(\"Bush\");\nbush.density = 2.0;\nfoliage_data.add_type(&bush);\nlet dome = |x: f64, z: f64| Some(FoliageSurfacePoint::new(5.0 - (x * x + z * z) * 0.01, Vector3::create(x * 0.02, 1.0, z * 0.02)));\nfoliage_data.scatter(0, &FoliageBrush::new(0.0, 0.0, 10.0), &dome);\nassert!(foliage_data.get_instance_count(Some(0)) > 100);",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "FoliageSurface",
+					"kind": "trait",
+					"summary": {
+						"ko": "심을 면. (TerrainData 와 (x, z) 를 받는 함수가 구현한다)",
+						"en": "Surface to place on. (implemented by TerrainData and by functions that take (x, z))"
+					},
+					"source": "src/graphics3d/foliagedata.rs",
+					"members": [
+						{
+							"kind": "method",
+							"name": "read_surface",
+							"signature": "fn read_surface(&self, x: f64, z: f64, layer_index: Option<usize>) -> Option<FoliageSurfacePoint>",
+							"params": [
+								{
+									"name": "x",
+									"type": "f64",
+									"description": {
+										"ko": "자리.",
+										"en": "Position."
+									}
+								},
+								{
+									"name": "z",
+									"type": "f64",
+									"description": {
+										"ko": "자리.",
+										"en": "Position."
+									}
+								},
+								{
+									"name": "layer_index",
+									"type": "Option<usize>",
+									"description": {
+										"ko": "무게를 물을 레이어. (None 이면 묻지 않음)",
+										"en": "Layer to ask the weight of. (not asked if None)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageSurfacePoint>",
+								"description": {
+									"ko": "면의 자리. (면이 없으면 None)",
+									"en": "Point of the surface. (None if there is no surface)"
+								}
+							},
+							"description": {
+								"ko": "면의 한 자리 읽기.",
+								"en": "Reads one point of the surface."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "레이어를 가진 면을 직접 구현하기",
+								"en": "Implementing a surface with layers yourself"
+							},
+							"code": "use vanilla::{FoliageSurface, FoliageSurfacePoint, Vector3};\n\nstruct Beach;\n\nimpl FoliageSurface for Beach {\n\tfn read_surface(&self, x: f64, _z: f64, layer_index: Option<usize>) -> Option<FoliageSurfacePoint> {\n\t\tlet mut point = FoliageSurfacePoint::new(0.0, Vector3::create(0.0, 1.0, 0.0));\n\t\tpoint.layer_weight = if layer_index == Some(1) && x < 0.0 { 1.0 } else { 0.0 };\n\t\tSome(point)\n\t}\n}\n\nassert_eq!(Beach.read_surface(-1.0, 0.0, Some(1)).unwrap().layer_weight, 1.0);",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "FoliageInstance",
+					"kind": "struct",
+					"summary": {
+						"ko": "심은 것 하나.",
+						"en": "One placed object."
+					},
+					"traits": [
+						"Clone",
+						"Copy",
+						"Debug",
+						"PartialEq"
+					],
+					"source": "src/graphics3d/foliagedata.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "id",
+							"signature": "pub id: u32",
+							"params": [],
+							"returns": {
+								"type": "u32",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "번호. (놓기 전에는 0)",
+								"en": "Number. (0 before it is put)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "type_index",
+							"signature": "pub type_index: usize",
+							"params": [],
+							"returns": {
+								"type": "usize",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "종류 번호.",
+								"en": "Type number."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "position",
+							"signature": "pub position: Vector3",
+							"params": [],
+							"returns": {
+								"type": "Vector3",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "자리.",
+								"en": "Position."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "rotation",
+							"signature": "pub rotation: Quaternion",
+							"params": [],
+							"returns": {
+								"type": "Quaternion",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "돌림.",
+								"en": "Rotation."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "width_scale",
+							"signature": "pub width_scale: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "너비 배율. (x 와 z)",
+								"en": "Width scale. (x and z)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "height_scale",
+							"signature": "pub height_scale: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "높이 배율. (y)",
+								"en": "Height scale. (y)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "tint",
+							"signature": "pub tint: [f64; 4]",
+							"params": [],
+							"returns": {
+								"type": "[f64; 4]",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "틴트. (r, g, b, a, 8 비트 눈금에 맞춰진다)",
+								"en": "Tint. (r, g, b, a, snapped to 8 bit steps)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "constructor",
+							"name": "new",
+							"signature": "pub fn new(position: Vector3) -> Self",
+							"params": [
+								{
+									"name": "position",
+									"type": "Vector3",
+									"description": {
+										"ko": "자리.",
+										"en": "Position."
+									}
+								}
+							],
+							"returns": {
+								"type": "Self",
+								"description": {
+									"ko": "심을 것.",
+									"en": "Object to place."
+								}
+							},
+							"description": {
+								"ko": "심을 것 만들기. (돌림 없음, 배율 1, 흰 틴트)",
+								"en": "Makes an object to place. (no rotation, scale 1, white tint)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "골라서 옮기기",
+								"en": "Selecting and moving"
+							},
+							"code": "use vanilla::{FoliageData, FoliageInstance, FoliageType, Vector3};\n\nlet mut foliage_data = FoliageData::create(32.0).unwrap();\nfoliage_data.add_type(&FoliageType::new(\"Rock\"));\nfoliage_data.add_instance(0, &FoliageInstance::new(Vector3::create(1.0, 0.0, 1.0)));\nlet id = foliage_data.find_nearest_instance(0.0, 0.0, 5.0, None).unwrap();\nlet mut instance = foliage_data.get_instance(id).unwrap();\ninstance.position.x = 3.0;\nfoliage_data.update_instance(id, &instance);\nassert_eq!(foliage_data.get_instance(id).unwrap().position.x, 3.0);",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "FoliagePlacement",
+					"kind": "struct",
+					"summary": {
+						"ko": "면 위에 하나 놓을 때의 값. (원본 placeInstance 의 options)",
+						"en": "Values for putting one on a surface. (options of placeInstance in the original)"
+					},
+					"traits": [
+						"Clone",
+						"Copy",
+						"Debug",
+						"Default",
+						"PartialEq"
+					],
+					"source": "src/graphics3d/foliagedata.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "seed",
+							"signature": "pub seed: u32",
+							"params": [],
+							"returns": {
+								"type": "u32",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "크기, 돌림, 틴트를 고르는 씨앗. (기본 0)",
+								"en": "Seed that picks size, rotation and tint. (default 0)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "yaw",
+							"signature": "pub yaw: Option<f64>",
+							"params": [],
+							"returns": {
+								"type": "Option<f64>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "돌림. (라디안, None 이면 종류의 범위에서 고른다)",
+								"en": "Rotation. (radians, picked from the range of the type if None)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "scale",
+							"signature": "pub scale: Option<f64>",
+							"params": [],
+							"returns": {
+								"type": "Option<f64>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "배율. (None 이면 종류의 범위에서 고른다)",
+								"en": "Scale. (picked from the range of the type if None)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "tint",
+							"signature": "pub tint: Option<[f64; 3]>",
+							"params": [],
+							"returns": {
+								"type": "Option<[f64; 3]>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "틴트. (None 이면 종류의 두 틴트 사이에서 고른다)",
+								"en": "Tint. (picked between the two tints of the type if None)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "크기만 정하고 나머지는 씨앗으로",
+								"en": "Setting only the size and leaving the rest to the seed"
+							},
+							"code": "use vanilla::{FoliageData, FoliagePlacement, FoliageType, TerrainData, TerrainDataOptions};\n\nlet terrain_data = TerrainData::create(&TerrainDataOptions::default()).unwrap();\nlet mut foliage_data = FoliageData::create(32.0).unwrap();\nfoliage_data.add_type(&FoliageType::new(\"Rock\"));\nlet mut placement = FoliagePlacement::default();\nplacement.seed = 5;\nplacement.scale = Some(2.0);\nlet change = foliage_data.place_instance(0, 20.0, 30.0, &terrain_data, &placement).unwrap();\nassert_eq!(foliage_data.get_instance(change.added.ids[0]).unwrap().width_scale, 2.0);",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "FoliageArea",
+					"kind": "struct",
+					"summary": {
+						"ko": "땅에 다시 붙일 네모. (원본 snapToSurface 의 area)",
+						"en": "Rectangle to attach to the ground again. (area of snapToSurface in the original)"
+					},
+					"traits": [
+						"Clone",
+						"Copy",
+						"Debug",
+						"Default",
+						"PartialEq"
+					],
+					"source": "src/graphics3d/foliagedata.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "x",
+							"signature": "pub x: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "첫 x. (미터)",
+								"en": "First x. (meters)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "z",
+							"signature": "pub z: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "첫 z. (미터)",
+								"en": "First z. (meters)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "width",
+							"signature": "pub width: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "x 쪽 크기. (미터)",
+								"en": "Size in x. (meters)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "depth",
+							"signature": "pub depth: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "z 쪽 크기. (미터)",
+								"en": "Size in z. (meters)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "언덕을 올린 뒤 그 위의 것을 다시 땅에",
+								"en": "Putting what is on a hill back onto the ground after raising it"
+							},
+							"code": "use vanilla::{FoliageBrush, FoliageData, FoliageType, TerrainBrush, TerrainData, TerrainDataOptions};\n\nlet mut terrain_data = TerrainData::create(&TerrainDataOptions::default()).unwrap();\nlet mut foliage_data = FoliageData::create(32.0).unwrap();\nfoliage_data.add_type(&FoliageType::new(\"Bush\"));\nfoliage_data.scatter(0, &FoliageBrush::new(64.0, 64.0, 40.0), &terrain_data);\nlet region = terrain_data.raise_heights(&TerrainBrush::new(64.0, 64.0, 20.0)).unwrap();\nlet area = FoliageData::read_terrain_area(&terrain_data, &region);\nlet change = foliage_data.snap_to_surface(&terrain_data, Some(&area), None).unwrap();\nassert!(!change.added.ids.is_empty());",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "FoliageEntries",
+					"kind": "struct",
+					"summary": {
+						"ko": "심은 것 목록. (FoliageChange 의 뺀 것과 더한 것)",
+						"en": "List of placed objects. (the removed and added ones of FoliageChange)"
+					},
+					"traits": [
+						"Clone",
+						"Debug",
+						"Default",
+						"PartialEq"
+					],
+					"source": "src/graphics3d/foliagedata.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "type_indexes",
+							"signature": "pub type_indexes: Vec<usize>",
+							"params": [],
+							"returns": {
+								"type": "Vec<usize>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "종류 번호들.",
+								"en": "Type numbers."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "ids",
+							"signature": "pub ids: Vec<u32>",
+							"params": [],
+							"returns": {
+								"type": "Vec<u32>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "번호들.",
+								"en": "Numbers."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "values",
+							"signature": "pub values: Vec<f32>",
+							"params": [],
+							"returns": {
+								"type": "Vec<f32>",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "값들. (하나마다 열둘, x, y, z, 너비 배율, 돌림 x, y, z, 높이 배율, 틴트 r, g, b, a)",
+								"en": "Values. (twelve per object, x, y, z, width scale, rotation x, y, z, height scale, tint r, g, b, a)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "뿌린 것의 번호 읽기",
+								"en": "Reading the numbers of what was scattered"
+							},
+							"code": "use vanilla::{FoliageData, FoliageEntries, FoliageInstance, FoliageType, Vector3};\n\nlet mut foliage_data = FoliageData::create(32.0).unwrap();\nfoliage_data.add_type(&FoliageType::new(\"Rock\"));\nlet change = foliage_data.add_instance(0, &FoliageInstance::new(Vector3::create(1.0, 0.0, 1.0))).unwrap();\nlet added: &FoliageEntries = &change.added;\nassert_eq!((added.ids.as_slice(), added.type_indexes.as_slice()), (&[1][..], &[0][..]));",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "FoliageChange",
+					"kind": "struct",
+					"summary": {
+						"ko": "편집이 바꾼 것. (되돌리기의 재료)",
+						"en": "What an edit changed. (material for undo)"
+					},
+					"traits": [
+						"Clone",
+						"Debug",
+						"Default",
+						"PartialEq"
+					],
+					"source": "src/graphics3d/foliagedata.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "removed",
+							"signature": "pub removed: FoliageEntries",
+							"params": [],
+							"returns": {
+								"type": "FoliageEntries",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "뺀 것. (고친 것은 고치기 전의 값으로 여기에도 든다)",
+								"en": "Removed ones. (changed ones are also in here with the values before the change)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "field",
+							"name": "added",
+							"signature": "pub added: FoliageEntries",
+							"params": [],
+							"returns": {
+								"type": "FoliageEntries",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "더한 것. (고친 것은 고친 뒤의 값으로 여기에도 든다)",
+								"en": "Added ones. (changed ones are also in here with the values after the change)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "되돌리고 다시 하기",
+								"en": "Undoing and redoing"
+							},
+							"code": "use vanilla::{FoliageChange, FoliageData, FoliageInstance, FoliageType, Vector3};\n\nlet mut foliage_data = FoliageData::create(32.0).unwrap();\nfoliage_data.add_type(&FoliageType::new(\"Rock\"));\nlet change: FoliageChange = foliage_data.add_instance(0, &FoliageInstance::new(Vector3::create(1.0, 0.0, 1.0))).unwrap();\nassert!(foliage_data.revert_change(&change));\nassert_eq!(foliage_data.get_instance_count(None), 0);\nassert!(foliage_data.apply_change(&change));\nassert_eq!(foliage_data.get_instance_count(None), 1);",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "FoliageData",
+					"kind": "struct",
+					"summary": {
+						"ko": "뿌리기 자료. (모듈 머리말)",
+						"en": "Foliage data. (module header comment)"
+					},
+					"traits": [
+						"Debug",
+						"Clone"
+					],
+					"source": "src/graphics3d/foliagedata.rs",
+					"members": [
+						{
+							"kind": "static",
+							"name": "create",
+							"signature": "pub fn create(cell_size: f64) -> Option<Self>",
+							"params": [
+								{
+									"name": "cell_size",
+									"type": "f64",
+									"description": {
+										"ko": "화면 밖과 거리로 거르는 칸 한 변의 크기. (미터, 1 ~ 4096, 보통 32, 촘촘한 풀이면 16)",
+										"en": "Length of one side of the cell used for off-screen and distance culling. (meters, 1 to 4096, usually 32, 16 for dense grass)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<Self>",
+								"description": {
+									"ko": "새 자료. (값이 맞지 않으면 None)",
+									"en": "New data. (None if a value is invalid)"
+								}
+							},
+							"description": {
+								"ko": "만들기. (빈 자료)",
+								"en": "Creates it. (empty data)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "촘촘한 풀을 위한 작은 칸",
+										"en": "Small cells for dense grass"
+									},
+									"code": "use vanilla::FoliageData;\n\nassert_eq!(FoliageData::create(16.0).unwrap().get_cell_size(), 16.0);\nassert!(FoliageData::create(0.0).is_none());",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "static",
+							"name": "create_from_bytes",
+							"signature": "pub fn create_from_bytes(bytes: &[u8]) -> Option<Self>",
+							"params": [
+								{
+									"name": "bytes",
+									"type": "&[u8]",
+									"description": {
+										"ko": "write_bytes 가 낸 바이트.",
+										"en": "Bytes produced by write_bytes."
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<Self>",
+								"description": {
+									"ko": "새 자료. (꼴이 다르거나 모르는 판이거나 길이나 값이 맞지 않으면 None)",
+									"en": "New data. (None if the format differs, the version is unknown, or a length or value is invalid)"
+								}
+							},
+							"description": {
+								"ko": "바이트에서 만들기. (write_bytes 의 꼴, 모듈 머리말)",
+								"en": "Creates from bytes. (the format of write_bytes, module header comment)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "저장하고 다시 읽기",
+										"en": "Saving and reading again"
+									},
+									"code": "use vanilla::{FoliageData, FoliageInstance, FoliageType, Vector3};\n\nlet mut foliage_data = FoliageData::create(32.0).unwrap();\nfoliage_data.add_type(&FoliageType::new(\"Rock\"));\nfoliage_data.add_instance(0, &FoliageInstance::new(Vector3::create(1.0, 2.0, 3.0)));\nlet loaded = FoliageData::create_from_bytes(&foliage_data.write_bytes()).unwrap();\nassert_eq!(loaded.get_instance(1).unwrap().position.y, 2.0);\nassert!(FoliageData::create_from_bytes(&[0; 4]).is_none());",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "method",
+							"name": "write_bytes",
+							"signature": "pub fn write_bytes(&self) -> Vec<u8>",
+							"params": [],
+							"returns": {
+								"type": "Vec<u8>",
+								"description": {
+									"ko": "바이트. (create_from_bytes 로 읽는다)",
+									"en": "Bytes. (read them with create_from_bytes)"
+								}
+							},
+							"description": {
+								"ko": "바이트로 쓰기. (모듈 머리말의 꼴, 심은 것은 칸의 차례, 칸 안에서는 번호의 차례)",
+								"en": "Writes as bytes. (the format in the module header comment, placed objects are in cell order, and in number order within a cell)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "static",
+							"name": "unite_changes",
+							"signature": "pub fn unite_changes(first: Option<FoliageChange>, second: Option<FoliageChange>) -> Option<FoliageChange>",
+							"params": [
+								{
+									"name": "first",
+									"type": "Option<FoliageChange>",
+									"description": {
+										"ko": "먼저 바뀐 것.",
+										"en": "The change made first."
+									}
+								},
+								{
+									"name": "second",
+									"type": "Option<FoliageChange>",
+									"description": {
+										"ko": "그다음 바뀐 것.",
+										"en": "The change made next."
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageChange>",
+								"description": {
+									"ko": "모은 것. (둘 다 None 이면 None)",
+									"en": "The gathered change. (None when both are None)"
+								}
+							},
+							"description": {
+								"ko": "두 변화를 하나로 모으기. (붓질 하나가 여러 번 바꾼 것을 되돌리기 한 번으로)",
+								"en": "Gathers two changes into one. (so that what one brush stroke changed several times is undone in one go)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "끌어서 칠한 것을 한 번에 되돌리기",
+										"en": "Undoing what was painted by dragging in one go"
+									},
+									"code": "use vanilla::{FoliageBrush, FoliageData, FoliageSurfacePoint, FoliageType, Vector3};\n\nlet mut foliage_data = FoliageData::create(32.0).unwrap();\nlet mut bush = FoliageType::new(\"Bush\");\nbush.density = 1.0;\nfoliage_data.add_type(&bush);\nlet ground = |_x: f64, _z: f64| Some(FoliageSurfacePoint::new(0.0, Vector3::create(0.0, 1.0, 0.0)));\nlet mut stroke = None;\nfor step in 0..4 {\n\tlet mut brush = FoliageBrush::new(f64::from(step) * 2.0, 0.0, 3.0);\n\tbrush.seed = step;\n\tstroke = FoliageData::unite_changes(stroke, foliage_data.scatter(0, &brush, &ground));\n}\nassert!(foliage_data.revert_change(&stroke.unwrap()));\nassert_eq!(foliage_data.get_instance_count(None), 0);",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "static",
+							"name": "read_terrain_area",
+							"signature": "pub fn read_terrain_area(terrain_data: &TerrainData, region: &TerrainRegion) -> FoliageArea",
+							"params": [
+								{
+									"name": "terrain_data",
+									"type": "&TerrainData",
+									"description": {
+										"ko": "지형 자료.",
+										"en": "Terrain data."
+									}
+								},
+								{
+									"name": "region",
+									"type": "&TerrainRegion",
+									"description": {
+										"ko": "높이 격자의 네모.",
+										"en": "Rectangle of the height grid."
+									}
+								}
+							],
+							"returns": {
+								"type": "FoliageArea",
+								"description": {
+									"ko": "지형 기준 네모. (미터)",
+									"en": "Terrain-local rectangle. (meters)"
+								}
+							},
+							"description": {
+								"ko": "지형의 네모를 땅에 다시 붙일 네모로 바꾸기. (높이 편집이 돌려준 네모, 닿는 칸까지 한 점씩 넓힌다)",
+								"en": "Converts a rectangle of the terrain into the rectangle to attach to the ground again. (the rectangle returned by a height edit, widened by one sample to the cells it touches)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "get_cell_size",
+							"signature": "pub fn get_cell_size(&self) -> f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "미터.",
+									"en": "Meters."
+								}
+							},
+							"description": {
+								"ko": "칸 한 변의 크기 반환.",
+								"en": "Returns the length of one side of a cell."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "get_generation",
+							"signature": "pub fn get_generation(&self) -> u64",
+							"params": [],
+							"returns": {
+								"type": "u64",
+								"description": {
+									"ko": "차례 번호. (지난번과 같으면 바뀐 것이 없다)",
+									"en": "Sequence number. (if it is the same as last time, nothing changed)"
+								}
+							},
+							"description": {
+								"ko": "바뀐 차례 번호 반환. (심은 것이나 종류가 바뀔 때마다 오른다)",
+								"en": "Returns the change sequence number. (it goes up whenever a placed object or a type changes)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "add_type",
+							"signature": "pub fn add_type(&mut self, settings: &FoliageType) -> Option<usize>",
+							"params": [
+								{
+									"name": "settings",
+									"type": "&FoliageType",
+									"description": {
+										"ko": "종류의 값.",
+										"en": "Values of the type."
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<usize>",
+								"description": {
+									"ko": "종류 번호. (값이 맞지 않거나 자리가 없으면 None)",
+									"en": "Type number. (None if a value is invalid or there is no room)"
+								}
+							},
+							"description": {
+								"ko": "종류 더하기.",
+								"en": "Adds a type."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "insert_type",
+							"signature": "pub fn insert_type(&mut self, type_index: usize, settings: &FoliageType) -> bool",
+							"params": [
+								{
+									"name": "type_index",
+									"type": "usize",
+									"description": {
+										"ko": "끼울 자리. (0 ~ 종류 수)",
+										"en": "Position to insert at. (0 to type count)"
+									}
+								},
+								{
+									"name": "settings",
+									"type": "&FoliageType",
+									"description": {
+										"ko": "종류의 값.",
+										"en": "Values of the type."
+									}
+								}
+							],
+							"returns": {
+								"type": "bool",
+								"description": {
+									"ko": "끼웠는지.",
+									"en": "Whether it was inserted."
+								}
+							},
+							"description": {
+								"ko": "종류를 정한 자리에 끼우기. (뒤의 종류 번호가 하나씩 밀린다, 뺀 종류를 되돌릴 때)",
+								"en": "Inserts a type at the given position. (the numbers of the types after it are pushed back by one, for undoing a removed type)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "set_type",
+							"signature": "pub fn set_type(&mut self, type_index: usize, settings: &FoliageType) -> bool",
+							"params": [
+								{
+									"name": "type_index",
+									"type": "usize",
+									"description": {
+										"ko": "종류 번호.",
+										"en": "Type number."
+									}
+								},
+								{
+									"name": "settings",
+									"type": "&FoliageType",
+									"description": {
+										"ko": "새 값. (get_type 으로 얻어 고칠 칸만 바꾼다)",
+										"en": "New values. (get them with get_type and change only the fields you need)"
+									}
+								}
+							],
+							"returns": {
+								"type": "bool",
+								"description": {
+									"ko": "고쳤는지. (없는 종류거나 값이 맞지 않으면 그대로 두고 false)",
+									"en": "Whether it was changed. (if there is no such type or a value is invalid, it is left as it is and false)"
+								}
+							},
+							"description": {
+								"ko": "종류의 값 고치기. (심은 것은 그대로)",
+								"en": "Changes the values of a type. (placed objects stay as they are)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "get_type",
+							"signature": "pub fn get_type(&self, type_index: usize) -> Option<&FoliageType>",
+							"params": [
+								{
+									"name": "type_index",
+									"type": "usize",
+									"description": {
+										"ko": "종류 번호.",
+										"en": "Type number."
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<&FoliageType>",
+								"description": {
+									"ko": "종류의 값. (없는 종류면 None)",
+									"en": "Values of the type. (None if there is no such type)"
+								}
+							},
+							"description": {
+								"ko": "종류의 값 반환.",
+								"en": "Returns the values of a type."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "remove_type",
+							"signature": "pub fn remove_type(&mut self, type_index: usize) -> Option<FoliageChange>",
+							"params": [
+								{
+									"name": "type_index",
+									"type": "usize",
+									"description": {
+										"ko": "종류 번호.",
+										"en": "Type number."
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageChange>",
+								"description": {
+									"ko": "뺀 심은 것들. (없는 종류면 None)",
+									"en": "The removed placed objects. (None if there is no such type)"
+								}
+							},
+							"description": {
+								"ko": "종류 빼기. (심은 것도 함께, 뒤의 종류 번호가 하나씩 당겨진다)",
+								"en": "Removes a type. (its placed objects too, the numbers of the types after it move forward by one)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "빼고 되돌리기",
+										"en": "Removing and undoing"
+									},
+									"code": "use vanilla::{FoliageData, FoliageInstance, FoliageType, Vector3};\n\nlet mut foliage_data = FoliageData::create(32.0).unwrap();\nfoliage_data.add_type(&FoliageType::new(\"Rock\"));\nfoliage_data.add_instance(0, &FoliageInstance::new(Vector3::create(0.0, 0.0, 0.0)));\nlet settings = foliage_data.get_type(0).unwrap().clone();\nlet change = foliage_data.remove_type(0).unwrap();\nfoliage_data.insert_type(0, &settings);\nfoliage_data.revert_change(&change);\nassert_eq!(foliage_data.get_instance_count(Some(0)), 1);",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "method",
+							"name": "get_type_count",
+							"signature": "pub fn get_type_count(&self) -> usize",
+							"params": [],
+							"returns": {
+								"type": "usize",
+								"description": {
+									"ko": "종류 수.",
+									"en": "Type count."
+								}
+							},
+							"description": {
+								"ko": "종류 수 반환.",
+								"en": "Returns the type count."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "get_instance_count",
+							"signature": "pub fn get_instance_count(&self, type_index: Option<usize>) -> usize",
+							"params": [
+								{
+									"name": "type_index",
+									"type": "Option<usize>",
+									"description": {
+										"ko": "종류 번호. (None 이면 모두)",
+										"en": "Type number. (all if None)"
+									}
+								}
+							],
+							"returns": {
+								"type": "usize",
+								"description": {
+									"ko": "심은 수.",
+									"en": "Number of placed objects."
+								}
+							},
+							"description": {
+								"ko": "심은 수 반환.",
+								"en": "Returns the number of placed objects."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "scatter",
+							"signature": "pub fn scatter(&mut self, type_index: usize, brush: &FoliageBrush, surface: &dyn FoliageSurface) -> Option<FoliageChange>",
+							"params": [
+								{
+									"name": "type_index",
+									"type": "usize",
+									"description": {
+										"ko": "종류 번호.",
+										"en": "Type number."
+									}
+								},
+								{
+									"name": "brush",
+									"type": "&FoliageBrush",
+									"description": {
+										"ko": "붓.",
+										"en": "Brush."
+									}
+								},
+								{
+									"name": "surface",
+									"type": "&dyn FoliageSurface",
+									"description": {
+										"ko": "심을 면.",
+										"en": "Surface to place on."
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageChange>",
+								"description": {
+									"ko": "심은 것. (없으면 None)",
+									"en": "Placed object. (None if none)"
+								}
+							},
+							"description": {
+								"ko": "붓으로 뿌리기. (붓 안의 그 종류가 density 에 이를 만큼만 심는다, 같은 자리를 거듭 칠해도 그보다 빽빽해지지 않는다)\n- 종류의 간격, 기울기, 높이, 레이어에 걸리는 자리에는 심지 않는다.",
+								"en": "Scatters with a brush. (places that type only until the brush reaches the density, painting the same place again does not make it denser)\n- Nothing is placed where the spacing, slope, height or layer of the type rules it out."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "place_instance",
+							"signature": "pub fn place_instance(&mut self, type_index: usize, x: f64, z: f64, surface: &dyn FoliageSurface, placement: &FoliagePlacement) -> Option<FoliageChange>",
+							"params": [
+								{
+									"name": "type_index",
+									"type": "usize",
+									"description": {
+										"ko": "종류 번호.",
+										"en": "Type number."
+									}
+								},
+								{
+									"name": "x",
+									"type": "f64",
+									"description": {
+										"ko": "자리.",
+										"en": "Position."
+									}
+								},
+								{
+									"name": "z",
+									"type": "f64",
+									"description": {
+										"ko": "자리.",
+										"en": "Position."
+									}
+								},
+								{
+									"name": "surface",
+									"type": "&dyn FoliageSurface",
+									"description": {
+										"ko": "놓을 면.",
+										"en": "Surface to put it on."
+									}
+								},
+								{
+									"name": "placement",
+									"type": "&FoliagePlacement",
+									"description": {
+										"ko": "고르지 않고 정할 값.",
+										"en": "Values to set instead of picking."
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageChange>",
+								"description": {
+									"ko": "놓은 것. (면이 없거나 값이 맞지 않으면 None)",
+									"en": "What was put. (None if there is no surface or a value is invalid)"
+								}
+							},
+							"description": {
+								"ko": "면 위에 하나 놓기. (종류의 값으로 크기, 돌림, 틴트를 고른다, 기울기나 간격에 가리지 않는다)",
+								"en": "Puts one on the surface. (picks size, rotation and tint from the values of the type, not restricted by slope or spacing)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "add_instance",
+							"signature": "pub fn add_instance(&mut self, type_index: usize, instance: &FoliageInstance) -> Option<FoliageChange>",
+							"params": [
+								{
+									"name": "type_index",
+									"type": "usize",
+									"description": {
+										"ko": "종류 번호.",
+										"en": "Type number."
+									}
+								},
+								{
+									"name": "instance",
+									"type": "&FoliageInstance",
+									"description": {
+										"ko": "심을 것. (id 와 type_index 는 보지 않는다)",
+										"en": "Object to place. (id and type_index are ignored)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageChange>",
+								"description": {
+									"ko": "놓은 것. (없는 종류거나 값이 맞지 않으면 None)",
+									"en": "What was put. (None if there is no such type or a value is invalid)"
+								}
+							},
+							"description": {
+								"ko": "값을 그대로 주어 하나 놓기.",
+								"en": "Puts one with the values given as they are."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "update_instance",
+							"signature": "pub fn update_instance(&mut self, id: u32, instance: &FoliageInstance) -> Option<FoliageChange>",
+							"params": [
+								{
+									"name": "id",
+									"type": "u32",
+									"description": {
+										"ko": "번호.",
+										"en": "Number."
+									}
+								},
+								{
+									"name": "instance",
+									"type": "&FoliageInstance",
+									"description": {
+										"ko": "새 값. (id 와 type_index 는 보지 않는다)",
+										"en": "New values. (id and type_index are ignored)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageChange>",
+								"description": {
+									"ko": "바뀐 것. (없는 번호거나 값이 맞지 않으면 None)",
+									"en": "What changed. (None if there is no such number or a value is invalid)"
+								}
+							},
+							"description": {
+								"ko": "심은 것 하나 고치기. (번호와 종류는 그대로)",
+								"en": "Changes one placed object. (the number and type stay)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "remove_instances",
+							"signature": "pub fn remove_instances(&mut self, ids: &[u32]) -> Option<FoliageChange>",
+							"params": [
+								{
+									"name": "ids",
+									"type": "&[u32]",
+									"description": {
+										"ko": "번호들. (없는 번호는 건너뛴다)",
+										"en": "Numbers. (numbers that do not exist are skipped)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageChange>",
+								"description": {
+									"ko": "뺀 것. (없으면 None)",
+									"en": "What was removed. (None if none)"
+								}
+							},
+							"description": {
+								"ko": "심은 것 빼기.",
+								"en": "Removes placed objects."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "erase",
+							"signature": "pub fn erase(&mut self, brush: &FoliageBrush, type_indexes: Option<&[usize]>) -> Option<FoliageChange>",
+							"params": [
+								{
+									"name": "brush",
+									"type": "&FoliageBrush",
+									"description": {
+										"ko": "붓. (strength 1 이면 모두 지운다)",
+										"en": "Brush. (strength 1 erases all)"
+									}
+								},
+								{
+									"name": "type_indexes",
+									"type": "Option<&[usize]>",
+									"description": {
+										"ko": "지울 종류들. (None 이면 모두)",
+										"en": "Types to erase. (all if None)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageChange>",
+								"description": {
+									"ko": "지운 것. (없으면 None)",
+									"en": "What was erased. (None if none)"
+								}
+							},
+							"description": {
+								"ko": "붓으로 지우기. (strength 나 falloff 로 솎을 때는 seed 로 고른다)",
+								"en": "Erases with a brush. (when thinning by strength or falloff, picks with seed)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "한 종류만 절반쯤 솎기",
+										"en": "Thinning only one type by about half"
+									},
+									"code": "use vanilla::{FoliageBrush, FoliageData, FoliageSurfacePoint, FoliageType, Vector3};\n\nlet mut foliage_data = FoliageData::create(32.0).unwrap();\nlet mut bush = FoliageType::new(\"Bush\");\nbush.density = 4.0;\nfoliage_data.add_type(&bush);\nlet ground = |_x: f64, _z: f64| Some(FoliageSurfacePoint::new(0.0, Vector3::create(0.0, 1.0, 0.0)));\nlet mut brush = FoliageBrush::new(0.0, 0.0, 10.0);\nfoliage_data.scatter(0, &brush, &ground);\nlet count = foliage_data.get_instance_count(None);\nbrush.strength = 0.5;\nfoliage_data.erase(&brush, Some(&[0]));\nassert!(foliage_data.get_instance_count(None) < count);",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "method",
+							"name": "snap_to_surface",
+							"signature": "pub fn snap_to_surface(&mut self, surface: &dyn FoliageSurface, area: Option<&FoliageArea>, type_indexes: Option<&[usize]>) -> Option<FoliageChange>",
+							"params": [
+								{
+									"name": "surface",
+									"type": "&dyn FoliageSurface",
+									"description": {
+										"ko": "면.",
+										"en": "Surface."
+									}
+								},
+								{
+									"name": "area",
+									"type": "Option<&FoliageArea>",
+									"description": {
+										"ko": "볼 네모. (None 이면 모두, 지형이면 FoliageData::read_terrain_area)",
+										"en": "Rectangle to look at. (all if None, for a terrain FoliageData::read_terrain_area)"
+									}
+								},
+								{
+									"name": "type_indexes",
+									"type": "Option<&[usize]>",
+									"description": {
+										"ko": "볼 종류들. (None 이면 모두)",
+										"en": "Types to look at. (all if None)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageChange>",
+								"description": {
+									"ko": "바뀐 것. (없으면 None)",
+									"en": "What changed. (None if none)"
+								}
+							},
+							"description": {
+								"ko": "땅에 다시 붙이기. (면의 높이가 바뀐 뒤, 높이와 면에 눕는 기울기를 새로 맞춘다)\n- 종류의 surface_align 이 0 보다 크면 지금 기울기를 풀고 새 면에 눕힌다. (돌림은 남는다) 0 이면 돌림을 건드리지 않는다.\n- 면이 없는 자리의 것은 그대로 둔다.",
+								"en": "Attaches to the ground again. (after the height of the surface changed, fits the height and the tilt that lies on the surface anew)\n- If surface_align of the type is greater than 0, the current tilt is undone and it is laid on the new surface. (the rotation remains) At 0 the rotation is not touched.\n- Objects where there is no surface are left as they are."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "get_instance",
+							"signature": "pub fn get_instance(&self, id: u32) -> Option<FoliageInstance>",
+							"params": [
+								{
+									"name": "id",
+									"type": "u32",
+									"description": {
+										"ko": "번호.",
+										"en": "Number."
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageInstance>",
+								"description": {
+									"ko": "심은 것. (없으면 None)",
+									"en": "Placed object. (None if none)"
+								}
+							},
+							"description": {
+								"ko": "심은 것 하나 반환.",
+								"en": "Returns one placed object."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "find_instances",
+							"signature": "pub fn find_instances(&self, x: f64, z: f64, radius: f64, type_indexes: Option<&[usize]>) -> Vec<u32>",
+							"params": [
+								{
+									"name": "x",
+									"type": "f64",
+									"description": {
+										"ko": "가운데.",
+										"en": "Center."
+									}
+								},
+								{
+									"name": "z",
+									"type": "f64",
+									"description": {
+										"ko": "가운데.",
+										"en": "Center."
+									}
+								},
+								{
+									"name": "radius",
+									"type": "f64",
+									"description": {
+										"ko": "반지름. (미터)",
+										"en": "Radius. (meters)"
+									}
+								},
+								{
+									"name": "type_indexes",
+									"type": "Option<&[usize]>",
+									"description": {
+										"ko": "볼 종류들. (None 이면 모두)",
+										"en": "Types to look at. (all if None)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Vec<u32>",
+								"description": {
+									"ko": "번호들.",
+									"en": "Numbers."
+								}
+							},
+							"description": {
+								"ko": "원 안의 심은 것 찾기.",
+								"en": "Finds the placed objects inside a circle."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "find_nearest_instance",
+							"signature": "pub fn find_nearest_instance(&self, x: f64, z: f64, radius: f64, type_indexes: Option<&[usize]>) -> Option<u32>",
+							"params": [
+								{
+									"name": "x",
+									"type": "f64",
+									"description": {
+										"ko": "자리.",
+										"en": "Position."
+									}
+								},
+								{
+									"name": "z",
+									"type": "f64",
+									"description": {
+										"ko": "자리.",
+										"en": "Position."
+									}
+								},
+								{
+									"name": "radius",
+									"type": "f64",
+									"description": {
+										"ko": "볼 거리. (미터)",
+										"en": "Distance to look. (meters)"
+									}
+								},
+								{
+									"name": "type_indexes",
+									"type": "Option<&[usize]>",
+									"description": {
+										"ko": "볼 종류들. (None 이면 모두)",
+										"en": "Types to look at. (all if None)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<u32>",
+								"description": {
+									"ko": "번호. (없으면 None)",
+									"en": "Number. (None if none)"
+								}
+							},
+							"description": {
+								"ko": "가장 가까운 심은 것 찾기. (위에서 본 거리, 화면에서 눌러 고를 때는 Foliage3D::raycast)",
+								"en": "Finds the nearest placed object. (distance seen from above, to pick by clicking on the screen use Foliage3D::raycast)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "apply_change",
+							"signature": "pub fn apply_change(&mut self, change: &FoliageChange) -> bool",
+							"params": [
+								{
+									"name": "change",
+									"type": "&FoliageChange",
+									"description": {
+										"ko": "편집 함수가 돌려준 것.",
+										"en": "What an editing function returned."
+									}
+								}
+							],
+							"returns": {
+								"type": "bool",
+								"description": {
+									"ko": "했는지. (지금 자료와 맞지 않으면 아무것도 하지 않고 false)",
+									"en": "Whether it was done. (if it does not match the current data, nothing is done and false)"
+								}
+							},
+							"description": {
+								"ko": "바뀐 것을 다시 하기.",
+								"en": "Redoes a change."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						},
+						{
+							"kind": "method",
+							"name": "revert_change",
+							"signature": "pub fn revert_change(&mut self, change: &FoliageChange) -> bool",
+							"params": [
+								{
+									"name": "change",
+									"type": "&FoliageChange",
+									"description": {
+										"ko": "편집 함수가 돌려준 것.",
+										"en": "What an editing function returned."
+									}
+								}
+							],
+							"returns": {
+								"type": "bool",
+								"description": {
+									"ko": "되돌렸는지. (지금 자료와 맞지 않으면 아무것도 하지 않고 false)",
+									"en": "Whether it was undone. (if it does not match the current data, nothing is done and false)"
+								}
+							},
+							"description": {
+								"ko": "바뀐 것을 되돌리기. (번호까지 그대로 돌아온다)",
+								"en": "Undoes a change. (the numbers come back the same too)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagedata.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "지형에 나무를 뿌리고 저장하기",
+								"en": "Scattering trees on a terrain and saving them"
+							},
+							"code": "use vanilla::{FoliageBrush, FoliageData, FoliageLevel, FoliageType, TerrainData, TerrainDataOptions};\n\nlet terrain_data = TerrainData::create(&TerrainDataOptions::default()).unwrap();\nlet mut foliage_data = FoliageData::create(32.0).unwrap();\nlet mut pine = FoliageType::new(\"Pine\");\npine.levels = vec![FoliageLevel::new(\"pine.glb\", 120.0)];\npine.density = 0.02;\npine.minimum_spacing = 3.0;\nlet pine_index = foliage_data.add_type(&pine).unwrap();\nlet mut brush = FoliageBrush::new(64.0, 64.0, 40.0);\nbrush.seed = 7;\nlet change = foliage_data.scatter(pine_index, &brush, &terrain_data).unwrap();\nassert_eq!(change.added.ids.len(), foliage_data.get_instance_count(None));\nlet loaded = FoliageData::create_from_bytes(&foliage_data.write_bytes()).unwrap();\nassert_eq!(loaded.get_type(0).unwrap().name, \"Pine\");\nassert_eq!(loaded.get_instance_count(None), foliage_data.get_instance_count(None));",
+							"language": "rust"
+						}
+					]
+				}
+			],
+			"functions": [
+				{
+					"kind": "field",
+					"name": "FOLIAGE_MAXIMUM_TYPES",
+					"signature": "pub const FOLIAGE_MAXIMUM_TYPES: usize = 256",
+					"params": [],
+					"returns": {
+						"type": "usize",
+						"description": {
+							"ko": "",
+							"en": ""
+						}
+					},
+					"description": {
+						"ko": "자료 하나가 가질 수 있는 종류 수.",
+						"en": "Number of types one data can have."
+					},
+					"since": "0.4.5",
+					"source": "src/graphics3d/foliagedata.rs"
+				},
+				{
+					"kind": "field",
+					"name": "FOLIAGE_MAXIMUM_LEVELS",
+					"signature": "pub const FOLIAGE_MAXIMUM_LEVELS: usize = 8",
+					"params": [],
+					"returns": {
+						"type": "usize",
+						"description": {
+							"ko": "",
+							"en": ""
+						}
+					},
+					"description": {
+						"ko": "종류 하나가 가질 수 있는 단계 수.",
+						"en": "Number of levels one type can have."
+					},
+					"since": "0.4.5",
+					"source": "src/graphics3d/foliagedata.rs"
+				}
+			],
+			"enums": []
+		},
+		{
+			"name": "graphics3d/foliagegeometry",
+			"summary": {
+				"ko": "풀 메시 도우미. (vanilla.js graphics3d/foliagegeometry.js, 풀잎 다발과 십자 판, Foliage3D 의 부분이나 보통 메시로 쓴다)\n- 뿌리가 y 0 이다. (Foliage3D 의 바람이 그 위를 눕힌다) 앞뒤 삼각형을 다 지으니 재질의 면 버리기는 기본인 뒷면 그대로 둔다.\n- ground_normal 은 노멀을 땅 쪽(위)으로 맞추는 몫이다. 1 이면 땅과 같은 빛을 받아 판과 잎마다 밝기가 튀지 않는다.\n- 값이 같으면 두 엔진이 같은 메시를 짓는다.",
+				"en": "Grass mesh helpers. (vanilla.js graphics3d/foliagegeometry.js, tufts of blades and crossed planes, used as parts of Foliage3D or as ordinary meshes)\n- The root is y 0. (the wind of Foliage3D leans what is above it) Both front and back triangles are built, so keep the face culling of the material at the default, back faces.\n- ground_normal is the share by which normals are aligned toward the ground (up). At 1 it is lit the same as the ground, so the brightness does not jump from plane to plane or blade to blade.\n- With the same values both engines build the same mesh."
+			},
+			"classes": [
+				{
+					"name": "GrassTuftOptions",
+					"kind": "struct",
+					"summary": {
+						"ko": "풀잎 다발의 값. (create_grass_tuft_arrays 가 읽는다)",
+						"en": "Values of a tuft of blades. (create_grass_tuft_arrays reads them)"
+					},
+					"traits": [
+						"Clone",
+						"Debug",
+						"PartialEq",
+						"Default"
+					],
+					"source": "src/graphics3d/foliagegeometry.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "blade_count",
+							"signature": "pub blade_count: usize",
+							"params": [],
+							"returns": {
+								"type": "usize",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "잎의 수. (1 ~ 256, 기본 12)",
+								"en": "Number of blades. (1 to 256, default 12)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "height",
+							"signature": "pub height: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "가장 긴 잎의 높이. (기본 0.5)",
+								"en": "Height of the longest blade. (default 0.5)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "blade_width",
+							"signature": "pub blade_width: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "잎의 너비. (기본 0.03)",
+								"en": "Width of a blade. (default 0.03)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "radius",
+							"signature": "pub radius: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "뿌리가 흩어지는 반지름. (기본 0.15)",
+								"en": "Radius over which the roots spread. (default 0.15)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "bend",
+							"signature": "pub bend: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "끝이 바깥으로 휘는 정도. (높이의 배, 기본 0.4)",
+								"en": "How far the tip bends outward. (multiple of the height, default 0.4)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "segment_count",
+							"signature": "pub segment_count: usize",
+							"params": [],
+							"returns": {
+								"type": "usize",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "잎 하나의 마디. (1 ~ 8, 기본 3)",
+								"en": "Segments of one blade. (1 to 8, default 3)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "root_color",
+							"signature": "pub root_color: String",
+							"params": [],
+							"returns": {
+								"type": "String",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "뿌리의 색. (sRGB, 기본 \"#3b5a24\")",
+								"en": "Color of the root. (sRGB, default \"#3b5a24\")"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "tip_color",
+							"signature": "pub tip_color: String",
+							"params": [],
+							"returns": {
+								"type": "String",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "끝의 색. (sRGB, 기본 \"#93b550\")",
+								"en": "Color of the tip. (sRGB, default \"#93b550\")"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "ground_normal",
+							"signature": "pub ground_normal: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "노멀을 위쪽으로 맞출 몫. (0 ~ 1, 기본 0.85)",
+								"en": "Share by which normals are aligned upward. (0 to 1, default 0.85)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "seed",
+							"signature": "pub seed: u32",
+							"params": [],
+							"returns": {
+								"type": "u32",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "씨앗. (기본 1)",
+								"en": "Seed. (default 1)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "길고 성긴 풀",
+								"en": "Long sparse grass"
+							},
+							"code": "use vanilla::GrassTuftOptions;\n\nlet mut options = GrassTuftOptions::default();\noptions.blade_count = 7;\noptions.height = 1.2;\noptions.tip_color = String::from(\"#c8b870\");\nassert_eq!(options.segment_count, 3);",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"name": "CrossPlaneOptions",
+					"kind": "struct",
+					"summary": {
+						"ko": "엇갈린 판의 값. (create_cross_plane_arrays 가 읽는다)",
+						"en": "Values of crossed planes. (create_cross_plane_arrays reads them)"
+					},
+					"traits": [
+						"Clone",
+						"Debug",
+						"PartialEq",
+						"Default"
+					],
+					"source": "src/graphics3d/foliagegeometry.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "width",
+							"signature": "pub width: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "판의 너비. (기본 1)",
+								"en": "Width of a plane. (default 1)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "height",
+							"signature": "pub height: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "판의 높이. (기본 1)",
+								"en": "Height of a plane. (default 1)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "plane_count",
+							"signature": "pub plane_count: usize",
+							"params": [],
+							"returns": {
+								"type": "usize",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "판의 수. (1 ~ 8, 기본 2)",
+								"en": "Number of planes. (1 to 8, default 2)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "segment_count",
+							"signature": "pub segment_count: usize",
+							"params": [],
+							"returns": {
+								"type": "usize",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "위아래로 나눌 수. (1 ~ 16, 기본 1, 바람에 휘게 하려면 2 이상)",
+								"en": "Number of vertical divisions. (1 to 16, default 1, 2 or more to let it bend in the wind)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "color",
+							"signature": "pub color: String",
+							"params": [],
+							"returns": {
+								"type": "String",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "꼭짓점 색. (sRGB, 기본 \"#ffffff\")",
+								"en": "Vertex color. (sRGB, default \"#ffffff\")"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						},
+						{
+							"kind": "field",
+							"name": "ground_normal",
+							"signature": "pub ground_normal: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "노멀을 위쪽으로 맞출 몫. (0 ~ 1, 기본 1)",
+								"en": "Share by which normals are aligned upward. (0 to 1, default 1)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliagegeometry.rs"
+						}
+					],
+					"examples": [
+						{
+							"title": {
+								"ko": "바람에 휘게 위아래로 나눈 판",
+								"en": "Planes divided vertically to bend in the wind"
+							},
+							"code": "use vanilla::CrossPlaneOptions;\n\nlet mut options = CrossPlaneOptions::default();\noptions.segment_count = 3;\nassert_eq!(options.plane_count, 2);",
+							"language": "rust"
+						}
+					]
+				}
+			],
+			"functions": [
+				{
+					"kind": "method",
+					"name": "create_grass_tuft_arrays",
+					"signature": "pub fn create_grass_tuft_arrays(options: &GrassTuftOptions) -> ToonMeshArrays",
+					"params": [
+						{
+							"name": "options",
+							"type": "&GrassTuftOptions",
+							"description": {
+								"ko": "다발의 값.",
+								"en": "Values of the tuft."
+							}
+						}
+					],
+					"returns": {
+						"type": "ToonMeshArrays",
+						"description": {
+							"ko": "create_mesh 에 줄 배열. (MeshBuilder::read_arrays 의 꼴)",
+							"en": "Arrays to give to create_mesh. (the format of MeshBuilder::read_arrays)"
+						}
+					},
+					"description": {
+						"ko": "풀잎 다발의 메시 짓기. (텍스처 없이 풀잎마다 끝이 뾰족한 띠, 뿌리가 y 0)\n- 풀잎은 뿌리에서 끝으로 색이 바뀌고, 다발의 가운데에서 바깥으로 휜다. 앞뒤 어느 쪽에서도 보인다. (재질의 면 버리기는 기본인 뒷면 그대로)\n- ground_normal 이 1 이면 노멀이 모두 위라 땅과 같은 빛을 받는다. 땅의 기울기에 맞춰 심었으면(surface_align) 땅의 노멀과 같다. 카드처럼 잎마다 밝기가 튀지 않는다.\n- 바깥선 껍데기는 짓지 않는다. 같은 값은 두 엔진이 같은 메시를 짓는다.",
+						"en": "Builds the mesh of a tuft of blades. (a pointed strip for each blade without textures, the root is y 0)\n- A blade changes color from root to tip and bends outward from the middle of the tuft. It is visible from both the front and the back. (keep the face culling of the material at the default, back faces)\n- When ground_normal is 1, all normals point up, so it is lit the same as the ground. If it was placed following the slope of the ground (surface_align), they are the same as the normal of the ground. The brightness does not jump from blade to blade as it does with cards.\n- No outline shell is built. With the same values both engines build the same mesh."
+					},
+					"since": "0.4.5",
+					"source": "src/graphics3d/foliagegeometry.rs",
+					"examples": [
+						{
+							"title": {
+								"ko": "짧고 빽빽한 잔디",
+								"en": "Short dense lawn"
+							},
+							"code": "use vanilla::{create_grass_tuft_arrays, GrassTuftOptions};\n\nlet mut options = GrassTuftOptions::default();\noptions.blade_count = 24;\noptions.height = 0.2;\noptions.radius = 0.25;\nlet arrays = create_grass_tuft_arrays(&options);\nassert_eq!(arrays.uv_data.len() / 2, 24 * 7);",
+							"language": "rust"
+						}
+					]
+				},
+				{
+					"kind": "method",
+					"name": "create_cross_plane_arrays",
+					"signature": "pub fn create_cross_plane_arrays(options: &CrossPlaneOptions) -> ToonMeshArrays",
+					"params": [
+						{
+							"name": "options",
+							"type": "&CrossPlaneOptions",
+							"description": {
+								"ko": "판의 값.",
+								"en": "Values of the planes."
+							}
+						}
+					],
+					"returns": {
+						"type": "ToonMeshArrays",
+						"description": {
+							"ko": "create_mesh 에 줄 배열. (MeshBuilder::read_arrays 의 꼴)",
+							"en": "Arrays to give to create_mesh. (the format of MeshBuilder::read_arrays)"
+						}
+					},
+					"description": {
+						"ko": "엇갈린 판의 메시 짓기. (풀과 꽃 그림, 먼 나무의 그림을 붙이는 십자 판, 뿌리가 y 0)\n- 그림은 판마다 한 장이 다 들어간다. (텍스처 좌표 왼쪽 위가 0, 0) 재질에는 그림과 알파 시험 문턱(alpha_cutoff)을 준다.\n- 판의 앞뒤가 다 보이고, ground_normal 이 1(기본)이면 노멀이 모두 위라 판마다 밝기가 갈리지 않는다.",
+						"en": "Builds the mesh of crossed planes. (crossed planes for pasting pictures of grass, flowers or distant trees, the root is y 0)\n- Each plane takes one whole picture. (the top left of the texture coordinates is 0, 0) Give the material the picture and the alpha test threshold (alpha_cutoff).\n- Both the front and the back of a plane are visible, and when ground_normal is 1 (default), all normals point up, so the brightness does not differ from plane to plane."
+					},
+					"since": "0.4.5",
+					"source": "src/graphics3d/foliagegeometry.rs",
+					"examples": [
+						{
+							"title": {
+								"ko": "꽃 그림을 붙일 십자 판",
+								"en": "Crossed planes to paste a flower picture on"
+							},
+							"code": "use vanilla::{create_cross_plane_arrays, CrossPlaneOptions};\n\nlet mut options = CrossPlaneOptions::default();\noptions.width = 0.4;\noptions.height = 0.5;\noptions.segment_count = 2;\nlet arrays = create_cross_plane_arrays(&options);\nassert_eq!(arrays.index_data.len(), 2 * 2 * 2 * 2 * 3);",
+							"language": "rust"
+						}
+					]
+				}
+			],
+			"enums": []
+		},
+		{
 			"name": "graphics3d/terrain3d",
 			"summary": {
 				"ko": "3D 지형. (vanilla.js graphics3d/terrain3d.js 의 Terrain3D, TerrainData 를 조각으로 나눠 그린다, 유니티 Terrain 과 언리얼 Landscape 자리)\n- 격자를 조각(기본 64 x 64 칸)으로 나누고 조각마다 꼭짓점 버퍼 하나를 둔다. 번호는 단계와 이웃 조합마다 하나씩 지어 모든 조각이 나눠 쓴다.\n- 단계(LOD): 단계 L 은 점을 2^L 칸마다 쓴다. 조각마다 그 단계로 그리면 생기는 가장 큰 높이 차를 재 두고, 그것이 화면에서 set_pixel_error 의 화소(기본 5)를 넘지 않는 가장 거친 단계를 고른다.\n  거리는 카메라에서 조각의 상자까지다. 이웃한 조각의 단계 차는 1 까지이고, 고운 쪽의 가장자리를 거친 쪽의 점에 맞춰 이어 틈이 없다. 엔진 전역 LOD 배율(Engine::set_lod_bias)도 곱한다.\n- 그리기: add_to_draw_queue 가 조각마다 메시 하나를 담는다. 그 뒤는 다른 메시와 같다. (조각마다의 절두체 컬링, 해와 점광의 그림자, 안개, 모서리 어둠, 반사 프로브, 바깥선)\n  그림자도 같은 프레임에 고른 단계로 그리니 add_to_draw_queue 에는 주 카메라를 준다.\n- 재질: set_material 에 TerrainMaterial(PBR)이나 TerrainToonMaterial(툰)을 준다. 무게 그림과 노멀 그림은 지형이 쥐고 재질이 읽는다. 다른 재질은 그리기 꼴로 주면 되지만 텍스처 좌표는 없다.\n  노멀 그림은 가장 고운 단계의 노멀이라 단계가 바뀌어도 음영이 튀지 않는다.\n- 편집: TerrainData 의 편집 함수가 돌려준 네모를 update_heights_in 이나 update_weights_in 에 넘기면 닿는 조각의 닿는 줄만 다시 올린다.\n- 자리: 지형은 옮길 수만 있고 돌리거나 늘리지 않는다. (유니티 Terrain 과 같다) set_position 은 격자의 첫 점(모서리)이 놓일 월드 자리다.\n- TerrainData 는 쥐지 않는다. 읽는 함수와 고치는 함수에 지은 때와 같은 자료를 준다. (격자의 점 수와 크기가 같아야 한다)\n- 원본과 다른 것: GL 컨텍스트를 함수마다 받는다. 원본의 setDrawOption 은 add_to_draw_queue 의 꼴(ToonDrawOptions) 인자다.\n  원본의 updateHeights(자료, 네모)와 updateWeights(자료, 네모)는 update_heights_in 과 update_weights_in 이고, 네모를 주지 않는 것이 update_heights 와 update_weights 다.\n  노멀 그림은 RG16F 대신 RGBA16F 다. (그래픽 장치 층에 두 칸 실수 형식이 없다)",
@@ -208554,7 +212323,8 @@
 					"traits": [
 						"Clone",
 						"Debug",
-						"PartialEq"
+						"PartialEq",
+						"FoliageSurface"
 					],
 					"source": "src/graphics3d/terraindata.rs",
 					"members": [

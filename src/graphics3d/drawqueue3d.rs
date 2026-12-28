@@ -70,7 +70,7 @@ use crate::graphics3d::skinnedmodel::SkinnedModel;
 use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOptions3D};
 use crate::graphics3d::stencilstate::CompareFunction;
 use crate::graphics3d::toon::toonlightset::ToonLightSet;
-use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_cull_mode, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, HairShadowDraw, HairShadowDrawKind, FAKE_SHADOW_VARIANT_HAIR, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
+use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, resolve_shadow_only_options, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_cull_mode, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, HairShadowDraw, HairShadowDrawKind, FAKE_SHADOW_VARIANT_HAIR, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
 use crate::graphics3d::toon::toonuvmotion::{read_uv_motion, ToonUvMotion, UV_MOTION_FLOAT_COUNT};
 use crate::graphics3d::toon::toondissolve::{is_dissolvable_material, ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
 use crate::graphics3d::screenoutline::{read_line_surface_variant, read_reflector_textures, LineDrawOptions, ScreenOutline, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_MATERIAL, LINE_VARIANT_MORPH, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
@@ -433,7 +433,7 @@ fn is_character_shadow_caster(item: &DrawItem3D) -> bool {
 /// 앞머리 그림자를 드리우는 것인지. (원본 resolveItems 의 castsHairShadow, 꼴의 is_hair_shadow_caster 를 켠 불투명한 것, 후처리 뒤 그리기는 아님)
 //==============================================================================
 fn is_hair_shadow_caster(item: &DrawItem3D) -> bool {
-	item.options.is_hair_shadow_caster && !item.is_transparent && !item.options.is_drawn_after_post_process
+	!item.options.is_shadow_only && item.options.is_hair_shadow_caster && !item.is_transparent && !item.options.is_drawn_after_post_process
 }
 
 //==============================================================================
@@ -477,7 +477,7 @@ fn is_reflection_share(item: &DrawItem3D) -> bool {
 /// 그 셰이더로 선의 판에 그리는지. (is_depth_normals_drawn 의 셈, 렌더러 없이 셰이더를 받는 길)
 //==============================================================================
 fn is_depth_normals_drawn_with_shader(shader: &Shader, item: &DrawItem3D) -> bool {
-	!item.is_transparent && !item.options.is_drawn_after_post_process && shader.has_pass(ShaderPass::DepthNormals) && !read_draw_depth_compare(&item.options).is_hidden_depth_compare()
+	!item.options.is_shadow_only && !item.is_transparent && !item.options.is_drawn_after_post_process && shader.has_pass(ShaderPass::DepthNormals) && !read_draw_depth_compare(&item.options).is_hidden_depth_compare()
 }
 
 //==============================================================================
@@ -1081,6 +1081,7 @@ impl<'a> DrawQueue3D<'a> {
 		let world_offset = options.world_offset.unwrap_or([0.0; 3]);
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
+		let options = resolve_shadow_only_options(options);
 		self.item_list.push(DrawItem3D { mesh, model_matrix: *model_matrix, instance_list: None, instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position: [depth_point.x + world_offset[0], depth_point.y + world_offset[1], depth_point.z + world_offset[2]], material_block: Cell::new((0, 0)), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
 		self.note_hair_shadow_item();
 	}
@@ -1159,6 +1160,7 @@ impl<'a> DrawQueue3D<'a> {
 		}
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
+		let options = resolve_shadow_only_options(options);
 		self.item_list.push(DrawItem3D { mesh, model_matrix: Matrix4::create_identity(), instance_list: Some(instance_list), instance_buffer: None, instance_count: 0, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new((0, 0)), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
 		self.note_hair_shadow_item();
 	}
@@ -1224,6 +1226,7 @@ impl<'a> DrawQueue3D<'a> {
 		};
 		*self.opaque_index_list.get_mut() = None;
 		self.after_post_process_item_count += options.is_drawn_after_post_process as usize;
+		let options = resolve_shadow_only_options(options);
 		self.item_list.push(DrawItem3D { mesh, model_matrix: Matrix4::create_identity(), instance_list: None, instance_buffer: Some(instance_buffer), instance_count, options, is_transparent: is_transparent_options(&options), depth_position, material_block: Cell::new((0, 0)), mirror_sign: Cell::new(0), reflector: Cell::new(None) });
 		self.note_hair_shadow_item();
 	}
@@ -1334,6 +1337,10 @@ impl<'a> DrawQueue3D<'a> {
 			let is_drawn_caster = !item.is_transparent && !item.options.is_drawn_after_post_process && (is_shadow_caster(item) || is_character_shadow_caster(item));
 			let hair_shadow_roles = (is_hair_shadow_drawn && is_hair_shadow_caster(item), is_hair_shadow_drawn && is_hair_shadow_receiver(item));
 			renderer.note_reachable_shadows(&item.options, item.mesh, item.instance_buffer.map(|instance_buffer| instance_buffer.get_layout()), is_drawn_caster, hair_shadow_roles);
+			if let Some(instance_buffer) = item.instance_buffer.filter(|_| !item.options.is_shadow_only) {
+				let line_options = DrawQueue3D::read_line_surface_options(renderer, &item.options, false);
+				ScreenOutline::note_reachable_instance_programs(&line_options, read_uv_motion(&item.options).is_some(), read_active_morph_weights(item.mesh, item.options.morph_weights).is_some(), instance_buffer.get_layout());
+			}
 		}
 	}
 
@@ -1365,7 +1372,8 @@ impl<'a> DrawQueue3D<'a> {
 		}
 		for item in self.item_list.iter() {
 			// 선의 판에 그려지는 것은 재질의 DepthNormals 패스를 내는 것이다. (렌더러 없이 부르는 미리 짓기 길이라 그리기 줄을 그리는 ToonRenderer 의 셰이더, 곧 read_item_shader 가 주는 툰 셰이더로 본다)
-			if !is_depth_normals_drawn_with_shader(&read_item_shader(&item.options), item) {
+			// 행렬 조각이 있는 인스턴스 꼴은 그 꼴의 프로그램을 처음 그릴 때 짓는다.
+			if !is_depth_normals_drawn_with_shader(&read_item_shader(&item.options), item) || item.instance_buffer.is_some_and(|instance_buffer| !instance_buffer.get_layout().get_matrix_chunk().is_empty()) {
 				continue;
 			}
 			let is_dissolve_given = (is_dissolve_paired && is_dissolvable_material(item.options.mesh_material)) || ToonDissolve::from_draw_options(&item.options).read_mode_index() != 0;
@@ -2510,6 +2518,9 @@ impl<'a> DrawQueue3D<'a> {
 				let first_item_index = opaque_index_list[position];
 				let item = &self.item_list[first_item_index];
 				position += 1;
+				if item.options.is_shadow_only {
+					continue;
+				}
 				if is_reflection_share_frame {
 					renderer.set_reflection_share_written(is_reflection_share(item));
 				}

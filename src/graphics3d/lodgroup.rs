@@ -1365,6 +1365,41 @@ mod gltests {
 		assert_eq!(full_hash, one_hash, "lod_fade 1 은 주지 않은 것과 같은 화면");
 		assert_eq!(zero_cover.iter().map(|&value| value as usize).sum::<usize>(), 0, "lod_fade 0 은 아무것도 남기지 않음");
 
+		// 밉맵이 있는 알파 시험 그림. (디더가 텍스처를 읽기 전에 버리면 먼 밉이 읽혀 화소가 빠진다, 원본 시험의 5)
+		let stripe_pixels: Vec<u8> = (0..128 * 128).flat_map(|index| [200, 200, 200, if index % 8 < 3 { 255 } else { 0 }]).collect();
+		let stripe_texture = renderer.create_texture(gl, 128, 128, &stripe_pixels, crate::ToonTextureOptions::default()).expect("줄무늬");
+		let stripe_material = crate::UnlitMaterial::new(crate::UnlitMaterialOptions { base_color_texture: Some(stripe_texture), ..crate::UnlitMaterialOptions::default() });
+		stripe_material.get_material_base().set_alpha_cutoff(0.5);
+		let mut plane_options = crate::CrossPlaneOptions::default();
+		plane_options.width = 6.0;
+		plane_options.height = 7.0;
+		let stripe_mesh = renderer.create_mesh(gl, &crate::create_cross_plane_arrays(&plane_options)).expect("십자 판");
+		let mut stripe_camera = Camera3D::new();
+		stripe_camera.set_perspective(std::f64::consts::PI / 2.0, 0.1, 100.0);
+		stripe_camera.set_aspect_ratio(1.0);
+		stripe_camera.look_at(Vector3::create(0.0, 0.7, 5.0), Vector3::create(0.0, 0.7, 0.0), Vector3::up());
+		let draw_stripe = |renderer: &mut ToonRenderer, lod_fade: f64| {
+			unsafe {
+				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
+				crate::core::glstatecache::viewport(gl, 0, 0, SIZE, SIZE);
+				raw.clear_color(0.0, 0.0, 0.0, 1.0);
+				raw.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+			}
+			let mut queue = ToonDrawQueue::new();
+			queue.add_mesh(&stripe_mesh, &model_matrix, ToonDrawOptions { mesh_material: Some(&stripe_material), lod_fade, ..ToonDrawOptions::default() });
+			queue.draw(gl, renderer, &stripe_camera);
+			read_cover(gl, raw, framebuffer).0
+		};
+		let stripe_cover = draw_stripe(&mut renderer, 1.0);
+		assert!(stripe_cover.iter().map(|&value| value as usize).sum::<usize>() > 100, "줄무늬가 보임");
+		for fade in [0.3, 0.5, 0.8] {
+			let fade_in = draw_stripe(&mut renderer, fade);
+			let fade_out = draw_stripe(&mut renderer, -fade);
+			let miss_count = (0..size * size).filter(|&index| stripe_cover[index] != fade_in[index] | fade_out[index]).count();
+			assert_eq!(miss_count, 0, "알파 시험 그림의 lod_fade {}: 빠지는 화소 없음", fade);
+		}
+		renderer.delete_mesh(gl, stripe_mesh);
+
 		// 해 그림자. (해가 비스듬히 비추는 바닥 위 상자, 그림자 드리우기를 끈 같은 그리기와 다른 화소 = 그림자)
 		let ground_mesh = create_mesh(&mut renderer, &create_box_geometry(12.0, 0.2, 12.0), "#d0d0d0");
 		let caster_mesh = create_mesh(&mut renderer, &create_box_geometry(1.0, 1.0, 1.0), "#e0a070");

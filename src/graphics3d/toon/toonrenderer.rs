@@ -221,7 +221,7 @@ use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, float_slice_to_b
 use crate::graphics3d::renderer3d::{bind_block, clear_block_cache, read_uniform_block, BlockCache, DrawBounds, LIGHT_UPLOAD_NO_POINT_DECAY, LIGHT_UPLOAD_NO_POINT_LIGHTS, LIGHT_UPLOAD_NO_POINT_RANGE, LIGHT_UPLOAD_NO_POINT_SPOT, MATERIAL_BLOCK_BINDING};
 pub(crate) use crate::graphics3d::renderer3d::MATERIAL_BLOCK_FLOAT_COUNT;
 use crate::graphics3d::drawrenderstate::AppliedDrawRenderState;
-use crate::graphics3d::renderer3d::{create_on_unit, draw_triangle_range, index_slice_to_bytes, is_mirrored_mesh, read_maximum_scale, upload_texture, ATTRIBUTE_LOCATIONS_3D, INSTANCE_TINT_LOCATION, MORPH_TEXTURE_UNIT};
+use crate::graphics3d::renderer3d::{create_on_unit, draw_triangle_range, index_slice_to_bytes, insert_instance_matrix, upload_instance_values, is_mirrored_mesh, read_maximum_scale, upload_texture, ATTRIBUTE_LOCATIONS_3D, INSTANCE_TINT_LOCATION, MORPH_TEXTURE_UNIT};
 pub use crate::graphics3d::renderer3d::{read_instance_buffer_sphere, read_outline_vertex_data, read_uv_data, ToonInstanceBounds, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, ToonTextureFuture, ToonTextureOptions};
 pub use crate::graphics3d::renderer3d::{extract_frustum_planes, read_camera_roll, read_frame_camera, read_matrix_determinant, read_view_rotation};
 pub(crate) use crate::graphics3d::renderer3d::create_mesh_instance_vertex_array;
@@ -560,6 +560,13 @@ pub(crate) const VERTEX_STRUCT_CHUNK: &str = vertex_struct_chunk!("");
 /// 모프 타깃을 거는 판. (TOON_MORPH_GLSL 뒤에 둔다)
 pub(crate) const MORPH_VERTEX_STRUCT_CHUNK: &str = vertex_struct_chunk!("	applyMorphTargets(vertex.localPosition, vertex.localNormal);
 ");
+
+/// 인스턴스 행렬 조각을 넣는 자리. (insert_instance_matrix, 위 조각의 글)
+pub(crate) const INSTANCE_MATRIX_HEAD_ANCHOR: &str = "struct ToonVertex {";
+/// 인스턴스 행렬 조각이 바꿀 셈. (위 조각의 글)
+pub(crate) const INSTANCE_MATRIX_TEXT: &str = "readModelMatrix()";
+/// 인스턴스 행렬 조각이 읽는 모형 안 자리. (위 조각의 글)
+pub(crate) const INSTANCE_MATRIX_POSITION: &str = "vertex.localPosition";
 
 /// 머티리얼에 조각이 없을 때의 빈 함수.
 pub(crate) const DEFAULT_VERTEX_CHUNK: &str = "void applyVertex(inout ToonVertex vertex) {
@@ -2308,7 +2315,7 @@ void main() {
 }
 ");
 
-/// LOD 교차 페이드 디더. (원본 TOON_LOD_FADE_GLSL 과 글자까지 같다, TOON_DRAW_FEATURE_LOD_FADE 프로그램 칸의 조각 셰이더 넷이 main 바로 앞에 넣고, main 첫 줄에서 부른다, LodGroup 머리말)
+/// LOD 교차 페이드 디더. (원본 TOON_LOD_FADE_GLSL 과 글자까지 같다, TOON_DRAW_FEATURE_LOD_FADE 프로그램 칸의 조각 셰이더 넷이 main 의 맨 끝에서 부른다, LodGroup 머리말)
 /// - 화면 화소의 4x4 순서 디더(바이어 행렬) 문턱 (번호 + 0.5) / 16 을 그리기마다의 lodFade 와 견주어 버린다.
 ///   lodFade 가 0 이상이면 문턱이 lodFade 이상인 화소를, 음수면 문턱이 -lodFade 보다 작은 화소를 버린다. x 와 -x 는 서로 엇갈린 화소를 남긴다. (유니티 unity_LODFade.x 꼴)
 /// - 바이어 번호: a = x ^ y 일 때 ((a & 1) << 3) | ((y & 1) << 2) | (a & 2) | ((y >> 1) & 1). (행 y 의 0 8 2 10 / 12 4 14 6 / 3 11 1 9 / 15 7 13 5, gl_FragCoord 의 정수 자리를 4 로 나눈 나머지)
@@ -2329,7 +2336,8 @@ void applyLodFade() {
 const TOON_LOD_FADE_MAIN_TEXT: &str = "\nvoid main() {\n";
 
 //==============================================================================
-/// 조각 셰이더에 LOD 교차 페이드 디더 넣기. (원본 insertLodFadeDither, 마지막 main 바로 앞에 TOON_LOD_FADE_GLSL, main 첫 줄에 applyLodFade 부르기)
+/// 조각 셰이더에 LOD 교차 페이드 디더 넣기. (원본 insertLodFadeDither, 마지막 main 을 함수로 감싸고, 새 main 이 그것을 부른 뒤 applyLodFade 를 부른다)
+/// - 버리기는 main 의 맨 끝에서 한다. (텍스처를 읽기 전에 버리면 옆 화소의 미분이 틀어져 먼 밉이 읽히고, 알파 시험 그림의 화소가 빠진다) 먼저 끝나는 길이 있어도 되게 본문을 함수로 감싼다.
 ///
 /// # Panics
 /// main 이 없으면 패닉한다. (원본은 던진다, 툰 조각 셰이더는 늘 있다)
@@ -2339,7 +2347,27 @@ pub(crate) fn insert_lod_fade_dither(fragment_shader: &str) -> String {
 		panic!("toon fragment shader has no main for the LOD fade dither");
 	};
 	let body_index = main_index + TOON_LOD_FADE_MAIN_TEXT.len();
-	format!("{}{}{}\tapplyLodFade();\n{}", &fragment_shader[..main_index + 1], TOON_LOD_FADE_GLSL, &fragment_shader[main_index + 1..body_index], &fragment_shader[body_index..])
+	format!("{}void drawLodPixel() {{\n{}\n{}void main() {{\n\tdrawLodPixel();\n\tapplyLodFade();\n}}\n", &fragment_shader[..main_index + 1], &fragment_shader[body_index..], TOON_LOD_FADE_GLSL)
+}
+
+//==============================================================================
+/// 조각 셰이더에 인스턴스마다의 교차 페이드 디더 넣기. (원본 insertInstanceFade, LOD 교차 페이드와 같은 디더, 값만 정점 셰이더가 인스턴스마다 준다, insert_instance_matrix)
+/// - 꼴에 행렬 조각이 없으면 글이 그대로다. LOD 페이드와 이름이 달라 둘을 같이 넣어도 된다.
+/// - 버리기는 main 의 맨 끝에서 한다. (텍스처를 읽기 전에 버리면 옆 화소의 미분이 틀어져 먼 밉이 읽히고, 알파 시험 그림의 화소가 빠진다) 먼저 끝나는 길이 있어도 되게 본문을 함수로 감싼다.
+///
+/// # Panics
+/// main 이 없으면 패닉한다. (원본은 던진다, 엔진의 조각 셰이더는 늘 있다)
+//==============================================================================
+pub(crate) fn insert_instance_fade(fragment_shader: String, instance_layout: Option<&ToonInstanceLayout>) -> String {
+	if instance_layout.is_none_or(|instance_layout| instance_layout.get_matrix_chunk().is_empty()) {
+		return fragment_shader;
+	}
+	let Some(main_index) = fragment_shader.rfind(TOON_LOD_FADE_MAIN_TEXT) else {
+		panic!("fragment shader has no main for the instance fade dither");
+	};
+	let body_index = main_index + TOON_LOD_FADE_MAIN_TEXT.len();
+	let fade_chunk = TOON_LOD_FADE_GLSL.replacen("uniform highp float lodFade;", "flat in highp float instanceFade;", 1).replace("lodFade", "instanceFade").replacen("applyLodFade", "applyInstanceFade", 1);
+	format!("{}void drawInstancePixel() {{\n{}\n{}void main() {{\n\tdrawInstancePixel();\n\tapplyInstanceFade();\n}}\n", &fragment_shader[..main_index + 1], &fragment_shader[body_index..], fade_chunk)
 }
 
 /// 더하는 갈래의 몸 조각 셰이더 글. (원본 TOON_ADDED_FEATURE_GLSL_TABLE, (이름, 닻 글, 바꿀 글), 켠 갈래만 SOLID_FRAGMENT_BODY 의 닻 글을 바꿔 넣는다, 끈 몸은 글이 그대로라 셈이 늘지 않는다, insert_added_features)
@@ -2807,6 +2835,7 @@ fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_l
 	let read_surface_fragment = |fragment_shader: String| -> String { if is_surface_lifted { lift_surface_fields(&fragment_shader, "ToonSurface") } else { fragment_shader } };
 	let instance_chunk = instance_layout.map(|instance_layout| instance_layout.read_declaration_source()).unwrap_or_default();
 	let vertex_struct_chunk = if is_morphed { format!("{}{}", TOON_MORPH_GLSL, MORPH_VERTEX_STRUCT_CHUNK) } else { String::from(VERTEX_STRUCT_CHUNK) };
+	let vertex_struct_chunk = insert_instance_matrix(vertex_struct_chunk, instance_layout, INSTANCE_MATRIX_HEAD_ANCHOR, INSTANCE_MATRIX_TEXT, INSTANCE_MATRIX_POSITION);
 	let vertex_head = format!("{}{}{}{}{}{}", VERTEX_HEAD_CHUNK, FRAME_BLOCK_CHUNK, VERTEX_COMMON_CHUNK, instance_chunk, vertex_struct_chunk, vertex_chunk);
 	let mut attribute_locations: Vec<(String, u32)> = TOON_ATTRIBUTE_LOCATIONS.iter().map(|(name, location)| (String::from(*name), *location)).collect();
 	if let Some(instance_layout) = instance_layout {
@@ -2826,12 +2855,7 @@ fn compose_toon_base_program_sources(material: Option<&MaterialBase>, instance_l
 	let solid_fragment_head = if !fragment_defines.is_empty() { solid_fragment_head_source.replacen("#version 300 es\n", &format!("#version 300 es\n{}", fragment_defines), 1) } else { solid_fragment_head_source };
 	// LOD 교차 페이드 칸은 조각 셰이더 넷에 디더를 넣는다. (아니면 넣기 전과 같은 글)
 	let read_fragment = |fragment_shader: String| -> String {
-		if is_lod_faded {
-			insert_lod_fade_dither(&fragment_shader)
-		}
-		else {
-			fragment_shader
-		}
+		insert_instance_fade(if is_lod_faded { insert_lod_fade_dither(&fragment_shader) } else { fragment_shader }, instance_layout)
 	};
 	let added_fragment_body = if added_features.is_empty() { String::from(SOLID_FRAGMENT_BODY) } else { insert_added_features(SOLID_FRAGMENT_BODY, &added_features, &TOON_ADDED_FEATURE_GLSL_TABLE) };
 	// 뒷면을 그리는 몸은 모형 노멀을 읽는 자리마다 보이는 쪽으로 뒤집는다. (다른 갈래가 더한 자리까지)
@@ -3096,6 +3120,8 @@ pub struct ToonDrawOptions<'a> {
 	pub is_culled: bool,
 	/// 그림자를 드리울지. (기본 true, ToonDrawQueue::draw_shadows 만 읽는다)
 	pub casts_shadow: bool,
+	/// 그림자만 드리울지. (기본 false, 몸, 바깥선, 선의 판에는 그리지 않는다, 그림자용으로 가벼운 메시를 따로 줄 때, 유니티 ShadowCastingMode.ShadowsOnly 와 같다, 원본 isShadowOnly)
+	pub is_shadow_only: bool,
 	/// 몸을 그릴지. (기본 true, false 면 바깥선만 그린다)
 	pub is_body_drawn: bool,
 	/// 틴트를 섞는 몫. (0 ~ 1, 주면 틴트를 곱하지 않고 sRGB 로 섞는다, 맞은 번쩍임, 고장 빨강)
@@ -3430,6 +3456,18 @@ pub struct ToonDrawOptions<'a> {
 	pub is_alpha_ignored: bool,
 }
 
+//==============================================================================
+/// 그림자만 드리우는 꼴 풀기. (is_shadow_only 면 몸과 바깥선을 끈다, 아니면 그대로, 원본 writeDrawState)
+//==============================================================================
+pub(crate) fn resolve_shadow_only_options(options: ToonDrawOptions) -> ToonDrawOptions {
+	if options.is_shadow_only {
+		ToonDrawOptions { has_outline: false, is_body_drawn: false, ..options }
+	}
+	else {
+		options
+	}
+}
+
 impl Default for ToonDrawOptions<'_> {
 	//==============================================================================
 	/// 기본값. (원본의 기본 꼴과 같다)
@@ -3443,6 +3481,7 @@ impl Default for ToonDrawOptions<'_> {
 			has_outline: true,
 			is_culled: true,
 			casts_shadow: true,
+			is_shadow_only: false,
 			is_body_drawn: true,
 			tint_amount: None,
 			glow_scale: 1.0,
@@ -3607,6 +3646,7 @@ impl std::fmt::Debug for ToonDrawOptions<'_> {
 			.field("has_outline", &self.has_outline)
 			.field("is_culled", &self.is_culled)
 			.field("casts_shadow", &self.casts_shadow)
+			.field("is_shadow_only", &self.is_shadow_only)
 			.field("casts_character_shadow", &self.casts_character_shadow)
 			.field("is_body_drawn", &self.is_body_drawn)
 			.field("tint_amount", &self.tint_amount)
@@ -4218,6 +4258,7 @@ pub(crate) fn is_same_batch_state(options: &ToonDrawOptions, other: &ToonDrawOpt
 		&& options.alpha == other.alpha
 		&& options.has_outline == other.has_outline
 		&& options.is_body_drawn == other.is_body_drawn
+		&& options.is_shadow_only == other.is_shadow_only
 		&& options.tint_amount == other.tint_amount
 		&& options.glow_scale == other.glow_scale
 		&& options.color_scale == other.color_scale
@@ -8248,7 +8289,7 @@ impl ToonRenderer {
 					self.write_uniform_1i(gl, program, "pointLightCulledMask", (point_light_culled_mask | (baked_light_mask & BAKED_POINT_LIGHT_MASK)) as i32);
 				}
 			}
-			self.upload_draw_uniforms(gl, program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable);
+			self.upload_draw_uniforms(gl, program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable, instance_buffer);
 			if is_morphed {
 				self.upload_morph_uniforms(gl, program, mesh.morph.as_ref().filter(|_| morph_weights.is_some()), morph_weights.unwrap_or(&[]));
 			}
@@ -9636,8 +9677,12 @@ impl ToonRenderer {
 	/// 그리기마다의 공용 유니폼 올리기. (모형 행렬, 뼈대, 인스턴싱 0 아님, 1 인스턴스 행렬과 틴트, 2 인스턴스 틴트만, 스킨 모형의 드로어블이면 모형마다의 뼈 행렬 버퍼)
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
-	fn upload_draw_uniforms(&self, gl: &crate::GlContext, program: &ShaderProgram, model_matrix: &Matrix4, is_skinned: bool, instanced_mode: f64, joint_matrices: Option<&[f32]>, instance_origin: Option<[f64; 3]>, is_skinned_drawable: bool) {
+	fn upload_draw_uniforms(&self, gl: &crate::GlContext, program: &ShaderProgram, model_matrix: &Matrix4, is_skinned: bool, instanced_mode: f64, joint_matrices: Option<&[f32]>, instance_origin: Option<[f64; 3]>, is_skinned_drawable: bool, instance_buffer: Option<&ToonInstanceBuffer>) {
 		self.write_uniform_matrix4(gl, program, "modelMatrix", &model_matrix.elements);
+		// 행렬 조각이 있는 꼴의 값. (엔진의 뿌리기)
+		if let Some(instance_buffer) = instance_buffer.filter(|instance_buffer| !instance_buffer.uniform_values.is_empty()) {
+			upload_instance_values(gl, program, &instance_buffer.uniform_values);
+		}
 		self.write_uniform_floats(gl, program, "instanced", 1, [instanced_mode, 0.0, 0.0, 0.0]);
 		// 인스턴스 행렬 길의 옮김. (0 아닌 값을 쓴 적이 없으면 건드리지 않아 예전과 같은 GL 부름)
 		if instanced_mode == 1.0 {
@@ -10255,7 +10300,7 @@ impl ToonRenderer {
 		};
 		program.use_program(gl);
 		self.upload_frame_block(gl);
-		self.upload_draw_uniforms(gl, program, model_matrix, mesh.is_skinned && options.joint_matrices.is_some(), instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable);
+		self.upload_draw_uniforms(gl, program, model_matrix, mesh.is_skinned && options.joint_matrices.is_some(), instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable, instance_buffer);
 		if let Some(morph_weights) = morph_weights {
 			self.upload_morph_uniforms(gl, program, mesh.morph.as_ref(), morph_weights);
 		}
@@ -10334,6 +10379,15 @@ impl ToonRenderer {
 	/// 그리기 본체. (instance_count 가 0 이면 보통, 아니면 인스턴스로, instance_buffer 가 있으면 그 꼴로)
 	//==============================================================================
 	fn draw_with_count(&mut self, gl: &crate::GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, options: &ToonDrawOptions, instance_buffer: Option<&ToonInstanceBuffer>, parts: u32, batch_vertex_arrays: Option<(GlVertexArray, Option<GlVertexArray>)>) {
+		// 그림자만 드리우는 것은 몸과 바깥선이 없다.
+		let shadow_only_options;
+		let options = if options.is_shadow_only {
+			shadow_only_options = resolve_shadow_only_options(*options);
+			&shadow_only_options
+		}
+		else {
+			options
+		};
 		let draw_bounds = self.draw_bounds;
 		self.draw_bounds = DrawBounds::Unknown;
 		let known_material_block = self.known_material_block.take();
@@ -10484,7 +10538,7 @@ impl ToonRenderer {
 			};
 			depth_entry.program.use_program(gl);
 			self.upload_frame_block(gl);
-			self.upload_draw_uniforms(gl, &depth_entry.program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable);
+			self.upload_draw_uniforms(gl, &depth_entry.program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable, instance_buffer);
 			if let Some(morph_weights) = morph_weights {
 				self.upload_morph_uniforms(gl, &depth_entry.program, mesh.morph.as_ref(), morph_weights);
 			}
@@ -10561,7 +10615,7 @@ impl ToonRenderer {
 			let outline_program = &outline_entry.program;
 			outline_program.use_program(gl);
 			self.upload_frame_block(gl);
-			self.upload_draw_uniforms(gl, outline_program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable);
+			self.upload_draw_uniforms(gl, outline_program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable, instance_buffer);
 			if let Some(morph_weights) = morph_weights {
 				self.upload_morph_uniforms(gl, outline_program, mesh.outline_morph.as_ref(), morph_weights);
 			}
@@ -10729,7 +10783,7 @@ impl ToonRenderer {
 		}
 		self.write_uniform_1i(gl, solid_program, "pointLightCulledMask", (point_light_culled_mask | (baked_light_mask & BAKED_POINT_LIGHT_MASK)) as i32);
 		let ramp_texture = light_set.get_light_response().get_ramp_texture();
-		self.upload_draw_uniforms(gl, solid_program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable);
+		self.upload_draw_uniforms(gl, solid_program, model_matrix, is_skinned, instanced_mode, options.joint_matrices, instance_origin, mesh.is_skinned_drawable, instance_buffer);
 		if let Some(morph_weights) = morph_weights {
 			self.upload_morph_uniforms(gl, solid_program, mesh.morph.as_ref(), morph_weights);
 		}
