@@ -583,7 +583,7 @@ impl WindowOutput {
 	//==============================================================================
 	/// 다음 프레임을 시작할 때까지 기다리기. (명령을 내고 넘긴 뒤에 부른다)
 	/// - 넘긴 프레임이면 다음 버퍼가 빌 때까지 선다. 수직 동기를 껐으면 GPU 가 밀린 만큼만 서고, 화면을 기다리는 법밖에 없는 창이면 묻기만 한다.
-	/// - 넘기지 않은 프레임은 화면이 걸음을 맞춰 주지 않으므로, 수직 동기를 켰으면 앞 프레임에서 주사 한 번만큼 쉰다.
+	/// - 넘기지 않은 프레임은 화면이 걸음을 맞춰 주지 않으므로, 수직 동기를 켰거나 창이 보이지 않으면 앞 프레임에서 주사 한 번만큼 쉰다.
 	///
 	/// # 인자
 	/// - `is_presented`: 이 프레임을 넘겼는지.
@@ -594,7 +594,8 @@ impl WindowOutput {
 			self.acquire(if is_waiting { TURN_WAIT_DURATION } else { Duration::ZERO })?;
 		}
 		let now = Instant::now();
-		if !self.use_vertical_sync || is_presented {
+		// 보이지 않는 창은 수직 동기를 껐어도 쉰다.
+		if is_presented || !self.use_vertical_sync && self.is_shown() {
 			self.last_frame_instant = now;
 			return Ok(());
 		}

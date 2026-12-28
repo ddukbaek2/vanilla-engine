@@ -276,7 +276,7 @@ impl WindowOutput {
 	//==============================================================================
 	/// 다음 프레임을 시작할 때까지 기다리기. (명령을 낸 뒤에 부른다)
 	/// - 넘긴 프레임이면 다음 드로어블을 미리 받는다. 수직 동기를 끄면 화면을 기다리지 않는 드로어블이 바로 온다.
-	/// - 넘기지 않은 프레임은 화면이 걸음을 맞춰 주지 않으므로, 수직 동기를 켰으면 앞 프레임에서 주사 한 번만큼 쉰다.
+	/// - 넘기지 않은 프레임은 화면이 걸음을 맞춰 주지 않으므로, 수직 동기를 켰거나 창이 보이지 않으면 앞 프레임에서 주사 한 번만큼 쉰다.
 	///
 	/// # 인자
 	/// - `is_presented`: 이 프레임을 넘겼는지.
@@ -286,7 +286,8 @@ impl WindowOutput {
 			self.drawable = self.take_drawable();
 		}
 		let now = Instant::now();
-		if !self.use_vertical_sync || self.drawable.is_some() && is_presented {
+		// 보이지 않는 창은 수직 동기를 껐어도 쉰다.
+		if !self.use_vertical_sync && (is_presented || self.is_shown()) || self.drawable.is_some() && is_presented {
 			self.last_frame_instant = now;
 			return;
 		}
