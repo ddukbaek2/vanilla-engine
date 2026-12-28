@@ -1,0 +1,432 @@
+//==============================================================================
+//! VRM 툰 재질(MToon)의 그리기 꼴 묶음. (vanilla.js graphics3d/toon/mtoonmaterialset.js, 재질 범위마다의 그리기 꼴과 그것이 쓰는 텍스처, 재질마다의 빛 묶음을 쥔다)
+//! - read_glb_arrays_with_options 를 is_mtoon_followed 로 읽은 재질 범위를 받는다. MToon 이 아닌 범위는 바탕 텍스처와 빛남 텍스처만 더한다.
+//! - 그리기 꼴은 get_draw_options_list 가 재질 범위의 차례로 준다. 그대로 ToonRenderer::draw_mesh 나 DrawQueue3D::add_mesh 에 주고, 뼈대가 있으면 joint_matrices 를, 표정이 있으면 morph_weights 를 더해 쓴다.
+//! - 그늘 띠와 림과 바탕빛 고르기는 재질마다 달라 빛 묶음(ToonLightSet)을 재질마다 하나 둔다. 값은 렌더러의 기본 빛 묶음에서 베껴 온다.
+//!   기본 빛을 고치면 update 를 부른 뒤부터 따라간다. (판 번호가 같으면 베끼지 않는다) 그림자는 렌더러의 기본 빛 묶음 것을 받는다.
+//! - 텍스처 흐름(uvAnimationScroll)은 update 가 uv_transform 의 옮김으로 건다.
+//! - 원본은 렌더러를 쥐고 그림을 비동기로 푼다. 러스트는 렌더러와 GL 을 부를 때마다 받고 그 자리에서 푼다.
+//!
+//! # 예제
+//! VRM 의 툰 재질로 그리기
+//! ```rust,no_run
+//! use vanilla::{read_glb_arrays_with_options, Camera3D, DrawQueue3D, Matrix4, MtoonMaterialSet, ToonGlbReadOptions, ToonRenderer, Vector3};
+//!
+//! fn draw_model(gl: &vanilla::GlContext, bytes: &[u8]) -> Result<(), String> {
+//! 	let mut renderer = ToonRenderer::new(gl)?;
+//! 	let arrays = read_glb_arrays_with_options(bytes, None, Some(renderer.get_color_space()), Some(&ToonGlbReadOptions { is_mtoon_followed: true, ..ToonGlbReadOptions::default() }))?;
+//! 	let mesh = renderer.create_mesh(gl, &arrays).ok_or("mesh failed")?;
+//! 	let mut material_set = MtoonMaterialSet::load(gl, &renderer, bytes, &arrays.material_ranges)?;
+//! 	let mut camera = Camera3D::new();
+//! 	camera.set_perspective(0.8, 0.1, 100.0);
+//! 	camera.look_at(Vector3::create(0.0, 1.5, 4.0), Vector3::create(0.0, 1.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+//! 	material_set.update(&renderer, 1.0 / 60.0);
+//! 	material_set.update_screen_outline(4.0, 0.8);
+//! 	let mut queue = DrawQueue3D::new();
+//! 	for draw_options in material_set.get_draw_options_list() {
+//! 		queue.add_mesh(&mesh, &Matrix4::create_identity(), draw_options);
+//! 	}
+//! 	queue.draw(gl, &mut renderer, &camera);
+//! 	drop(queue);
+//! 	material_set.destroy(gl, &renderer);
+//! 	Ok(())
+//! }
+//! ```
+//==============================================================================
+use std::collections::HashMap;
+
+use crate::core::graphic::GlTexture;
+use crate::core::glcontext::GlContext;
+use crate::graphics3d::toon::glbmeshreader::{decode_glb_image, read_glb_images};
+use crate::graphics3d::toon::meshbuilder::ToonMaterialRange;
+use crate::graphics3d::toon::mtoonmaterial::{apply_mtoon_ambient_light, apply_mtoon_light_response, encode_mtoon_color, is_color_given, is_mtoon_outlined, multiply_mtoon_pixels, pack_mtoon_mask_pixels, read_mtoon_outline_width_pixels, resolve_mtoon_shade, MtoonDescription, MtoonOutlineWidthMode, MtoonPixels, MtoonTexture};
+use crate::graphics3d::toon::toonlightset::ToonLightSet;
+use crate::graphics3d::toon::toonrenderer::{ToonDrawOptions, ToonRenderer, ToonTextureOptions};
+
+/// 그림 차례마다의 풀어 낸 그림.
+type DecodedImageTable = HashMap<usize, MtoonPixels>;
+
+//==============================================================================
+/// 재질 범위 하나의 그리기 꼴.
+//==============================================================================
+#[derive(Debug)]
+struct MtoonDrawEntry {
+	/// 빛 묶음을 뺀 그리기 꼴.
+	draw_options: ToonDrawOptions<'static>,
+	/// 빛 묶음의 자리. (light_list 의 차례, MToon 이 아니면 None)
+	light_position: Option<usize>,
+	/// 1 초의 UV 흐름.
+	scroll_speed: [f64; 2],
+	/// 바깥선이 화면 비율일 때 더 굵어지지 않는 거리. (화면 비율이 아니면 None)
+	maximum_outline_distance: Option<f64>,
+}
+
+//==============================================================================
+/// 재질 하나의 빛 묶음.
+//==============================================================================
+#[derive(Debug)]
+struct MtoonLightEntry {
+	/// 재질 차례.
+	material_index: Option<usize>,
+	/// 빛 묶음.
+	light_set: ToonLightSet,
+	/// 재질의 서술.
+	description: MtoonDescription,
+}
+
+//==============================================================================
+/// VRM 툰 재질(MToon)의 그리기 꼴 묶음. (머리말 참고)
+///
+/// # 예제
+/// 뼈대 자세를 걸어 그리기
+/// ```rust,no_run
+/// use vanilla::{write_skin_pose, DrawQueue3D, Matrix4, MtoonMaterialSet, ToonDrawOptions, ToonMesh, ToonSkeleton};
+///
+/// fn add_character<'a>(queue: &mut DrawQueue3D<'a>, mesh: &'a ToonMesh, material_set: &'a MtoonMaterialSet, skeleton: &ToonSkeleton, joint_matrices: &'a mut Vec<f32>, time: f64) {
+/// 	joint_matrices.resize(skeleton.joints.len() * 16, 0.0);
+/// 	write_skin_pose(skeleton, "Idle", time, joint_matrices, None, None, None);
+/// 	let joint_matrices: &'a [f32] = joint_matrices;
+/// 	for draw_options in material_set.get_draw_options_list() {
+/// 		queue.add_mesh(mesh, &Matrix4::create_identity(), ToonDrawOptions { joint_matrices: Some(joint_matrices), ..draw_options });
+/// 	}
+/// }
+/// ```
+//==============================================================================
+#[derive(Debug, Default)]
+pub struct MtoonMaterialSet {
+	/// 재질 범위와 같은 차례의 그리기 꼴.
+	draw_list: Vec<MtoonDrawEntry>,
+	/// 재질마다의 빛 묶음.
+	light_list: Vec<MtoonLightEntry>,
+	/// 지은 텍스처. (쓰임과 그림 차례로 지은 이름마다)
+	texture_table: HashMap<String, GlTexture>,
+	/// 마지막으로 베낀 장면 빛의 판 번호. (빛, 환경)
+	environment_key: Option<(u64, u64)>,
+	/// 마지막으로 베낀 빛 반응의 판 번호.
+	response_version: Option<u64>,
+}
+
+//==============================================================================
+/// 텍스처를 짓는 데 쓰는 것 묶음.
+//==============================================================================
+struct TextureSource<'a> {
+	gl: &'a GlContext,
+	renderer: &'a ToonRenderer,
+	decoded_images: DecodedImageTable,
+}
+
+impl TextureSource<'_> {
+	//==============================================================================
+	/// 텍스처가 가리키는 풀어 낸 그림. (없으면 None)
+	//==============================================================================
+	fn read_pixels(&self, texture: Option<MtoonTexture>) -> Option<(MtoonTexture, &MtoonPixels)> {
+		let texture = texture?;
+		Some((texture, self.decoded_images.get(&texture.image_index)?))
+	}
+
+	//==============================================================================
+	/// 화소를 텍스처로 올리기.
+	//==============================================================================
+	fn create_texture(&self, pixels: &MtoonPixels, texture_options: ToonTextureOptions) -> Result<GlTexture, String> {
+		self.renderer.create_texture(self.gl, pixels.width, pixels.height, &pixels.data, texture_options)
+	}
+}
+
+impl MtoonMaterialSet {
+	//==============================================================================
+	/// 재질 범위의 텍스처와 빛 묶음을 지어 묶음 하나로. (쓰는 그림만 푼다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `renderer`: 그릴 렌더러.
+	/// - `bytes`: GLB 파일 전체. (재질 범위를 읽은 것)
+	/// - `material_ranges`: read_glb_arrays_with_options 나 read_glb_node_arrays_with_options 를 is_mtoon_followed 로 읽은 재질 범위.
+	///
+	/// # 돌려줌
+	/// 지은 묶음. (다 쓰면 destroy) GLB 가 아니거나 그림을 풀지 못하거나 텍스처를 짓지 못하면 Err(까닭 글).
+	//==============================================================================
+	pub fn load(gl: &GlContext, renderer: &ToonRenderer, bytes: &[u8], material_ranges: &[ToonMaterialRange]) -> Result<MtoonMaterialSet, String> {
+		let images = read_glb_images(bytes)?;
+		let mut decoded_images = DecodedImageTable::new();
+		for image_index in material_ranges.iter().flat_map(read_image_indices) {
+			let Some(image) = images.get(image_index).filter(|image| !image.data.is_empty() && !decoded_images.contains_key(&image_index)) else {
+				continue;
+			};
+			let (width, height, data) = decode_glb_image(image)?;
+			decoded_images.insert(image_index, MtoonPixels { width, height, data });
+		}
+		let source = TextureSource { gl, renderer, decoded_images };
+		let mut material_set = MtoonMaterialSet::default();
+		for material_range in material_ranges.iter() {
+			if let Err(message) = material_set.add_material_range(&source, material_range) {
+				material_set.destroy(gl, renderer);
+				return Err(message);
+			}
+		}
+		material_set.update_lights(renderer);
+		Ok(material_set)
+	}
+
+	//==============================================================================
+	/// 재질 범위 하나의 그리기 꼴 짓기.
+	//==============================================================================
+	fn add_material_range(&mut self, source: &TextureSource, material_range: &ToonMaterialRange) -> Result<(), String> {
+		let mut draw_options = match &material_range.draw_options {
+			Some(range_options) => {
+				range_options.read_draw_options()
+			}
+			None => {
+				ToonDrawOptions { index_start: material_range.index_start, index_count: material_range.index_count, ..ToonDrawOptions::default() }
+			}
+		};
+		let Some(mtoon) = material_range.mtoon.as_ref() else {
+			self.add_plain_textures(source, &mut draw_options, material_range)?;
+			self.draw_list.push(MtoonDrawEntry { draw_options, light_position: None, scroll_speed: [0.0; 2], maximum_outline_distance: None });
+			return Ok(());
+		};
+		self.add_mtoon_textures(source, &mut draw_options, mtoon)?;
+		let light_position = match self.light_list.iter().position(|light_entry| light_entry.material_index == material_range.material_index) {
+			Some(light_position) => {
+				light_position
+			}
+			None => {
+				let mut light_set = source.renderer.create_light_set();
+				apply_mtoon_light_response(light_set.get_light_response_mut(), mtoon);
+				self.light_list.push(MtoonLightEntry { material_index: material_range.material_index, light_set, description: mtoon.clone() });
+				self.light_list.len() - 1
+			}
+		};
+		let is_screen_outlined = is_mtoon_outlined(mtoon) && mtoon.outline_width_mode == MtoonOutlineWidthMode::ScreenCoordinates;
+		let maximum_outline_distance = if is_screen_outlined { Some(mtoon.outline_scaled_max_distance.unwrap_or(f64::INFINITY)) } else { None };
+		self.draw_list.push(MtoonDrawEntry { draw_options, light_position: Some(light_position), scroll_speed: mtoon.uv_scroll_speed, maximum_outline_distance });
+		Ok(())
+	}
+
+	//==============================================================================
+	/// MToon 이 아닌 재질의 텍스처. (바탕색과 빛남)
+	//==============================================================================
+	fn add_plain_textures(&mut self, source: &TextureSource, draw_options: &mut ToonDrawOptions<'static>, material_range: &ToonMaterialRange) -> Result<(), String> {
+		let create_reference = |image_index: Option<usize>| -> Option<MtoonTexture> { image_index.map(|image_index| MtoonTexture { image_index, ..MtoonTexture::default() }) };
+		draw_options.base_color_texture = self.read_image_texture(source, create_reference(material_range.base_color_image), true)?;
+		draw_options.emissive_texture = self.read_image_texture(source, create_reference(material_range.emissive_image), true)?;
+		if draw_options.emissive_texture.is_some() {
+			draw_options.emissive_color = encode_mtoon_color(material_range.emissive_factor, source.renderer.get_color_space());
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// MToon 의 텍스처. (그늘 색과 매트캡은 색을 곱해 굽고, 림 곱과 그늘 자리는 마스크 한 장으로, 굵기는 R 로 옮긴다)
+	//==============================================================================
+	fn add_mtoon_textures(&mut self, source: &TextureSource, draw_options: &mut ToonDrawOptions<'static>, mtoon: &MtoonDescription) -> Result<(), String> {
+		draw_options.base_color_texture = self.read_image_texture(source, mtoon.base_color_texture, true)?;
+		draw_options.shade_color_texture = self.read_shade_texture(source, mtoon)?;
+		draw_options.normal_texture = self.read_image_texture(source, mtoon.normal_texture, false)?;
+		// 매트캡은 되풀이하지 않는다.
+		let matcap_texture = mtoon.matcap_texture.map(|texture| MtoonTexture { is_repeated: false, ..texture });
+		draw_options.matcap_texture = self.read_factored_texture(source, matcap_texture, mtoon.matcap_factor)?;
+		draw_options.mask_texture = self.read_mask_texture(source, mtoon)?;
+		draw_options.outline_width_texture = self.read_outline_width_texture(source, mtoon)?;
+		// 빛남 색이 검으면 그림이 있어도 빛나지 않는다.
+		if is_color_given(mtoon.emissive_factor) {
+			draw_options.emissive_texture = self.read_image_texture(source, mtoon.emissive_texture, true)?;
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 이름으로 텍스처 찾기. (없으면 지어 담는다, 같은 그림을 여러 재질이 같이 쓴다)
+	//==============================================================================
+	fn read_cached_texture(&mut self, key: String, create_event: impl FnOnce() -> Result<GlTexture, String>) -> Result<Option<GlTexture>, String> {
+		if let Some(texture) = self.texture_table.get(&key) {
+			return Ok(Some(*texture));
+		}
+		let texture = create_event()?;
+		self.texture_table.insert(key, texture);
+		Ok(Some(texture))
+	}
+
+	//==============================================================================
+	/// 그림 그대로의 텍스처. (is_color_data 는 색이면 true, 노멀 같은 자료면 false, 그림이 없으면 None)
+	//==============================================================================
+	fn read_image_texture(&mut self, source: &TextureSource, texture: Option<MtoonTexture>, is_color_data: bool) -> Result<Option<GlTexture>, String> {
+		let Some((texture, pixels)) = source.read_pixels(texture) else {
+			return Ok(None);
+		};
+		let key = format!("image {} {} {} {}", texture.image_index, texture.is_repeated, texture.is_filtered, is_color_data);
+		self.read_cached_texture(key, || source.create_texture(pixels, ToonTextureOptions { is_repeated: texture.is_repeated, is_filtered: texture.is_filtered, is_color_data, ..ToonTextureOptions::default() }))
+	}
+
+	//==============================================================================
+	/// 그림에 선형 색을 곱해 구운 텍스처. (흰색이면 그림 그대로)
+	//==============================================================================
+	fn read_factored_texture(&mut self, source: &TextureSource, texture: Option<MtoonTexture>, factor: [f64; 3]) -> Result<Option<GlTexture>, String> {
+		if factor == [1.0; 3] {
+			return self.read_image_texture(source, texture, true);
+		}
+		let Some((texture, pixels)) = source.read_pixels(texture) else {
+			return Ok(None);
+		};
+		let key = format!("factor {} {} {} {:?}", texture.image_index, texture.is_repeated, texture.is_filtered, factor);
+		self.read_cached_texture(key, || {
+			let factored_pixels = multiply_mtoon_pixels(pixels, factor, source.renderer.get_color_space());
+			source.create_texture(&factored_pixels, ToonTextureOptions { is_repeated: texture.is_repeated, is_filtered: texture.is_filtered, ..ToonTextureOptions::default() })
+		})
+	}
+
+	//==============================================================================
+	/// 그늘 색 텍스처. (램프의 바닥 칸으로 낼 수 있으면 None, 그늘 그림이 없으면 그늘 색 한 화소)
+	//==============================================================================
+	fn read_shade_texture(&mut self, source: &TextureSource, mtoon: &MtoonDescription) -> Result<Option<GlTexture>, String> {
+		let shade = resolve_mtoon_shade(mtoon);
+		if !shade.is_texture_used {
+			return Ok(None);
+		}
+		if let Some(shade_texture) = self.read_factored_texture(source, mtoon.shade_multiply_texture, shade.texture_factor)? {
+			return Ok(Some(shade_texture));
+		}
+		self.read_cached_texture(format!("color {:?}", shade.texture_factor), || {
+			let white_pixels = MtoonPixels { width: 1, height: 1, data: vec![255; 4] };
+			let color_pixels = multiply_mtoon_pixels(&white_pixels, shade.texture_factor, source.renderer.get_color_space());
+			source.create_texture(&color_pixels, ToonTextureOptions { is_mipmapped: false, ..ToonTextureOptions::default() })
+		})
+	}
+
+	//==============================================================================
+	/// 림 곱과 그늘 자리를 담은 마스크 텍스처. (둘 다 없으면 None, 림도 매트캡도 없는 재질의 림 곱은 넣지 않는다)
+	//==============================================================================
+	fn read_mask_texture(&mut self, source: &TextureSource, mtoon: &MtoonDescription) -> Result<Option<GlTexture>, String> {
+		let is_matcap_multiplied = mtoon.is_matcap_rim_multiplied;
+		let is_rim_used = (mtoon.matcap_texture.is_some() && is_matcap_multiplied) || is_color_given(mtoon.parametric_rim_color_factor);
+		let rim_source = if is_rim_used { source.read_pixels(mtoon.rim_multiply_texture) } else { None };
+		let shift_source = source.read_pixels(mtoon.shading_shift_texture);
+		let Some((sampler, _)) = shift_source.or(rim_source) else {
+			return Ok(None);
+		};
+		let read_index = |mask_source: Option<(MtoonTexture, &MtoonPixels)>| -> Option<usize> { mask_source.map(|(texture, _)| texture.image_index) };
+		let key = format!("mask {:?} {:?} {} {} {} {}", read_index(rim_source), read_index(shift_source), mtoon.shading_shift_texture_scale < 0.0, is_matcap_multiplied, sampler.is_repeated, sampler.is_filtered);
+		self.read_cached_texture(key, || {
+			let mask_pixels = pack_mtoon_mask_pixels(rim_source.map(|(_, pixels)| pixels), shift_source.map(|(_, pixels)| pixels), mtoon.shading_shift_texture_scale, source.renderer.get_color_space(), is_matcap_multiplied).ok_or_else(|| String::from("마스크 그림이 비었다."))?;
+			source.create_texture(&mask_pixels, ToonTextureOptions { is_repeated: sampler.is_repeated, is_filtered: sampler.is_filtered, is_color_data: false, ..ToonTextureOptions::default() })
+		})
+	}
+
+	//==============================================================================
+	/// 바깥선 굵기 텍스처. (바깥선이 없는 재질은 None)
+	//==============================================================================
+	fn read_outline_width_texture(&mut self, source: &TextureSource, mtoon: &MtoonDescription) -> Result<Option<GlTexture>, String> {
+		let Some((texture, pixels)) = source.read_pixels(mtoon.outline_width_multiply_texture).filter(|_| is_mtoon_outlined(mtoon)) else {
+			return Ok(None);
+		};
+		let key = format!("outline {} {} {} {}", texture.image_index, mtoon.outline_width_channel, texture.is_repeated, texture.is_filtered);
+		self.read_cached_texture(key, || {
+			let width_pixels = read_mtoon_outline_width_pixels(pixels, mtoon.outline_width_channel);
+			source.create_texture(&width_pixels, ToonTextureOptions { is_repeated: texture.is_repeated, is_filtered: texture.is_filtered, is_color_data: false, ..ToonTextureOptions::default() })
+		})
+	}
+
+	//==============================================================================
+	/// 그리기 꼴 목록 반환. (원본 getDrawOptionsList, 원본은 늘 같은 객체를 주고 러스트는 부를 때마다 지금 값을 담아 준다)
+	///
+	/// # 돌려줌
+	/// load 에 준 재질 범위와 같은 차례의 그리기 꼴. (빛 묶음을 이 묶음에서 빌린다, 더할 칸은 ToonDrawOptions { joint_matrices, ..draw_options })
+	//==============================================================================
+	pub fn get_draw_options_list(&self) -> Vec<ToonDrawOptions<'_>> {
+		self.draw_list.iter().map(|draw_entry| {
+			let mut draw_options: ToonDrawOptions<'_> = draw_entry.draw_options;
+			draw_options.light_set = draw_entry.light_position.map(|light_position| &self.light_list[light_position].light_set);
+			draw_options
+		}).collect()
+	}
+
+	//==============================================================================
+	/// 갱신. (흐르는 텍스처를 옮기고 렌더러의 기본 빛을 따라간다, 기본 빛을 고친 뒤 그리기 전에 프레임마다 한 번)
+	///
+	/// # 인자
+	/// - `renderer`: 기본 빛을 읽을 렌더러. (load 에 준 것)
+	/// - `delta_time`: 앞 갱신에서 지난 시간. (초)
+	//==============================================================================
+	pub fn update(&mut self, renderer: &ToonRenderer, delta_time: f64) {
+		for draw_entry in self.draw_list.iter_mut() {
+			for axis in 0..2 {
+				// 되풀이 하나 안에 두어 오래 돌려도 자리의 정밀도를 잃지 않는다.
+				let offset = &mut draw_entry.draw_options.uv_transform[axis];
+				*offset = (*offset + draw_entry.scroll_speed[axis] * delta_time) % 1.0;
+			}
+		}
+		self.update_lights(renderer);
+	}
+
+	//==============================================================================
+	/// 재질마다의 빛 묶음을 렌더러의 기본 빛에 맞추기. (판 번호가 바뀌었을 때만)
+	//==============================================================================
+	fn update_lights(&mut self, renderer: &ToonRenderer) {
+		let scene_light_set = renderer.get_light_set();
+		let scene_environment = scene_light_set.get_light_environment();
+		let scene_response = scene_light_set.get_light_response();
+		let environment_key = Some((scene_environment.get_version(), scene_environment.get_environment_version()));
+		let response_version = Some(scene_response.get_version());
+		if environment_key != self.environment_key {
+			for light_entry in self.light_list.iter_mut() {
+				let light_environment = light_entry.light_set.get_light_environment_mut();
+				light_environment.copy_from(scene_environment);
+				apply_mtoon_ambient_light(light_environment, &light_entry.description);
+			}
+			self.environment_key = environment_key;
+		}
+		if response_version != self.response_version {
+			for light_entry in self.light_list.iter_mut() {
+				let light_response = light_entry.light_set.get_light_response_mut();
+				light_response.set_light_model(scene_response.get_light_model());
+				light_response.set_light_intensity_limited(scene_response.is_light_intensity_limited());
+				light_response.set_environment_diffuse(scene_response.is_environment_diffuse());
+				light_response.set_light_probe_diffuse(scene_response.is_light_probe_diffuse());
+				light_response.set_lightmap_diffuse(scene_response.is_lightmap_diffuse());
+			}
+			self.response_version = response_version;
+		}
+	}
+
+	//==============================================================================
+	/// 화면 비율 바깥선의 굵기 맞추기. (outline_width_mode 가 ScreenCoordinates 인 재질만, 모형 하나에 거리 하나)
+	/// - 껍데기는 비율을 그대로 길이로 지었다. 그 거리에서 화면 높이에 드는 길이를 배로 준다. 모형 안의 앞뒤는 거리가 달라도 같은 굵기다.
+	/// - VRM 0.x 의 재질은 _OutlineScaledMaxDistance 보다 멀면 그 거리의 길이로 멈춰 멀수록 가늘어진다.
+	///
+	/// # 인자
+	/// - `distance`: 카메라에서 모형까지의 거리. (모형을 키워 그리면 그 배로 나눈 값)
+	/// - `field_of_view`: 세로 시야각. (라디안)
+	//==============================================================================
+	pub fn update_screen_outline(&mut self, distance: f64, field_of_view: f64) {
+		for draw_entry in self.draw_list.iter_mut() {
+			if let Some(maximum_distance) = draw_entry.maximum_outline_distance {
+				draw_entry.draw_options.outline_width_scale = 2.0 * distance.min(maximum_distance) * (field_of_view / 2.0).tan();
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 지은 텍스처 지우기. (그리기 꼴은 더 쓰지 않는다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `renderer`: load 에 준 렌더러.
+	//==============================================================================
+	pub fn destroy(&mut self, gl: &GlContext, renderer: &ToonRenderer) {
+		for (_, texture) in self.texture_table.drain() {
+			renderer.delete_texture(gl, texture);
+		}
+		self.light_list.clear();
+		self.draw_list.clear();
+	}
+}
+
+//==============================================================================
+/// 재질 범위가 쓰는 그림 차례들. (read_glb_images 의 차례)
+//==============================================================================
+fn read_image_indices(material_range: &ToonMaterialRange) -> Vec<usize> {
+	let Some(mtoon) = material_range.mtoon.as_ref() else {
+		return [material_range.base_color_image, material_range.emissive_image].into_iter().flatten().collect();
+	};
+	let textures = [mtoon.base_color_texture, mtoon.shade_multiply_texture, mtoon.emissive_texture, mtoon.normal_texture, mtoon.shading_shift_texture, mtoon.rim_multiply_texture, mtoon.matcap_texture, mtoon.outline_width_multiply_texture];
+	textures.into_iter().flatten().map(|texture| texture.image_index).collect()
+}
