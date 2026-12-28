@@ -31,6 +31,8 @@ pub(crate) const FOLIAGE_VALUE_COUNT: usize = 12;
 const COORDINATE_LIMIT: f64 = 1000000.0;
 /// 배율의 한계.
 const SCALE_LIMIT: f64 = 1000.0;
+/// 가장 작은 높이 배율. (f32 로 담은 값을 다시 읽을 때도 같은 자리에서 가르게 f32 로 맞춘 값)
+const MINIMUM_HEIGHT_SCALE: f64 = 0.00005f32 as f64;
 /// 칸 한 변의 한계. (미터)
 const CELL_SIZE_LIMIT: f64 = 4096.0;
 /// 칸 번호를 수 하나로 잇는 값. (번호의 절댓값은 COORDINATE_LIMIT 을 넘지 않는다)
@@ -186,7 +188,7 @@ fn create_values(position: [f64; 3], rotation: [f64; 4], width_scale: f64, heigh
 	if !position.iter().all(|value| value.abs() <= COORDINATE_LIMIT) || !rotation.iter().chain(&tint).all(|value| value.is_finite()) {
 		return None;
 	}
-	if !(width_scale >= 0.001 && width_scale <= SCALE_LIMIT && height_scale >= 0.00005 && height_scale <= SCALE_LIMIT * 2.0) {
+	if !(width_scale >= 0.001 && width_scale <= SCALE_LIMIT && height_scale >= MINIMUM_HEIGHT_SCALE && height_scale <= SCALE_LIMIT * 2.0) {
 		return None;
 	}
 	let length = (rotation[0] * rotation[0] + rotation[1] * rotation[1] + rotation[2] * rotation[2] + rotation[3] * rotation[3]).sqrt();
@@ -1101,6 +1103,8 @@ pub struct FoliageData {
 	next_id: u32,
 	/// 바뀔 때마다 오른다.
 	generation: u64,
+	/// 칸을 지을 때마다 오른다. (칸의 generation, 종류가 달라도 겹치지 않아 종류의 번호가 밀려도 그리는 쪽이 다른 칸으로 안다)
+	cell_serial: u64,
 }
 
 impl Clone for FoliageData {
@@ -1108,7 +1112,7 @@ impl Clone for FoliageData {
 	/// 베끼기. (고유 번호는 새로 받아 그리는 쪽이 다른 자료로 안다)
 	//==============================================================================
 	fn clone(&self) -> Self {
-		Self { identity: NEXT_IDENTITY.fetch_add(1, Ordering::Relaxed), cell_size: self.cell_size, types: self.types.clone(), cell_table: self.cell_table.clone(), next_id: self.next_id, generation: self.generation }
+		Self { identity: NEXT_IDENTITY.fetch_add(1, Ordering::Relaxed), cell_size: self.cell_size, types: self.types.clone(), cell_table: self.cell_table.clone(), next_id: self.next_id, generation: self.generation, cell_serial: self.cell_serial }
 	}
 }
 
@@ -1135,7 +1139,7 @@ impl FoliageData {
 		if !(1.0..=CELL_SIZE_LIMIT).contains(&cell_size) {
 			return None;
 		}
-		Some(Self { identity: NEXT_IDENTITY.fetch_add(1, Ordering::Relaxed), cell_size, types: Vec::new(), cell_table: HashMap::new(), next_id: 1, generation: 1 })
+		Some(Self { identity: NEXT_IDENTITY.fetch_add(1, Ordering::Relaxed), cell_size, types: Vec::new(), cell_table: HashMap::new(), next_id: 1, generation: 1, cell_serial: 0 })
 	}
 
 	//==============================================================================
@@ -2004,7 +2008,8 @@ impl FoliageData {
 			let store = &mut self.types[type_index];
 			let cell = store.cells.entry(key).or_default();
 			let previous_count = cell.ids.len();
-			cell.rebuild(&removed_ids, added, added_indexes, self.generation);
+			self.cell_serial += 1;
+			cell.rebuild(&removed_ids, added, added_indexes, self.cell_serial);
 			store.count = store.count + cell.ids.len() - previous_count;
 			if cell.ids.is_empty() {
 				store.cells.remove(&key);
@@ -2247,5 +2252,42 @@ pub(crate) mod tests {
 		assert_eq!(foliage_data.get_type(0).unwrap().name, "B");
 		assert_eq!(foliage_data.get_instance(id).unwrap().type_index, 0);
 		assert!(foliage_data.insert_type(0, &settings) && foliage_data.revert_change(&change) && foliage_data.write_bytes() == after);
+	}
+
+	//==============================================================================
+	/// 받아들인 배율의 양 끝이 저장한 뒤에도 읽히는지. (f32 로 담으며 하한보다 작아지는 값이 있다)
+	//==============================================================================
+	#[test]
+	fn accepted_scales_can_be_read_back() {
+		let mut foliage_data = FoliageData::create(8.0).unwrap();
+		foliage_data.add_type(&FoliageType::default());
+		let mut instance = FoliageInstance::new(Vector3::create(0.0, 0.0, 0.0));
+		for (width_scale, height_scale) in [(0.001, 0.00005), (1000.0, 2000.0)] {
+			instance.width_scale = width_scale;
+			instance.height_scale = height_scale;
+			assert!(foliage_data.add_instance(0, &instance).is_some());
+		}
+		instance.height_scale = 0.00004;
+		assert!(foliage_data.add_instance(0, &instance).is_none());
+		assert_eq!(FoliageData::create_from_bytes(&foliage_data.write_bytes()).map(|loaded| loaded.get_instance_count(None)), Some(2));
+	}
+
+	//==============================================================================
+	/// 한 번에 고친 칸들도 저마다 다른 번호를 갖는지. (종류를 빼면 뒤 종류가 앞 번호로 오니, 같은 번호면 그리는 쪽이 뺀 종류의 칸을 그대로 그린다)
+	//==============================================================================
+	#[test]
+	fn cells_changed_together_have_their_own_generations() {
+		let mut foliage_data = FoliageData::create(32.0).unwrap();
+		for type_index in 0..2 {
+			foliage_data.add_type(&FoliageType::default());
+			for x in [2.0, 40.0] {
+				foliage_data.add_instance(type_index, &FoliageInstance::new(Vector3::create(x, 0.0, 4.0 + type_index as f64 * 10.0))).unwrap();
+			}
+		}
+		let mut raised_ground = TerrainData::create(&TerrainDataOptions { width: 128.0, depth: 128.0, ..TerrainDataOptions::default() }).unwrap();
+		raised_ground.get_heights_mut().fill(0.5);
+		foliage_data.snap_to_surface(&raised_ground, None, None).unwrap();
+		let generation_set: HashSet<u64> = (0..2).flat_map(|type_index| foliage_data.read_type_cells(type_index).values().map(|cell| cell.generation)).collect();
+		assert_eq!(generation_set.len(), 4);
 	}
 }

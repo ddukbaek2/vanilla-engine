@@ -830,6 +830,13 @@ pub struct SkinnedVertexLayout {
 }
 
 //==============================================================================
+/// 지은 재질들 지우기. (모형을 올리다 실패했을 때 앞서 지은 것의 텍스처를 남기지 않는다)
+//==============================================================================
+fn destroy_materials(gl: &crate::GlContext, material_list: &[Rc<LitMaterial>]) {
+	material_list.iter().for_each(|material| material.destroy(gl));
+}
+
+//==============================================================================
 /// 정점 버퍼 하나 짓고 올리기. (한 번 올려 오래 그린다)
 //==============================================================================
 fn upload_vertex_buffer(gl: &crate::GlContext, byte_slice: &[u8]) -> Result<GlBuffer, String> {
@@ -3061,14 +3068,14 @@ impl SkinnedModel {
 		self.destroy(gl);
 		let mut material_list = Vec::with_capacity(material_description_list.len());
 		for material_description in material_description_list.iter() {
-			let material = LitMaterial::create_from_description_with_reference(gl, shader_program.clone(), material_description)?;
+			let material = LitMaterial::create_from_description_with_reference(gl, shader_program.clone(), material_description).inspect_err(|_| destroy_materials(gl, &material_list))?;
 			// 모형 파일의 바탕색과 빛남 그림은 sRGB 다. 값 그대로 올린 것(is_color_data 를 켜지 않은 것)은 공통 길의 셰이더가 푼다. (전용 길은 값 그대로 읽는다)
 			let is_encoded = |image_description: &Option<ImageDescription>| image_description.as_ref().is_some_and(|image_description| !image_description.is_color_data);
 			material.mark_encoded_color_textures(is_encoded(&material_description.base_color_image), is_encoded(&material_description.emissive_image));
 			material_list.push(Rc::new(material));
 		}
 		let default_description = MaterialDescription { is_double_sided: self.is_default_material_double_sided, ..LitMaterial::create_default_description() };
-		let default_material = Rc::new(LitMaterial::create_from_description_with_reference(gl, shader_program.clone(), &default_description)?);
+		let default_material = Rc::new(LitMaterial::create_from_description_with_reference(gl, shader_program.clone(), &default_description).inspect_err(|_| destroy_materials(gl, &material_list))?);
 
 		// 공통 길의 셰이더가 읽지만 스킨 모형의 꼭짓점에 없는 어트리뷰트의 값. (드로어블이 모두 같이 쓰는 작은 버퍼 하나)
 		let constant_attribute_buffer = create_constant_attribute_buffer(gl)?;

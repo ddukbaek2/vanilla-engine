@@ -5,7 +5,7 @@
 //==============================================================================
 use super::navigationavoidance3d::{NavigationEncounter3D, NavigationPlaneSet3D};
 use super::navigationmesh3d::NavigationMesh3D;
-use super::navigationquery3d::{collect_walls, find_corridor, move_along_surface, pull_string, NavigationCorridor3D, NavigationPathPoint3D, NavigationPoint3D, NavigationQueryFilter3D};
+use super::navigationquery3d::{cast_ray, collect_walls, find_corridor, move_along_surface, pull_string, NavigationCorridor3D, NavigationPathPoint3D, NavigationPoint3D, NavigationQueryFilter3D};
 use super::navigationtile3d::{compute_segment_amount, POLYGON_RANGE};
 use crate::base::vector3::Vector3;
 use crate::physics3d::physicsmath3d::{choose_usable_number, is_usable_number, is_usable_vector};
@@ -886,7 +886,7 @@ impl NavigationCrowd3D {
 		}
 		self.find_paths(mesh);
 		for index in 0..self.agent_list.len() {
-			self.steer_agent(index, time_step);
+			self.steer_agent(mesh, index, time_step);
 		}
 		self.collect_neighbors();
 		for index in 0..self.agent_list.len() {
@@ -931,7 +931,7 @@ impl NavigationCrowd3D {
 	//==============================================================================
 	/// 길의 다음 모서리로 가는 속도 정하기.
 	//==============================================================================
-	fn steer_agent(&mut self, index: usize, time_step: f64) {
+	fn steer_agent(&mut self, mesh: &NavigationMesh3D, index: usize, time_step: f64) {
 		let agent = &mut self.agent_list[index];
 		agent.desired_x = 0.0;
 		agent.desired_z = 0.0;
@@ -979,6 +979,14 @@ impl NavigationCrowd3D {
 			}
 			if distance > reach || corner.link_id != 0 || corner_index + 1 >= corner_list.len() {
 				break (offset_x, offset_z, distance);
+			}
+			if distance > 0.001 {
+				// 모서리를 아직 돌지 못해 다음 모서리가 벽에 가렸으면 끝까지 간다. (건너뛰면 벽에 붙어 멈춘다)
+				let next = corner_list[corner_index + 1].position;
+				let place = agent.get_point();
+				if cast_ray(mesh, &place, next.x, next.z, &agent.filter).is_hit {
+					break (offset_x, offset_z, distance);
+				}
 			}
 			corner_index += 1;
 		};

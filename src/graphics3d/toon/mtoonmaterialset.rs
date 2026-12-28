@@ -576,7 +576,7 @@ impl MtoonMaterialSet {
 	}
 
 	//==============================================================================
-	/// 지은 텍스처 지우기. (그리기 꼴은 더 쓰지 않는다)
+	/// 지은 텍스처와 이 묶음의 재질로 지은 프로그램 지우기. (그리기 꼴은 더 쓰지 않는다, 프로그램은 렌더러가 다음 프레임을 시작할 때 지운다)
 	///
 	/// # 인자
 	/// - `gl`: GL 컨텍스트.
@@ -585,6 +585,9 @@ impl MtoonMaterialSet {
 	pub fn destroy(&mut self, gl: &GlContext, renderer: &ToonRenderer) {
 		for (_, texture) in self.texture_table.drain() {
 			renderer.delete_texture(gl, texture);
+		}
+		if let Some(toon_material) = self.toon_material.take() {
+			renderer.release_material(&toon_material); // 움직이는 재질도 이것을 베낀 것이라 번호가 같다.
 		}
 		self.light_list.clear();
 		self.draw_list.clear();

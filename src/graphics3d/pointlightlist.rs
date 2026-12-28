@@ -14,6 +14,7 @@ use crate::graphics3d::shader::{ShaderPassSources, ShaderProgramRequest};
 use crate::core::graphic::{GlBuffer, GlVertexArray};
 use crate::GlContext;
 use std::cell::Cell;
+use std::collections::VecDeque;
 
 /// 장면 낱말(빛 낱말)에 싣는, 물체마다의 점광 번호 목록을 도는 몸의 비트. (셰이더의 키워드는 아래 22 비트만 쓴다)
 pub(crate) const POINT_LIGHT_LIST_KEYWORD_BIT: u32 = 1 << 31;
@@ -36,8 +37,10 @@ const POINT_LIGHT_FLOAT_COUNT: usize = 16;
 const POINT_LIGHT_INDEX_SCALE: u32 = 4096;
 /// 빈 자리의 번호.
 const POINT_LIGHT_INDEX_NONE: u32 = 4095;
-/// 기억할 장면 빛 수. (넘으면 가장 먼저 넣은 것부터 버린다)
-const POINT_LIGHT_RECORD_MAXIMUM: usize = 16;
+/// 처음에 기억할 장면 빛 수. (넘으면 가장 오래 읽지 않은 것부터 버리고, 버린 것을 다시 읽으면 두 배로 늘린다)
+const POINT_LIGHT_RECORD_LIMIT: usize = 16;
+/// 버린 것으로 기억할 장면 빛 번호 수. (넘으면 가장 먼저 버린 것부터 잊는다)
+const POINT_LIGHT_DROPPED_MAXIMUM: usize = 1024;
 /// 닿는지 볼 때 반지름의 합에 곱할 여유. (Renderer3D 의 물체별 빛 목록과 같은 값)
 const POINT_LIGHT_REACH_SCALE: f64 = 1.001;
 /// 더할 여유. (월드 단위)
@@ -219,6 +222,8 @@ pub(crate) struct PointLightRecord {
 	serial: u64,
 	buffers: [Option<GlBuffer>; 2],
 	uploaded_serial: u64,
+	/// 마지막으로 읽은 때의 번호. (PointLightList::read_serial)
+	read_serial: u64,
 }
 
 impl PointLightRecord {
@@ -393,13 +398,27 @@ impl SelectedPointLights {
 //==============================================================================
 /// 장면 빛마다 고르기에 쓸 값과 유니폼 블록 둘을 기억하는 것. (원본 PointLightList, 점광, 렌더 원점, 점광 그림자의 칸이 바뀔 때만 다시 쓴다)
 //==============================================================================
-#[derive(Default)]
 pub(crate) struct PointLightList {
-	/// 넣은 차례의 칸.
+	/// 장면 빛마다의 칸.
 	record_list: Vec<PointLightRecord>,
+	/// 기억할 장면 빛 수. (한 프레임에 쓰는 빛 묶음이 더 많으면 는다)
+	record_limit: usize,
+	/// 자리가 모자라 버린 장면 빛 번호. (다시 읽으면 자리가 모자란 것이다)
+	dropped_id_list: VecDeque<u32>,
+	/// 칸을 읽을 때마다 오르는 번호.
+	read_serial: u64,
 	/// 지금 바인딩 자리에 블록을 묶은 장면 빛의 번호. (None 이면 모름)
 	bound_light_environment_id: Option<u32>,
 	serial: u64,
+}
+
+impl Default for PointLightList {
+	//==============================================================================
+	/// 빈 목록.
+	//==============================================================================
+	fn default() -> PointLightList {
+		PointLightList { record_list: Vec::new(), record_limit: POINT_LIGHT_RECORD_LIMIT, dropped_id_list: VecDeque::new(), read_serial: 0, bound_light_environment_id: None, serial: 0 }
+	}
 }
 
 impl PointLightList {
@@ -410,6 +429,7 @@ impl PointLightList {
 		for record in self.record_list.drain(..) {
 			PointLightList::delete_buffers(gl, &record);
 		}
+		self.dropped_id_list.clear();
 		self.bound_light_environment_id = None;
 	}
 
@@ -427,6 +447,14 @@ impl PointLightList {
 	//==============================================================================
 	pub(crate) fn forget_binding(&mut self) {
 		self.bound_light_environment_id = None;
+	}
+
+	//==============================================================================
+	/// 기억하는 장면 빛 수. (시험이 본다)
+	//==============================================================================
+	#[cfg(test)]
+	pub(crate) fn get_record_count(&self) -> usize {
+		self.record_list.len()
 	}
 
 	//==============================================================================
@@ -454,18 +482,14 @@ impl PointLightList {
 				record_index
 			}
 			None => {
-				if self.record_list.len() >= POINT_LIGHT_RECORD_MAXIMUM {
-					let oldest_record = self.record_list.remove(0);
-					PointLightList::delete_buffers(gl, &oldest_record);
-					if self.bound_light_environment_id == Some(oldest_record.light_environment_id) {
-						self.bound_light_environment_id = None;
-					}
-				}
-				self.record_list.push(PointLightRecord { light_environment_id, point_light_version: None, render_origin: [0.0; 3], shadow_slots: Vec::new(), values: Vec::new(), serial: 0, buffers: [None; 2], uploaded_serial: 0 });
+				self.reserve_record(gl, light_environment_id);
+				self.record_list.push(PointLightRecord { light_environment_id, point_light_version: None, render_origin: [0.0; 3], shadow_slots: Vec::new(), values: Vec::new(), serial: 0, buffers: [None; 2], uploaded_serial: 0, read_serial: 0 });
 				self.record_list.len() - 1
 			}
 		};
+		self.read_serial += 1;
 		let record = &mut self.record_list[record_index];
+		record.read_serial = self.read_serial;
 		let point_light_version = Some(light_environment.get_point_light_version());
 		if record.point_light_version == point_light_version && record.render_origin == render_origin && record.shadow_slots.iter().copied().eq(shadow_slots.clone()) {
 			return record_index;
@@ -490,6 +514,35 @@ impl PointLightList {
 		self.serial += 1;
 		record.serial = self.serial;
 		record_index
+	}
+
+	//==============================================================================
+	/// 새 칸의 자리 비우기. (원본 reserveRecord, 꽉 찼으면 가장 오래 읽지 않은 칸을 버린다)
+	/// - 버린 장면 빛이 다시 오면 번갈아 쓰는 빛 묶음이 자리보다 많은 것이라 자리를 늘린다. (재질마다 빛 묶음이 있는 모형, 늘리지 않으면 프레임마다 버리고 다시 짓는다)
+	///
+	/// # 인자
+	/// - `light_environment_id`: 새로 넣을 장면 빛 번호.
+	//==============================================================================
+	fn reserve_record(&mut self, gl: &GlContext, light_environment_id: u32) {
+		if let Some(position) = self.dropped_id_list.iter().position(|dropped_id| *dropped_id == light_environment_id) {
+			self.dropped_id_list.remove(position);
+			self.record_limit = self.record_limit.max(self.record_list.len() * 2);
+		}
+		if self.record_list.len() < self.record_limit {
+			return;
+		}
+		let Some(oldest_index) = (0..self.record_list.len()).min_by_key(|record_index| self.record_list[*record_index].read_serial) else {
+			return;
+		};
+		let oldest_record = self.record_list.remove(oldest_index);
+		PointLightList::delete_buffers(gl, &oldest_record);
+		if self.bound_light_environment_id == Some(oldest_record.light_environment_id) {
+			self.bound_light_environment_id = None;
+		}
+		self.dropped_id_list.push_back(oldest_record.light_environment_id);
+		if self.dropped_id_list.len() > POINT_LIGHT_DROPPED_MAXIMUM {
+			self.dropped_id_list.pop_front();
+		}
 	}
 
 	//==============================================================================

@@ -118,7 +118,7 @@ pub(crate) fn ray_cast_shape(data: &Shape3D, origin_x: f64, origin_y: f64, origi
 				return false;
 			}
 		}
-		else if denominator < 0.0 && numerator < lower * denominator {
+		else if denominator < 0.0 && (numerator < lower * denominator || (numerator == 0.0 && hit_face == NO_INDEX)) {
 			lower = numerator / denominator;
 			hit_face = face;
 		}
@@ -132,6 +132,7 @@ pub(crate) fn ray_cast_shape(data: &Shape3D, origin_x: f64, origin_y: f64, origi
 	if hit_face == NO_INDEX {
 		return false;
 	}
+	lower = js_max(0.0, lower);
 	write_hit(work, lower, origin_x + lower * translation_x, origin_y + lower * translation_y, origin_z + lower * translation_z, shape.normals[hit_face * 3], shape.normals[hit_face * 3 + 1], shape.normals[hit_face * 3 + 2]);
 	true
 }

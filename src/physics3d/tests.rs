@@ -1420,6 +1420,149 @@ fn physics3d_events() {
 }
 
 //==============================================================================
+/// 두 상자의 거리는 답의 법선으로 잰 틈과 같다. (그 틈은 참 거리의 아래 한계다)
+//==============================================================================
+#[test]
+fn physics3d_distance() {
+	fn random(state: &mut u32, low: f64, high: f64) -> f64 {
+		low + (high - low) * next_random(state)
+	}
+	fn create_corners(state: &mut u32) -> [f64; 24] {
+		let parts = [0; 4].map(|_| random(state, -1.0, 1.0));
+		let length = parts.iter().map(|value| value * value).sum::<f64>().sqrt();
+		let rotation = Quaternion::create(parts[0] / length, parts[1] / length, parts[2] / length, parts[3] / length);
+		let half = [0; 3].map(|_| random(state, 0.1, 2.0));
+		let mut corners = [0.0; 24];
+		for index in 0..8 {
+			let side = |axis: usize| if index >> axis & 1 != 0 { half[axis] } else { -half[axis] };
+			let corner = PhysicsMath3D::rotate_vector(rotation, vector(side(0), side(1), side(2)));
+			corners[index * 3..index * 3 + 3].copy_from_slice(&to_array(corner));
+		}
+		corners
+	}
+	let mut state = 5u32;
+	let mut work = distance3d::DistanceWork3D::default();
+	let mut apart_count = 0;
+	let mut worst: f64 = 0.0;
+	for _ in 0..100000 {
+		let first = create_corners(&mut state);
+		let second = create_corners(&mut state);
+		let direction = [0; 3].map(|_| random(&mut state, -1.0, 1.0));
+		let scale = random(&mut state, 0.0, 5.0) / direction.iter().map(|value| value * value).sum::<f64>().sqrt();
+		let offset = direction.map(|value| value * scale);
+		distance3d::compute_distance(&first, 8, &second, 8, offset[0], offset[1], offset[2], &mut work);
+		if work.distance == 0.0 {
+			continue;
+		}
+		apart_count += 1;
+		let mut highest = f64::NEG_INFINITY;
+		let mut lowest = f64::INFINITY;
+		for index in (0..24).step_by(3) {
+			highest = highest.max(first[index] * work.normal_x + first[index + 1] * work.normal_y + first[index + 2] * work.normal_z);
+			lowest = lowest.min((second[index] + offset[0]) * work.normal_x + (second[index + 1] + offset[1]) * work.normal_y + (second[index + 2] + offset[2]) * work.normal_z);
+		}
+		worst = worst.max((work.distance - (lowest - highest)).abs());
+	}
+	assert!(apart_count > 40000, "떨어진 짝 {apart_count}");
+	assert!(worst < 0.000001, "틈과 거리의 차이 {worst}");
+}
+
+//==============================================================================
+/// 겉면에서 안으로 쏜 광선은 어느 모양이든 몫 0 으로 맞고, 밖으로 쏜 것은 맞지 않는다.
+//==============================================================================
+#[test]
+fn physics3d_ray_surface() {
+	let pyramid = ConvexHull3D::make_hull(&[vector(-1.0, 1.0, -1.0), vector(1.0, 1.0, -1.0), vector(1.0, 1.0, 1.0), vector(-1.0, 1.0, 1.0), vector(0.0, -1.0, 0.0)], 32).expect("다면체");
+	let geometry_list: Vec<ShapeGeometry3D> = vec![
+		Box3D::make_box(1.0, 1.0, 1.0).into(),
+		pyramid.into(),
+		Sphere3D::create(Vector3::zero(), 1.0).into(),
+		Capsule3D::create(vector(-1.0, 0.0, 0.0), vector(1.0, 0.0, 0.0), 1.0).into(),
+	];
+	let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	let filter = QueryFilter3D::new();
+	for (index, geometry) in geometry_list.into_iter().enumerate() {
+		let x = index as f64 * 10.0;
+		let shape_id = create_body(&mut world, BodyType3D::Static, vector(x, 0.0, 0.0), geometry, &Options::default()).1;
+		let hit = world.cast_ray_closest(vector(x, 1.0, 0.0), vector(0.0, -5.0, 0.0), &filter).expect("안으로");
+		assert_eq!((hit.shape_id, hit.fraction), (shape_id, 0.0), "안으로 {index}");
+		check_near(&to_array(hit.normal), &[0.0, 1.0, 0.0], 1e-12, "법선");
+		assert!(world.cast_ray_closest(vector(x, 1.0, 0.0), vector(0.0, 5.0, 0.0), &filter).is_none(), "밖으로 {index}");
+	}
+}
+
+//==============================================================================
+/// 걸음 사이에 없앤 모양의 닿기 끝과 센서 나감도 다음 걸음의 사건에 한 번 든다.
+//==============================================================================
+#[test]
+fn physics3d_end_events() {
+	for is_shape_only in [false, true] {
+		let mut world_definition = WorldDefinition3D::new(1.0);
+		world_definition.gravity = Vector3::zero();
+		let mut world = PhysicsWorld3D::new(&world_definition);
+		let mut sensor_definition = ShapeDefinition3D::new();
+		sensor_definition.is_sensor = true;
+		let sensor_options = Options {
+			shape: Some(sensor_definition),
+			..Options::default()
+		};
+		let cube = Box3D::make_box(0.5, 0.5, 0.5);
+		let sensor = create_body(&mut world, BodyType3D::Static, Vector3::zero(), Box3D::make_box(3.0, 3.0, 3.0), &sensor_options).1;
+		let wall = create_body(&mut world, BodyType3D::Static, vector(-1.0, 0.0, 0.0), cube, &Options::default()).1;
+		let (visitor_body, visitor) = create_body(&mut world, BodyType3D::Dynamic, vector(-0.001, 0.0, 0.0), cube, &Options::default());
+		world.step(STEP, 4);
+		assert_eq!((world.get_contact_begin_events().len(), world.get_sensor_begin_events().len()), (1, 1));
+		if is_shape_only {
+			world.destroy_shape(visitor);
+		}
+		else {
+			world.destroy_body(visitor_body);
+		}
+		world.step(STEP, 4);
+		assert_eq!((world.get_contact_end_events().len(), world.get_sensor_end_events().len()), (1, 1));
+		let contact_end = world.get_contact_end_events()[0];
+		let pair = [contact_end.shape_id_a, contact_end.shape_id_b];
+		assert!(pair.contains(&wall) && pair.contains(&visitor));
+		assert_eq!(world.get_sensor_end_events()[0], SensorEvent3D {
+			sensor_shape_id: sensor,
+			visitor_shape_id: visitor,
+		});
+		world.step(STEP, 4);
+		assert_eq!((world.get_contact_end_events().len(), world.get_sensor_end_events().len()), (0, 0));
+	}
+}
+
+//==============================================================================
+/// 잠든 몸의 받침을 옮기거나 거르면 깨어 떨어진다.
+//==============================================================================
+#[test]
+fn physics3d_wake_support() {
+	for body_type in [BodyType3D::Static, BodyType3D::Kinematic] {
+		for is_filtered in [false, true] {
+			let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+			let (support, support_shape) = create_body(&mut world, body_type, vector(0.0, -0.5, 0.0), Box3D::make_box(5.0, 0.5, 5.0), &Options::default());
+			let sleeper = drop_body(&mut world, vector(0.0, 0.5, 0.0), Box3D::make_box(0.5, 0.5, 0.5));
+			for _ in 0..200 {
+				world.step(STEP, 4);
+			}
+			assert!(!world[sleeper].is_awake());
+			if is_filtered {
+				let mut filter = CollisionFilter3D::new();
+				filter.mask_bits = 0;
+				world.get_shape_mut(support_shape).expect("모양").set_filter(&filter);
+			}
+			else {
+				world[support].set_transform(vector(0.0, -50.0, 0.0), Quaternion::identity());
+			}
+			for _ in 0..60 {
+				world.step(STEP, 4);
+			}
+			assert!(world[sleeper].get_position().y < -4.0, "떨어짐 {is_filtered} {}", world[sleeper].get_position().y);
+		}
+	}
+}
+
+//==============================================================================
 /// 축 잠금, 중력 배율, 감쇠, 힘과 돌림힘, 운동학 몸, 거르기.
 //==============================================================================
 #[test]

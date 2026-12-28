@@ -779,6 +779,12 @@ fn check_released(target: &Target) {
 	let failed_text = Scene3D::create_from_files(gl, &json!({ "kind": "scene3d", "version": 1, "objects": [{ "name": "ball", "mesh": { "type": "sphere" } }, { "name": "fox", "model": "missing.glb" }] }).to_string(), read_file).expect_err("없는 모형");
 	check(failed_text.contains("missing.glb"), &format!("없는 모형의 오류: {}", failed_text));
 	assert_eq!(read_live_counts(gl), start_counts, "지어지지 않은 씬이 남긴 GL 객체");
+	// 두 번째 재질의 그림이 깨진 모형.
+	let mut broken_description = vanilla::LitMaterial::create_default_description();
+	broken_description.base_color_image = Some(vanilla::ImageDescription { bytes: vec![0; 16].into(), ..Default::default() });
+	let mut model = vanilla::SkinnedModel::create_without_shader_program();
+	model.upload_meshes_and_materials(gl, Vec::new(), vec![vanilla::LitMaterial::create_default_description(), broken_description]).expect_err("깨진 그림");
+	assert_eq!(read_live_counts(gl), start_counts, "그림 하나를 풀지 못한 모형이 남긴 GL 객체");
 	assert_eq!(unsafe { gl.get_error() }, 0, "GL 오류");
 }
 

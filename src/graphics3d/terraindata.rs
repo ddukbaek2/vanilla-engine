@@ -77,6 +77,13 @@ impl Default for TerrainDataOptions {
 }
 
 //==============================================================================
+/// 담을 수 있는 높이인지. (f32 로 담으므로 f32 의 범위를 넘는 수는 무한이 되어 저장한 파일을 다시 읽지 못한다)
+//==============================================================================
+fn is_storable_height(height: f64) -> bool {
+	(height as f32).is_finite()
+}
+
+//==============================================================================
 /// 지형 편집의 붓. (원 모양, 원본 편집 함수의 brush)
 ///
 /// # 예제
@@ -342,7 +349,7 @@ impl TerrainData {
 	/// ```
 	//==============================================================================
 	pub fn create_from_height_samples<T: Copy + Into<f64>>(samples: &[T], sample_width: usize, sample_height: usize, sample_maximum: f64, minimum_height: f64, maximum_height: f64, options: &TerrainDataOptions) -> Option<Self> {
-		if sample_width < 2 || sample_height < 2 || samples.len() < sample_width.saturating_mul(sample_height) || !(sample_maximum > 0.0) || !minimum_height.is_finite() || !maximum_height.is_finite() {
+		if sample_width < 2 || sample_height < 2 || samples.len() < sample_width.saturating_mul(sample_height) || !(sample_maximum > 0.0) || !is_storable_height(minimum_height) || !is_storable_height(maximum_height) {
 			return None;
 		}
 		let mut terrain_data = Self::create(options)?;
@@ -360,7 +367,11 @@ impl TerrainData {
 				let read_sample = |index: usize| -> f64 { samples[index].into() };
 				let top = read_sample(offset) * (1.0 - blend_x) + read_sample(offset + 1) * blend_x;
 				let bottom = read_sample(offset + sample_width) * (1.0 - blend_x) + read_sample(offset + sample_width + 1) * blend_x;
-				terrain_data.heights[row * resolution + column] = (minimum_height + (top * (1.0 - blend_z) + bottom * blend_z) * scale) as f32;
+				let height = minimum_height + (top * (1.0 - blend_z) + bottom * blend_z) * scale;
+				if !is_storable_height(height) {
+					return None;
+				}
+				terrain_data.heights[row * resolution + column] = height as f32;
 			}
 		}
 		Some(terrain_data)
@@ -598,10 +609,10 @@ impl TerrainData {
 	/// - `height`: 높이. (미터)
 	///
 	/// # 돌려줌
-	/// 바뀐 네모. (밖이거나 유한한 수가 아니면 None)
+	/// 바뀐 네모. (밖이거나 f32 로 담을 수 있는 유한한 수가 아니면 None)
 	//==============================================================================
 	pub fn set_height(&mut self, column: usize, row: usize, height: f64) -> Option<TerrainRegion> {
-		if column >= self.resolution || row >= self.resolution || !height.is_finite() {
+		if column >= self.resolution || row >= self.resolution || !is_storable_height(height) {
 			return None;
 		}
 		self.heights[row * self.resolution + column] = height as f32;
@@ -648,10 +659,10 @@ impl TerrainData {
 	/// - `heights`: 줄마다 이어 담은 높이.
 	///
 	/// # 돌려줌
-	/// 바뀐 네모. (격자를 벗어나거나 수가 모자라면 쓰지 않고 None)
+	/// 바뀐 네모. (격자를 벗어나거나 수가 모자라거나 유한한 수가 아닌 높이가 있으면 쓰지 않고 None)
 	//==============================================================================
 	pub fn write_heights(&mut self, region: TerrainRegion, heights: &[f32]) -> Option<TerrainRegion> {
-		if !region.is_inside(self.resolution) || heights.len() < region.column_count * region.row_count {
+		if !region.is_inside(self.resolution) || heights.len() < region.column_count * region.row_count || !heights[..region.column_count * region.row_count].iter().all(|height| height.is_finite()) {
 			return None;
 		}
 		for (index, values) in heights.chunks_exact(region.column_count).take(region.row_count).enumerate() {
@@ -1211,7 +1222,7 @@ impl TerrainData {
 	/// ```
 	//==============================================================================
 	pub fn level_heights(&mut self, brush: &TerrainBrush, target_height: f64) -> Option<TerrainRegion> {
-		if !target_height.is_finite() {
+		if !is_storable_height(target_height) {
 			return None;
 		}
 		let strength = brush.strength.clamp(0.0, 1.0);
@@ -1402,7 +1413,7 @@ impl TerrainData {
 	}
 
 	//==============================================================================
-	/// 붓이 닿는 점마다 높이 바꾸기. (새 높이를 내는 함수는 앞 높이, 풀림, 점 번호 둘을 받는다)
+	/// 붓이 닿는 점마다 높이 바꾸기. (새 높이를 내는 함수는 앞 높이, 풀림, 점 번호 둘을 받는다, 새 높이가 f32 의 범위를 넘는 점은 그대로 둔다)
 	//==============================================================================
 	fn apply_height_brush(&mut self, brush: &TerrainBrush, mut read_next_height: impl FnMut(f64, f64, usize, usize) -> f64) -> Option<TerrainRegion> {
 		let region = self.read_brush_region(brush)?;
@@ -1413,7 +1424,10 @@ impl TerrainData {
 				let mask = brush.read_mask(column as f64 * cell_width - brush.x, row as f64 * cell_depth - brush.z);
 				if mask > 0.0 {
 					let height = self.read_grid_height(column, row);
-					self.heights[row * self.resolution + column] = read_next_height(height, mask, column, row) as f32;
+					let next_height = read_next_height(height, mask, column, row);
+					if is_storable_height(next_height) {
+						self.heights[row * self.resolution + column] = next_height as f32;
+					}
 				}
 			}
 		}
@@ -1725,5 +1739,29 @@ pub(crate) mod tests {
 		broken[4] = 1;
 		broken[0] = 0;
 		assert!(TerrainData::create_from_bytes(&broken).is_none());
+	}
+
+	//==============================================================================
+	/// f32 로 담지 못하는 높이는 받지 않는지. (받으면 무한이 되어 저장한 파일을 다시 읽지 못한다)
+	//==============================================================================
+	#[test]
+	fn heights_beyond_f32_are_refused() {
+		let mut terrain_data = create_square(33, 1);
+		let region = TerrainRegion { column: 0, row: 0, column_count: 2, row_count: 1 };
+		let small_options = TerrainDataOptions { resolution: 5, ..TerrainDataOptions::default() };
+		for height in [1e39, -1e39, f64::INFINITY, f64::NAN] {
+			assert_eq!(terrain_data.set_height(3, 3, height), None);
+			assert_eq!(terrain_data.write_heights(region, &[1.0, height as f32]), None);
+			assert_eq!(terrain_data.level_heights(&TerrainBrush::new(8.0, 8.0, 4.0), height), None);
+			assert!(TerrainData::create_from_height_samples(&[0.0f32, 1.0, 2.0, 3.0], 2, 2, 1.0, 0.0, height, &small_options).is_none());
+		}
+		assert_eq!(terrain_data.get_height(0, 0), 0.0, "쓰지 않은 네모");
+		assert!(TerrainData::create_from_height_samples(&[0.0f32, 1.0, 2.0, f32::NAN], 2, 2, 1.0, 0.0, 1.0, &small_options).is_none());
+		assert!(TerrainData::create_from_height_samples(&[0.0f32, 1.0, 2.0, 3.0], 2, 2, 1.0, 0.0, 3e38, &small_options).is_none());
+		terrain_data.raise_heights(&create_brush(16.0, 16.0, 6.0, 1e39, 0.5));
+		terrain_data.add_height_noise(&create_brush(16.0, 16.0, 6.0, 1e300, 0.5), 3.0, 1);
+		assert!(terrain_data.set_height(3, 3, 3e38).is_some());
+		terrain_data.raise_heights(&create_brush(3.0, 3.0, 2.0, 3e38, 0.5));
+		assert!(TerrainData::create_from_bytes(&terrain_data.write_bytes()).is_some());
 	}
 }

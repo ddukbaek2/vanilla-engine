@@ -677,8 +677,8 @@ struct SceneExpansion {
 /// 파일을 읽는 일의 꼴. (되돌릴 앞의 값을 함께 든다)
 //==============================================================================
 enum SceneTaskKind {
-	/// 문서대로 모두 짓기.
-	Build,
+	/// 문서대로 모두 짓기. (컨텍스트를 되살린 뒤면 짓지 못한 구역과 물체만 알리고 나머지는 이어 짓는다)
+	Build { is_restored: bool },
 	/// 구역의 파일을 읽어 걸기.
 	Section { section: SceneSection3D, previous: Option<Value>, next: Option<Value> },
 	/// 재질을 문서에 맞추기.
@@ -746,6 +746,8 @@ struct SceneState {
 	/// 빛이나 물체가 바뀌어 반사 프로브를 다시 찍을지. (저장했다 다시 읽은 화면과 같게)
 	is_probe_dirty: bool,
 	texture_table: HashMap<String, SceneTexture>,
+	/// 갈아 끼운 재질이 쥐던 텍스처의 열쇠. (앞의 재질로 그리는 물체가 남아 있을 수 있어 일의 줄이 비면 놓는다)
+	retired_texture_key_list: Vec<String>,
 	material_table: HashMap<String, SceneMaterial>,
 	/// 나눠 쓰는 툰 재질.
 	toon_material_table: HashMap<String, Rc<ToonMaterial>>,
@@ -1199,6 +1201,7 @@ impl SceneState {
 			reflection_probe_resolution: 0,
 			is_probe_dirty: false,
 			texture_table: HashMap::new(),
+			retired_texture_key_list: Vec::new(),
 			material_table: HashMap::new(),
 			toon_material_table: HashMap::new(),
 			model_table: HashMap::new(),
@@ -1679,6 +1682,9 @@ impl SceneState {
 			return;
 		}
 		*self.file_revision_table.entry(key.clone()).or_insert(0) += 1;
+		// 붓으로 고쳐 남겨 둔 앞 파일의 자료는 놓는다.
+		self.terrain_data_table.retain(|_, data_entry| data_entry.count > 0 || join_scene_path("", &data_entry.file) != key);
+		self.foliage_data_table.retain(|_, data_entry| data_entry.count > 0 || join_scene_path("", &data_entry.file) != key);
 		match bytes {
 			Some(bytes) => {
 				self.given_file_table.insert(key, bytes);
@@ -1738,7 +1744,7 @@ impl SceneState {
 		loop {
 			let bake_data = self.read_fetched_bake();
 			let file_list: Vec<String> = match kind {
-				SceneTaskKind::Build => {
+				SceneTaskKind::Build { .. } => {
 					let object_list: Vec<&Value> = self.record_list.iter().map(|record| &record.data).collect();
 					list_document_files(&self.data, &object_list, bake_data.as_ref(), |name| self.find_material(name))
 				}
@@ -1762,7 +1768,7 @@ impl SceneState {
 				SceneTaskKind::Prefab { .. } => Vec::new(),
 			};
 			let is_prefab_user = |record: &SceneRecord| match kind {
-				SceneTaskKind::Build => true,
+				SceneTaskKind::Build { .. } => true,
 				SceneTaskKind::Objects { source_id_list, .. } => source_id_list.contains(&record.id),
 				SceneTaskKind::Prefab { file, .. } => record.prefab_file_list.contains(file),
 				_ => false,
@@ -1838,6 +1844,7 @@ impl SceneState {
 			}
 			*task.result.borrow_mut() = Some(result);
 		}
+		self.release_retired_textures(gl, renderer);
 	}
 
 	//==============================================================================
@@ -1862,21 +1869,37 @@ impl SceneState {
 	//==============================================================================
 	fn run_task(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, kind: &SceneTaskKind) -> Result<(), String> {
 		match kind {
-			SceneTaskKind::Build => {
+			SceneTaskKind::Build { is_restored } => {
 				for section in SceneSection3D::ALL {
-					self.apply_section(gl, renderer, section)?;
-					if self.is_section_load_needed(section) {
-						self.load_section(gl, renderer, section)?;
+					let mut result = self.apply_section(gl, renderer, section);
+					if result.is_ok() && self.is_section_load_needed(section) {
+						result = self.load_section(gl, renderer, section);
+					}
+					if let Err(error_message) = result {
+						if !is_restored {
+							return Err(error_message);
+						}
+						self.report_error(format!("컨텍스트를 되살린 뒤 구역 {} 을(를) 다시 짓지 못했습니다. ({})", section.get_name(), error_message));
 					}
 				}
-				self.sync_objects(gl, renderer, |_| true)
+				if !is_restored {
+					return self.sync_objects(gl, renderer, |_| true);
+				}
+				// 잃은 동안 더하거나 고친 물체는 파일을 읽어 보지 못했다. 하나를 읽지 못해도 나머지는 짓는다.
+				for record_id in self.record_list.iter().map(|record| record.id).collect::<Vec<u64>>() {
+					if let Err(error_message) = self.sync_records(gl, renderer, &[record_id]) {
+						let name = self.find_record(record_id).map_or(String::new(), |record| String::from(record.get_name()));
+						self.report_error(format!("컨텍스트를 되살린 뒤 물체 \"{}\" 을(를) 다시 짓지 못했습니다. ({})", name, error_message));
+					}
+				}
+				Ok(())
 			}
 			SceneTaskKind::Section { section, .. } => {
 				self.load_section(gl, renderer, *section)
 			}
 			SceneTaskKind::Material { name, .. } => {
 				if !self.record_list.iter().any(|record| read_object_material_names(&record.data).contains(&name.as_str())) {
-					self.delete_material_entry(gl, renderer, name);
+					self.delete_material_entry(name);
 					return Ok(());
 				}
 				self.sync_objects(gl, renderer, |record| read_object_material_names(&record.data).contains(&name.as_str()))
@@ -1895,7 +1918,7 @@ impl SceneState {
 	//==============================================================================
 	fn revert_task(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, kind: SceneTaskKind) {
 		match kind {
-			SceneTaskKind::Build => {}
+			SceneTaskKind::Build { .. } => {}
 			SceneTaskKind::Section { section, previous, next } => {
 				if is_same_scene_value(self.data.get(section.get_name()), next.as_ref()) {
 					self.write_section(section, previous);
@@ -1907,6 +1930,10 @@ impl SceneState {
 			SceneTaskKind::Material { name, previous, serial } => {
 				if self.material_serial_table.get(&name) == Some(&serial) {
 					self.replace_material_data(&name, previous);
+					// 먼저 맞춘 물체는 새 값의 재질을 쥐고 있다.
+					if let Err(error_message) = self.sync_objects(gl, renderer, |record| read_object_material_names(&record.data).contains(&name.as_str())) {
+						self.report_error(error_message);
+					}
 				}
 			}
 			SceneTaskKind::Prefab { file, given_file } => {
@@ -1967,7 +1994,7 @@ impl SceneState {
 			}
 		}
 		self.context_loss_count = loss_count;
-		self.task_list.push_back(SceneTask { kind: SceneTaskKind::Build, result: Rc::new(RefCell::new(None)) });
+		self.task_list.push_back(SceneTask { kind: SceneTaskKind::Build { is_restored: true }, result: Rc::new(RefCell::new(None)) });
 		let result = self.task_list.back().map(|task| task.result.clone());
 		self.process_tasks(gl, renderer);
 		if let Some(Err(error_message)) = result.and_then(|result| result.borrow().clone()) {
@@ -1998,7 +2025,7 @@ impl SceneState {
 			self.release_source(gl, renderer, source);
 		}
 		for name in self.material_table.keys().cloned().collect::<Vec<String>>() {
-			self.delete_material_entry(gl, renderer, &name);
+			self.delete_material_entry(&name);
 		}
 		for (_, toon_material) in self.toon_material_table.drain() {
 			renderer.delete_material(gl, &toon_material);
@@ -2039,6 +2066,7 @@ impl SceneState {
 		self.reflection_probe_resolution = 0;
 		self.is_probe_dirty = false;
 		self.ramp_texture_key = None;
+		self.retired_texture_key_list.clear();
 		for (_, texture_entry) in self.texture_table.drain() {
 			renderer.delete_texture(gl, texture_entry.texture);
 		}
@@ -2470,19 +2498,29 @@ impl SceneState {
 				}
 			}
 		}
-		self.delete_material_entry(gl, renderer, name);
+		self.delete_material_entry(name);
 		self.material_table.insert(String::from(name), SceneMaterial { serial, settings, textures, texture_key_list, shared: None, variant_table: HashMap::new() });
 		Ok(())
 	}
 
 	//==============================================================================
-	/// 재질의 칸 지우기. (텍스처를 놓는다)
+	/// 재질의 칸 지우기. (텍스처는 줄에 선 일이 모두 끝나 앞의 재질로 그리는 물체가 없을 때 놓는다, release_retired_textures)
 	//==============================================================================
-	fn delete_material_entry(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, name: &str) {
+	fn delete_material_entry(&mut self, name: &str) {
 		if let Some(material_entry) = self.material_table.remove(name) {
-			for key in &material_entry.texture_key_list {
-				self.release_texture(gl, renderer, key);
-			}
+			self.retired_texture_key_list.extend(material_entry.texture_key_list);
+		}
+	}
+
+	//==============================================================================
+	/// 갈아 끼운 재질이 쥐던 텍스처 놓기. (줄에 선 일이 남았으면 두었다가 그 일이 끝난 뒤에)
+	//==============================================================================
+	fn release_retired_textures(&mut self, gl: &GlContext, renderer: &ToonRenderer) {
+		if !self.task_list.is_empty() {
+			return;
+		}
+		for key in std::mem::take(&mut self.retired_texture_key_list) {
+			self.release_texture(gl, renderer, &key);
 		}
 	}
 
@@ -3432,7 +3470,7 @@ impl SceneState {
 		let Err(error_message) = self.sync_records(gl, renderer, &user_id_list) else {
 			for material in prefab.iter().flat_map(|prefab| &prefab.material_list) {
 				if !self.prefab_material_table.contains_key(read_scene_name(material)) {
-					self.delete_material_entry(gl, renderer, read_scene_name(material));
+					self.delete_material_entry(read_scene_name(material));
 				}
 			}
 			return Ok(());
@@ -5379,7 +5417,7 @@ impl Scene3D {
 		let mut state = SceneState::new(gl, color_space, data, file_source)?;
 		state.take_document_objects();
 		let scene = Scene3D { state: Rc::new(RefCell::new(state)) };
-		if let Err(error_message) = edit_scene(&scene.state, gl, |state, renderer| state.submit_task(gl, renderer, SceneTaskKind::Build)) {
+		if let Err(error_message) = edit_scene(&scene.state, gl, |state, renderer| state.submit_task(gl, renderer, SceneTaskKind::Build { is_restored: false })) {
 			scene.destroy(gl);
 			return Err(error_message);
 		}
@@ -5878,7 +5916,8 @@ impl Scene3D {
 				return Err(format!("Scene3D: 물체 \"{}\" 이(가) 재질 \"{}\" 을(를) 쓴다.", user.get_name(), name));
 			}
 			state.replace_material_data(name, None);
-			state.delete_material_entry(gl, renderer, name);
+			state.delete_material_entry(name);
+			state.release_retired_textures(gl, renderer);
 			Ok(create_finished_result())
 		}).map(|_| ())
 	}
