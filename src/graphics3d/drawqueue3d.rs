@@ -71,6 +71,7 @@ use crate::graphics3d::skinnedmodelmesh::{read_skinned_draw_options, DrawableOpt
 use crate::graphics3d::stencilstate::CompareFunction;
 use crate::graphics3d::toon::toonlightset::ToonLightSet;
 use crate::graphics3d::toon::toonrenderer::{apply_dissolve_feature_bits, is_ambient_occlusion_color_used, is_same_batch_state, is_transparent_draw, read_dissolve_amount, read_draw_alpha_cutoff, read_draw_cull_mode, read_draw_depth_compare, read_draw_render_queue, FakeShadowProgramRequest, HairShadowDraw, HairShadowDrawKind, FAKE_SHADOW_VARIANT_HAIR, read_outline_feature_mask, read_draw_base_color_texture, read_draw_material_base, read_draw_material_id, read_toon_shader, MeshProgramRequest, read_active_morph_weights, read_instance_buffer_sphere, read_lod_fade, ToonDrawOptions, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonProgramRequest, ToonProgramRequests, ToonRenderer, DRAW_PART_BODY, DRAW_PART_OUTLINE, DRAW_PART_ALL};
+use crate::graphics3d::toon::toonuvmotion::{read_uv_motion, ToonUvMotion, UV_MOTION_FLOAT_COUNT};
 use crate::graphics3d::toon::toondissolve::{is_dissolvable_material, ToonDissolve, DISSOLVE_SHAPE_FLOAT_COUNT};
 use crate::graphics3d::screenoutline::{read_line_surface_variant, read_reflector_textures, LineDrawOptions, ScreenOutline, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_MATERIAL, LINE_VARIANT_MORPH, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
 use crate::graphics3d::postprocessstack::PostProcessStack;
@@ -181,7 +182,7 @@ type LineAlphaTestKey = (u32, Option<GlTexture>, [u64; 8]);
 /// - `is_material_drawn`: 재질 판을 같이 그리는 프레임인지.
 //==============================================================================
 fn read_line_alpha_test_key(options: &ToonDrawOptions, is_material_drawn: bool) -> Option<LineAlphaTestKey> {
-	if read_line_surface_variant(read_draw_cull_mode(options), options.mesh_material, options.alpha_cutoff, options.screen_reflection, is_material_drawn) & (LINE_VARIANT_ALPHA_TEST | LINE_VARIANT_MATERIAL) == 0 {
+	if read_line_surface_variant(read_draw_cull_mode(options), options.mesh_material, options.alpha_cutoff, read_uv_motion(options).is_some(), options.screen_reflection, is_material_drawn) & (LINE_VARIANT_ALPHA_TEST | LINE_VARIANT_MATERIAL) == 0 {
 		return None;
 	}
 	let material_id = options.mesh_material.map_or(0, |mesh_material| mesh_material.get_material_base().get_id());
@@ -503,7 +504,10 @@ fn write_caster_record(record: &mut ShadowCasterRecord, item: &DrawItem3D, alpha
 	let dissolve = ToonDissolve::from_draw_options(options);
 	let is_dissolved = dissolve.read_amount() > 0.0;
 	let dissolve_texture = if is_dissolved { dissolve.read_mask_texture() } else { None };
-	let value_count = matrix_count * 16 + tint_count + item.instance_buffer.is_some() as usize + joint_count + 2 + morph_weights.map_or(0, |morph_weights| morph_weights.len()) + if is_dissolved { DISSOLVE_SHAPE_FLOAT_COUNT } else { 0 };
+	// 알파 시험 드리우개의 텍스처 좌표 움직임도 그림자 모양이다. (돌림, 중심, 축, 마스크 텍스처, 옮김은 재질 블록에 있다)
+	let uv_motion = if alpha_test_block != 0 { read_uv_motion(options) } else { None };
+	let uv_motion_texture = uv_motion.and_then(|uv_motion| uv_motion.mask_texture);
+	let value_count = if uv_motion.is_some() { UV_MOTION_FLOAT_COUNT } else { 0 } + matrix_count * 16 + tint_count + item.instance_buffer.is_some() as usize + joint_count + 2 + morph_weights.map_or(0, |morph_weights| morph_weights.len()) + if is_dissolved { DISSOLVE_SHAPE_FLOAT_COUNT } else { 0 };
 	let mesh_id = Some(item.mesh.get_mesh_id());
 	let material_id = read_draw_material_id(options);
 	let mirrored_value = match options.is_mirrored {
@@ -518,11 +522,12 @@ fn write_caster_record(record: &mut ShadowCasterRecord, item: &DrawItem3D, alpha
 		}
 	};
 	let header = [matrix_count as i64, options.index_start as i64, options.index_count as i64, options.is_culled as i64, mirrored_value, options.joint_matrices.map_or(-1, |joint_matrices| joint_matrices.len() as i64), read_draw_cull_mode(options) as i64];
-	let mut is_changed = record.mesh_id != mesh_id || record.material_id != material_id || record.header != header || record.instance_buffer != instance_buffer || record.alpha_test_block != alpha_test_block || record.alpha_test_texture != alpha_test_texture || record.dissolve_texture != dissolve_texture;
+	let mut is_changed = record.mesh_id != mesh_id || record.material_id != material_id || record.header != header || record.instance_buffer != instance_buffer || record.alpha_test_block != alpha_test_block || record.alpha_test_texture != alpha_test_texture || record.dissolve_texture != dissolve_texture || record.uv_motion_texture != uv_motion_texture;
 	record.instance_buffer = instance_buffer;
 	record.alpha_test_block = alpha_test_block;
 	record.alpha_test_texture = alpha_test_texture;
 	record.dissolve_texture = dissolve_texture;
+	record.uv_motion_texture = uv_motion_texture;
 	record.mesh_id = mesh_id;
 	record.material_id = material_id;
 	record.header = header;
@@ -577,6 +582,11 @@ fn write_caster_record(record: &mut ShadowCasterRecord, item: &DrawItem3D, alpha
 	if is_dissolved {
 		for shape_value in dissolve.read_shape_values() {
 			write(shape_value as f32);
+		}
+	}
+	if let Some(uv_motion) = uv_motion {
+		for motion_value in uv_motion.read_uniform_values() {
+			write(motion_value as f32);
 		}
 	}
 	write_caster_world_offsets(record, item) || is_changed
@@ -1359,7 +1369,7 @@ impl<'a> DrawQueue3D<'a> {
 				continue;
 			}
 			let is_dissolve_given = (is_dissolve_paired && is_dissolvable_material(item.options.mesh_material)) || ToonDissolve::from_draw_options(&item.options).read_mode_index() != 0;
-			let surface_variant = read_line_surface_variant(read_draw_cull_mode(&item.options), item.options.mesh_material, item.options.alpha_cutoff, item.options.screen_reflection, self.is_reflector_texture_found.get());
+			let surface_variant = read_line_surface_variant(read_draw_cull_mode(&item.options), item.options.mesh_material, item.options.alpha_cutoff, read_uv_motion(&item.options).is_some(), item.options.screen_reflection, self.is_reflector_texture_found.get());
 			let morph_variant = if item.mesh.get_morph().is_some() { LINE_VARIANT_MORPH } else { 0 };
 			let dissolve_variant = if is_dissolve_given { LINE_VARIANT_DISSOLVE } else { 0 };
 			for variant_index in [surface_variant, surface_variant | morph_variant, surface_variant | dissolve_variant, surface_variant | morph_variant | dissolve_variant] {
@@ -2280,21 +2290,28 @@ impl<'a> DrawQueue3D<'a> {
 					world_offset: item.options.world_offset,
 					..DrawQueue3D::read_line_surface_options(renderer, &item.options, is_material_drawn)
 				};
+				let line_uv_motion = read_uv_motion(&item.options).map(|uv_motion| ToonUvMotion { mask_texture: uv_motion.mask_texture.map(|texture| renderer.get_texture_streaming().get_current_texture(texture)), ..uv_motion });
 				if let Some(instance_buffer) = item.instance_buffer {
 					self.flush_line_groups(gl, renderer, screen_outline, &mut line_batch);
+					screen_outline.set_uv_motion(line_uv_motion);
 					screen_outline.draw_mesh_instance_buffer(gl, item.mesh, instance_buffer, item.instance_count, line_id, line_options);
+					screen_outline.set_uv_motion(None);
 					continue;
 				}
 				if let Some(instance_list) = item.instance_list {
 					self.flush_line_groups(gl, renderer, screen_outline, &mut line_batch);
+					screen_outline.set_uv_motion(line_uv_motion);
 					screen_outline.draw_mesh_instanced(gl, item.mesh, instance_list, line_id, line_options);
+					screen_outline.set_uv_motion(None);
 					continue;
 				}
 				let is_mirrored = item.options.is_mirrored.unwrap_or_else(|| is_mirrored_mesh(item.mesh, &item.model_matrix));
-				// 뼈대와 모프 가중치를 준 것, 디졸브를 켠 것, 스킨 모형의 드로어블(섞어 담은 꼭짓점 버퍼가 없는 것)은 하나씩 그린다. (몸의 자동 인스턴싱과 같은 가름, is_same_batch_state, 묶으면 첫 모형의 뼈대나 가중치, 디졸브 값으로 모두 그린다)
-				if item.mesh.is_skinned_drawable || item.options.joint_matrices.is_some() || item.options.morph_weights.is_some() || read_dissolve_amount(&item.options) > 0.0 {
+				// 뼈대와 모프 가중치를 준 것, 디졸브를 켠 것, 텍스처 좌표의 움직임을 준 것, 스킨 모형의 드로어블(섞어 담은 꼭짓점 버퍼가 없는 것)은 하나씩 그린다. (몸의 자동 인스턴싱과 같은 가름, is_same_batch_state, 묶으면 첫 모형의 뼈대나 가중치, 디졸브 값으로 모두 그린다)
+				if item.mesh.is_skinned_drawable || item.options.joint_matrices.is_some() || item.options.morph_weights.is_some() || read_dissolve_amount(&item.options) > 0.0 || read_uv_motion(&item.options).is_some() {
 					self.flush_line_groups(gl, renderer, screen_outline, &mut line_batch);
+					screen_outline.set_uv_motion(line_uv_motion);
 					screen_outline.draw_mesh(gl, item.mesh, &item.model_matrix, line_id, line_options);
+					screen_outline.set_uv_motion(None);
 					continue;
 				}
 				if !screen_outline.accept_mesh(item.mesh, &item.model_matrix, item.options.is_culled, item.options.world_offset) {
@@ -2326,7 +2343,7 @@ impl<'a> DrawQueue3D<'a> {
 	fn read_line_surface_options<'o>(renderer: &ToonRenderer, options: &ToonDrawOptions<'o>, is_material_drawn: bool) -> LineDrawOptions<'o> {
 		let amount = read_dissolve_amount(options);
 		let cull_mode = read_draw_cull_mode(options);
-		let surface_variant = read_line_surface_variant(cull_mode, options.mesh_material, options.alpha_cutoff, options.screen_reflection, is_material_drawn);
+		let surface_variant = read_line_surface_variant(cull_mode, options.mesh_material, options.alpha_cutoff, read_uv_motion(options).is_some(), options.screen_reflection, is_material_drawn);
 		let is_alpha_tested = surface_variant & LINE_VARIANT_ALPHA_TEST != 0;
 		let texture_streaming = renderer.get_texture_streaming();
 		let mut line_options = LineDrawOptions { mesh_material: options.mesh_material, cull_mode: Some(cull_mode), screen_reflection: options.screen_reflection, ..LineDrawOptions::default() };

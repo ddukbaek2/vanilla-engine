@@ -21,6 +21,7 @@
 //! - 하이라이트(정반사): 블린 퐁 pow(max(dot(N, H), 0), exponent) 를 0.5 에서 가른 단단한 점(부드러움 0)에서 그대로의 부드러운 빛(부드러움 1)까지. 색 x 세기 x 빛 색 x 빛을 받는 단계.
 //!   해와 점광, 스포트라이트 모두에 선다. 기본 세기 0 이면 없다.
 //! - 림 빛(rim): pow(1 - max(dot(N, V), 0), power) 를 0.5 에서 가른 단단한 테(부드러움 0)에서 부드러운 테(1)까지. light_mask 가 1 이면 해를 받는 쪽에만. 바탕색과 상관없이 더한다.
+//!   림 들기(set_rim_lift)는 1 - dot(N, V) 에 값을 더해 0 ~ 1 로 자른 뒤 거듭제곱한다. 테가 면 안쪽까지 들어오고 1 이면 면 전체가 림이다. (VRM MToon 의 parametricRimLiftFactor, 그늘 쪽 림에는 걸리지 않는다)
 //!   그늘 쪽 림(set_shade_rim_light)은 같은 테를 해와 등진 쪽에 (테 - (dot(N, L) x 0.5 + 0.5)) 만큼 더한다. (유니티 툰 셰이더의 Antipodean(Ap) Rim Light)
 //! - 림 그늘(set_rim_shade): 림을 그늘로 쓴다. 프레넬 f = pow(1 - max(dot(N, V), 0), fresnel_power) 를 border 에서 feather 너비로 가른 값 x 세기 x 림 마스크(마스크 텍스처 G 와 그리기의 rim_scale)만큼
 //!   확산(해, 바탕빛, 채움 빛, 점광)에 림 그늘 색을 곱한다. N 은 모형 노멀과 노멀 맵을 얹은 노멀을 normal_strength 로 섞은 것이다. 기본 세기 0 이면 없다.
@@ -523,6 +524,8 @@ pub struct ToonLightResponse {
 	/// 고친 판.
 	version: u64,
 	rim_light: ToonRimLight,
+	/// 림의 1 - N.V 에 더하는 값.
+	rim_lift: f64,
 	shade_rim_light: ToonShadeRimLight,
 	/// 림 그늘.
 	rim_shade: ToonRimShade,
@@ -568,6 +571,7 @@ impl Clone for ToonLightResponse {
 			id: NEXT_LIGHT_RESPONSE_ID.fetch_add(1, Ordering::Relaxed),
 			version: self.version,
 			rim_light: self.rim_light,
+			rim_lift: self.rim_lift,
 			shade_rim_light: self.shade_rim_light,
 			rim_shade: self.rim_shade,
 			backlight: self.backlight,
@@ -598,6 +602,7 @@ impl ToonLightResponse {
 			id: NEXT_LIGHT_RESPONSE_ID.fetch_add(1, Ordering::Relaxed),
 			version: 0,
 			rim_light: ToonRimLight { color: [0.0; 3], power: 0.0, feather: 1.0, light_mask: 0.0 },
+			rim_lift: 0.0,
 			shade_rim_light: ToonShadeRimLight { color: [0.0; 3], power: 0.0 },
 			rim_shade: ToonRimShade::default(),
 			backlight: ToonBacklight::default(),
@@ -667,6 +672,39 @@ impl ToonLightResponse {
 	pub fn get_rim_light(&self) -> ToonRimLight {
 		self.rim_light
 	}
+	//==============================================================================
+	/// 림 들기 설정. (림의 거듭제곱에 드는 1 - N.V 에 더할 값, 유한하지 않거나 0 이면 끔)
+	/// - set_rim_light 와 따로 기억한다. 0 이 아니고 림 빛이 있는 빛 묶음만 빛 기능 비트 rimLift 로 그린다. (끈 빛 묶음은 셰이더와 화면이 그대로다)
+	///
+	/// # 인자
+	/// - `rim_lift`: 더할 값. (0 보다 크면 림이 면 안쪽까지 들어온다)
+	///
+	/// # 예제
+	/// 면 안쪽까지 들어오는 림
+	/// ```rust
+	/// use vanilla::ToonLightResponse;
+	///
+	/// let mut light_response = ToonLightResponse::default();
+	/// light_response.set_rim_light([0.6, 0.65, 0.8], 2.5, 1.0, 0.0);
+	/// light_response.set_rim_lift(0.2);
+	/// assert_eq!(light_response.get_rim_lift(), 0.2);
+	/// ```
+	//==============================================================================
+	pub fn set_rim_lift(&mut self, rim_lift: f64) {
+		self.rim_lift = if rim_lift.is_finite() { rim_lift } else { 0.0 };
+		self.mark_changed();
+	}
+
+	//==============================================================================
+	/// 림 들기 반환.
+	///
+	/// # 돌려줌
+	/// 림의 1 - N.V 에 더하는 값.
+	//==============================================================================
+	pub fn get_rim_lift(&self) -> f64 {
+		self.rim_lift
+	}
+
 
 	//==============================================================================
 	/// 그늘 쪽 림 빛 설정. (해와 등진 쪽의 테, 선형 색, 거듭제곱, 부드러움은 set_rim_light 의 것을 같이 쓴다, 거듭제곱이 0 이하면 없음)

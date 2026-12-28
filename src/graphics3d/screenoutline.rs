@@ -69,6 +69,7 @@ use crate::core::colorspace::{add_color_space_define, read_engine_color_space, C
 use crate::graphics3d::toon::toonmaterial::{TOON_INSTANCE_LINE_ID_LOCATION, TOON_INSTANCE_MATRIX_NAME};
 use crate::graphics3d::renderer3d::{create_shifted_matrix, draw_triangle_range, is_mirrored_mesh};
 use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, is_sphere_in_frustum, read_active_morph_weights, read_instance_buffer_sphere, toon_morph_glsl_source, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
+use crate::graphics3d::toon::toonuvmotion::{uv_motion_glsl_source, ToonUvMotion};
 use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source, dissolve_vertex_body_glsl_source, dissolve_vertex_head_glsl_source, ToonDissolve, DISSOLVE_UNIFORM_NAMES};
 use crate::graphics3d::toon::toonmaterial::ToonDissolveMode;
 use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, JointBlockBufferPool, JOINT_BLOCK_GLSL, MORPH_WEIGHT_VECTOR_COUNT};
@@ -101,6 +102,8 @@ const LINE_OPACITY_TEXTURE_UNIT: u32 = 20;
 const LINE_METALLIC_ROUGHNESS_TEXTURE_UNIT: u32 = 17;
 const LINE_GLOSSINESS_TEXTURE_UNIT: u32 = 18;
 const LINE_SPECULAR_TEXTURE_UNIT: u32 = 19;
+/// 텍스처 좌표 움직임의 마스크 유닛. (움직임을 준 알파 시험 선의 판만, 몸의 UV_MOTION_MASK_TEXTURE_UNIT 과 같은 유닛)
+const LINE_UV_MOTION_MASK_TEXTURE_UNIT: u32 = 29;
 /// 선의 판 변형 번호의 모프 비트. (ensure_line_variant)
 pub(crate) const LINE_VARIANT_MORPH: usize = 1;
 /// 선의 판 변형 번호의 디졸브 비트.
@@ -113,10 +116,12 @@ pub(crate) const LINE_VARIANT_ALPHA_TEST: usize = 8;
 pub(crate) const LINE_VARIANT_MATERIAL_TARGET: usize = 16;
 /// 선의 판 변형 번호의 재질 텍스처 비트. (정면 반사율과 거칠기를 텍스처에서 읽어 재질 판에 적는다, 재질 판 비트와 같이 쓴다)
 pub(crate) const LINE_VARIANT_MATERIAL: usize = 32;
-/// 변형 번호의 수. (여섯 비트의 합)
-const LINE_VARIANT_COUNT: usize = 64;
+/// 선의 판 변형 번호의 텍스처 좌표 움직임 비트. (알파 시험이 몸과 같은 자리의 바탕 텍스처를 읽는다, 알파 시험 비트와 같이 쓴다)
+pub(crate) const LINE_VARIANT_UV_MOTION: usize = 64;
+/// 변형 번호의 수. (일곱 비트의 합)
+const LINE_VARIANT_COUNT: usize = 128;
 /// 갈래를 넣은 선의 판 프로그램이 읽는 텍스처의 유닛. (샘플러 이름, 유닛)
-const LINE_SAMPLER_UNIT_LIST: [(&str, u32); 7] = [("morphTexture", LINE_MORPH_TEXTURE_UNIT), ("controlTexture", LINE_CONTROL_TEXTURE_UNIT), ("baseColorTexture", LINE_BASE_COLOR_TEXTURE_UNIT), ("opacityTexture", LINE_OPACITY_TEXTURE_UNIT), ("metallicRoughnessTexture", LINE_METALLIC_ROUGHNESS_TEXTURE_UNIT), ("glossinessTexture", LINE_GLOSSINESS_TEXTURE_UNIT), ("specularTexture", LINE_SPECULAR_TEXTURE_UNIT)];
+const LINE_SAMPLER_UNIT_LIST: [(&str, u32); 8] = [("morphTexture", LINE_MORPH_TEXTURE_UNIT), ("controlTexture", LINE_CONTROL_TEXTURE_UNIT), ("baseColorTexture", LINE_BASE_COLOR_TEXTURE_UNIT), ("opacityTexture", LINE_OPACITY_TEXTURE_UNIT), ("metallicRoughnessTexture", LINE_METALLIC_ROUGHNESS_TEXTURE_UNIT), ("glossinessTexture", LINE_GLOSSINESS_TEXTURE_UNIT), ("specularTexture", LINE_SPECULAR_TEXTURE_UNIT), ("uvMotionMaskTexture", LINE_UV_MOTION_MASK_TEXTURE_UNIT)];
 
 /// 판을 덮어쓰기 앞에 비울 값. (정수 판은 u32, 곱한 색 판은 f32)
 const ZERO_CLEAR_VALUE: [u32; 4] = [0; 4];
@@ -454,6 +459,8 @@ pub struct ScreenOutline {
 	is_drawing_line_ids: bool,
 	/// 이번 프레임에 재질 판을 같이 그리는지. (원본 #isMaterialDrawn, begin_line_ids_with_material)
 	is_material_drawn: bool,
+	/// 다음 그리기의 텍스처 좌표 움직임. (set_uv_motion)
+	uv_motion: Option<ToonUvMotion>,
 	instance_data: Vec<f32>,
 	/// 자동 인스턴싱 묶음 자리. (원본 #batchSlots, 그리기 줄이 프레임마다 같은 차례로 주고 값이 같으면 다시 올리지 않는다)
 	batch_slots: Vec<LineBatchSlot>,
@@ -720,13 +727,14 @@ impl ScreenOutline {
 	//==============================================================================
 	/// 지을 수 있는 프로그램을 모두 셰이더 적기에 알리기. (지을 때의 아홉과 선의 판 변형)
 	/// - 품질이 켜는 모서리 어둠과 깊이 림과 화면 공간 반사도 이것을 미리 그리기로 쓴다. 그때 무엇이 담길지는 적는 실행이 모르므로 변형을 모두 적는다. (작은 셰이더다)
-	/// - 재질 텍스처(LINE_VARIANT_MATERIAL)는 재질 판(LINE_VARIANT_MATERIAL_TARGET)과 함께만 쓴다.
+	/// - 재질 텍스처(LINE_VARIANT_MATERIAL)는 재질 판(LINE_VARIANT_MATERIAL_TARGET)과, 텍스처 좌표의 움직임(LINE_VARIANT_UV_MOTION)은 알파 시험(LINE_VARIANT_ALPHA_TEST)과 함께만 쓴다.
 	//==============================================================================
 	pub(crate) fn note_reachable_programs(programs: &ReachablePrograms, color_space: ColorSpace) {
 		for (index, (vertex_shader, fragment_shader)) in ScreenOutline::read_program_sources(color_space, false).iter().enumerate() {
 			programs.add(&format!("ScreenOutline [{}]", index), vertex_shader, fragment_shader);
 		}
-		for variant_index in (1..LINE_VARIANT_COUNT).filter(|variant_index| variant_index & LINE_VARIANT_MATERIAL == 0 || variant_index & LINE_VARIANT_MATERIAL_TARGET != 0) {
+		let is_reachable = |variant_index: &usize| (variant_index & LINE_VARIANT_MATERIAL == 0 || variant_index & LINE_VARIANT_MATERIAL_TARGET != 0) && (variant_index & LINE_VARIANT_UV_MOTION == 0 || variant_index & LINE_VARIANT_ALPHA_TEST != 0);
+		for variant_index in (1..LINE_VARIANT_COUNT).filter(is_reachable) {
 			let (vertex_shader, fragment_shader) = read_line_variant_sources(variant_index);
 			programs.add(&format!("ScreenOutline/line {:b}", variant_index), &vertex_shader, &fragment_shader);
 		}
@@ -804,6 +812,7 @@ impl ScreenOutline {
 			saved_state: None,
 			is_drawing_line_ids: false,
 			is_material_drawn: false,
+			uv_motion: None,
 			instance_data: Vec::new(),
 			batch_slots: Vec::new(),
 			line_uniform_values: Cell::new([f32::NAN; 4]),
@@ -1346,6 +1355,30 @@ impl ScreenOutline {
 	}
 
 	//==============================================================================
+	/// 다음 그리기부터 쓸 텍스처 좌표의 움직임 설정. (원본은 그리기 꼴의 uvMotion, 처음 값 None)
+	/// - 툰 바탕 텍스처의 알파 시험이 몸과 같은 자리를 읽게 한다. 알파 시험이 없는 그리기와 셰이더를 든 재질에는 걸리지 않는다.
+	/// - 그리기 줄(DrawQueue3D)은 그리기 꼴의 ToonMaterial 에서 읽어 스스로 준다. 이 객체로 바로 그릴 때만 부르고, 움직이지 않는 것을 그리기 앞에 None 으로 되돌린다.
+	///
+	/// # 인자
+	/// - `uv_motion`: 움직임. (None 이면 끔, 마스크가 스트리밍 텍스처면 지금 단계의 것을 준다)
+	///
+	/// # 예제
+	/// 움직이는 모형 하나의 번호 그리기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, LineDrawOptions, Matrix4, ScreenOutline, ToonMaterial, ToonMesh};
+	///
+	/// fn draw_moving_line_id(gl: &GlContext, screen_outline: &mut ScreenOutline, mesh: &ToonMesh, material: &ToonMaterial, options: LineDrawOptions) {
+	/// 	screen_outline.set_uv_motion(material.get_uv_motion());
+	/// 	screen_outline.draw_mesh(gl, mesh, &Matrix4::create_identity(), 1, options);
+	/// 	screen_outline.set_uv_motion(None);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_uv_motion(&mut self, uv_motion: Option<ToonUvMotion>) {
+		self.uv_motion = uv_motion;
+	}
+
+	//==============================================================================
 	/// 모형 하나의 번호 그리기. (ToonRenderer::draw_mesh 와 같은 행렬과 자세, 번호 1 ~ SCREEN_OUTLINE_MAXIMUM_LINE_ID, 같은 번호끼리 맞닿은 곳은 긋지 않음, 화면 밖이면 건너뛴다)
 	///
 	/// # 인자
@@ -1614,7 +1647,7 @@ impl ScreenOutline {
 		let morph = read_active_morph_weights(mesh, options.morph_weights).and_then(|morph_weights| mesh.get_morph().map(|morph| (morph, morph_weights)));
 		let dissolve = ToonDissolve::from_line_options(&options);
 		let is_dissolved = dissolve.read_amount() > 0.0;
-		let surface_variant = read_line_surface_variant(read_line_cull_mode(&options), options.mesh_material, options.alpha_cutoff, options.screen_reflection, self.is_material_drawn);
+		let surface_variant = read_line_surface_variant(read_line_cull_mode(&options), options.mesh_material, options.alpha_cutoff, self.uv_motion.is_some(), options.screen_reflection, self.is_material_drawn);
 		let is_alpha_tested = surface_variant & LINE_VARIANT_ALPHA_TEST != 0;
 		let is_material_textured = surface_variant & LINE_VARIANT_MATERIAL != 0;
 		let variant_index = (if morph.is_some() { LINE_VARIANT_MORPH } else { 0 }) | (if is_dissolved { LINE_VARIANT_DISSOLVE } else { 0 }) | surface_variant;
@@ -1642,6 +1675,9 @@ impl ScreenOutline {
 			}
 			if is_alpha_tested {
 				ScreenOutline::upload_line_alpha_test_uniforms(gl, &line_variant.program, mesh, &options, white_texture);
+			}
+			if let Some(uv_motion) = self.uv_motion.filter(|_| surface_variant & LINE_VARIANT_UV_MOTION != 0) {
+				ScreenOutline::upload_line_uv_motion_uniforms(gl, &line_variant.program, &uv_motion, white_texture);
 			}
 			if is_material_textured {
 				ScreenOutline::upload_line_material_uniforms(gl, &line_variant.program, &options, color_space, white_texture);
@@ -1768,7 +1804,7 @@ impl ScreenOutline {
 					Ok(LineVariant { program, uniform_values: [f32::NAN; 4], is_frame_dirty: true, instance_origin: [0.0; 3] })
 				}
 				Err(error) => {
-					eprintln!("[ScreenOutline] 선의 판 변형 {} (1 모프, 2 디졸브, 4 양면, 8 알파 시험, 16 재질 판, 32 재질 텍스처의 합) 셰이더를 짓지 못해 그 갈래 없이 그린다. {}", variant_index, error);
+					eprintln!("[ScreenOutline] 선의 판 변형 {} (1 모프, 2 디졸브, 4 양면, 8 알파 시험, 16 재질 판, 32 재질 텍스처, 64 텍스처 좌표 움직임의 합) 셰이더를 짓지 못해 그 갈래 없이 그린다. {}", variant_index, error);
 					Err(error)
 				}
 			});
@@ -1959,6 +1995,18 @@ impl ScreenOutline {
 		}
 		ScreenOutline::bind_line_texture(gl, LINE_BASE_COLOR_TEXTURE_UNIT, base_color_texture.or(white_texture));
 		ScreenOutline::bind_line_texture(gl, LINE_OPACITY_TEXTURE_UNIT, opacity_texture.or(white_texture));
+	}
+
+	//==============================================================================
+	/// 텍스처 좌표 움직임의 유니폼과 마스크. (원본 uploadLineUvMotionUniforms, 움직임을 넣은 선의 판만, 몸과 같은 값)
+	//==============================================================================
+	fn upload_line_uv_motion_uniforms(gl: &GlContext, line_program: &ShaderProgram, uv_motion: &ToonUvMotion, white_texture: Option<GlTexture>) {
+		let values = uv_motion.read_uniform_values();
+		unsafe {
+			gl.uniform_3_f64(line_program.get_uniform_location(gl, "uvMotion").as_ref(), values[0], values[1], values[2]);
+			gl.uniform_4_f64(line_program.get_uniform_location(gl, "uvMotionBasis").as_ref(), values[3], values[4], values[5], values[6]);
+		}
+		ScreenOutline::bind_line_texture(gl, LINE_UV_MOTION_MASK_TEXTURE_UNIT, uv_motion.mask_texture.or(white_texture));
 	}
 
 	//==============================================================================
@@ -2889,11 +2937,12 @@ fn read_line_alpha_cutoff(mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff
 //==============================================================================
 /// 그리기 꼴이 고르는 선의 판의 양면과 알파 시험 비트. (원본 readLineSurfaceVariant, 몸이 뒷면을 그리거나 화소를 버리는 것과 같은 조건, 그리기 줄의 묶기와 미리 짓기도 읽는다)
 /// - 양면은 몸의 면 버리기(cull_mode)가 Back 이 아닐 때다.
-/// - 알파 시험은 그리기 꼴의 alpha_cutoff 나, 주지 않았으면 셰이더를 든 재질의 문턱이 0 보다 클 때다.
+/// - 알파 시험은 그리기 꼴의 alpha_cutoff 나, 주지 않았으면 셰이더를 든 재질의 문턱이 0 보다 클 때다. 텍스처 좌표의 움직임(is_uv_moved)도 준 툰 그리기면 그 비트를 더한다.
 /// - 재질 판을 같이 그리는 프레임(is_material_drawn)이면 재질 판 비트를 더하고, 반사에 드는 텍스처가 있는 재질이면(screen_reflection 을 0 으로 끈 그리기는 빼고) 재질 텍스처 비트도 더한다.
 //==============================================================================
-pub(crate) fn read_line_surface_variant(cull_mode: CullMode, mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff: f64, screen_reflection: Option<f64>, is_material_drawn: bool) -> usize {
-	let surface_variant = read_line_variant_index(false, false, cull_mode != CullMode::Back, read_line_alpha_cutoff(mesh_material, alpha_cutoff) > 0.0);
+pub(crate) fn read_line_surface_variant(cull_mode: CullMode, mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff: f64, is_uv_moved: bool, screen_reflection: Option<f64>, is_material_drawn: bool) -> usize {
+	let is_alpha_tested = read_line_alpha_cutoff(mesh_material, alpha_cutoff) > 0.0;
+	let surface_variant = read_line_variant_index(false, false, cull_mode != CullMode::Back, is_alpha_tested) | if is_alpha_tested && is_uv_moved && mesh_material.is_none() { LINE_VARIANT_UV_MOTION } else { 0 };
 	if !is_material_drawn {
 		return surface_variant;
 	}
@@ -2948,7 +2997,7 @@ pub(crate) fn read_reflector_textures(mesh_material: &dyn MeshMaterial) -> Refle
 /// - 모프와 디졸브는 지어 둔 글이고, 양면과 알파 시험과 재질 판은 그 글에 갈래의 글을 끼운다. (켜지 않으면 글이 바이트까지 그대로다)
 /// - 재질 판을 같이 그리는 프레임의 프로그램은 모두 둘째 색 판에도 적는다. 재질의 텍스처를 읽지 않는 것은 거칠기 1 이다. (색 판이 둘인 프레임버퍼에는 모든 프로그램이 둘 다 적어야 한다)
 //==============================================================================
-fn read_line_variant_sources(variant_index: usize) -> (Cow<'static, str>, Cow<'static, str>) {
+pub(crate) fn read_line_variant_sources(variant_index: usize) -> (Cow<'static, str>, Cow<'static, str>) {
 	let is_morphed = variant_index & LINE_VARIANT_MORPH != 0;
 	let is_dissolved = variant_index & LINE_VARIANT_DISSOLVE != 0;
 	let is_alpha_tested = variant_index & LINE_VARIANT_ALPHA_TEST != 0;
@@ -2966,9 +3015,17 @@ fn read_line_variant_sources(variant_index: usize) -> (Cow<'static, str>, Cow<'s
 		let head_text = format!("{}{}{}", uv_line, ALPHA_TEST_VERTEX_HEAD_GLSL, JOINT_BLOCK_GLSL);
 		let main_text = format!("\talphaTestUv = vertexUv.xy;\n\talphaTestPosition = {};\n\talphaTestTint = (instanced < 0.5 ? 1.0 : instanceTint.a) * mix(1.0, vertexColor.a, alphaTestSettings.w);\n\tmat4 skinMatrix = readSkinMatrix();\n", position_name);
 		vertex_shader = Cow::Owned(vertex_shader.replacen(JOINT_BLOCK_GLSL, &head_text, 1).replacen("\tmat4 skinMatrix = readSkinMatrix();\n", &main_text, 1));
+		// 텍스처 좌표의 움직임은 몸과 같은 움직임을 건 좌표로 읽는다. (toonuvmotion.rs)
+		let alpha_test_fragment = if variant_index & LINE_VARIANT_UV_MOTION != 0 {
+			let motion_head = concat!(uv_motion_glsl_source!(), "float readAlphaTestOpacity() {\n");
+			Cow::Owned(ALPHA_TEST_FRAGMENT_GLSL.replacen("float readAlphaTestOpacity() {\n", motion_head, 1).replacen("vec2 uv = alphaTestUv * alphaTestUvTransform.zw + alphaTestUvTransform.xy;", "vec2 uv = applyUvMotion(alphaTestUv * alphaTestUvTransform.zw, alphaTestUvTransform.xy);", 1))
+		}
+		else {
+			Cow::Borrowed(ALPHA_TEST_FRAGMENT_GLSL)
+		};
 		let dissolve_head = if is_dissolved { concat!(dissolve_sampler_glsl_source!(), dissolve_fragment_glsl_source!()) } else { "" };
 		let dissolve_lines = if is_dissolved { "\tapplyDissolve(readDissolveValue());\n" } else { "" };
-		let fragment_text = format!("{}{}void main() {{\n\tfloat alphaTestOpacity = readAlphaTestOpacity();\n{}\tif (alphaTestOpacity < alphaTestSettings.x) {{\n\t\tdiscard;\n\t}}\n", ALPHA_TEST_FRAGMENT_GLSL, dissolve_head, dissolve_lines);
+		let fragment_text = format!("{}{}void main() {{\n\tfloat alphaTestOpacity = readAlphaTestOpacity();\n{}\tif (alphaTestOpacity < alphaTestSettings.x) {{\n\t\tdiscard;\n\t}}\n", alpha_test_fragment, dissolve_head, dissolve_lines);
 		fragment_shader = Cow::Owned(LINE_FRAGMENT_SHADER.replacen("void main() {\n", &fragment_text, 1));
 	}
 	let is_material_textured = variant_index & LINE_VARIANT_MATERIAL != 0;
@@ -2993,8 +3050,8 @@ fn read_line_variant_sources(variant_index: usize) -> (Cow<'static, str>, Cow<'s
 /// - 재질의 셰이더가 이 패스를 내면 그리기 줄이 그 그리기를 선의 판에 그린다. (화면 공간 바깥선과 모서리 어둠이 읽는 판, 유니티 URP 의 DepthNormals 패스)
 /// - 엔진 셰이더 셋(vanilla/toon, vanilla/litMesh, vanilla/unlit)이 이 소스를 그 패스로 낸다. ScreenOutline 이 짓는 선의 판 프로그램(모프, 디졸브, 알파 시험을 켠 것도)과 글이 바이트까지 같다.
 //==============================================================================
-pub(crate) fn read_depth_normals_program_sources(is_morphed: bool, is_dissolved: bool, is_alpha_tested: bool) -> ShaderPassSources {
-	let (vertex_shader, fragment_shader) = read_line_variant_sources(read_line_variant_index(is_morphed, is_dissolved, false, is_alpha_tested));
+pub(crate) fn read_depth_normals_program_sources(is_morphed: bool, is_dissolved: bool, is_alpha_tested: bool, is_uv_moved: bool) -> ShaderPassSources {
+	let (vertex_shader, fragment_shader) = read_line_variant_sources(read_line_variant_index(is_morphed, is_dissolved, false, is_alpha_tested) | if is_uv_moved { LINE_VARIANT_UV_MOTION } else { 0 });
 	ShaderPassSources { vertex_shader: vertex_shader.into_owned(), fragment_shader: fragment_shader.into_owned(), attribute_locations: read_line_attribute_locations().into_iter().map(|(name, location)| (String::from(name), location)).collect() }
 }
 

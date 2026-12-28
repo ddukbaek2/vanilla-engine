@@ -498,6 +498,8 @@ pub(crate) struct ShadowCasterRecord {
 	pub(crate) alpha_test_texture: Option<crate::core::graphic::GlTexture>,
 	/// 디졸브 드리우개의 마스크 텍스처. (원본 record.dissolveTexture, 디졸브가 아니거나 마스크를 주지 않았으면 None)
 	pub(crate) dissolve_texture: Option<crate::core::graphic::GlTexture>,
+	/// 텍스처 좌표의 움직임을 준 알파 시험 드리우개의 움직임 마스크. (원본 record.uvMotionTexture, 움직임이나 마스크를 주지 않았으면 None)
+	pub(crate) uv_motion_texture: Option<crate::core::graphic::GlTexture>,
 	pub(crate) values: Vec<f32>,
 	/// 그대로였던 프레임 수.
 	pub(crate) stable_frame_count: u32,

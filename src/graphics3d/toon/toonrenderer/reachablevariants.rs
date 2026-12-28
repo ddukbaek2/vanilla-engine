@@ -279,7 +279,8 @@ impl ToonRenderer {
 		}
 		let toon_shader = read_toon_shader();
 		let full_body_sampler_count = read_material_sampler_count(material) + TOON_FULL_BUILTIN_SAMPLER_COUNT;
-		let depth_variant = (if options.alpha_cutoff > 0.0 { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if read_dissolve_amount(options) > 0.0 { DEPTH_VARIANT_DISSOLVE } else { 0 });
+		let is_alpha_tested = options.alpha_cutoff > 0.0;
+		let depth_variant = (if is_alpha_tested { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if read_dissolve_amount(options) > 0.0 { DEPTH_VARIANT_DISSOLVE } else { 0 }) | (if is_alpha_tested && read_uv_motion(options).is_some() { DEPTH_VARIANT_UV_MOTION } else { 0 });
 		let light_set_list: Vec<&ToonLightSet> = options.light_set.into_iter().collect();
 		for lod_fade in ToonRenderer::list_lod_fades(options) {
 			let options = ToonDrawOptions { lod_fade: *lod_fade, ..*options };
@@ -428,7 +429,7 @@ impl ToonRenderer {
 				None => {
 					let owner_key = (options.material.map_or(0, |material| material.get_id()), instance_layout.map_or(0, |instance_layout| instance_layout.get_id()), color_space);
 					let program_slot = read_program_slot(is_morphed, lod_fade < 1.0);
-					let depth_variant = (if is_alpha_tested { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if is_dissolved { DEPTH_VARIANT_DISSOLVE } else { 0 });
+					let depth_variant = (if is_alpha_tested { DEPTH_VARIANT_ALPHA_TEST } else { 0 }) | (if is_dissolved { DEPTH_VARIANT_DISSOLVE } else { 0 }) | (if is_alpha_tested && read_uv_motion(options).is_some() { DEPTH_VARIANT_UV_MOTION } else { 0 });
 					note_once(("ToonRenderer/depth", owner_key, program_slot, depth_variant), |programs| programs.add_request(&toon_shader, &ToonRenderer::create_depth_request(options.material, instance_layout, color_space, program_slot, depth_variant)));
 				}
 			}

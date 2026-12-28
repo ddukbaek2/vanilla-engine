@@ -8,18 +8,19 @@
 //!   자리 1 - toony / 2, 부드러움 1 - toony 인 램프 칸과 같다. shift 는 shade_offset 에 반으로 넣는다. (그림자는 옮긴 뒤의 x 에 곱해져 늘 그늘로 들어간다)
 //! - 그늘 색: 바탕과 그늘이 같은 그림이면 램프의 바닥 칸을 그늘 색 / 바탕색으로 두어 명세와 같은 색이다. 그림이 다르면 그늘 색을 곱한 그늘 색 텍스처(Replace)로 옮긴다.
 //!   램프의 바닥 칸이 흰색이면 밝기 단계를 가를 수 없어 휘도를 SHADE_LUMINANCE_LIMIT 로 막는다. (그늘 색이 바탕색과 같은 재질의 그늘이 2% 어둡다)
+//! - 텍스처의 움직임: 흐름만 있는 재질은 uv_transform 의 옮김이다. 돌림이나 마스크가 있으면 ToonMaterial 의 uv_motion 이고, 꼭짓점에 구운 옮김의 축과 중심을 주어 옮기기 앞의 좌표에서 돈 것과 같게 한다.
+//!   1.0 은 돌린 다음 흐르고, 0.x 는 흐른 다음 돈다. 0.x 에 마스크와 흐름과 돌림이 모두 있으면 1.0 의 차례로 그리고 unsupported_list 에 남긴다. (마스크가 0 과 1 사이인 곳만 다르다)
 //! - 옮기지 못하는 칸은 서술의 unsupported_list 에 이름으로 남긴다.
 //!
 //! # 예제
 //! 옮기지 못한 칸이 있는 재질 찾기
 //! ```rust
-//! use vanilla::{read_glb_arrays_with_options, ToonGlbReadOptions};
+//! use vanilla::read_glb_arrays_with_mtoon;
 //!
 //! fn print_unsupported(bytes: &[u8]) -> Result<(), String> {
-//! 	let arrays = read_glb_arrays_with_options(bytes, None, None, Some(&ToonGlbReadOptions { is_mtoon_followed: true, ..ToonGlbReadOptions::default() }))?;
-//! 	for material_range in arrays.material_ranges.iter() {
-//! 		if let Some(mtoon) = material_range.mtoon.as_ref().filter(|mtoon| !mtoon.unsupported_list.is_empty()) {
-//! 			println!("{} {}", material_range.name, mtoon.unsupported_list.join(", "));
+//! 	for range in read_glb_arrays_with_mtoon(bytes, None, None, None)?.material_ranges.iter() {
+//! 		if let Some(mtoon) = range.mtoon.as_ref().filter(|mtoon| !mtoon.unsupported_list.is_empty()) {
+//! 			println!("{} {}", range.material_range.name, mtoon.unsupported_list.join(", "));
 //! 		}
 //! 	}
 //! 	Ok(())
@@ -34,12 +35,15 @@ use serde_json::{json, Map, Value};
 
 use crate::core::colorspace::ColorSpace;
 use crate::graphics3d::lightenvironment::LightEnvironment;
-use crate::graphics3d::toon::meshbuilder::ToonRangeDrawOptions;
+use crate::graphics3d::toon::glbmeshreader::ToonPartArrays;
+use crate::graphics3d::toon::meshbuilder::{MeshBuilder, ToonMaterialRange, ToonMeshArrays, ToonMeshPiece, ToonRangeDrawOptions};
 use crate::graphics3d::toon::toonlightresponse::{ToonLightColorUsageAmount, ToonLightResponse};
 use crate::graphics3d::toon::toonmaterial::{ToonMatcapBlend, ToonOutlineBaseColorMode, ToonShadeColorBlend};
+use crate::graphics3d::toon::toonrenderer::ToonDrawOptions;
 
 const MTOON_EXTENSION_NAME: &str = "VRMC_materials_mtoon";
 const TEXTURE_TRANSFORM_EXTENSION_NAME: &str = "KHR_texture_transform";
+const EMISSIVE_STRENGTH_EXTENSION_NAME: &str = "KHR_materials_emissive_strength";
 /// VRM 0.x 의 materialProperties.shader.
 const LEGACY_MTOON_SHADER_NAME: &str = "VRM/MToon";
 /// VRM 0.x 에서 바꾼 확장의 specVersion.
@@ -68,6 +72,8 @@ const LEGACY_SHADE_COLOR: [f64; 3] = [0.97, 0.81, 0.86];
 const RED_CHANNEL: usize = 0;
 /// 1.0 의 바깥선 굵기 그림이 쓰는 채널.
 const GREEN_CHANNEL: usize = 1;
+/// 1.0 의 움직임 마스크 그림이 쓰는 채널. (0.x 는 R)
+const BLUE_CHANNEL: usize = 2;
 /// renderQueueOffsetNumber 의 크기 한도.
 const RENDER_QUEUE_OFFSET_LIMIT: i32 = 9;
 /// VRM 0.x 의 굵기(센티미터)를 미터로.
@@ -131,9 +137,41 @@ impl Default for MtoonTexture {
 }
 
 //==============================================================================
-/// 재질 하나의 MToon 서술. (ToonMaterialRange 의 mtoon, 칸 이름은 명세의 이름을 러스트 꼴로 적은 것, 원본은 평범한 객체)
+/// 돌거나 움직임 마스크가 있는 MToon 의 움직임. (MtoonDescription 의 uv_motion, 원본 { pivot, axes, isScrolledFirst })
+///
+/// # 예제
+/// 서술의 움직임을 툰 재질의 움직임으로
+/// ```rust
+/// use vanilla::{MtoonUvMotion, ToonUvMotion};
+///
+/// let motion = MtoonUvMotion::default();
+/// let uv_motion = ToonUvMotion { rotation: 0.25, pivot: motion.pivot, axes: motion.axes, mask_texture: None };
+/// assert_eq!(uv_motion, ToonUvMotion { rotation: 0.25, ..ToonUvMotion::default() });
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MtoonUvMotion {
+	/// 돌림의 중심. (구운 옮김까지 거친 좌표)
+	pub pivot: [f64; 2],
+	/// 돌림이 볼 두 축. (구운 옮김의 [U 축 u, U 축 v, V 축 u, V 축 v])
+	pub axes: [f64; 4],
+	/// 흐른 다음 도는지. (0.x 는 true, 1.0 은 false)
+	pub is_scrolled_first: bool,
+}
+
+impl Default for MtoonUvMotion {
+	//==============================================================================
+	/// 기본값. (그림 가운데, 옮김 없는 두 축, 돌린 다음 흐름)
+	//==============================================================================
+	fn default() -> Self {
+		MtoonUvMotion { pivot: [0.5, 0.5], axes: [1.0, 0.0, 0.0, 1.0], is_scrolled_first: false }
+	}
+}
+
+//==============================================================================
+/// 재질 하나의 MToon 서술. (MtoonMaterialRange 의 mtoon, 칸 이름은 명세의 이름을 러스트 꼴로 적은 것, 원본은 평범한 객체)
 /// - 색은 모두 선형이다. VRM 0.x 의 재질도 1.0 의 값으로 바뀌어 담긴다. (spec_version 이 "0.x")
-/// - VRM 0.x 에서 온 재질만 값이 다른 칸: matcap_lighting_mix_factor, is_matcap_rim_multiplied, outline_width_channel, outline_scaled_max_distance, light_color_attenuation_factor.
+/// - VRM 0.x 에서 온 재질만 값이 다른 칸: matcap_lighting_mix_factor, is_matcap_rim_multiplied, outline_width_channel, uv_animation_mask_channel, outline_scaled_max_distance, light_color_attenuation_factor.
 /// - 판이 오르면 칸이 늘 수 있다. 직접 지을 때는 ..MtoonDescription::default() 로 나머지를 채운다.
 ///
 /// # 예제
@@ -169,6 +207,8 @@ pub struct MtoonDescription {
 	pub gi_equalization_factor: f64,
 	/// 빛남 색. (glTF 재질의 emissiveFactor)
 	pub emissive_factor: [f64; 3],
+	/// 빛남 색에 곱할 세기. (KHR_materials_emissive_strength, 없으면 1)
+	pub emissive_strength: f64,
 	/// 노멀 텍스처의 세기.
 	pub normal_texture_scale: f64,
 	/// 매트캡 색.
@@ -179,7 +219,7 @@ pub struct MtoonDescription {
 	pub parametric_rim_color_factor: [f64; 3],
 	/// 림의 거듭제곱.
 	pub parametric_rim_fresnel_power_factor: f64,
-	/// 림을 안쪽까지 올리는 값. (옮기지 못한다)
+	/// 림을 안쪽까지 올리는 값.
 	pub parametric_rim_lift_factor: f64,
 	/// 림이 빛의 색을 받는 몫.
 	pub rim_lighting_mix_factor: f64,
@@ -203,8 +243,10 @@ pub struct MtoonDescription {
 	pub uv_animation_scroll_x_speed_factor: f64,
 	/// 1 초에 흐르는 V.
 	pub uv_animation_scroll_y_speed_factor: f64,
-	/// 1 초에 도는 각. (라디안, 옮기지 못한다)
+	/// 1 초에 도는 각. (라디안)
 	pub uv_animation_rotation_speed_factor: f64,
+	/// 움직임 마스크 텍스처의 채널. (1.0 은 B 인 2, 0.x 는 R 인 0)
+	pub uv_animation_mask_channel: usize,
 	/// 빛의 색을 회색으로 줄이는 몫. (0.x 의 _LightColorAttenuation, 1.0 은 0)
 	pub light_color_attenuation_factor: f64,
 	/// 바탕 텍스처.
@@ -221,10 +263,14 @@ pub struct MtoonDescription {
 	pub rim_multiply_texture: Option<MtoonTexture>,
 	/// 바깥선 굵기 텍스처. (채널은 outline_width_channel)
 	pub outline_width_multiply_texture: Option<MtoonTexture>,
+	/// 움직임 마스크 텍스처. (채널은 uv_animation_mask_channel, 움직이지 않는 재질이면 None)
+	pub uv_animation_mask_texture: Option<MtoonTexture>,
 	/// 꼭짓점 UV 에 구운 옮김을 정한 glTF 의 텍스처 정보. ({ index, texCoord, extensions }, 텍스처가 없으면 Null)
 	pub uv_texture_info: Value,
 	/// 구운 옮김까지 거친 1 초의 UV 흐름. (MtoonMaterialSet::update 가 읽는다)
 	pub uv_scroll_speed: [f64; 2],
+	/// 돌림의 중심과 축. (돌거나 움직임 마스크가 있는 재질만 Some, MtoonMaterialSet 이 읽는다)
+	pub uv_motion: Option<MtoonUvMotion>,
 	/// 옮기지 못한 칸의 이름. (명세의 이름 그대로)
 	pub unsupported_list: Vec<String>,
 }
@@ -245,6 +291,7 @@ impl Default for MtoonDescription {
 			shading_toony_factor: 0.9,
 			gi_equalization_factor: 0.9,
 			emissive_factor: [0.0; 3],
+			emissive_strength: 1.0,
 			normal_texture_scale: 1.0,
 			matcap_factor: [1.0; 3],
 			matcap_texture: None,
@@ -263,6 +310,7 @@ impl Default for MtoonDescription {
 			uv_animation_scroll_x_speed_factor: 0.0,
 			uv_animation_scroll_y_speed_factor: 0.0,
 			uv_animation_rotation_speed_factor: 0.0,
+			uv_animation_mask_channel: BLUE_CHANNEL,
 			light_color_attenuation_factor: 0.0,
 			base_color_texture: None,
 			shade_multiply_texture: None,
@@ -271,11 +319,226 @@ impl Default for MtoonDescription {
 			shading_shift_texture: None,
 			rim_multiply_texture: None,
 			outline_width_multiply_texture: None,
+			uv_animation_mask_texture: None,
 			uv_texture_info: Value::Null,
 			uv_scroll_speed: [0.0; 2],
+			uv_motion: None,
 			unsupported_list: Vec::new(),
 		}
 	}
+}
+
+//==============================================================================
+/// MToon 을 따라 읽은 재질 범위 하나의 그리기 꼴. (텍스처와 빛 묶음을 뺀 것, 원본 재질 범위의 drawOptions)
+/// - glTF 재질의 면과 알파는 surface_options 에, MToon 이 더한 것은 나머지 칸에 담는다. MToon 이 아닌 재질은 나머지 칸이 기본값이다.
+/// - 판이 오르면 칸이 늘 수 있다. 직접 지을 때는 ..MtoonRangeDrawOptions::default() 로 나머지를 채운다.
+///
+/// # 예제
+/// 껍데기의 자리만 그리는 꼴로 짓기
+/// ```rust
+/// use vanilla::{MtoonRangeDrawOptions, ToonRangeDrawOptions};
+///
+/// let surface_options = ToonRangeDrawOptions { index_start: 6, index_count: 12, has_outline: true, ..ToonRangeDrawOptions::default() };
+/// let range_options = MtoonRangeDrawOptions { surface_options, outline_index_start: 30, outline_index_count: 60, ..MtoonRangeDrawOptions::default() };
+/// let draw_options = range_options.read_draw_options();
+/// assert_eq!((draw_options.index_start, draw_options.outline_index_start, draw_options.outline_index_count), (6, 30, 60));
+/// ```
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MtoonRangeDrawOptions {
+	/// glTF 재질의 면과 알파. (has_outline 은 제 껍데기가 있는 MToon 만 true)
+	pub surface_options: ToonRangeDrawOptions,
+	/// 그늘 경계 옮김. (빛을 받는 몫에 더한다, shadingShiftFactor 의 반, 기본 0)
+	pub shade_offset: f64,
+	/// 마스크 텍스처 A 로 그늘 경계를 옮기는 세기. (shadingShiftTexture, 기본 0)
+	pub shade_grade_strength: f64,
+	/// 그늘 색 텍스처를 섞는 방식. (그늘 그림을 옮긴 MToon 은 Replace, 기본 Multiply)
+	pub shade_color_blend: ToonShadeColorBlend,
+	/// 빛남 색. (sRGB, emissiveFactor, 기본 0)
+	pub emissive_color: [f64; 3],
+	/// 빛남의 세기. (KHR_materials_emissive_strength, 기본 1)
+	pub emissive_intensity: f64,
+	/// 노멀 텍스처의 세기. (기본 1)
+	pub normal_scale: f64,
+	/// 매트캡을 섞는 방식. (매트캡이 있는 MToon 은 Add, 기본 Multiply)
+	pub matcap_blend: ToonMatcapBlend,
+	/// 깊이를 쓸지. (None 이면 섞는 방식을 따른다, 깊이를 쓰는 비치는 MToon 은 true)
+	pub depth_write: Option<bool>,
+	/// 그리기 차례. (음수면 섞는 방식을 따른다, 비치는 MToon 은 renderQueueOffsetNumber 를 더한 값)
+	pub render_queue: i32,
+	/// 껍데기 바깥선 색. (sRGB 와 알파, None 이면 렌더러의 색)
+	pub outline_color: Option<[f64; 4]>,
+	/// 몸의 바탕색을 선 색에 섞는 몫. (outlineLightingMixFactor, 기본 0)
+	pub outline_base_color_blend: f64,
+	/// 바탕색을 섞는 방식. (기본 Multiply)
+	pub outline_base_color_mode: ToonOutlineBaseColorMode,
+	/// 바깥선 껍데기의 꼭짓점 번호 가운데 그릴 첫 자리.
+	pub outline_index_start: usize,
+	/// 바깥선 껍데기의 꼭짓점 번호 가운데 그릴 수. (0 이면 끝까지)
+	pub outline_index_count: usize,
+}
+
+impl Default for MtoonRangeDrawOptions {
+	//==============================================================================
+	/// 기본값. (ToonDrawOptions 의 기본값과 같은 칸들)
+	//==============================================================================
+	fn default() -> Self {
+		MtoonRangeDrawOptions {
+			surface_options: ToonRangeDrawOptions::default(),
+			shade_offset: 0.0,
+			shade_grade_strength: 0.0,
+			shade_color_blend: ToonShadeColorBlend::Multiply,
+			emissive_color: [0.0; 3],
+			emissive_intensity: 1.0,
+			normal_scale: 1.0,
+			matcap_blend: ToonMatcapBlend::Multiply,
+			depth_write: None,
+			render_queue: -1,
+			outline_color: None,
+			outline_base_color_blend: 0.0,
+			outline_base_color_mode: ToonOutlineBaseColorMode::Multiply,
+			outline_index_start: 0,
+			outline_index_count: 0,
+		}
+	}
+}
+
+impl MtoonRangeDrawOptions {
+	//==============================================================================
+	/// 이 꼴의 ToonDrawOptions. (텍스처와 빛 묶음은 비어 있다, 그것까지 채운 것은 MtoonMaterialSet::get_draw_options_list)
+	///
+	/// # 돌려줌
+	/// 이 칸들을 옮기고 나머지는 기본값인 그리기 꼴.
+	//==============================================================================
+	pub fn read_draw_options(&self) -> ToonDrawOptions<'static> {
+		ToonDrawOptions {
+			shade_offset: self.shade_offset,
+			shade_grade_strength: self.shade_grade_strength,
+			shade_color_blend: self.shade_color_blend,
+			emissive_color: self.emissive_color,
+			emissive_intensity: self.emissive_intensity,
+			normal_scale: self.normal_scale,
+			matcap_blend: self.matcap_blend,
+			depth_write: self.depth_write,
+			render_queue: self.render_queue,
+			outline_color: self.outline_color,
+			outline_base_color_blend: self.outline_base_color_blend,
+			outline_base_color_mode: self.outline_base_color_mode,
+			outline_index_start: self.outline_index_start,
+			outline_index_count: self.outline_index_count,
+			..self.surface_options.read_draw_options()
+		}
+	}
+}
+
+//==============================================================================
+/// MToon 을 따라 읽은 재질 범위 하나. (read_glb_arrays_with_mtoon, MtoonMaterialSet::load 에 넘긴다)
+///
+/// # 예제
+/// 툰 재질의 범위만 고르기
+/// ```rust
+/// use vanilla::{MtoonDescription, MtoonMaterialRange};
+///
+/// let range_list = [MtoonMaterialRange::default(), MtoonMaterialRange { mtoon: Some(MtoonDescription::default()), ..MtoonMaterialRange::default() }];
+/// assert_eq!(range_list.iter().filter(|range| range.mtoon.is_some()).count(), 1);
+/// ```
+//==============================================================================
+#[derive(Clone, Debug, Default)]
+pub struct MtoonMaterialRange {
+	/// 몸의 번호 자리와 glTF 재질. (배열의 material_ranges 의 것과 같다)
+	pub material_range: ToonMaterialRange,
+	/// 이 범위를 그릴 꼴. (텍스처와 빛 묶음을 뺀 것)
+	pub draw_options: MtoonRangeDrawOptions,
+	/// MToon 서술. (MToon 이 아닌 재질이면 None)
+	pub mtoon: Option<MtoonDescription>,
+}
+
+//==============================================================================
+/// MToon 을 따라 읽은 꼭짓점 배열. (read_glb_arrays_with_mtoon 이 돌려준다)
+///
+/// # 예제
+/// 메시와 재질 묶음 짓기
+/// ```rust,no_run
+/// use vanilla::{read_glb_arrays_with_mtoon, GlContext, MtoonMaterialSet, ToonMesh, ToonRenderer};
+///
+/// fn load_model(gl: &GlContext, renderer: &ToonRenderer, bytes: &[u8]) -> Result<(ToonMesh, MtoonMaterialSet), String> {
+/// 	let mesh_arrays = read_glb_arrays_with_mtoon(bytes, None, Some(renderer.get_color_space()), None)?;
+/// 	let mesh = renderer.create_mesh(gl, &mesh_arrays.arrays).ok_or("mesh failed")?;
+/// 	Ok((mesh, MtoonMaterialSet::load(gl, renderer, bytes, &mesh_arrays.material_ranges)?))
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Debug, Default)]
+pub struct MtoonMeshArrays {
+	/// 꼭짓점 배열. (ToonRenderer::create_mesh 에 넘긴다)
+	pub arrays: ToonMeshArrays,
+	/// 재질 범위. (arrays 의 material_ranges 와 같은 차례)
+	pub material_ranges: Vec<MtoonMaterialRange>,
+}
+
+impl MtoonMeshArrays {
+	//==============================================================================
+	/// 읽은 배열 여럿을 옮겨 하나로 잇기. (MeshBuilder::combine 과 같고 재질 범위의 껍데기 자리도 옮긴다)
+	///
+	/// # 인자
+	/// - `piece_list`: 이을 조각마다의 배열과 옮김.
+	///
+	/// # 돌려줌
+	/// 이은 배열과 재질 범위. (뼈대와 모프 타깃은 잇지 않는다)
+	///
+	/// # 예제
+	/// ```rust
+	/// use vanilla::MtoonMeshArrays;
+	///
+	/// let piece = MtoonMeshArrays::default();
+	/// let combined = MtoonMeshArrays::combine(&[(&piece, [0.0; 3]), (&piece, [2.0, 0.0, 0.0])]);
+	/// assert!(combined.material_ranges.is_empty());
+	/// ```
+	//==============================================================================
+	pub fn combine(piece_list: &[(&MtoonMeshArrays, [f64; 3])]) -> MtoonMeshArrays {
+		let mesh_piece_list: Vec<ToonMeshPiece> = piece_list.iter().map(|(piece, offset)| ToonMeshPiece { arrays: &piece.arrays, offset: *offset }).collect();
+		let arrays = MeshBuilder::combine(&mesh_piece_list);
+		let mut material_ranges = Vec::new();
+		let mut index_offset = 0;
+		let mut outline_index_offset = 0;
+		for (piece, _) in piece_list {
+			for range in piece.material_ranges.iter() {
+				let mut range = range.clone();
+				range.material_range.index_start += index_offset;
+				range.draw_options.surface_options.index_start += index_offset;
+				range.material_range.draw_options = range.material_range.draw_options.map(|draw_options| ToonRangeDrawOptions { index_start: range.material_range.index_start, ..draw_options });
+				if range.draw_options.outline_index_count > 0 {
+					range.draw_options.outline_index_start += outline_index_offset;
+				}
+				material_ranges.push(range);
+			}
+			index_offset += piece.arrays.index_data.len();
+			outline_index_offset += piece.arrays.outline_index_data.len();
+		}
+		MtoonMeshArrays { arrays, material_ranges }
+	}
+}
+
+//==============================================================================
+/// MToon 을 따라 읽은 부품 하나. (read_glb_node_arrays_with_mtoon 이 노드 이름마다 돌려준다)
+///
+/// # 예제
+/// 부품의 메시와 재질 묶음 짓기
+/// ```rust,no_run
+/// use vanilla::{GlContext, MtoonMaterialSet, MtoonPartArrays, ToonMesh, ToonRenderer};
+///
+/// fn load_part(gl: &GlContext, renderer: &ToonRenderer, bytes: &[u8], part: &MtoonPartArrays) -> Result<(ToonMesh, MtoonMaterialSet), String> {
+/// 	let mesh = renderer.create_mesh(gl, &part.part_arrays.arrays).ok_or("mesh failed")?;
+/// 	Ok((mesh, MtoonMaterialSet::load(gl, renderer, bytes, &part.material_ranges)?))
+/// }
+/// ```
+//==============================================================================
+#[derive(Clone, Debug)]
+pub struct MtoonPartArrays {
+	/// 부품의 배열과 extras, 불투명도.
+	pub part_arrays: ToonPartArrays,
+	/// 부품의 재질 범위. (배열의 material_ranges 와 같은 차례)
+	pub material_ranges: Vec<MtoonMaterialRange>,
 }
 
 //==============================================================================
@@ -515,6 +778,9 @@ fn convert_legacy_material(material: &Value, properties: &Value, render_queue_of
 	});
 	let mut extensions = read_object(&material["extensions"]);
 	extensions.insert(String::from(MTOON_EXTENSION_NAME), extension);
+	if vectors["_EmissionColor"].is_array() {
+		extensions.remove(EMISSIVE_STRENGTH_EXTENSION_NAME); // 0.x 의 빛남 색에는 세기가 이미 들어 있다.
+	}
 	converted_material.insert(String::from("extensions"), Value::Object(extensions));
 	Value::Object(converted_material)
 }
@@ -602,6 +868,7 @@ pub(crate) fn read_mtoon_description(json: &Value, material: &Value) -> Option<M
 		shading_toony_factor: read_unit("shadingToonyFactor", default_description.shading_toony_factor),
 		gi_equalization_factor: read_unit("giEqualizationFactor", default_description.gi_equalization_factor),
 		emissive_factor: read_values(&material["emissiveFactor"], default_description.emissive_factor),
+		emissive_strength: read_number(&material["extensions"][EMISSIVE_STRENGTH_EXTENSION_NAME]["emissiveStrength"], default_description.emissive_strength).max(0.0),
 		normal_texture_scale: read_number(&material["normalTexture"]["scale"], default_description.normal_texture_scale),
 		matcap_factor: read_values(&extension["matcapFactor"], default_description.matcap_factor),
 		matcap_texture: read_texture(json, &extension["matcapTexture"]),
@@ -630,6 +897,7 @@ pub(crate) fn read_mtoon_description(json: &Value, material: &Value) -> Option<M
 		uv_animation_scroll_x_speed_factor: read_number(&extension["uvAnimationScrollXSpeedFactor"], 0.0),
 		uv_animation_scroll_y_speed_factor: read_number(&extension["uvAnimationScrollYSpeedFactor"], 0.0),
 		uv_animation_rotation_speed_factor: read_number(&extension["uvAnimationRotationSpeedFactor"], 0.0),
+		uv_animation_mask_channel: if is_legacy { RED_CHANNEL } else { BLUE_CHANNEL },
 		light_color_attenuation_factor: if is_legacy { read_unit("lightColorAttenuationFactor", 0.0) } else { 0.0 },
 		unsupported_list: match extension["unsupportedList"].as_array() {
 			Some(name_list) if is_legacy => {
@@ -641,6 +909,8 @@ pub(crate) fn read_mtoon_description(json: &Value, material: &Value) -> Option<M
 		},
 		..default_description
 	};
+	let is_scrolled = description.uv_animation_scroll_x_speed_factor != 0.0 || description.uv_animation_scroll_y_speed_factor != 0.0;
+	let is_rotated = description.uv_animation_rotation_speed_factor != 0.0;
 	let mut uv_transform: Option<TextureTransform> = None;
 	let mut read_uv_texture = |name: &str, texture_info: &Value| -> Option<MtoonTexture> {
 		let texture = read_texture(json, texture_info)?;
@@ -664,6 +934,8 @@ pub(crate) fn read_mtoon_description(json: &Value, material: &Value) -> Option<M
 	let shading_shift_texture = read_uv_texture("shadingShiftTexture", &extension["shadingShiftTexture"]);
 	let rim_multiply_texture = read_uv_texture("rimMultiplyTexture", &extension["rimMultiplyTexture"]);
 	let outline_width_multiply_texture = read_uv_texture("outlineWidthMultiplyTexture", &extension["outlineWidthMultiplyTexture"]);
+	// 움직이지 않는 재질은 움직임 마스크를 읽지 않는다.
+	let uv_animation_mask_texture = if is_scrolled || is_rotated { read_uv_texture("uvAnimationMaskTexture", &extension["uvAnimationMaskTexture"]) } else { None };
 	description.base_color_texture = base_color_texture;
 	description.shade_multiply_texture = shade_multiply_texture;
 	description.emissive_texture = emissive_texture;
@@ -671,25 +943,22 @@ pub(crate) fn read_mtoon_description(json: &Value, material: &Value) -> Option<M
 	description.shading_shift_texture = shading_shift_texture;
 	description.rim_multiply_texture = rim_multiply_texture;
 	description.outline_width_multiply_texture = outline_width_multiply_texture;
-	// 흐름은 KHR_texture_transform 보다 먼저 걸린다. 꼭짓점 UV 에는 그 옮김이 이미 구워져 있어 같은 돌림과 배를 건 만큼 옮긴다. (0.x 의 흐름은 옮김보다 나중이라 그대로다)
-	let is_scrolled = description.uv_animation_scroll_x_speed_factor != 0.0 || description.uv_animation_scroll_y_speed_factor != 0.0;
-	let is_rotated = description.uv_animation_rotation_speed_factor != 0.0;
-	let is_animation_masked = read_texture(json, &extension["uvAnimationMaskTexture"]).is_some() && (is_scrolled || is_rotated);
-	if is_animation_masked {
-		description.unsupported_list.push(String::from("uvAnimationMaskTexture"));
-	}
-	else if is_scrolled {
+	description.uv_animation_mask_texture = uv_animation_mask_texture;
+	// 움직임은 KHR_texture_transform 보다 먼저 걸린다. 꼭짓점 UV 에는 그 옮김이 이미 구워져 있어 흐름에는 같은 돌림과 배를 걸고, 돌림에는 옮긴 축과 중심을 준다. (0.x 의 움직임은 옮김보다 나중이라 그대로다)
+	if is_scrolled || is_rotated {
 		let transform = uv_transform.filter(|_| !is_legacy).unwrap_or_else(|| read_texture_transform(&Value::Null));
-		let scaled_u = description.uv_animation_scroll_x_speed_factor * transform.scale[0];
-		let scaled_v = description.uv_animation_scroll_y_speed_factor * transform.scale[1];
 		let (sine, cosine) = transform.rotation.sin_cos();
-		description.uv_scroll_speed = [cosine * scaled_u - sine * scaled_v, sine * scaled_u + cosine * scaled_v];
-	}
-	if is_rotated {
-		description.unsupported_list.push(String::from("uvAnimationRotationSpeedFactor"));
-	}
-	if description.parametric_rim_lift_factor != 0.0 && is_color_given(description.parametric_rim_color_factor) {
-		description.unsupported_list.push(String::from("parametricRimLiftFactor"));
+		let axes = [cosine * transform.scale[0], sine * transform.scale[0], 0.0 - sine * transform.scale[1], cosine * transform.scale[1]];
+		let apply_axes = |u: f64, v: f64| -> [f64; 2] { [axes[0] * u + axes[2] * v, axes[1] * u + axes[3] * v] };
+		let is_masked = description.uv_animation_mask_texture.is_some();
+		description.uv_scroll_speed = apply_axes(description.uv_animation_scroll_x_speed_factor, description.uv_animation_scroll_y_speed_factor);
+		if is_rotated || is_masked {
+			let center = apply_axes(0.5, 0.5);
+			description.uv_motion = Some(MtoonUvMotion { pivot: [center[0] + transform.offset[0], center[1] + transform.offset[1]], axes, is_scrolled_first: is_legacy });
+		}
+		if is_legacy && is_masked && is_scrolled && is_rotated {
+			description.unsupported_list.push(String::from("uvAnimationMaskTexture"));
+		}
 	}
 	Some(description)
 }
@@ -727,6 +996,7 @@ pub(crate) fn apply_mtoon_light_response(light_response: &mut ToonLightResponse,
 	let rim_color = description.parametric_rim_color_factor;
 	let rim_power = if is_color_given(rim_color) { description.parametric_rim_fresnel_power_factor.max(MINIMUM_RIM_POWER) } else { 0.0 };
 	light_response.set_rim_light(rim_color, rim_power, 1.0, 0.0);
+	light_response.set_rim_lift(description.parametric_rim_lift_factor);
 	let color_usage = 1.0 - description.light_color_attenuation_factor;
 	light_response.set_light_color_usage_amount(ToonLightColorUsageAmount { base: color_usage, shade: color_usage, rim: description.rim_lighting_mix_factor, matcap: description.matcap_lighting_mix_factor, outline: description.outline_lighting_mix_factor, ..ToonLightColorUsageAmount::default() });
 }
@@ -748,10 +1018,13 @@ pub(crate) fn apply_mtoon_ambient_light(light_environment: &mut LightEnvironment
 }
 
 //==============================================================================
-/// MToon 의 그리기 꼴. (텍스처와 빛 묶음을 뺀 것, 재질 범위의 draw_options 에 얹는다, surface_options 는 create_surface_draw_options 의 결과)
+/// MToon 의 그리기 꼴. (텍스처와 빛 묶음을 뺀 것, surface_options 는 create_surface_draw_options 의 결과, 서술이 None 이면 나머지는 기본값)
 //==============================================================================
-pub(crate) fn create_mtoon_draw_options(surface_options: ToonRangeDrawOptions, description: &MtoonDescription, alpha_mode: &str, color_space: ColorSpace) -> ToonRangeDrawOptions {
-	let mut draw_options = surface_options;
+pub(crate) fn create_mtoon_draw_options(surface_options: ToonRangeDrawOptions, description: Option<&MtoonDescription>, alpha_mode: &str, color_space: ColorSpace) -> MtoonRangeDrawOptions {
+	let mut draw_options = MtoonRangeDrawOptions { surface_options, ..MtoonRangeDrawOptions::default() };
+	let Some(description) = description else {
+		return draw_options;
+	};
 	draw_options.shade_offset = description.shading_shift_factor * 0.5;
 	if description.shading_shift_texture.is_some() {
 		draw_options.shade_grade_strength = description.shading_shift_texture_scale.abs() * 0.5;
@@ -761,6 +1034,7 @@ pub(crate) fn create_mtoon_draw_options(surface_options: ToonRangeDrawOptions, d
 	}
 	if is_color_given(description.emissive_factor) {
 		draw_options.emissive_color = encode_mtoon_color(description.emissive_factor, color_space);
+		draw_options.emissive_intensity = description.emissive_strength;
 	}
 	if description.normal_texture.is_some() {
 		draw_options.normal_scale = description.normal_texture_scale;
@@ -823,7 +1097,7 @@ pub(crate) fn multiply_mtoon_pixels(pixels: &MtoonPixels, factor: [f64; 3], colo
 }
 
 //==============================================================================
-/// 바깥선 굵기 그림을 엔진의 채널로. (MToon 1.0 은 G, 0.x 는 R, 엔진의 outline_width_texture 는 R, channel_index 의 값을 RGB 에 옮긴 새 그림)
+/// 바깥선 굵기 그림과 움직임 마스크 그림을 엔진의 채널로. (MToon 1.0 은 G 와 B, 0.x 는 둘 다 R, 엔진의 outline_width_texture 와 ToonUvMotion 의 mask_texture 는 R, channel_index 의 값을 RGB 에 옮긴 새 그림)
 //==============================================================================
 pub(crate) fn read_mtoon_outline_width_pixels(pixels: &MtoonPixels, channel_index: usize) -> MtoonPixels {
 	let data = pixels.data.chunks_exact(4).flat_map(|pixel| [pixel[channel_index], pixel[channel_index], pixel[channel_index], 255]).collect();

@@ -21,8 +21,7 @@ use crate::base::matrix4::Matrix4;
 use crate::graphics3d::materialbase::CullMode;
 use crate::graphics3d::skinnedmodel::MorphTarget;
 use crate::graphics3d::toon::glbmeshreader::ToonSkeleton;
-use crate::graphics3d::toon::mtoonmaterial::MtoonDescription;
-use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonMatcapBlend, ToonOutlineBaseColorMode, ToonShadeColorBlend};
+use crate::graphics3d::toon::toonmaterial::ToonBlendMode;
 use crate::graphics3d::toon::toonrenderer::ToonDrawOptions;
 
 /// 꼭짓점 하나의 수 개수. (자리 3, 노멀 3, 색 3, 재질 2, 무늬 4)
@@ -333,19 +332,15 @@ pub struct ToonMaterialRange {
 	pub emissive_image: Option<usize>,
 	/// 이 프리미티브에 텍스처 좌표가 있는지.
 	pub has_uv: bool,
-	/// 이 범위를 그대로 그릴 꼴. (ToonGlbReadOptions 의 is_material_followed 나 is_mtoon_followed 를 켜고 읽은 GLB 만 Some, glTF 재질의 면과 알파를 푼 것, 원본 drawOptions)
+	/// 이 범위를 그대로 그릴 꼴. (ToonGlbReadOptions 의 is_material_followed 를 켜고 읽은 GLB 만 Some, glTF 재질의 면과 알파를 푼 것, 원본 drawOptions)
 	pub draw_options: Option<ToonRangeDrawOptions>,
-	/// VRM 의 툰 재질(MToon) 서술. (ToonGlbReadOptions 의 is_mtoon_followed 를 켜고 읽은 GLB 의 MToon 재질만 Some, 원본 mtoon)
-	pub mtoon: Option<MtoonDescription>,
 }
 
 //==============================================================================
 /// 재질 범위 하나를 glTF 재질의 면과 알파대로 그릴 꼴. (원본 재질 범위의 drawOptions, 공통 길로 그린 스킨 모형의 재질과 같은 뜻)
 /// - read_draw_options 로 ToonDrawOptions 를 지어 ToonRenderer::draw_mesh 나 DrawQueue3D::add_mesh 에 넘긴다. 바탕 텍스처는 따로 올려 base_color_texture 로 더한다. (재질 범위의 base_color_image 가 가리키는 그림)
 /// - 바깥선 껍데기는 재질마다 나뉘지 않아 꺼 둔다. draw_mesh_outline 이나 is_body_drawn: false, casts_shadow: false 로 한 번 따로 그린다.
-///   is_mtoon_followed 로 읽은 MToon 은 재질마다 제 껍데기를 지어 has_outline 과 outline_index_start, outline_index_count 로 그 자리만 그린다.
 /// - 재질 범위의 배열은 스레드를 넘길 수 있어야 해서, 참조를 담는 ToonDrawOptions 대신 이 값을 담는다.
-/// - 판이 오르면 칸이 늘 수 있다. 직접 지을 때는 ..ToonRangeDrawOptions::default() 로 나머지를 채운다.
 ///
 /// # 예제
 /// ```rust
@@ -363,7 +358,7 @@ pub struct ToonRangeDrawOptions {
 	pub index_start: usize,
 	/// 몸의 꼭짓점 번호 가운데 그릴 수. (재질 범위의 index_count, 0 이면 끝까지)
 	pub index_count: usize,
-	/// 바깥선 껍데기를 그릴지. (제 껍데기가 있는 MToon 만 true, 그 밖은 범위마다 껍데기 전체를 겹쳐 그리지 않게 false)
+	/// 바깥선 껍데기를 그릴지. (늘 false 로 담는다, 범위마다 껍데기 전체를 겹쳐 그리지 않게)
 	pub has_outline: bool,
 	/// 면 버리기. (doubleSided 면 Off, 아니면 Back)
 	pub cull_mode: CullMode,
@@ -375,32 +370,6 @@ pub struct ToonRangeDrawOptions {
 	pub alpha: f64,
 	/// 섞는 방식. (BLEND 면 Premultiplied, 곧은 알파와 같은 색이고 불투명도가 1 이어도 비치는 것으로 그린다, 아니면 Alpha)
 	pub blend_mode: ToonBlendMode,
-	/// 그늘 경계 옮김. (빛을 받는 몫에 더한다, MToon 의 shadingShiftFactor 의 반, 기본 0)
-	pub shade_offset: f64,
-	/// 마스크 텍스처 A 로 그늘 경계를 옮기는 세기. (MToon 의 shadingShiftTexture, 기본 0)
-	pub shade_grade_strength: f64,
-	/// 그늘 색 텍스처를 섞는 방식. (MToon 은 Replace, 기본 Multiply)
-	pub shade_color_blend: ToonShadeColorBlend,
-	/// 빛남 색. (sRGB, MToon 의 emissiveFactor, 기본 0)
-	pub emissive_color: [f64; 3],
-	/// 노멀 텍스처의 세기. (기본 1)
-	pub normal_scale: f64,
-	/// 매트캡을 섞는 방식. (MToon 은 Add, 기본 Multiply)
-	pub matcap_blend: ToonMatcapBlend,
-	/// 깊이를 쓸지. (None 이면 섞는 방식을 따른다, 깊이를 쓰는 비치는 MToon 은 true)
-	pub depth_write: Option<bool>,
-	/// 그리기 차례. (음수면 섞는 방식을 따른다, 비치는 MToon 은 renderQueueOffsetNumber 를 더한 값)
-	pub render_queue: i32,
-	/// 껍데기 바깥선 색. (sRGB 와 알파, None 이면 렌더러의 색)
-	pub outline_color: Option<[f64; 4]>,
-	/// 몸의 바탕색을 선 색에 섞는 몫. (MToon 의 outlineLightingMixFactor, 기본 0)
-	pub outline_base_color_blend: f64,
-	/// 바탕색을 섞는 방식. (기본 Multiply)
-	pub outline_base_color_mode: ToonOutlineBaseColorMode,
-	/// 바깥선 껍데기의 꼭짓점 번호 가운데 그릴 첫 자리.
-	pub outline_index_start: usize,
-	/// 바깥선 껍데기의 꼭짓점 번호 가운데 그릴 수. (0 이면 끝까지)
-	pub outline_index_count: usize,
 }
 
 impl Default for ToonRangeDrawOptions {
@@ -408,7 +377,7 @@ impl Default for ToonRangeDrawOptions {
 	/// 기본값. (몸 전체, 바깥선 끔, 앞면만, 불투명)
 	//==============================================================================
 	fn default() -> Self {
-		ToonRangeDrawOptions { index_start: 0, index_count: 0, has_outline: false, cull_mode: CullMode::Back, is_alpha_ignored: false, alpha_cutoff: 0.0, alpha: 1.0, blend_mode: ToonBlendMode::Alpha, shade_offset: 0.0, shade_grade_strength: 0.0, shade_color_blend: ToonShadeColorBlend::Multiply, emissive_color: [0.0; 3], normal_scale: 1.0, matcap_blend: ToonMatcapBlend::Multiply, depth_write: None, render_queue: -1, outline_color: None, outline_base_color_blend: 0.0, outline_base_color_mode: ToonOutlineBaseColorMode::Multiply, outline_index_start: 0, outline_index_count: 0 }
+		ToonRangeDrawOptions { index_start: 0, index_count: 0, has_outline: false, cull_mode: CullMode::Back, is_alpha_ignored: false, alpha_cutoff: 0.0, alpha: 1.0, blend_mode: ToonBlendMode::Alpha }
 	}
 }
 
@@ -490,19 +459,6 @@ impl ToonRangeDrawOptions {
 			alpha_cutoff: self.alpha_cutoff,
 			alpha: self.alpha,
 			blend_mode: self.blend_mode,
-			shade_offset: self.shade_offset,
-			shade_grade_strength: self.shade_grade_strength,
-			shade_color_blend: self.shade_color_blend,
-			emissive_color: self.emissive_color,
-			normal_scale: self.normal_scale,
-			matcap_blend: self.matcap_blend,
-			depth_write: self.depth_write,
-			render_queue: self.render_queue,
-			outline_color: self.outline_color,
-			outline_base_color_blend: self.outline_base_color_blend,
-			outline_base_color_mode: self.outline_base_color_mode,
-			outline_index_start: self.outline_index_start,
-			outline_index_count: self.outline_index_count,
 			..ToonDrawOptions::default()
 		}
 	}
@@ -2494,11 +2450,7 @@ impl MeshBuilder {
 			}
 			combined.material_ranges.extend(arrays.material_ranges.iter().map(|range| {
 				let index_start = range.index_start + index_offset;
-				let draw_options = range.draw_options.map(|draw_options| {
-					let outline_index_start = if draw_options.outline_index_count > 0 { draw_options.outline_index_start + outline_index_offset } else { draw_options.outline_index_start };
-					ToonRangeDrawOptions { index_start, outline_index_start, ..draw_options }
-				});
-				ToonMaterialRange { index_start, draw_options, ..range.clone() }
+				ToonMaterialRange { index_start, draw_options: range.draw_options.map(|draw_options| ToonRangeDrawOptions { index_start, ..draw_options }), ..range.clone() }
 			}));
 			let outline_base_data = if arrays.outline_base_data.len() == arrays.outline_vertex_data.len() { &arrays.outline_base_data } else { &arrays.outline_vertex_data };
 			for (point_index, point) in arrays.outline_vertex_data.chunks(3).enumerate() {

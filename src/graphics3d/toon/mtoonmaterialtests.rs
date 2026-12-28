@@ -1,6 +1,6 @@
 //==============================================================================
 //! GLB 의 VRM 툰 재질(MToon) 읽기 시험. (원본 tests/graphics3d/glbmtoon.test.mjs 짝)
-//! - ToonGlbReadOptions 의 is_mtoon_followed 가 VRMC_materials_mtoon-1.0 의 칸마다 옮긴 값과, 옵션을 켜지 않으면 배열이 그대로인 것을 본다.
+//! - read_glb_arrays_with_mtoon 이 VRMC_materials_mtoon-1.0 의 칸마다 옮긴 값과, 그 함수로 읽지 않으면 배열이 그대로인 것을 본다.
 //! - VRM 0.x 의 materialProperties 는 1.0 의 값으로 바뀐다. 그늘 띠의 두 끝은 0.x 의 shadeShift 와 mix(1, shadeShift, shadeToony) 와 같다.
 //! - 시험의 모형(create_mtoon_glb)은 여기서 짓고 화면 시험(mtoonmaterialsettests.rs)이 같이 쓴다.
 //==============================================================================
@@ -9,17 +9,15 @@ use std::f64::consts::PI;
 
 use serde_json::{json, Value};
 
-use super::glbmeshreader::{read_glb_arrays_with_options, read_glb_node_arrays_with_options, ToonGlbReadOptions, ToonOutlineOptions};
-use super::meshbuilder::{MeshBuilder, ToonMeshArrays, ToonMeshPiece, ToonRangeDrawOptions};
-use super::mtoonmaterial::{apply_mtoon_ambient_light, apply_mtoon_light_response, multiply_mtoon_pixels, pack_mtoon_mask_pixels, read_mtoon_outline_width_pixels, resolve_mtoon_shade, MtoonDescription, MtoonOutlineWidthMode, MtoonPixels, MtoonTexture};
+use super::glbmeshreader::{read_glb_arrays_with_mtoon, read_glb_arrays_with_options, read_glb_node_arrays_with_mtoon, ToonGlbReadOptions, ToonOutlineOptions};
+use super::meshbuilder::{ToonMeshArrays, ToonRangeDrawOptions};
+use super::mtoonmaterial::{apply_mtoon_ambient_light, apply_mtoon_light_response, multiply_mtoon_pixels, pack_mtoon_mask_pixels, read_mtoon_outline_width_pixels, resolve_mtoon_shade, MtoonDescription, MtoonMeshArrays, MtoonOutlineWidthMode, MtoonPixels, MtoonRangeDrawOptions, MtoonTexture, MtoonUvMotion};
 use super::toonlightresponse::ToonLightResponse;
 use super::toonmaterial::{ToonBlendMode, ToonMatcapBlend, ToonShadeColorBlend};
 use crate::core::colorspace::ColorSpace;
 use crate::core::qualitysettings::QualityItem;
 use crate::graphics3d::lightenvironment::{LightEnvironment, ToonPointLight};
 use crate::graphics3d::materialbase::CullMode;
-
-const FOLLOWED: ToonGlbReadOptions = ToonGlbReadOptions { vertex_color_usage: super::glbmeshreader::ToonVertexColorUsage::Color, is_material_followed: false, is_mtoon_followed: true };
 
 //==============================================================================
 /// 시험 모형의 판 하나. (XY 평면의 네모, is_box 면 그 크기의 정육면체, 바깥선은 닫힌 모양이라야 보인다)
@@ -230,11 +228,11 @@ pub(super) fn create_mtoon_material(extension: Value, material: Value) -> Value 
 /// 재질 하나를 판 하나로 읽은 결과.
 //==============================================================================
 struct ReadResult {
-	arrays: ToonMeshArrays,
+	arrays: MtoonMeshArrays,
 	/// MToon 이 아니면 기본값. (is_mtoon 이 false)
 	mtoon: MtoonDescription,
 	is_mtoon: bool,
-	draw_options: ToonRangeDrawOptions,
+	draw_options: MtoonRangeDrawOptions,
 }
 
 //==============================================================================
@@ -243,9 +241,9 @@ struct ReadResult {
 fn read_material_with(material: Value, extra: &Value, color: Option<[f64; 4]>) -> ReadResult {
 	let images = vec![MtoonPixels { width: 1, height: 1, data: vec![255; 4] }; 8];
 	let glb = create_mtoon_glb(&[TestPlate { color, ..TestPlate::default() }], &[material], &images, extra, false);
-	let arrays = read_glb_arrays_with_options(&glb, None, Some(ColorSpace::Gamma), Some(&FOLLOWED)).expect("읽기");
+	let arrays = read_glb_arrays_with_mtoon(&glb, None, Some(ColorSpace::Gamma), None).expect("읽기");
 	let mtoon = arrays.material_ranges[0].mtoon.clone();
-	let draw_options = arrays.material_ranges[0].draw_options.expect("그리기 꼴");
+	let draw_options = arrays.material_ranges[0].draw_options;
 	ReadResult { arrays, is_mtoon: mtoon.is_some(), mtoon: mtoon.unwrap_or_default(), draw_options }
 }
 
@@ -274,7 +272,7 @@ fn read_index(texture: Option<MtoonTexture>) -> Option<usize> {
 }
 
 //==============================================================================
-/// 옵션을 켜지 않으면 확장이 있어도 확장이 없는 것과 같고, 확장이 없는 재질은 켜도 is_material_followed 와 같다.
+/// MToon 을 따르지 않으면 확장이 있어도 확장이 없는 것과 같고, 확장이 없는 재질은 따라 읽어도 is_material_followed 와 같다.
 //==============================================================================
 #[test]
 fn unfollowed_reading_is_unchanged() {
@@ -285,17 +283,19 @@ fn unfollowed_reading_is_unchanged() {
 	let plain_glb = create_mtoon_glb(&[plate], &[plain_material], &[], &Value::Null, false);
 	let read = |glb: &[u8], read_options: Option<ToonGlbReadOptions>| -> ToonMeshArrays { read_glb_arrays_with_options(glb, None, Some(ColorSpace::Gamma), read_options.as_ref()).expect("읽기") };
 	let surface_options = ToonGlbReadOptions { is_material_followed: true, ..ToonGlbReadOptions::default() };
+	let followed = read_glb_arrays_with_mtoon(&plain_glb, None, Some(ColorSpace::Gamma), None).expect("읽기");
+	assert!(followed.material_ranges[0].mtoon.is_none());
+	assert_eq!(Some(followed.material_ranges[0].draw_options.surface_options), followed.arrays.material_ranges[0].draw_options);
 	for (first, second) in [
 		(read(&extended_glb, None), read(&plain_glb, None)),
 		(read(&extended_glb, Some(surface_options)), read(&plain_glb, Some(surface_options))),
-		(read(&plain_glb, Some(FOLLOWED)), read(&plain_glb, Some(surface_options))),
+		(followed.arrays, read(&plain_glb, Some(surface_options))),
 	] {
 		assert_eq!(first.vertex_data, second.vertex_data);
 		assert_eq!(first.index_data, second.index_data);
 		assert_eq!(first.uv_data, second.uv_data);
 		assert_eq!(first.outline_index_data, second.outline_index_data);
 		assert_eq!(first.material_ranges[0].draw_options, second.material_ranges[0].draw_options);
-		assert!(first.material_ranges[0].mtoon.is_none() && second.material_ranges[0].mtoon.is_none());
 	}
 }
 
@@ -311,10 +311,10 @@ fn empty_extension_uses_spec_defaults() {
 	assert_eq!((mtoon.matcap_factor, mtoon.parametric_rim_color_factor, mtoon.parametric_rim_fresnel_power_factor, mtoon.rim_lighting_mix_factor), ([1.0; 3], [0.0; 3], 5.0, 1.0));
 	assert_eq!((mtoon.outline_width_mode, mtoon.outline_lighting_mix_factor), (MtoonOutlineWidthMode::None, 1.0));
 	assert_eq!((mtoon.matcap_lighting_mix_factor, mtoon.is_matcap_rim_multiplied, mtoon.outline_width_channel, mtoon.outline_scaled_max_distance, mtoon.light_color_attenuation_factor), (1.0, true, 1, None, 0.0));
-	assert!(arrays.outline_index_data.is_empty());
+	assert!(arrays.arrays.outline_index_data.is_empty());
 	// 쓰지 않는 칸은 기본값 그대로다.
-	let surface = ToonRangeDrawOptions { index_count: 6, is_alpha_ignored: draw_options.is_alpha_ignored, ..ToonRangeDrawOptions::default() };
-	assert_eq!(draw_options, surface);
+	let surface_options = ToonRangeDrawOptions { index_count: 6, is_alpha_ignored: draw_options.surface_options.is_alpha_ignored, ..ToonRangeDrawOptions::default() };
+	assert_eq!(draw_options, MtoonRangeDrawOptions { surface_options, ..MtoonRangeDrawOptions::default() });
 }
 
 //==============================================================================
@@ -371,12 +371,27 @@ fn surface_values_are_converted() {
 	check_near(&draw_options.emissive_color, &[0.5f64.powf(1.0 / 2.2), 0.0, 0.25f64.powf(1.0 / 2.2)], 1e-9, "빛남 색은 sRGB");
 	assert_eq!((draw_options.normal_scale, draw_options.matcap_blend), (0.7, ToonMatcapBlend::Add));
 	assert_eq!((read_index(mtoon.matcap_texture), read_index(mtoon.rim_multiply_texture)), (Some(3), Some(4)));
-	assert_eq!(arrays.vertex_data, read_material_with(material, &Value::Null, Some([1.0; 4])).arrays.vertex_data, "꼭짓점 색은 읽지 않음");
+	assert_eq!(arrays.arrays.vertex_data, read_material_with(material, &Value::Null, Some([1.0; 4])).arrays.arrays.vertex_data, "꼭짓점 색은 읽지 않음");
 	let mut light_response = ToonLightResponse::default();
 	apply_mtoon_light_response(&mut light_response, &mtoon);
 	assert_eq!((light_response.get_rim_light().color, light_response.get_rim_light().power), ([0.3, 0.2, 0.1], 3.0));
 	let usage_amount = light_response.get_light_color_usage_amount();
 	assert_eq!((usage_amount.rim, usage_amount.matcap), (0.25, 0.25));
+}
+
+//==============================================================================
+/// 빛남 세기. (KHR_materials_emissive_strength)
+//==============================================================================
+#[test]
+fn emissive_strength_becomes_intensity() {
+	let read_strong = |mut material: Value, strength: f64| -> MtoonRangeDrawOptions {
+		material["extensions"] = json!({ "KHR_materials_emissive_strength": { "emissiveStrength": strength } });
+		read_mtoon(json!({}), material).draw_options
+	};
+	let strong = read_strong(json!({ "emissiveFactor": [0.5, 0.5, 0.5] }), 3.0);
+	assert_eq!((strong.emissive_intensity, strong.read_draw_options().emissive_intensity), (3.0, 3.0), "빛남 세기");
+	check_near(&strong.emissive_color, &[0.5f64.powf(1.0 / 2.2); 3], 1e-9, "빛남 색은 그대로");
+	assert_eq!(read_strong(json!({}), 3.0).emissive_intensity, 1.0, "빛남이 없으면 기본값");
 }
 
 //==============================================================================
@@ -386,14 +401,14 @@ fn surface_values_are_converted() {
 fn transparent_queue_order() {
 	let read_queue = |extension: Value| -> (i32, Option<bool>, f64, ToonBlendMode) {
 		let draw_options = read_mtoon(extension, json!({ "alphaMode": "BLEND", "pbrMetallicRoughness": { "baseColorFactor": [1, 1, 1, 0.5] } })).draw_options;
-		(draw_options.render_queue, draw_options.depth_write, draw_options.alpha, draw_options.blend_mode)
+		(draw_options.render_queue, draw_options.depth_write, draw_options.surface_options.alpha, draw_options.surface_options.blend_mode)
 	};
 	assert_eq!(read_queue(json!({})), (3000, None, 0.5, ToonBlendMode::Premultiplied));
 	assert_eq!(read_queue(json!({ "renderQueueOffsetNumber": -4 })).0, 2996);
 	assert_eq!(read_queue(json!({ "renderQueueOffsetNumber": 4 })).0, 3000);
 	assert_eq!(read_queue(json!({ "transparentWithZWrite": true, "renderQueueOffsetNumber": 12 })), (2510, Some(true), 0.5, ToonBlendMode::Premultiplied));
 	let opaque = read_mtoon(json!({ "transparentWithZWrite": true, "renderQueueOffsetNumber": 3 }), json!({ "alphaMode": "MASK", "alphaCutoff": 0.4, "doubleSided": true })).draw_options;
-	assert_eq!((opaque.render_queue, opaque.depth_write, opaque.alpha_cutoff, opaque.cull_mode), (-1, None, 0.4, CullMode::Off));
+	assert_eq!((opaque.render_queue, opaque.depth_write, opaque.surface_options.alpha_cutoff, opaque.surface_options.cull_mode), (-1, None, 0.4, CullMode::Off));
 }
 
 //==============================================================================
@@ -404,10 +419,11 @@ fn outline_shells_are_built_per_primitive() {
 	let outlined = create_mtoon_material(json!({ "outlineWidthMode": "worldCoordinates", "outlineWidthFactor": 0.05, "outlineColorFactor": [0.25, 0, 0], "outlineLightingMixFactor": 0.5 }), Value::Null);
 	let plates = [0, 1, 0].iter().enumerate().map(|(plate_index, material)| TestPlate { center: [plate_index as f64 * 2.0, 0.0], material: *material, ..TestPlate::default() }).collect::<Vec<TestPlate>>();
 	let glb = create_mtoon_glb(&plates, &[outlined.clone(), json!({})], &[], &Value::Null, false);
-	let read = |outline_options: Option<&ToonOutlineOptions>| -> ToonMeshArrays { read_glb_arrays_with_options(&glb, outline_options, Some(ColorSpace::Gamma), Some(&FOLLOWED)).expect("읽기") };
-	let arrays = read(None);
-	let options_list: Vec<ToonRangeDrawOptions> = arrays.material_ranges.iter().filter_map(|range| range.draw_options).collect();
-	assert_eq!(options_list.iter().map(|options| options.has_outline).collect::<Vec<bool>>(), [true, false, true]);
+	let read = |outline_options: Option<&ToonOutlineOptions>| -> MtoonMeshArrays { read_glb_arrays_with_mtoon(&glb, outline_options, Some(ColorSpace::Gamma), None).expect("읽기") };
+	let mesh_arrays = read(None);
+	let arrays = &mesh_arrays.arrays;
+	let options_list: Vec<MtoonRangeDrawOptions> = mesh_arrays.material_ranges.iter().map(|range| range.draw_options).collect();
+	assert_eq!(options_list.iter().map(|options| options.surface_options.has_outline).collect::<Vec<bool>>(), [true, false, true]);
 	let shell_count = options_list[0].outline_index_count;
 	assert!(shell_count >= 6);
 	assert_eq!((options_list[0].outline_index_start, options_list[2].outline_index_start), (0, shell_count));
@@ -419,22 +435,24 @@ fn outline_shells_are_built_per_primitive() {
 	let draw_options = options_list[2].read_draw_options();
 	assert_eq!((draw_options.has_outline, draw_options.outline_index_start, draw_options.outline_index_count, draw_options.outline_color), (true, shell_count, shell_count, options_list[2].outline_color));
 	let mut light_response = ToonLightResponse::default();
-	apply_mtoon_light_response(&mut light_response, arrays.material_ranges[0].mtoon.as_ref().expect("서술"));
+	apply_mtoon_light_response(&mut light_response, mesh_arrays.material_ranges[0].mtoon.as_ref().expect("서술"));
 	assert_eq!(light_response.get_light_color_usage_amount().outline, 0.5);
-	assert!(read(Some(&ToonOutlineOptions { width: 0.0, ..ToonOutlineOptions::default() })).outline_index_data.is_empty(), "굵기 0 이면 짓지 않음");
+	assert!(read(Some(&ToonOutlineOptions { width: 0.0, ..ToonOutlineOptions::default() })).arrays.outline_index_data.is_empty(), "굵기 0 이면 짓지 않음");
 	let node_arrays = read(Some(&ToonOutlineOptions { width: 0.1, added_parts: vec![String::from("plates")], ..ToonOutlineOptions::default() }));
-	assert_eq!(node_arrays.outline_index_data.len(), shell_count * 3, "노드 껍데기는 나머지 재질만");
-	let part_arrays = read_glb_node_arrays_with_options(&glb, None, Some(ColorSpace::Gamma), Some(&FOLLOWED)).expect("읽기");
-	for (part_range, range) in part_arrays["plates"].arrays.material_ranges.iter().zip(arrays.material_ranges.iter()) {
+	assert_eq!(node_arrays.arrays.outline_index_data.len(), shell_count * 3, "노드 껍데기는 나머지 재질만");
+	let part_arrays = read_glb_node_arrays_with_mtoon(&glb, None, Some(ColorSpace::Gamma), None).expect("읽기");
+	for (part_range, range) in part_arrays["plates"].material_ranges.iter().zip(mesh_arrays.material_ranges.iter()) {
 		assert_eq!((part_range.draw_options, &part_range.mtoon), (range.draw_options, &range.mtoon), "노드마다 읽기도 같음");
 	}
-	let piece = ToonMeshPiece { arrays: &arrays, offset: [0.0; 3] };
-	let combined = MeshBuilder::combine(&[piece, piece]);
-	let start_list: Vec<usize> = combined.material_ranges.iter().filter_map(|range| range.draw_options).filter(|options| options.has_outline).map(|options| options.outline_index_start).collect();
+	let combined = MtoonMeshArrays::combine(&[(&mesh_arrays, [0.0; 3]), (&mesh_arrays, [6.0, 0.0, 0.0])]);
+	let start_list: Vec<usize> = combined.material_ranges.iter().map(|range| range.draw_options).filter(|options| options.surface_options.has_outline).map(|options| options.outline_index_start).collect();
 	assert_eq!(start_list, [0, shell_count, shell_count * 2, shell_count * 3], "이어 붙인 껍데기 자리");
+	assert_eq!(combined.arrays.outline_index_data.len(), shell_count * 4);
+	assert_eq!(combined.material_ranges.iter().map(|range| range.draw_options.surface_options.index_start).collect::<Vec<usize>>(), [0, 6, 12, 18, 24, 30], "이어 붙인 몸 자리");
+	assert!(combined.material_ranges.iter().zip(combined.arrays.material_ranges.iter()).all(|(range, arrays_range)| range.material_range.index_start == arrays_range.index_start && range.material_range.draw_options == arrays_range.draw_options), "배열의 재질 범위와 같음");
 	// 뼈대 메시의 굵기는 쉬는 자세의 크기로 바꾼다. (위치 100 배, 본 0.01 배)
 	let skinned_glb = create_mtoon_glb(&[TestPlate::default()], &[outlined], &[], &Value::Null, true);
-	let skinned_arrays = read_glb_arrays_with_options(&skinned_glb, None, Some(ColorSpace::Gamma), Some(&FOLLOWED)).expect("읽기");
+	let skinned_arrays = read_glb_arrays_with_mtoon(&skinned_glb, None, Some(ColorSpace::Gamma), None).expect("읽기").arrays;
 	check_near(&[(skinned_arrays.outline_vertex_data[2] - skinned_arrays.outline_base_data[2]) as f64], &[5.0], 1e-4, "뼈대 메시의 굵기");
 }
 
@@ -448,13 +466,24 @@ fn uv_transform_and_scroll() {
 	let scrolled = read_mtoon(json!({ "uvAnimationScrollXSpeedFactor": 0.1, "uvAnimationScrollYSpeedFactor": 0.2 }), transformed.clone()).mtoon;
 	check_near(&scrolled.uv_scroll_speed, &[-0.8, 0.2], 1e-9, "흐름은 옮김의 돌림과 배를 거침");
 	let rotated = read_mtoon(json!({ "uvAnimationRotationSpeedFactor": 1, "parametricRimLiftFactor": 0.2, "parametricRimColorFactor": [1, 1, 1] }), Value::Null).mtoon;
-	assert_eq!(rotated.unsupported_list, ["uvAnimationRotationSpeedFactor", "parametricRimLiftFactor"]);
+	assert!(rotated.unsupported_list.is_empty(), "돌림과 림 들기를 옮김 {:?}", rotated.unsupported_list);
+	assert_eq!(rotated.uv_motion, Some(MtoonUvMotion::default()), "옮김이 없는 돌림");
+	let mut lifted_response = ToonLightResponse::default();
+	apply_mtoon_light_response(&mut lifted_response, &rotated);
+	assert_eq!(lifted_response.get_rim_lift(), 0.2, "림 들기");
+	// 구워진 옮김의 축과 중심. (u' = 0.5 - 4 v, v' = 2 u)
+	let turned = read_mtoon(json!({ "uvAnimationRotationSpeedFactor": 1 }), transformed.clone()).mtoon.uv_motion.expect("움직임");
+	check_near(&turned.pivot, &[-1.5, 1.0], 1e-9, "돌림의 중심은 옮김을 거침");
+	check_near(&turned.axes, &[0.0, 2.0, -4.0, 0.0], 1e-9, "돌림의 두 축");
 	let masked = read_mtoon(json!({ "uvAnimationScrollXSpeedFactor": 0.1, "uvAnimationMaskTexture": { "index": 1 } }), Value::Null).mtoon;
-	assert_eq!((masked.unsupported_list, masked.uv_scroll_speed), (vec![String::from("uvAnimationMaskTexture")], [0.0, 0.0]), "마스크가 있으면 흐르지 않음");
+	assert_eq!((masked.unsupported_list.len(), masked.uv_scroll_speed), (0, [0.1, 0.0]), "마스크가 있는 흐름");
+	assert_eq!((read_index(masked.uv_animation_mask_texture), masked.uv_animation_mask_channel, masked.uv_motion.is_some(), scrolled.uv_motion), (Some(1), 2, true, None), "마스크는 B, 흐름만이면 uv_motion 이 없음");
+	let still = read_mtoon(json!({ "uvAnimationMaskTexture": { "index": 1, "texCoord": 1 } }), Value::Null).mtoon;
+	assert_eq!((still.uv_animation_mask_texture, still.uv_motion, still.unsupported_list.len()), (None, None, 0), "움직이지 않으면 마스크를 읽지 않음");
 	let mixed = read_mtoon(json!({ "shadeMultiplyTexture": { "index": 1, "texCoord": 1 }, "rimMultiplyTexture": { "index": 2 } }), transformed).mtoon;
 	assert_eq!(mixed.unsupported_list, ["shadeMultiplyTexture.texCoord", "rimMultiplyTexture.KHR_texture_transform"]);
 	let shade_only = read_mtoon(json!({ "shadeMultiplyTexture": { "index": 1, "extensions": { "KHR_texture_transform": { "offset": [0.25, 0] } } } }), Value::Null);
-	check_near(&[shade_only.arrays.uv_data[0] as f64], &[0.25], 1e-6, "그늘 텍스처의 옮김");
+	check_near(&[shade_only.arrays.arrays.uv_data[0] as f64], &[0.25], 1e-6, "그늘 텍스처의 옮김");
 	assert!(shade_only.mtoon.unsupported_list.is_empty());
 	let sampler = json!({ "textures": [{ "source": 5, "sampler": 0 }], "samplers": [{ "wrapS": 33071, "magFilter": 9728 }] });
 	let sampled = read_material_with(create_mtoon_material(json!({}), json!({ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } })), &sampler, None).mtoon;
@@ -538,7 +567,7 @@ fn decode(value: f64) -> f64 {
 #[test]
 fn legacy_values_are_converted() {
 	let ReadResult { arrays, mtoon, draw_options, .. } = read_legacy(Value::Null, Value::Null);
-	let range = &arrays.material_ranges[0];
+	let range = &arrays.material_ranges[0].material_range;
 	// 띠의 두 끝: dot = -1 + toony - shift 와 1 - toony - shift.
 	check_near(&[-1.0 + mtoon.shading_toony_factor - mtoon.shading_shift_factor, 1.0 - mtoon.shading_toony_factor - mtoon.shading_shift_factor], &[-0.8, 1.0 + 0.9 * (-0.8 - 1.0)], 1e-9, "0.x 띠의 두 끝");
 	check_near(&mtoon.shade_color_factor, &[decode(0.5), 0.0, 1.0], 1e-9, "0.x 그늘 색은 sRGB");
@@ -547,7 +576,7 @@ fn legacy_values_are_converted() {
 	assert_eq!([mtoon.base_color_texture, mtoon.shade_multiply_texture, mtoon.matcap_texture, mtoon.rim_multiply_texture].map(read_index), [Some(0), Some(1), Some(2), Some(3)]);
 	check_near(&[mtoon.gi_equalization_factor, mtoon.outline_width_factor], &[0.7, 0.005], 1e-9, "0.x 바탕빛과 센티미터 굵기");
 	assert_eq!((mtoon.outline_lighting_mix_factor, mtoon.rim_lighting_mix_factor, mtoon.uv_scroll_speed), (0.75, 0.5, [0.1, -0.2]));
-	assert_eq!((draw_options.render_queue, draw_options.depth_write, draw_options.cull_mode), (2501, Some(true), CullMode::Off), "0.x 깊이를 쓰는 비침 (혼자면 첫 자리)");
+	assert_eq!((draw_options.render_queue, draw_options.depth_write, draw_options.surface_options.cull_mode), (2501, Some(true), CullMode::Off), "0.x 깊이를 쓰는 비침 (혼자면 첫 자리)");
 	// 매트캡은 빛과 림 곱을 받지 않는다.
 	let mut light_response = ToonLightResponse::default();
 	apply_mtoon_light_response(&mut light_response, &mtoon);
@@ -565,10 +594,10 @@ fn legacy_values_are_converted() {
 fn legacy_properties_cover_gltf_material() {
 	let fallback_material = json!({ "pbrMetallicRoughness": { "baseColorFactor": [1, 0, 0, 1], "baseColorTexture": { "index": 6 } }, "emissiveFactor": [1, 1, 1], "doubleSided": false, "alphaCutoff": 0.9 });
 	let covered = read_legacy(Value::Null, fallback_material.clone());
-	check_near(&covered.arrays.material_ranges[0].base_color_factor[..3], &[decode(0.5); 3], 1e-9, "서술의 바탕색이 먼저");
-	assert_eq!((read_index(covered.mtoon.base_color_texture), covered.mtoon.emissive_factor, covered.draw_options.cull_mode), (Some(0), [0.1, 0.0, 0.0], CullMode::Off));
+	check_near(&covered.arrays.material_ranges[0].material_range.base_color_factor[..3], &[decode(0.5); 3], 1e-9, "서술의 바탕색이 먼저");
+	assert_eq!((read_index(covered.mtoon.base_color_texture), covered.mtoon.emissive_factor, covered.draw_options.surface_options.cull_mode), (Some(0), [0.1, 0.0, 0.0], CullMode::Off));
 	let uncovered = read_legacy(json!({ "floatProperties": {}, "vectorProperties": {}, "textureProperties": {} }), fallback_material);
-	assert_eq!((uncovered.arrays.material_ranges[0].base_color_factor, read_index(uncovered.mtoon.base_color_texture), uncovered.mtoon.emissive_factor, uncovered.draw_options.cull_mode), ([1.0, 0.0, 0.0, 1.0], Some(6), [1.0; 3], CullMode::Back));
+	assert_eq!((uncovered.arrays.material_ranges[0].material_range.base_color_factor, read_index(uncovered.mtoon.base_color_texture), uncovered.mtoon.emissive_factor, uncovered.draw_options.surface_options.cull_mode), ([1.0, 0.0, 0.0, 1.0], Some(6), [1.0; 3], CullMode::Back));
 	check_near(&uncovered.mtoon.shade_color_factor, &[0.97, 0.81, 0.86].map(decode), 1e-9, "0.x 그늘 색 기본값");
 	assert_eq!((uncovered.mtoon.rim_lighting_mix_factor, uncovered.mtoon.parametric_rim_fresnel_power_factor, uncovered.mtoon.outline_width_mode, uncovered.mtoon.outline_lighting_mix_factor), (0.0, 1.0, MtoonOutlineWidthMode::None, 0.0));
 	check_near(&[uncovered.mtoon.shading_toony_factor, uncovered.mtoon.shading_shift_factor], &[0.95, -0.05], 1e-9, "0.x 띠 기본값");
@@ -589,14 +618,17 @@ fn legacy_properties_cover_gltf_material() {
 #[test]
 fn legacy_uv_and_render_queue() {
 	let tiled = read_legacy(json!({ "floatProperties": { "_UvAnimScrollX": 0.1, "_UvAnimScrollY": 0.2, "_UvAnimRotation": 0.5 }, "vectorProperties": { "_MainTex": [0.25, 0.125, 2, 4] } }), Value::Null);
-	assert_eq!(tiled.arrays.uv_data[..6], [0.25, 0.875, 2.25, 0.875, 2.25, -3.125]);
+	assert_eq!(tiled.arrays.arrays.uv_data[..6], [0.25, 0.875, 2.25, 0.875, 2.25, -3.125]);
 	assert_eq!(tiled.mtoon.uv_scroll_speed, [0.1, -0.2]);
 	check_near(&[tiled.mtoon.uv_animation_rotation_speed_factor], &[PI], 1e-9, "0.x 의 돌림은 바퀴 수");
-	assert_eq!(tiled.mtoon.unsupported_list, ["uvAnimationRotationSpeedFactor"], "모든 그림이 같은 옮김");
+	assert!(tiled.mtoon.unsupported_list.is_empty(), "모든 그림이 같은 옮김 {:?}", tiled.mtoon.unsupported_list);
+	assert_eq!(tiled.mtoon.uv_motion, Some(MtoonUvMotion { is_scrolled_first: true, ..MtoonUvMotion::default() }), "0.x 는 옮긴 UV 를 흐른 다음 돌림");
+	let masked = read_legacy(json!({ "floatProperties": { "_UvAnimScrollX": 0.1, "_UvAnimRotation": 0.5 }, "textureProperties": { "_UvAnimMaskTexture": 5 } }), Value::Null).mtoon;
+	assert_eq!((read_index(masked.uv_animation_mask_texture), masked.uv_animation_mask_channel, masked.unsupported_list), (Some(5), 0, vec![String::from("uvAnimationMaskTexture")]), "0.x 의 마스크는 R, 흐름과 돌림이 다 있으면 차례가 다름");
 	let plates: Vec<TestPlate> = (0..5).map(|index| TestPlate { center: [index as f64, 0.0], material: index, ..TestPlate::default() }).collect();
 	let properties_list: Vec<Value> = [(2, 2960), (2, 3000), (2, 2980), (3, 2540), (3, 2501)].iter().map(|(blend_mode, render_queue)| json!({ "shader": "VRM/MToon", "renderQueue": render_queue, "floatProperties": { "_BlendMode": blend_mode } })).collect();
 	let glb = create_mtoon_glb(&plates, &vec![json!({}); 5], &[], &json!({ "extensions": { "VRM": { "materialProperties": properties_list } } }), false);
-	let arrays = read_glb_arrays_with_options(&glb, None, Some(ColorSpace::Gamma), Some(&FOLLOWED)).expect("읽기");
-	let queue_list: Vec<i32> = arrays.material_ranges.iter().filter_map(|range| range.draw_options).map(|options| options.render_queue).collect();
+	let arrays = read_glb_arrays_with_mtoon(&glb, None, Some(ColorSpace::Gamma), None).expect("읽기");
+	let queue_list: Vec<i32> = arrays.material_ranges.iter().map(|range| range.draw_options.render_queue).collect();
 	assert_eq!(queue_list, [2998, 3000, 2999, 2502, 2501]);
 }

@@ -20,10 +20,13 @@ pub mod toonlightset;
 pub mod toonlightresponse;
 pub mod toonmaterial;
 pub(crate) mod toondissolve;
+pub(crate) mod toonuvmotion;
 #[cfg(test)]
 mod mtoonmaterialtests;
 #[cfg(all(test, target_os = "macos"))]
 mod mtoonmaterialsettests;
+#[cfg(all(test, target_os = "macos"))]
+mod toonuvmotiontests;
 #[cfg(all(test, target_os = "macos"))]
 mod toonbatchtests;
 #[cfg(all(test, target_os = "macos"))]

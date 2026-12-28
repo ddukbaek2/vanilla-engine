@@ -71,7 +71,7 @@ use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAssetC
 use crate::graphics3d::renderer3d::ToonMesh;
 use crate::graphics3d::skinnedmodelmesh::{add_constant_attributes, encode_vertex_colors, is_pose_mirrored, read_vertex_colors, create_constant_attribute_buffer, create_drawable_mesh, create_outline_shell_data, read_joint_bounds, read_model_bounds, read_morph_reach, read_pose_bounds, sync_drawable_mesh, DrawableOutline, JointBounds, OutlineShell, CONSTANT_ATTRIBUTE_BYTE_COUNT};
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
-use crate::graphics3d::toon::glbmeshreader::{read_skin_bind_scale, ToonGlbReadOptions};
+use crate::graphics3d::toon::glbmeshreader::read_skin_bind_scale;
 use crate::graphics3d::toon::mtoonmaterial::{is_mtoon_outlined, read_mtoon_description, read_mtoon_materials};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -1799,20 +1799,19 @@ impl SkinnedModel {
 	/// ```
 	//==============================================================================
 	pub fn load_from_bytes_with_color_space(gl: &crate::GlContext, bytes: &[u8], skinned_model_renderer: Option<&SkinnedModelRenderer>, color_space: ColorSpace) -> Result<SkinnedModel, String> {
-		SkinnedModel::load_from_bytes_with_options(gl, bytes, skinned_model_renderer, color_space, None)
+		let (json, binary_buffer) = SkinnedModel::read_glb_chunks(bytes)?;
+		SkinnedModel::load_from_content_with_color_space(gl, &json, &binary_buffer, skinned_model_renderer.map(|skinned_model_renderer| skinned_model_renderer.get_shader_program()), color_space)
 	}
 
 	//==============================================================================
-	/// 읽기 꼴까지 정해 바이트로부터 로드. (GLB, 원본 loadFromBytes 의 다섯째 인자 readOptions)
-	/// - read_options 는 read_glb_arrays_with_options 의 읽기 꼴과 같은 타입이고 is_mtoon_followed 만 읽는다.
-	///   켜면 VRM 의 툰 재질(MToon, 1.0 과 0.x)을 따라 읽는다. 바깥선이 있는 재질의 프리미티브마다 read_glb_arrays_with_options 와 같은 껍데기를 지어 뼈대와 모프를 따르게 하고, UV 의 옮김을 재질의 것(0.x 의 _MainTex 포함)으로 굽고, 그 재질의 꼭짓점 색은 명세대로 읽지 않는다.
+	/// VRM 의 툰 재질(MToon, 1.0 과 0.x)을 따라 바이트로부터 로드. (GLB, 원본 loadFromBytes 의 readOptions { isMtoonFollowed: true })
+	/// - 바깥선이 있는 재질의 프리미티브마다 read_glb_arrays_with_mtoon 과 같은 껍데기를 지어 뼈대와 모프를 따르게 하고, UV 의 옮김을 재질의 것(0.x 의 _MainTex 포함)으로 굽고, 그 재질의 꼭짓점 색은 명세대로 읽지 않는다.
 	///
 	/// # 인자
 	/// - `gl`: 모델을 지을 GL 컨텍스트.
 	/// - `bytes`: GLB 파일 바이트 전체.
 	/// - `skinned_model_renderer`: 셰이더 프로그램을 나눠 줄 렌더러. (None 이면 렌더러 없이 읽는다)
 	/// - `color_space`: 파일의 꼭짓점 색을 담을 색 공간. (그릴 ToonRenderer 의 get_color_space 와 같은 값)
-	/// - `read_options`: 읽기 꼴. (None 이면 load_from_bytes_with_color_space 와 같다)
 	///
 	/// # 돌려줌
 	/// 업로드까지 마친 모델. GLB 가 아니거나 해석, 업로드에 실패하면 Err.
@@ -1820,21 +1819,20 @@ impl SkinnedModel {
 	/// # 예제
 	/// VRM 의 툰 재질을 따라 바깥선 껍데기까지 짓기
 	/// ```rust,no_run
-	/// use vanilla::{GlContext, SkinnedModel, ToonGlbReadOptions, ToonRenderer};
+	/// use vanilla::{GlContext, SkinnedModel, ToonRenderer};
 	///
 	/// fn create_model(gl: &GlContext, renderer: &ToonRenderer, vrm_bytes: &[u8]) -> Result<SkinnedModel, String> {
-	/// 	let read_options = ToonGlbReadOptions { is_mtoon_followed: true, ..ToonGlbReadOptions::default() };
-	/// 	let skinned_model = SkinnedModel::load_from_bytes_with_options(gl, vrm_bytes, None, renderer.get_color_space(), Some(&read_options))?;
+	/// 	let skinned_model = SkinnedModel::load_from_bytes_with_mtoon(gl, vrm_bytes, None, renderer.get_color_space())?;
 	/// 	let has_outline = skinned_model.get_drawable_mesh(0)?.has_outline();
 	/// 	println!("{has_outline}");
 	/// 	Ok(skinned_model)
 	/// }
 	/// ```
 	//==============================================================================
-	pub fn load_from_bytes_with_options(gl: &crate::GlContext, bytes: &[u8], skinned_model_renderer: Option<&SkinnedModelRenderer>, color_space: ColorSpace, read_options: Option<&ToonGlbReadOptions>) -> Result<SkinnedModel, String> {
+	pub fn load_from_bytes_with_mtoon(gl: &crate::GlContext, bytes: &[u8], skinned_model_renderer: Option<&SkinnedModelRenderer>, color_space: ColorSpace) -> Result<SkinnedModel, String> {
 		let mut skinned_model = SkinnedModel::create_with_shader_program(skinned_model_renderer.map(|skinned_model_renderer| skinned_model_renderer.get_shader_program()));
 		skinned_model.color_space = Some(color_space);
-		skinned_model.parse_binary_with_options(gl, bytes, read_options)?;
+		skinned_model.parse_binary_with_mtoon(gl, bytes)?;
 		Ok(skinned_model)
 	}
 
@@ -2184,23 +2182,23 @@ impl SkinnedModel {
 	/// 다 되면 Ok. 청크 읽기, 해석, 업로드의 Err.
 	//==============================================================================
 	pub fn parse_binary(&mut self, gl: &crate::GlContext, bytes: &[u8]) -> Result<(), String> {
-		self.parse_binary_with_options(gl, bytes, None)
+		let (json, binary_buffer) = SkinnedModel::read_glb_chunks(bytes)?;
+		self.parse_content(gl, &json, &binary_buffer)
 	}
 
 	//==============================================================================
-	/// 읽기 꼴을 정해 GLB 바이너리 해석. (원본 parseBinary 의 둘째 인자 readOptions)
+	/// VRM 의 툰 재질을 따라 GLB 바이너리 해석. (원본 parseBinary 의 readOptions { isMtoonFollowed: true }, load_from_bytes_with_mtoon 의 설명)
 	///
 	/// # 인자
 	/// - `gl`: 업로드할 GL 컨텍스트.
 	/// - `bytes`: GLB 파일 바이트 전체.
-	/// - `read_options`: 읽기 꼴. (load_from_bytes_with_options 와 같다)
 	///
 	/// # 돌려줌
 	/// 다 되면 Ok. 청크 읽기, 해석, 업로드의 Err.
 	//==============================================================================
-	pub fn parse_binary_with_options(&mut self, gl: &crate::GlContext, bytes: &[u8], read_options: Option<&ToonGlbReadOptions>) -> Result<(), String> {
+	pub fn parse_binary_with_mtoon(&mut self, gl: &crate::GlContext, bytes: &[u8]) -> Result<(), String> {
 		let (json, binary_buffer) = SkinnedModel::read_glb_chunks(bytes)?;
-		self.parse_content_with_options(gl, &json, &binary_buffer, read_options)
+		self.parse_content_with_mtoon(gl, &json, &binary_buffer)
 	}
 
 	//==============================================================================
@@ -2215,23 +2213,29 @@ impl SkinnedModel {
 	/// 다 되면 Ok. 해석이나 업로드의 Err.
 	//==============================================================================
 	pub fn parse_content(&mut self, gl: &crate::GlContext, json: &Value, binary_buffer: &[u8]) -> Result<(), String> {
-		self.parse_content_with_options(gl, json, binary_buffer, None)
+		self.parse_followed_content(gl, json, binary_buffer, false)
 	}
 
 	//==============================================================================
-	/// 읽기 꼴을 정해 glTF 내용 해석. (원본 parseContent 의 셋째 인자 readOptions)
+	/// VRM 의 툰 재질을 따라 glTF 내용 해석. (원본 parseContent 의 readOptions { isMtoonFollowed: true }, load_from_bytes_with_mtoon 의 설명)
 	///
 	/// # 인자
 	/// - `gl`: 업로드할 GL 컨텍스트.
 	/// - `json`: glTF JSON 전체.
 	/// - `binary_buffer`: BIN 청크 바이트.
-	/// - `read_options`: 읽기 꼴. (load_from_bytes_with_options 와 같다)
 	///
 	/// # 돌려줌
 	/// 다 되면 Ok. 해석이나 업로드의 Err.
 	//==============================================================================
-	pub fn parse_content_with_options(&mut self, gl: &crate::GlContext, json: &Value, binary_buffer: &[u8], read_options: Option<&ToonGlbReadOptions>) -> Result<(), String> {
-		let (mesh_description_list, material_description_list, outline_shell_list) = self.interpret_content_with_outline_shells(json, binary_buffer, read_options.is_some_and(|read_options| read_options.is_mtoon_followed))?;
+	pub fn parse_content_with_mtoon(&mut self, gl: &crate::GlContext, json: &Value, binary_buffer: &[u8]) -> Result<(), String> {
+		self.parse_followed_content(gl, json, binary_buffer, true)
+	}
+
+	//==============================================================================
+	/// parse_content 와 parse_content_with_mtoon 의 몸통.
+	//==============================================================================
+	fn parse_followed_content(&mut self, gl: &crate::GlContext, json: &Value, binary_buffer: &[u8], is_mtoon_followed: bool) -> Result<(), String> {
+		let (mesh_description_list, material_description_list, outline_shell_list) = self.interpret_content_with_outline_shells(json, binary_buffer, is_mtoon_followed)?;
 		self.upload_meshes_with_outline_shells(gl, mesh_description_list, material_description_list, &outline_shell_list)
 	}
 
@@ -2557,7 +2561,7 @@ impl SkinnedModel {
 				if !is_mtoon_followed {
 					continue;
 				}
-				// 바깥선 껍데기. (read_glb_arrays_with_options 처럼 스킨 메시의 굵기는 쉬는 자세의 크기로 나눈 메시 좌표, 스킨 없는 메시는 쉬는 자세의 월드 길이)
+				// 바깥선 껍데기. (read_glb_arrays_with_mtoon 처럼 스킨 메시의 굵기는 쉬는 자세의 크기로 나눈 메시 좌표, 스킨 없는 메시는 쉬는 자세의 월드 길이)
 				let mut outline_shell = None;
 				if let Some(mtoon) = mtoon.as_ref().filter(|mtoon| is_mtoon_outlined(mtoon) && primitive_value["mode"].as_u64().unwrap_or(4) == 4) {
 					let mut width = mtoon.outline_width_factor;

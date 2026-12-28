@@ -1,16 +1,17 @@
 //==============================================================================
 //! GLB 의 VRM 툰 재질(MToon)을 툰 렌더러로 그린 화소가 명세의 식과 같은지의 시험. (원본 tests/graphics3d/glbmtoonchrome.test.mjs 짝, 창 없는 GL 컨텍스트)
-//! - 판마다 재질 하나인 모형을 is_mtoon_followed 와 MtoonMaterialSet 으로 그려, 판 가운데 화소를 VRMC_materials_mtoon-1.0 의 식으로 셈한 색과 견준다.
+//! - 판마다 재질 하나인 모형을 read_glb_arrays_with_mtoon 과 MtoonMaterialSet 으로 그려, 판 가운데 화소를 VRMC_materials_mtoon-1.0 의 식으로 셈한 색과 견준다.
 //!   판은 화면을 보고 노멀만 판마다 다르다. 보는 쪽은 직교라 어디서나 +Z 다.
 //! - 감마와 선형 색 공간 모두 본다. (그림을 푸는 곡선과 화면에 쓰는 곡선이 감마는 pow 2.2, 선형은 sRGB 표준 곡선)
+//! - 텍스처의 흐름과 돌림과 마스크(1.0 과 0.x, 옮김이 구워진 UV)는 시각마다 명세의 식으로 옮긴 좌표의 색과 견준다.
 //! - 텍스처 흐름, 화면 비율 바깥선, 기본 빛 따라가기, 지우기도 보고, GL 오류가 없다.
 //! - 같은 판을 뼈대 모형(SkinnedModel)으로 읽어 MtoonMaterialSet::load_for_skinned_model 의 드로어블마다의 꼴로 그려도 같은 화소다. (노드 차례가 장면 나무의 차례와 달라도)
-//! - 뼈대 모형의 바깥선 껍데기는 read_glb_arrays_with_options 가 지은 껍데기와 화소마다 같고, 뼈대와 모프를 따르고, 켜지 않은 모형에는 없다.
+//! - 뼈대 모형의 바깥선 껍데기는 read_glb_arrays_with_mtoon 이 지은 껍데기와 화소마다 같고, 뼈대와 모프를 따르고, 켜지 않은 모형에는 없다.
 //==============================================================================
 
 use serde_json::{json, Value};
 
-use super::glbmeshreader::{read_glb_arrays_with_options, ToonGlbReadOptions};
+use super::glbmeshreader::read_glb_arrays_with_mtoon;
 use super::mtoonmaterial::MtoonPixels;
 use super::mtoonmaterialset::MtoonMaterialSet;
 use super::mtoonmaterialtests::{create_mtoon_glb, create_mtoon_glb_with_layout, create_mtoon_material, TestLayout, TestPlate};
@@ -28,7 +29,7 @@ const SKY_COLOR: [f64; 3] = [0.2, 0.25, 0.3];
 const GROUND_COLOR: [f64; 3] = [0.1, 0.05, 0.0];
 const CELL: usize = 40;
 const COLUMN_COUNT: usize = 5;
-const ROW_COUNT: usize = 4;
+const ROW_COUNT: usize = 5;
 const WIDTH: usize = COLUMN_COUNT * CELL;
 const HEIGHT: usize = ROW_COUNT * CELL;
 const FRONT: [f64; 3] = [0.0, 0.0, 1.0];
@@ -75,6 +76,11 @@ fn create_cases() -> Vec<TestCase> {
 		material[name] = value;
 		material
 	};
+	let mut strong_emissive = with_value("emissiveFactor", json!([0.02, 0.1, 0.05]));
+	strong_emissive["extensions"] = json!({ "KHR_materials_emissive_strength": { "emissiveStrength": 4 } });
+	let mut strong_textured = with_value("emissiveFactor", json!([0.2, 0.3, 0.5]));
+	strong_textured["emissiveTexture"] = json!({ "index": 0 });
+	strong_textured["extensions"] = json!({ "KHR_materials_emissive_strength": { "emissiveStrength": 2.5 } });
 	let mut emissive_textured = with_value("emissiveFactor", json!([0.5, 0.5, 1]));
 	emissive_textured["emissiveTexture"] = json!({ "index": 0 });
 	// dot(N, V) 0.5, dot(N, L) 0.4.
@@ -92,10 +98,13 @@ fn create_cases() -> Vec<TestCase> {
 		create_case("바탕보다 밝은 그늘", json!({ "shadeColorFactor": [0.9, 0.9, 0.9], "shadingShiftFactor": -1 }), &base, FRONT, true),
 		create_case("그늘 자리 텍스처", json!({ "shadeColorFactor": [0.4, 0.2, 0.1], "shadingShiftFactor": -0.6, "shadingToonyFactor": 0.2, "shadingShiftTexture": { "index": 2, "scale": -0.7 } }), &base, FRONT, false),
 		create_case("림", json!({ "shadeColorFactor": [0.4, 0.2, 0.1], "parametricRimColorFactor": [0.5, 0.3, 0.6], "parametricRimFresnelPowerFactor": 2, "rimLightingMixFactor": 0 }), &base, side, false),
+		create_case("들린 림", json!({ "shadeColorFactor": [0.4, 0.2, 0.1], "parametricRimColorFactor": [0.5, 0.3, 0.6], "parametricRimFresnelPowerFactor": 2, "parametricRimLiftFactor": 0.2, "rimLightingMixFactor": 0 }), &base, side, false),
 		create_case("빛을 받는 림과 림 곱", json!({ "shadeColorFactor": [0.4, 0.2, 0.1], "parametricRimColorFactor": [0.5, 0.3, 0.6], "parametricRimFresnelPowerFactor": 1, "rimLightingMixFactor": 0.6, "rimMultiplyTexture": { "index": 4 } }), &base, side, false),
 		create_case("매트캡", json!({ "shadeColorFactor": [0.4, 0.2, 0.1], "matcapTexture": { "index": 3 }, "matcapFactor": [1, 0.5, 0.25], "rimLightingMixFactor": 0.5 }), &base, side, false),
 		create_case("빛남", json!({ "shadeColorFactor": [0.4, 0.2, 0.1], "shadingShiftFactor": -1 }), &with_value("emissiveFactor", json!([0.1, 0.3, 0.2])), FRONT, false),
 		create_case("빛남 그림", json!({ "shadeColorFactor": [0.4, 0.2, 0.1], "shadingShiftFactor": -1 }), &emissive_textured, FRONT, false),
+		create_case("빛남 세기", json!({ "shadeColorFactor": [0.4, 0.2, 0.1], "shadingShiftFactor": -1 }), &strong_emissive, FRONT, false),
+		create_case("빛남 그림의 세기", json!({ "shadeColorFactor": [0.4, 0.2, 0.1], "shadingShiftFactor": -1 }), &strong_textured, FRONT, false),
 		create_case("검은 빛남 색의 그림", json!({ "shadingShiftFactor": -1 }), &with_value("emissiveTexture", json!({ "index": 0 })), FRONT, false),
 		create_case("바탕빛 그대로", json!({ "giEqualizationFactor": 0, "shadingShiftFactor": -2 }), &base, UP, false),
 		create_case("바탕빛 고르기", json!({ "giEqualizationFactor": 0.8, "shadingShiftFactor": -2 }), &base, UP, false),
@@ -148,11 +157,12 @@ fn read_expected_color(test_case: &TestCase, images: &[MtoonPixels], color_space
 	let matcap_texel = read_texel(&extension["matcapTexture"], 0.0);
 	let matcap_factor = read_color(&extension["matcapFactor"], 1.0);
 	let rim_color = read_color(&extension["parametricRimColorFactor"], 0.0);
-	let rim_amount = (1.0 - normal[2]).clamp(0.0, 1.0).powf(read_number(&extension["parametricRimFresnelPowerFactor"], 5.0));
+	let rim_amount = (1.0 - normal[2] + read_number(&extension["parametricRimLiftFactor"], 0.0)).clamp(0.0, 1.0).powf(read_number(&extension["parametricRimFresnelPowerFactor"], 5.0));
 	let rim_multiply = read_texel(&extension["rimMultiplyTexture"], 1.0);
 	let rim_mix = read_number(&extension["rimLightingMixFactor"], 1.0);
 	let emissive_factor = read_color(&material["emissiveFactor"], 0.0);
 	let emissive_texel = read_texel(&material["emissiveTexture"], 1.0);
+	let emissive_strength = read_number(&material["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"], 1.0);
 	// 비치는 판은 검은 바닥에 미리 곱한 알파로 섞는다. (섞기는 화면의 sRGB 값에서 일어난다)
 	let alpha = if material["alphaMode"] == "BLEND" { read_number(&pbr["baseColorFactor"][3], 1.0) } else { 1.0 };
 	std::array::from_fn(|channel| {
@@ -163,7 +173,7 @@ fn read_expected_color(test_case: &TestCase, images: &[MtoonPixels], color_space
 		let uniform_ambient = (SKY_COLOR[channel] + GROUND_COLOR[channel]) / 2.0;
 		let ambient = (raw_ambient + (uniform_ambient - raw_ambient) * equalization) * if test_case.is_shade_ambient { shade } else { lit };
 		let rim = (matcap_texel[channel] * matcap_factor[channel] + rim_amount * rim_color[channel]) * rim_multiply[channel] * (1.0 + (SUN_COLOR[channel] - 1.0) * rim_mix);
-		let emissive = emissive_factor[channel] * emissive_texel[channel];
+		let emissive = emissive_factor[channel] * emissive_texel[channel] * emissive_strength;
 		encode((direct + ambient + rim + emissive).clamp(0.0, 1.0), color_space) * alpha * 255.0
 	})
 }
@@ -254,8 +264,8 @@ fn set_sun(renderer: &mut ToonRenderer, scale: f64) {
 /// GLB 를 읽어 메시와 재질 묶음을 짓는다.
 //==============================================================================
 fn load_scene(gl: &GlContext, renderer: &ToonRenderer, glb: &[u8]) -> (ToonMesh, MtoonMaterialSet) {
-	let arrays = read_glb_arrays_with_options(glb, None, Some(renderer.get_color_space()), Some(&ToonGlbReadOptions { is_mtoon_followed: true, ..ToonGlbReadOptions::default() })).expect("읽기");
-	let mesh = renderer.create_mesh(gl, &arrays).expect("메시");
+	let arrays = read_glb_arrays_with_mtoon(glb, None, Some(renderer.get_color_space()), None).expect("읽기");
+	let mesh = renderer.create_mesh(gl, &arrays.arrays).expect("메시");
 	(mesh, MtoonMaterialSet::load(gl, renderer, glb, &arrays.material_ranges).expect("재질 묶음"))
 }
 
@@ -300,6 +310,126 @@ fn plates_match_spec_formula() {
 		assert!(!textures.is_empty());
 		material_set.destroy(gl, &renderer);
 		assert!(material_set.get_draw_options_list().is_empty());
+		assert_eq!(unsafe { glow_context.get_error() }, 0, "GL 오류");
+	}
+}
+
+//==============================================================================
+/// 움직이는 판 하나의 셈할 값. (scroll 과 rotation 은 1 초의 양)
+//==============================================================================
+#[derive(Clone, Copy)]
+struct TestMotion {
+	name: &'static str,
+	rotation: f64,
+	scroll: [f64; 2],
+	/// 마스크 값.
+	mask: f64,
+	/// 0.x 의 차례인지. (흐른 다음 돈다)
+	is_scrolled_first: bool,
+	/// 꼭짓점에 구워지는 옮김이 있는지. (MOTION_OFFSET, MOTION_ROTATION, MOTION_SCALE)
+	is_transformed: bool,
+}
+
+/// 움직이는 판에 구워지는 옮김.
+const MOTION_OFFSET: [f64; 2] = [0.35, 0.05];
+const MOTION_ROTATION: f64 = 0.3;
+const MOTION_SCALE: [f64; 2] = [0.7, 0.9];
+
+//==============================================================================
+/// 시각 time 에 처음 좌표 (u, v) 가 읽는 좌표. (명세의 식)
+//==============================================================================
+fn read_moved_uv(u: f64, v: f64, motion: &TestMotion, time: f64) -> [f64; 2] {
+	let (sine, cosine) = (motion.rotation * time * motion.mask).sin_cos();
+	let amount = motion.scroll.map(|speed| speed * time * motion.mask);
+	let (start_u, start_v) = if motion.is_scrolled_first { (u + amount[0] - 0.5, v + amount[1] - 0.5) } else { (u - 0.5, v - 0.5) };
+	let turned = [cosine * start_u + sine * start_v + 0.5, cosine * start_v - sine * start_u + 0.5];
+	let moved = if motion.is_scrolled_first { turned } else { [turned[0] + amount[0], turned[1] + amount[1]] };
+	if !motion.is_transformed {
+		return moved;
+	}
+	let (transform_sine, transform_cosine) = MOTION_ROTATION.sin_cos();
+	let scaled = [moved[0] * MOTION_SCALE[0], moved[1] * MOTION_SCALE[1]];
+	[transform_cosine * scaled[0] - transform_sine * scaled[1] + MOTION_OFFSET[0], transform_sine * scaled[0] + transform_cosine * scaled[1] + MOTION_OFFSET[1]]
+}
+
+//==============================================================================
+/// 움직이는 텍스처. (흐름, 돌림, 마스크, 구워진 옮김, 0.x 의 차례)
+/// - 빛남 그림이 좌표를 그대로 색으로 담은 비탈이라 화소의 색이 읽은 좌표다. (바탕과 그늘은 검정)
+//==============================================================================
+#[test]
+fn animated_uv_matches_spec_formula() {
+	const RAMP_SIZE: usize = 64;
+	let glow_context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트");
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
+	bind_target(gl);
+	let create_ramp_material = |mut extension: Value, is_transformed: bool| -> Value {
+		extension["shadeColorFactor"] = json!([0, 0, 0]);
+		let mut emissive_texture = json!({ "index": 0 });
+		if is_transformed {
+			emissive_texture["extensions"] = json!({ "KHR_texture_transform": { "offset": MOTION_OFFSET, "rotation": MOTION_ROTATION, "scale": MOTION_SCALE } });
+		}
+		create_mtoon_material(extension, json!({ "pbrMetallicRoughness": { "baseColorFactor": [0, 0, 0, 1] }, "emissiveFactor": [1, 1, 1], "emissiveTexture": emissive_texture }))
+	};
+	let create_legacy_ramp = |float_properties: Value, is_masked: bool| -> Value {
+		let texture_properties = if is_masked { json!({ "_EmissionMap": 0, "_UvAnimMaskTexture": 1 }) } else { json!({ "_EmissionMap": 0 }) };
+		json!({ "shader": "VRM/MToon", "floatProperties": float_properties, "vectorProperties": { "_Color": [0, 0, 0, 1], "_ShadeColor": [0, 0, 0, 1], "_EmissionColor": [1, 1, 1, 1] }, "textureProperties": texture_properties })
+	};
+	let still = TestMotion { name: "", rotation: 0.0, scroll: [0.0; 2], mask: 1.0, is_scrolled_first: false, is_transformed: false };
+	let turn = std::f64::consts::PI * 2.0;
+	let motion_list = [
+		(create_ramp_material(json!({ "uvAnimationRotationSpeedFactor": 0.6 }), false), json!({}), TestMotion { name: "돌림", rotation: 0.6, ..still }),
+		(create_ramp_material(json!({ "uvAnimationRotationSpeedFactor": 0.6, "uvAnimationScrollXSpeedFactor": 0.1, "uvAnimationScrollYSpeedFactor": -0.05 }), true), json!({}), TestMotion { name: "옮김이 구워진 돌림과 흐름", rotation: 0.6, scroll: [0.1, -0.05], is_transformed: true, ..still }),
+		(create_ramp_material(json!({ "uvAnimationRotationSpeedFactor": 1, "uvAnimationScrollXSpeedFactor": 0.2, "uvAnimationMaskTexture": { "index": 1 } }), false), json!({}), TestMotion { name: "마스크 B", rotation: 1.0, scroll: [0.2, 0.0], mask: 102.0 / 255.0, ..still }),
+		(json!({}), create_legacy_ramp(json!({ "_UvAnimScrollX": 0.1, "_UvAnimScrollY": 0.15, "_UvAnimRotation": 0.1 }), false), TestMotion { name: "0.x 의 흐른 다음 돌림", rotation: turn * 0.1, scroll: [0.1, -0.15], is_scrolled_first: true, ..still }),
+		(json!({}), create_legacy_ramp(json!({ "_UvAnimRotation": 0.1 }), true), TestMotion { name: "0.x 의 마스크 R", rotation: turn * 0.1, mask: 204.0 / 255.0, ..still }),
+	];
+	let plates: Vec<TestPlate> = (0..motion_list.len()).map(|index| TestPlate { center: [index as f64 + 0.5, 0.5], size: 0.8, material: index, ..TestPlate::default() }).collect();
+	let materials: Vec<Value> = motion_list.iter().map(|(material, _, _)| material.clone()).collect();
+	let legacy_list: Vec<Value> = motion_list.iter().map(|(_, legacy, _)| legacy.clone()).collect();
+	let read_ramp = |index: usize| -> u8 { ((index as f64 + 0.5) / RAMP_SIZE as f64 * 255.0).round() as u8 };
+	let ramp_image = MtoonPixels { width: RAMP_SIZE as u32, height: RAMP_SIZE as u32, data: (0..RAMP_SIZE * RAMP_SIZE).flat_map(|index| [read_ramp(index % RAMP_SIZE), read_ramp(index / RAMP_SIZE), 0, 255]).collect() };
+	let mask_image = MtoonPixels { width: 1, height: 1, data: vec![204, 0, 102, 255] };
+	let extra = json!({ "textures": [{ "source": 0, "sampler": 0 }, { "source": 1 }], "samplers": [{ "wrapS": 33071, "wrapT": 33071 }], "extensions": { "VRM": { "materialProperties": legacy_list } } });
+	let glb = create_mtoon_glb(&plates, &materials, &[ramp_image, mask_image], &extra, false);
+	for color_space in [ColorSpace::Gamma, ColorSpace::Linear] {
+		let mut renderer = create_renderer(gl, color_space);
+		let (mesh, mut material_set) = load_scene(gl, &renderer, &glb);
+		let mut checked_count = [0; 5];
+		let mut motion_time = 0.0;
+		for time in [1.0, 25.0] {
+			// 프레임으로 나눠 갱신한다. (접는 자리를 여러 번 지난다)
+			for _ in 0..((time - motion_time) * 8.0) as usize {
+				material_set.update(&renderer, 0.125);
+			}
+			motion_time = time;
+			let pixels = draw_material_set(gl, &mut renderer, &mesh, &material_set);
+			for (index, (_, _, motion)) in motion_list.iter().enumerate() {
+				for [x, y] in [[0.3, 0.3], [0.7, 0.3], [0.5, 0.5], [0.35, 0.65], [0.6, 0.72], [0.45, 0.55]] {
+					// 화소 가운데의 처음 좌표. (판은 0.8 이고 V 는 아래로 자란다)
+					let [start_u, start_v] = [x, y].map(|value: f64| (((value * CELL as f64).floor() + 0.5) / CELL as f64 - 0.1) / 0.8);
+					let [u, v] = read_moved_uv(start_u, 1.0 - start_v, motion, time);
+					if !(0.02..=0.98).contains(&u) || !(0.02..=0.98).contains(&v) {
+						continue;
+					}
+					checked_count[index] += 1;
+					let color = read_pixel(&pixels, index as f64 + x, y);
+					assert!((color[0] - u * 255.0).abs() <= TOLERANCE && (color[1] - v * 255.0).abs() <= TOLERANCE, "{color_space:?} {} {time} 초 ({x}, {y}): {color:?} (바란 것 {} {})", motion.name, u * 255.0, v * 255.0);
+				}
+			}
+		}
+		assert!(checked_count.iter().all(|count| *count >= 5), "{color_space:?} 견준 자리 {checked_count:?}");
+		let mask_texture = {
+			let draw_options_list = material_set.get_draw_options_list();
+			assert!(draw_options_list.iter().all(|draw_options| draw_options.material.and_then(|material| material.get_uv_motion()).is_some()), "움직임을 든 툰 재질");
+			let id_list: Vec<_> = draw_options_list.iter().filter_map(|draw_options| draw_options.material.map(|material| material.get_id())).collect();
+			assert!(id_list.iter().all(|id| *id == id_list[0]), "움직이는 재질은 프로그램을 같이 쓴다");
+			draw_options_list[2].material.and_then(|material| material.get_uv_motion()).and_then(|uv_motion| uv_motion.mask_texture).expect("마스크")
+		};
+		let raw: &glow::Context = gl.read_opengl("raw");
+		assert!(unsafe { raw.is_texture(mask_texture) });
+		material_set.destroy(gl, &renderer);
+		assert!(!unsafe { raw.is_texture(mask_texture) }, "마스크를 지움");
 		assert_eq!(unsafe { glow_context.get_error() }, 0, "GL 오류");
 	}
 }
@@ -356,7 +486,7 @@ fn outline_widths_match_material() {
 
 //==============================================================================
 /// 뼈대 모형(SkinnedModel)의 드로어블마다의 꼴로 주어도 메시로 그린 것과 같은 화소다.
-/// - 읽기 꼴을 주지 않고 읽은 모형의 드로어블에는 껍데기가 없어 MToon 의 껍데기 바깥선은 나오지 않는다.
+/// - MToon 을 따르지 않고 읽은 모형의 드로어블에는 껍데기가 없어 MToon 의 껍데기 바깥선은 나오지 않는다.
 //==============================================================================
 #[test]
 fn skinned_model_draws_same_plates() {
@@ -368,14 +498,13 @@ fn skinned_model_draws_same_plates() {
 	let glb = create_plate_glb(&cases, &create_images(), true);
 	for color_space in [ColorSpace::Gamma, ColorSpace::Linear] {
 		let mut renderer = create_renderer(gl, color_space);
-		let read_options = ToonGlbReadOptions { is_mtoon_followed: true, ..ToonGlbReadOptions::default() };
-		let arrays = read_glb_arrays_with_options(&glb, None, Some(color_space), Some(&read_options)).expect("읽기");
+		let arrays = read_glb_arrays_with_mtoon(&glb, None, Some(color_space), None).expect("읽기");
 		let mut material_set = MtoonMaterialSet::load(gl, &renderer, &glb, &arrays.material_ranges).expect("재질 묶음");
 		let mut skinned_model = SkinnedModel::load_from_bytes_with_color_space(gl, &glb, None, color_space).expect("모형");
 		skinned_model.update(0.0);
 		assert_eq!(skinned_model.get_drawable_list().len(), arrays.material_ranges.len());
 		let joint_matrices = skinned_model.get_skin_list()[0].joint_matrix_array.clone();
-		let mesh = renderer.create_mesh(gl, &arrays).expect("메시");
+		let mesh = renderer.create_mesh(gl, &arrays.arrays).expect("메시");
 		let mut mesh_queue = DrawQueue3D::new();
 		for draw_options in material_set.get_draw_options_list() {
 			mesh_queue.add_mesh(&mesh, &Matrix4::create_identity(), ToonDrawOptions { joint_matrices: Some(&joint_matrices), ..draw_options });
@@ -449,14 +578,13 @@ struct ShellResult {
 }
 
 //==============================================================================
-/// 뼈대 모형의 바깥선을 read_glb_arrays_with_options 로 읽은 같은 모형과 화소마다 견준다.
+/// 뼈대 모형의 바깥선을 read_glb_arrays_with_mtoon 으로 읽은 같은 모형과 화소마다 견준다.
 /// - pose_event 가 노드의 바인드 값(이동 3, 회전 4, 크기 3)을 바꾼 자세고, 관절 행렬은 뼈대 모형의 것을 같이 쓴다.
 //==============================================================================
 fn compare_shell_scene(gl: &GlContext, renderer: &mut ToonRenderer, glb: &[u8], pose_event: &dyn Fn(&str, &mut [f64; 10]), morph_weight: f64, name: &str) -> ShellResult {
 	let color_space = renderer.get_color_space();
-	let read_options = ToonGlbReadOptions { is_mtoon_followed: true, ..ToonGlbReadOptions::default() };
 	let (mesh, mut material_set) = load_scene(gl, renderer, glb);
-	let mut skinned_model = SkinnedModel::load_from_bytes_with_options(gl, glb, None, color_space, Some(&read_options)).expect("모형");
+	let mut skinned_model = SkinnedModel::load_from_bytes_with_mtoon(gl, glb, None, color_space).expect("모형");
 	let mut plain_model = SkinnedModel::load_from_bytes_with_color_space(gl, glb, None, color_space).expect("켜지 않은 모형");
 	// 껍데기의 바이트. (꼭짓점마다 여섯 수, 번호마다 4, 노멀 델타가 있는 모프는 몸과 같은 크기의 텍스처 하나 더, MToon 이 읽지 않는 꼭짓점 색은 꼭짓점마다 4 가 빠진다)
 	let read_byte_count = |model: &SkinnedModel| -> usize { model.get_asset().expect("자산").get_gpu_byte_count() };
@@ -498,7 +626,7 @@ fn compare_shell_scene(gl: &GlContext, renderer: &mut ToonRenderer, glb: &[u8], 
 	let mesh_pixels = draw_queue(gl, renderer, &mesh_queue);
 	drop(mesh_queue);
 	let maximum_difference = mesh_pixels.iter().zip(skinned_pixels.iter()).map(|(mesh_value, skinned_value)| mesh_value.abs_diff(*skinned_value)).max().unwrap_or(0);
-	assert!(maximum_difference <= 1, "{name}: read_glb_arrays_with_options 의 껍데기와 다른 화소 {maximum_difference}");
+	assert!(maximum_difference <= 1, "{name}: read_glb_arrays_with_mtoon 의 껍데기와 다른 화소 {maximum_difference}");
 	let mut result = ShellResult { green_count: 0, green_top: 0, blue_count: 0, legacy_color: read_pixel(&skinned_pixels, 3.0, 3.0), emissive_color: read_pixel(&skinned_pixels, 4.5, 2.0) };
 	for (pixel_index, pixel) in skinned_pixels.chunks(4).enumerate() {
 		if pixel[..3] == [0, 255, 0] {

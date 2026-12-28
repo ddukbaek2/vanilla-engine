@@ -18,9 +18,9 @@ const COLORS: [[f64; 4]; 4] = [[1.0, 0.0, 0.5, 0.25], [0.2, 0.4, 0.6, 0.8], [0.0
 const FLOAT_COMPONENT: u64 = 5126;
 const UNSIGNED_BYTE_COMPONENT: u64 = 5121;
 /// 꼭짓점 색을 무늬 칸으로 읽는 꼴.
-const DETAIL_OPTIONS: ToonGlbReadOptions = ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::Detail, is_material_followed: false, is_mtoon_followed: false };
+const DETAIL_OPTIONS: ToonGlbReadOptions = ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::Detail, is_material_followed: false };
 /// 꼭짓점 색을 바탕색에 곱하는 꼴.
-const BASE_COLOR_OPTIONS: ToonGlbReadOptions = ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::BaseColor, is_material_followed: false, is_mtoon_followed: false };
+const BASE_COLOR_OPTIONS: ToonGlbReadOptions = ToonGlbReadOptions { vertex_color_usage: ToonVertexColorUsage::BaseColor, is_material_followed: false };
 /// 시험 GLB 재질의 baseColorFactor RGB.
 const BASE_COLOR_FACTOR: [f64; 3] = [0.5, 0.25, 1.0];
 

@@ -919,7 +919,7 @@ fn read_skin_indirect_chunk(is_harmonics: bool, is_reflection: bool, probe_featu
 fn compose_mesh_shader_sources(request: &ShaderProgramRequest, shader: &Shader, is_lit: bool, is_skin: bool, is_legacy: bool) -> Option<ShaderPassSources> {
 	let pass = request.pass?;
 	if pass == ShaderPass::DepthNormals {
-		return Some(crate::graphics3d::screenoutline::read_depth_normals_program_sources(request.is_morphed, false, request.is_alpha_tested));
+		return Some(crate::graphics3d::screenoutline::read_depth_normals_program_sources(request.is_morphed, false, request.is_alpha_tested, false));
 	}
 	let is_subsurface = is_skin && pass == ShaderPass::Subsurface;
 	if pass != ShaderPass::Forward && pass != ShaderPass::ShadowCaster && !is_subsurface {
