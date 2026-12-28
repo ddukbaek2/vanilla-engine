@@ -29,7 +29,7 @@ src/misc/            BeepPlayer, Camera2D, CameraGestures, Shaker, Grid, PathFin
                      FloatingText, VirtualPad, PlatformerBody, SpriteAnimator, Localization, LanguagePack, UIFont, DynamicFont, Typewriter, Dialogue,
                      FocusNavigator, PointerGesture, ImageScroller, TouchEffect, Indicator, Visual, FrameProbe, FixedStepper, LoadingProgress,
                      GraphicsQualityGovernor, BuildInfo, SaveGameManager(세이브 슬롯), DevTools(F2 하이어라키/인스펙터)
-src/graphics3d/      LitMaterial(옛 이름 Material), SkinMaterial(사람 피부, 눈, 머리카락), UnlitMaterial, LegacyLitMaterial, SkinnedModel(glTF/GLB), FbxLoader, SkinnedModelRenderer(스키닝 PBR), HumanSkinRenderer, ShadowMap, RenderTarget(멀티샘플),
+src/graphics3d/      LitMaterial(옛 이름 Material), SkinMaterial(사람 피부, 눈, 머리카락), UnlitMaterial, LegacyLitMaterial, SkinnedModel(glTF/GLB), FbxLoader(fbxproperty, 블렌드 셰이프는 fbxblendshape), SkinnedModelRenderer(스키닝 PBR), HumanSkinRenderer, ShadowMap, RenderTarget(멀티샘플),
                      BloomEffect, MultiLevelBloomEffect, AmbientOcclusionEffect, SubsurfaceScatteringEffect, Camera3D (FullscreenPass 는 core),
                      LightEnvironment, EnvironmentMap(HdrImage, SphericalHarmonics, ProceduralSky, cubemapfilter, skyrenderer),
                      ReflectionProbeGroup, LightProbeGroup(probecapture), Lightmap 과 LightmapBake(구운 빛), LightBakeScene(굽는 도구에 줄 자료),

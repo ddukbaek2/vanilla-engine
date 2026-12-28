@@ -4,10 +4,11 @@
 //! - 단위와 축: 파일의 GlobalSettings(UnitScaleFactor 는 단위 하나의 센티미터, UpAxis, FrontAxis)를 뿌리 노드 하나로 풀어 미터와 +Y 위, +Z 앞이 되게 한다. (glTF 와 같은 뜻, 적지 않은 파일은 센티미터와 +Y 위)
 //! - 스킨이 없는 메시: 제 노드 하나에 매인 스킨을 붙여 그리게 한다. (노드의 클립도 그대로 따라 움직인다, 3ds Max 의 Geometric 자리도 여기 담는다)
 //! - 바깥 텍스처: 파일에 든 그림이 없으면 적힌 상대 경로, 모형 옆의 같은 이름 차례로 찾는다. 찾지 못한 것은 그 그림 없이 그리고 글로 알린다.
-//! - 읽지 않는 것: 글로 저장한 FBX, 모프(블렌드 셰이프), 노드의 회전축 옮김(RotationPivot 같은 것), 왼손 좌표.
+//! - 읽지 않는 것: 글로 저장한 FBX, 노드의 회전축 옮김(RotationPivot 같은 것), 왼손 좌표.
 //==============================================================================
 use crate::base::matrix4::Matrix4;
-use crate::graphics3d::fbxloader::{read_property_vector, FbxCluster, FbxLoader, FbxNode, FbxNodeRecord, FbxSceneData, FbxSkinDeformer, FbxTexture, FbxVideo};
+use crate::graphics3d::fbxloader::{FbxCluster, FbxLoader, FbxNode, FbxNodeRecord, FbxSceneData, FbxSkinDeformer, FbxTexture, FbxVideo};
+use crate::graphics3d::fbxproperty::{read_number_property, read_vector_property};
 use crate::graphics3d::scene3ddocument::{is_absolute_path, join_scene_path, read_scene_directory};
 use crate::graphics3d::skinnedmodel::create_quaternion_from_fbx_euler;
 use serde_json::{json, Value};
@@ -233,27 +234,6 @@ fn compose_image_warning(name: &str) -> String {
 }
 
 //==============================================================================
-/// Properties70 의 레코드 찾기. (없으면 None)
-//==============================================================================
-fn find_property<'a>(record: Option<&'a FbxNodeRecord>, name: &str) -> Option<&'a FbxNodeRecord> {
-	record?.find_child("Properties70")?.children.iter().find(|child| child.get_property(0).and_then(|property| property.as_string()) == Some(name))
-}
-
-//==============================================================================
-/// Properties70 의 벡터. (없으면 처음 값)
-//==============================================================================
-fn read_vector_property(record: Option<&FbxNodeRecord>, name: &str, default_vector: [f64; 3]) -> [f64; 3] {
-	find_property(record, name).and_then(read_property_vector).unwrap_or(default_vector)
-}
-
-//==============================================================================
-/// Properties70 의 수. (없으면 처음 값)
-//==============================================================================
-fn read_number_property(record: Option<&FbxNodeRecord>, name: &str, default_value: f64) -> f64 {
-	find_property(record, name).and_then(|property| property.get_property(4)).and_then(|property| property.as_number()).unwrap_or(default_value)
-}
-
-//==============================================================================
 /// 스킨이 없는 메시에 제 노드 하나만 따르는 스킨 붙이기. (역바인드 자리는 3ds Max 의 Geometric 이동, 회전, 배율)
 /// - 지오메트리 하나를 노드 여럿이 나눠 쓰기도 하므로 노드마다 노드의 id 로 새 칸을 만든다. (FBX 의 id 는 파일 안에서 하나뿐이다)
 //==============================================================================
@@ -279,6 +259,11 @@ fn add_rigid_skins(scene_data: &mut FbxSceneData, object_record_by_id: &HashMap<
 			bone_node_id: Some(node.id),
 		});
 		scene_data.geometry_by_id.insert(node.id, geometry);
+		if let Some(geometry_id) = node.geometry_id {
+			let morph_targets = scene_data.geometry_by_id.get_morph_targets(geometry_id).to_vec();
+			let morph_weights = scene_data.geometry_by_id.get_morph_weights(geometry_id).to_vec();
+			scene_data.geometry_by_id.set_morph_targets(node.id, morph_targets, morph_weights);
+		}
 		node.geometry_id = Some(node.id);
 		node.skin_id = Some(node.id);
 	}

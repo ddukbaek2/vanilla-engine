@@ -64,7 +64,8 @@ use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, In
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::task;
 use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COUNT};
-use crate::graphics3d::fbxloader::{FbxAnimation, FbxLoadHandle, FbxLoader, FbxSceneData};
+use crate::graphics3d::fbxblendshape::{retarget_fbx_morph_channel, split_fbx_morph_targets};
+use crate::graphics3d::fbxloader::{FbxAnimationChannel, FbxLoadHandle, FbxLoader, FbxSceneData};
 use crate::graphics3d::litmaterial::{ImageDescription, LitMaterial, MaterialDescription};
 use crate::graphics3d::surfacedescription::read_gltf_surface_description;
 use crate::graphics3d::skinnedmodelasset::{SkinnedModelAsset, SkinnedModelAssetContent};
@@ -1136,13 +1137,21 @@ pub struct SkinnedModel {
 }
 
 //==============================================================================
-/// 애니메이션 FBX 받기의 나눠 든 상태. (받기 손잡이, 클립 이름, 이동 무시, 부탁할 때의 노드 이름 표, 모델의 클립 목록, 더했는지)
+/// 다른 파일의 클립을 이 모델에 맞출 때 보는 이름. (노드 이름 → 번호, 노드 번호 → 그 메시의 모프 타깃 이름)
+//==============================================================================
+struct FbxRetargetTable {
+	node_index_by_name: HashMap<String, usize>,
+	morph_names_by_node: HashMap<usize, Vec<String>>,
+}
+
+//==============================================================================
+/// 애니메이션 FBX 받기의 나눠 든 상태. (받기 손잡이, 클립 이름, 이동 무시, 부탁할 때의 노드와 모프 타깃 이름, 모델의 클립 목록, 더했는지)
 //==============================================================================
 struct AnimationLoad {
 	fbx_load_handle: FbxLoadHandle,
 	clip_name: String,
 	ignore_translation: bool,
-	node_index_by_name: HashMap<String, usize>,
+	retarget_table: FbxRetargetTable,
 	animation_list: Rc<RefCell<Vec<AnimationClip>>>,
 	apply_result: RefCell<Option<Result<(), String>>>,
 }
@@ -1158,7 +1167,7 @@ impl AnimationLoad {
 		let scene_data_result = self.fbx_load_handle.get_scene_data()?;
 		let apply_result = match scene_data_result {
 			Ok(scene_data) => {
-				let mut added_clip_list = convert_fbx_scene_animations(&self.node_index_by_name, &scene_data, &self.clip_name, self.ignore_translation);
+				let mut added_clip_list = convert_fbx_scene_animations(&self.retarget_table, &scene_data, &self.clip_name, self.ignore_translation);
 				let mut animation_list = self.animation_list.try_borrow_mut().ok()?;
 				merge_animation_clips(&mut animation_list, std::mem::take(&mut added_clip_list));
 				Ok(())
@@ -1313,16 +1322,25 @@ fn create_fbx_clip_name(clip_name: &str, stack_name: &str, stack_index: usize, s
 //==============================================================================
 /// FBX 의 애니메이션들을 모델의 클립으로 바꾸기. (노드는 이름으로 맞추고, 이동 무시면 이동 채널을 뺀다. 채널이 없는 것은 뺀다)
 /// - 채널이 있는 스택이 여럿이면 스택마다 제 이름의 클립이다. (create_fbx_clip_name)
+/// - 모프 가중치는 타깃의 이름으로 다시 맞춘다. (이 모델의 그 노드에 같은 이름의 타깃이 없으면 뺀다)
 //==============================================================================
-fn convert_fbx_scene_animations(node_index_by_name: &HashMap<String, usize>, scene_data: &FbxSceneData, clip_name: &str, ignore_translation: bool) -> Vec<AnimationClip> {
+fn convert_fbx_scene_animations(retarget_table: &FbxRetargetTable, scene_data: &FbxSceneData, clip_name: &str, ignore_translation: bool) -> Vec<AnimationClip> {
 	let mut added_clip_list = Vec::new();
 	let channel_animation_list: Vec<_> = scene_data.animation_list.iter().filter(|fbx_animation| !fbx_animation.channels.is_empty()).collect();
 	let stack_count = channel_animation_list.len();
 	for (stack_index, fbx_animation) in channel_animation_list.into_iter().enumerate() {
-		let mut channels = convert_fbx_animation_channels(scene_data, fbx_animation, |node_index| {
-			let source_name = scene_data.node_list.get(node_index)?.name.as_str();
-			node_index_by_name.get(source_name).copied()
+		let target_list = fbx_animation.channels.iter().filter_map(|channel| {
+			let source_name = scene_data.node_list.get(channel.node_index)?.name.as_str();
+			Some((*retarget_table.node_index_by_name.get(source_name)?, channel.clone()))
 		});
+		let mut channels = convert_fbx_animation_channels(scene_data, target_list.filter_map(|(target_node_index, channel)| {
+			if channel.path != AnimationPath::Weights {
+				return Some((target_node_index, channel));
+			}
+			let source_geometry_id = scene_data.node_list[channel.node_index].geometry_id?;
+			let target_name_list = retarget_table.morph_names_by_node.get(&target_node_index)?;
+			Some((target_node_index, retarget_fbx_morph_channel(&channel, scene_data.geometry_by_id.get_morph_targets(source_geometry_id), target_name_list)?))
+		}));
 		if ignore_translation {
 			channels.retain(|channel| channel.path != AnimationPath::Translation);
 		}
@@ -2476,6 +2494,7 @@ impl SkinnedModel {
 	//==============================================================================
 	/// FBX 중간 표현 해석. (GL 무관, 노드 / 스킨 / 애니메이션을 채우고 중립 메시 / 머티리얼 서술을 돌려준다)
 	/// - 모델의 노드, 루트, 스킨, 클립을 이 내용으로 바꾼다. 클립이 있으면 첫 클립을 재생 중으로 둔다.
+	/// - 블렌드 셰이프는 GLB 의 것과 같은 모프 타깃이다. (이름은 채널의 이름, 처음 가중치는 DeformPercent)
 	///
 	/// # 인자
 	/// - `scene_data`: FbxLoader 가 낸 중간 표현.
@@ -2661,6 +2680,8 @@ impl SkinnedModel {
 					&[]
 				}
 			};
+			let morph_targets = skin_deformer.geometry_id.map_or(&[][..], |geometry_id| scene_data.geometry_by_id.get_morph_targets(geometry_id));
+			let morph_weights = skin_deformer.geometry_id.map_or(&[][..], |geometry_id| scene_data.geometry_by_id.get_morph_weights(geometry_id));
 			let sub_mesh_list = SkinnedModel::split_fbx_corners_by_material(&geometry.material_index_per_triangle, FbxCornerArrays {
 				positions: geometry.positions.clone(),
 				normals: geometry.normals.clone(),
@@ -2693,15 +2714,15 @@ impl SkinnedModel {
 					material_index,
 					material_name,
 					node_index: owner_node_index,
-					morph_targets: Vec::new(),
-					morph_weights: Vec::new(),
+					morph_targets: split_fbx_morph_targets(morph_targets, &geometry.material_index_per_triangle, local_material_index),
+					morph_weights: morph_weights.iter().map(|weight| *weight as f32).collect(),
 				});
 			}
 		}
 
 		// 애니메이션 구성. (회전 채널은 오일러 도 → 사전회전 합성 쿼터니언 4성분으로 변환)
 		let animation_list: Vec<AnimationClip> = scene_data.animation_list.iter().map(|fbx_animation| {
-			let channels = convert_fbx_animation_channels(scene_data, fbx_animation, Some);
+			let channels = convert_fbx_animation_channels(scene_data, fbx_animation.channels.iter().map(|channel| (channel.node_index, channel.clone())));
 			AnimationClip {
 				name: fbx_animation.name.clone(),
 				duration: fbx_animation.duration,
@@ -2728,7 +2749,7 @@ impl SkinnedModel {
 	/// - `ignore_translation`: true 면 이동 채널을 버린다.
 	//==============================================================================
 	pub fn add_animations_from_fbx_scene_data(&mut self, scene_data: &FbxSceneData, clip_name: &str, ignore_translation: bool) {
-		let mut added_clip_list = convert_fbx_scene_animations(&self.create_node_index_by_name(), scene_data, clip_name, ignore_translation);
+		let mut added_clip_list = convert_fbx_scene_animations(&self.create_fbx_retarget_table(), scene_data, clip_name, ignore_translation);
 		merge_animation_clips(&mut self.animation_list.borrow_mut(), std::mem::take(&mut added_clip_list));
 	}
 
@@ -2746,14 +2767,20 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 노드 이름 → 인덱스 표. (애니메이션 FBX 의 노드를 이름으로 맞출 때)
+	/// 노드와 모프 타깃의 이름. (애니메이션 FBX 의 채널을 이름으로 맞출 때)
 	//==============================================================================
-	fn create_node_index_by_name(&self) -> HashMap<String, usize> {
+	fn create_fbx_retarget_table(&self) -> FbxRetargetTable {
 		let mut node_index_by_name: HashMap<String, usize> = HashMap::new();
 		for (node_index, node) in self.node_list.iter().enumerate() {
 			node_index_by_name.insert(node.name.clone(), node_index);
 		}
-		node_index_by_name
+		let mut morph_names_by_node: HashMap<usize, Vec<String>> = HashMap::new();
+		for drawable in &self.drawable_list {
+			if let Some(node_index) = drawable.mesh_description.node_index {
+				morph_names_by_node.entry(node_index).or_insert_with(|| drawable.morph_target_list.iter().map(|morph_target| morph_target.name.clone()).collect());
+			}
+		}
+		FbxRetargetTable { node_index_by_name, morph_names_by_node }
 	}
 
 	//==============================================================================
@@ -2805,7 +2832,7 @@ impl SkinnedModel {
 				fbx_load_handle: FbxLoader::load_from_url(engine, url),
 				clip_name: String::from(clip_name),
 				ignore_translation,
-				node_index_by_name: self.create_node_index_by_name(),
+				retarget_table: self.create_fbx_retarget_table(),
 				animation_list: self.animation_list.clone(),
 				apply_result: RefCell::new(None),
 			}),
@@ -4441,19 +4468,11 @@ pub fn create_quaternion_from_fbx_euler(x_degree: f64, y_degree: f64, z_degree: 
 
 //==============================================================================
 /// FBX 애니메이션 채널 변환. (회전 = 오일러 도 → 사전회전 합성 쿼터니언 4성분)
-/// - resolve_node_index 로 대상 노드 인덱스를 재지정한다. (본 이름 매칭 리타게팅용, None 이면 버린다)
+/// - 채널마다 대상 노드 인덱스를 따로 받는다. (본 이름 매칭 리타게팅용)
 //==============================================================================
-fn convert_fbx_animation_channels(scene_data: &FbxSceneData, fbx_animation: &FbxAnimation, resolve_node_index: impl Fn(usize) -> Option<usize>) -> Vec<AnimationChannel> {
-	let mut channels = Vec::with_capacity(fbx_animation.channels.len());
-	for fbx_channel in fbx_animation.channels.iter() {
-		let target_node_index = match resolve_node_index(fbx_channel.node_index) {
-			Some(target_node_index) => {
-				target_node_index
-			}
-			None => {
-				continue;
-			}
-		};
+fn convert_fbx_animation_channels(scene_data: &FbxSceneData, target_list: impl Iterator<Item = (usize, FbxAnimationChannel)>) -> Vec<AnimationChannel> {
+	let mut channels = Vec::new();
+	for (target_node_index, fbx_channel) in target_list {
 		if fbx_channel.path == AnimationPath::Rotation {
 			let pre_rotation_degrees = scene_data.node_list.get(fbx_channel.node_index).map(|source_fbx_node| source_fbx_node.pre_rotation_degrees).unwrap_or([0.0, 0.0, 0.0]);
 			let pre_rotation_quaternion = create_quaternion_from_fbx_euler(pre_rotation_degrees[0], pre_rotation_degrees[1], pre_rotation_degrees[2]);
@@ -4468,10 +4487,10 @@ fn convert_fbx_animation_channels(scene_data: &FbxSceneData, fbx_animation: &Fbx
 				quaternion_values[key_index * 4 + 2] = rotation_quaternion.z;
 				quaternion_values[key_index * 4 + 3] = rotation_quaternion.w;
 			}
-			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times.clone(), values: quaternion_values, interpolation: AnimationInterpolation::Linear, cursor: 0 });
+			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times, values: quaternion_values, interpolation: AnimationInterpolation::Linear, cursor: 0 });
 		}
 		else {
-			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times.clone(), values: fbx_channel.values.clone(), interpolation: AnimationInterpolation::Linear, cursor: 0 });
+			channels.push(AnimationChannel { node_index: target_node_index, path: fbx_channel.path, times: fbx_channel.times, values: fbx_channel.values, interpolation: AnimationInterpolation::Linear, cursor: 0 });
 		}
 	}
 	channels
@@ -4958,6 +4977,7 @@ fn slice_to_bytes<T: GpuScalar>(values: &[T]) -> &[u8] {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::graphics3d::fbxloader::FbxAnimation;
 	use serde_json::json;
 
 	//==============================================================================
