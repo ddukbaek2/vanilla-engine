@@ -95,6 +95,7 @@ pub mod camera3d;
 pub mod camerashake;
 pub mod humanskinrenderer;
 pub mod lodgroup;
+pub mod foliagedata;
 pub mod terrain3d;
 pub mod terraindata;
 pub mod terrainlayerset;
