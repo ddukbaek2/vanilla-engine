@@ -86,7 +86,10 @@ use pipeline::{read_pipeline_list, write_pipeline_list};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::Receiver;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub(crate) mod library;
 mod pipeline;
@@ -248,6 +251,53 @@ pub fn write_whole_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 		let _ = std::fs::remove_file(&temporary_path);
 		format!("{} 을 쓰지 못했다. ({})", path.display(), error)
 	})
+}
+
+//==============================================================================
+/// 바깥 프로그램을 시간 한도 안에서 부르기. (Command::output 과 같고, 한도를 넘으면 끝낸다, 셰이더를 굽는 길에서만 쓴다)
+///
+/// # 인자
+/// - `command`: 부를 것. (표준 입력은 비운다)
+/// - `time_limit`: 한도.
+///
+/// # 돌려줌
+/// 끝 코드와 두 출력. 부르지 못했으면 까닭, 한도를 넘었으면 프로그램과 한도를 담은 TimedOut.
+//==============================================================================
+#[doc(hidden)]
+pub fn run_with_time_limit(command: &mut Command, time_limit: Duration) -> std::io::Result<Output> {
+	let deadline = Instant::now() + time_limit;
+	let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+	// 두 출력을 함께 읽어야 한쪽이 차서 서지 않는다. 프로그램이 띄운 다른 프로그램이 출력을 쥐고 있을 수 있어, 읽는 스레드는 한도를 넘으면 기다리지 않고 둔다.
+	let standard_output = read_in_background(child.stdout.take());
+	let standard_error = read_in_background(child.stderr.take());
+	let receive = |receiver: &Receiver<std::io::Result<Vec<u8>>>| receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok();
+	if let (Some(stdout), Some(stderr)) = (receive(&standard_output), receive(&standard_error)) {
+		loop {
+			if let Some(status) = child.try_wait()? {
+				return Ok(Output { status, stdout: stdout?, stderr: stderr? });
+			}
+			if Instant::now() >= deadline {
+				break;
+			}
+			std::thread::sleep(Duration::from_millis(1));
+		}
+	}
+	let _ = child.kill();
+	let _ = child.wait();
+	Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{} 이 {} 초 안에 끝나지 않아 멈췄다", command.get_program().to_string_lossy(), time_limit.as_secs_f32())))
+}
+
+//==============================================================================
+/// 출력 하나를 끝까지 읽는 스레드.
+//==============================================================================
+fn read_in_background(source: Option<impl Read + Send + 'static>) -> Receiver<std::io::Result<Vec<u8>>> {
+	let (sender, receiver) = std::sync::mpsc::channel();
+	std::thread::spawn(move || {
+		let mut bytes = Vec::new();
+		let result = source.map_or(Ok(0), |mut source| source.read_to_end(&mut bytes));
+		let _ = sender.send(result.map(|_| bytes));
+	});
+	receiver
 }
 
 //==============================================================================

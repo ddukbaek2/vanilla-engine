@@ -7,14 +7,14 @@
 //!   ```
 //!   - 글 폴더: 짝마다 <이름>.vert 와 <이름>.frag, 있으면 그 셰이더로 그린 파이프라인(*.pipeline)과 적은 실행이 짓지 않았다는 표시(<이름>.unbuilt, 게임이 켜질 때 미리 짓지 않는다). (게임을 VANILLA_SHADER_RECORD_PATH=<폴더> 로 돌리면 엔진이 적는다)
 //!   - --target: 낼 표적. (주지 않으면 msl, dxil, spirv 와, 이 기계에 애플의 Metal 컴파일러가 있으면 metallib. dxil 을 낼 때만 dxc 가 있어야 한다. metallib 를 고르면 msl 도 낸다)
-//!   - --merge: 앞서 구운 꾸러미의 짝과 파이프라인을 합친다. 같은 판의 도구로 구운 짝은 다시 굽지 않는다.
+//!   - --merge: 앞서 구운 꾸러미의 짝과 파이프라인을 합친다. 같은 판의 도구로 구운 짝은 다시 굽지 않는다. 판이 다르면 글 폴더에 있는 짝만 다시 구워지고 나머지는 옛것으로 남는다. 그 수를 표준 오류에 알리니, --merge 없이 새로 굽는다.
 //!   - --integer-attribute: vertexJoints 처럼 16 비트 정수로 넣는 실수 정점 속성의 이름. 그 속성을 정수로 받는 DXIL 과 SPIR-V 도 굽는다. (여러 번 줄 수 있다)
 //!   - --hlsl-folder: DXIL 로 짓기 앞의 HLSL 글을 이 폴더에 쓴다. (표적과 상관없다, 저마다의 컴파일러로 짓는 백엔드와 디버그가 쓴다) 이름은 `<정점 해시 16 글자>-<조각 해시 16 글자>.vert.hlsl` 이고 변형은 해시 뒤에 `.integer` 나 `.point` 가 붙는다. --merge 와 같이 주면 이미 구운 짝도 다시 굽는다.
 //!   - --glslang, --spirv-cross, --dxc, --metal: 부를 프로그램. (주지 않으면 PATH, metal 은 xcrun 이 고른 것)
 //!   - --threads: 스레드 수. (처음은 기계의 코어 수, 몇으로 해도 결과는 바이트까지 같다)
 //! - 하나라도 굽지 못하면 까닭을 모두 적고 끝 코드 1 이다. 구운 것은 꾸러미에 담는다.
 //==============================================================================
-use shaderbaker::bake::{add_pipelines, bake_pairs, mark_built_pairs, merge_pack, merge_tool_text, read_pipeline_folder, read_source_folder, remove_baked_pairs, remove_same_pairs, BakeOption};
+use shaderbaker::bake::{add_pipelines, bake_pairs, count_stale_pairs, mark_built_pairs, merge_pack, merge_tool_text, read_pipeline_folder, read_source_folder, remove_baked_pairs, remove_same_pairs, BakeOption};
 use shaderbaker::inspect::{find_entries, write_pack_list, write_pair_text};
 use shaderbaker::toolchain::Toolchain;
 use std::path::{Path, PathBuf};
@@ -173,6 +173,11 @@ fn run() -> Result<(), String> {
 	let mut result = bake_pairs(&toolchain, &source_list, &option);
 	let baked_count = result.pair_list.len();
 	if let Some(pack) = &merged_pack {
+		let stale_count = count_stale_pairs(pack, &tool, &result.pair_list)?;
+		if stale_count > 0 {
+			// --quiet 여도 알린다. 꾸러미에는 판이 하나만 적혀 나중에는 알 수 없다.
+			eprintln!("알림: 앞 꾸러미의 짝 {} 개가 다른 판의 도구로 구운 채 남는다. (앞 꾸러미 {}, 지금 {}) 모든 글 폴더를 주고 --merge 없이 새로 굽는다.", stale_count, pack.get_tool(), tool);
+		}
 		merge_pack(pack, &mut result.pair_list)?;
 		tool = merge_tool_text(pack.get_tool(), &tool);
 	}
