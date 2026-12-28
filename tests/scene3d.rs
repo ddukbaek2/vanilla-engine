@@ -17,6 +17,7 @@
 //! - 14. 표시: 태그와 사용자 데이터를 적고 고치고 찾고 저장한다.
 //! - 15. 프리팹: 놓은 화면이 손으로 적은 것과 바이트까지 같다. 경로와 재질과 이름과 상자, 저장, 이름과 차례 바꾸기, 원본 다시 읽기, 고리와 틀린 파일.
 //! - 16. 지형: 씬 파일의 지형이 Terrain3D 로 손수 지은 것과 바이트까지 같다. 값과 그림과 재질을 고친 화면이 처음부터 그렇게 적은 것과 같다. 붓으로 고친 것, 높이 읽기, 상자, 부모의 회전, 프리팹의 경로, 저장, 틀린 파일.
+//! - 18. 뿌리기: 씬 파일의 풀과 모형이 Foliage3D 로 손수 지은 것과 바이트까지 같다. 고친 화면이 처음부터 그렇게 적은 것과 같다. 게임 중에 심고 지운 것, 지형을 고친 뒤 붙이기, 모형과 도형 위에 심기, 이름 바꾸기, 프리팹, 저장, 틀린 파일.
 //! - 17. VRM 의 툰 재질: isMtoonFollowed 를 켠 화면이 MtoonMaterialSet 으로 손수 그린 것과 같다. 끈 화면은 적지 않은 것과 같고, 적은 재질이 먼저다.
 //! - 받는 동안의 일과 9. 컨텍스트 잃음은 크레이트 안의 것을 써야 해서 src/graphics3d/scene3dtests.rs 다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
@@ -29,9 +30,9 @@ use std::rc::Rc;
 use vanilla::core::graphic::GlFramebuffer;
 use vanilla::graphics3d::litmaterial::decode_image_bytes;
 use vanilla::{
-	create_box_geometry, create_sphere_geometry, Camera3D, ColorSpace, DrawQueue3D, Engine, EngineConfiguration, EnvironmentMap, EnvironmentMapOptions, GlContext, Graphic, GpuMemoryKind, LightmapBake, LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, MtoonMaterialSet, NodeId, OutlineWidthUnit, Pivot, PostProcessStack, PostProcessStackOptions,
+	create_box_geometry, create_cross_plane_arrays, create_grass_tuft_arrays, create_sphere_geometry, Camera3D, ColorSpace, CrossPlaneOptions, DrawQueue3D, Engine, EngineConfiguration, EnvironmentMap, EnvironmentMapOptions, Foliage3D, FoliageBrush, FoliageData, FoliageLevel, FoliagePart, FoliageType, FoliageWind, GlContext, Graphic, GpuMemoryKind, GrassTuftOptions, LightmapBake, LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, MtoonMaterialSet, NodeId, OutlineWidthUnit, Pivot, PostProcessStack, PostProcessStackOptions,
 	ProceduralSky, Quaternion, QualityItem, Rect, Scene, Scene3D, Scene3DOptions, SceneBase, SceneObject3D, SceneSection3D, ScreenOutline, ScreenOutlineOptions, ShadowAtlas, ShadowFilter, ShadowMap, SkinnedModel, Terrain3D, Terrain3DOptions, TerrainBrush, TerrainData, TerrainDataOptions, TerrainLayer, TerrainLayerImage, TerrainLayerSet, TerrainLayerSetOptions, TerrainMaterial, TerrainMaterialOptions, TerrainToonMaterial, TerrainToonMaterialOptions, ToneMapping, ToonDrawOptions, ToonGeometry, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer,
-	ToonRendererOptions, ToonShade, ToonView3D, Vector2, Vector3,
+	ToonMeshArrays, ToonRendererOptions, ToonShade, ToonView3D, Vector2, Vector3,
 };
 
 const WIDTH: usize = 320;
@@ -747,6 +748,7 @@ fn check_released(target: &Target) {
 		slot["animation"] = json!({ "clip": "Survey", "time": 1.2 });
 		object_list.push(json!({ "name": "panel", "mesh": { "type": "box" }, "material": "textured", "position": [1, 0.5, -1] }));
 		object_list.push(json!({ "name": "field", "position": [-20, -4, -12], "terrain": { "file": "tests/assets/terraindata.bin", "layers": [{ "baseColorTexture": "examples/assets/atlas/icons.png", "normalTexture": "examples/assets/atlas/icons.png" }], "textureSize": 32, "isTriplanar": name == "studio", "materialType": if name == "toon" { "toon" } else { "lit" } } }));
+		object_list.push(json!({ "name": "meadow", "foliage": { "file": "tests/assets/foliagedata.bin", "types": [{ "levels": [{ "mesh": { "type": "grassTuft" } }, { "mesh": { "type": "crossPlane" }, "material": "textured" }] }, { "levels": [{ "model": FOX_PATH }] }] } }));
 		object_list.push(json!({ "name": "actor", "position": [-1, 0, 0], "model": VRM_PATH, "isMtoonFollowed": true }));
 		let scene = create_scene(gl, &data);
 		target.draw_scene(&scene);
@@ -1501,6 +1503,232 @@ fn check_terrained(target: &Target) {
 }
 
 //==============================================================================
+/// 18. 뿌리기.
+//==============================================================================
+fn check_planted(target: &Target) {
+	let gl = target.gl;
+	let mut data_options = TerrainDataOptions::default();
+	(data_options.resolution, data_options.width, data_options.depth) = (65, 24.0, 16.0);
+	let mut terrain_data = TerrainData::create(&data_options).expect("지형 자료");
+	let create_terrain_brush = |x: f64, z: f64, radius: f64, strength: f64| {
+		let mut brush = TerrainBrush::new(x, z, radius);
+		brush.strength = strength;
+		brush
+	};
+	let create_brush = |x: f64, z: f64, radius: f64, seed: u32| {
+		let mut brush = FoliageBrush::new(x, z, radius);
+		brush.seed = seed;
+		brush
+	};
+	terrain_data.raise_heights(&create_terrain_brush(12.0, 8.0, 7.0, 2.0));
+	let mut foliage_data = FoliageData::create(8.0).expect("뿌리기 자료");
+	let mut grass = FoliageType::new("Grass");
+	grass.levels = vec![FoliageLevel::new("", 18.0), FoliageLevel::new("", 60.0)];
+	(grass.density, grass.minimum_scale, grass.maximum_scale, grass.wind_influence, grass.minimum_tint) = (3.0, 0.8, 1.4, 1.0, [0.8, 0.9, 0.7]);
+	let mut fox = FoliageType::new("Fox");
+	fox.levels = vec![FoliageLevel::new("", 80.0)];
+	(fox.density, fox.minimum_spacing, fox.minimum_scale, fox.maximum_scale, fox.surface_align) = (0.05, 2.0, 0.01, 0.015, 1.0);
+	foliage_data.add_type(&grass);
+	foliage_data.add_type(&fox);
+	foliage_data.scatter(0, &create_brush(12.0, 8.0, 7.0, 3), &terrain_data);
+	foliage_data.scatter(1, &create_brush(12.0, 8.0, 7.0, 5), &terrain_data);
+	let original_bytes = foliage_data.write_bytes();
+	let mut empty_type = FoliageType::new("");
+	empty_type.density = 4.0;
+	let mut empty_data = FoliageData::create(32.0).expect("빈 자료");
+	empty_data.add_type(&empty_type);
+	let file_table: Rc<RefCell<HashMap<String, Vec<u8>>>> = Rc::new(RefCell::new(HashMap::from([
+		(String::from("maps/ground.terrain"), terrain_data.write_bytes()),
+		(String::from("maps/field.foliage"), original_bytes.clone()),
+		(String::from("maps/empty.foliage"), empty_data.write_bytes()),
+		(String::from("broken.foliage"), original_bytes[..90].to_vec()),
+		(String::from("maps/fox.glb"), read_file(FOX_PATH).expect("모형")),
+		(String::from("broken.glb"), vec![1, 2, 3, 4]),
+	])));
+	let open_scene = |json_text: &str| {
+		let file_table = Rc::clone(&file_table);
+		let scene = Scene3D::create_from_files(gl, json_text, move |path| file_table.borrow().get(path).cloned().ok_or_else(|| format!("missing file {}", path))).expect("씬");
+		scene.get_renderer().expect("렌더러").borrow_mut().set_async_program_build(false);
+		scene.update(0.75);
+		scene
+	};
+	let foliage = json!({
+		"file": "maps/field.foliage", "surface": "ground", "wind": { "direction": 0.5, "strength": 0.4, "speed": 1.5 },
+		"types": [
+			{ "levels": [{ "mesh": { "type": "grassTuft", "bladeCount": 9, "height": 0.7, "bladeWidth": 0.06 } }, { "mesh": { "type": "crossPlane", "width": 0.5, "height": 0.6, "segmentCount": 2, "color": "#5a8038" }, "material": "leaf" }] },
+			{ "levels": [{ "model": "maps/fox.glb" }] },
+		],
+	});
+	let create_data = |values: Value, data: Value| {
+		let mut field = json!({ "name": "field", "position": [-12, 0.5, -8], "foliage": foliage });
+		values.as_object().into_iter().flatten().for_each(|(name, value)| field[name] = value.clone());
+		let mut scene_data = json!({
+			"kind": "scene3d", "version": 1, "colorSpace": "linear",
+			"cameras": [{ "name": "main", "fieldOfView": 0.8, "farDistance": 100, "eyePosition": [0, 9, 17], "targetPosition": [0, 1, 0] }],
+			"light": { "sunDirection": [-0.5, -1, -0.4], "sunColor": [1, 0.95, 0.9], "skyColor": [0.3, 0.35, 0.45], "groundColor": [0.2, 0.18, 0.15] },
+			"materials": [{ "name": "leaf", "type": "lit", "roughnessFactor": 0.9 }],
+			"objects": [{ "name": "ground", "position": [-12, 0.5, -8], "isVisible": false, "terrain": { "file": "maps/ground.terrain" } }, field],
+		});
+		data.as_object().into_iter().flatten().for_each(|(name, value)| scene_data[name] = value.clone());
+		scene_data
+	};
+	let draw_fresh = |data: Value| {
+		let scene = open_scene(&data.to_string());
+		let pixels = target.draw_scene(&scene);
+		scene.destroy(gl);
+		pixels
+	};
+	let draw_by_hand = || {
+		let mut renderer = ToonRenderer::new_with_options(gl, ToonRendererOptions { color_space: ColorSpace::Linear }).expect("렌더러");
+		renderer.set_async_program_build(false);
+		renderer.get_light_set_mut().get_light_environment_mut().set_light([-0.5, -1.0, -0.4], [1.0, 0.95, 0.9], [0.3, 0.35, 0.45], [0.2, 0.18, 0.15]);
+		let mut camera = Camera3D::new();
+		camera.set_perspective(0.8, 0.1, 100.0);
+		camera.set_aspect_ratio(WIDTH as f64 / HEIGHT as f64);
+		camera.look_at(Vector3::create(0.0, 9.0, 17.0), Vector3::create(0.0, 1.0, 0.0), Vector3::up());
+		let mut model = SkinnedModel::load_from_bytes_with_color_space(gl, &read_file(FOX_PATH).expect("모형"), None, ColorSpace::Linear).expect("모형");
+		model.apply_pose(&[]);
+		let mut grass_options = GrassTuftOptions::default();
+		(grass_options.blade_count, grass_options.height, grass_options.blade_width) = (9, 0.7, 0.06);
+		let mut plane_options = CrossPlaneOptions::default();
+		(plane_options.width, plane_options.height, plane_options.segment_count, plane_options.color) = (0.5, 0.6, 2, String::from("#5a8038"));
+		let create_part = |arrays: &ToonMeshArrays, material_options: LitMaterialOptions| {
+			let mut part = FoliagePart::new(Rc::new(renderer.create_mesh(gl, arrays).expect("메시")));
+			part.mesh_material = Some(Rc::new(LitMaterial::new_with_options(material_options)));
+			part
+		};
+		let grass_part = create_part(&create_grass_tuft_arrays(&grass_options), LitMaterialOptions::default());
+		let plane_part = create_part(&create_cross_plane_arrays(&plane_options), LitMaterialOptions { roughness_factor: 0.9, ..LitMaterialOptions::default() });
+		let mut field = Foliage3D::new();
+		field.set_type_levels(gl, 0, Some(vec![vec![grass_part], vec![plane_part]]));
+		field.set_type_levels(gl, 1, Some(vec![Foliage3D::create_model_parts(gl, &renderer, &model).expect("모형의 부분")]));
+		field.set_position(-12.0, 0.5, -8.0);
+		let mut wind = FoliageWind::default();
+		(wind.direction, wind.strength, wind.speed) = (0.5, 0.4, 1.5);
+		field.set_wind(Some(wind));
+		field.set_time(Some(0.75));
+		field.update(gl, &renderer, &foliage_data, &camera).expect("올리기");
+		{
+			let mut queue = DrawQueue3D::new();
+			field.add_to_draw_queue(&mut queue);
+			clear_target(target);
+			queue.draw(gl, &mut renderer, &camera);
+		}
+		let pixels = target.read_pixels(WIDTH as i32, HEIGHT as i32);
+		field.destroy(gl);
+		pixels
+	};
+	let scene = open_scene(&create_data(json!({}), json!({})).to_string());
+	let pixels = target.draw_scene(&scene);
+	let json_text = scene.to_json_text();
+	check(pixels.chunks(4).filter(|pixel| pixel[..3] != [0, 0, 0]).count() > 5000, "뿌리기가 덮은 화소");
+	assert_eq!(count_differences(&pixels, &draw_by_hand()), 0, "손으로 지은 뿌리기와 다른 화소");
+	let reopened_scene = open_scene(&json_text);
+	assert_eq!((count_differences(&pixels, &target.draw_scene(&reopened_scene)), reopened_scene.to_json_text()), (0, json_text.clone()), "뿌리기의 왕복");
+	reopened_scene.destroy(gl);
+
+	// 고친 화면은 처음부터 그렇게 적은 화면이다. (그림자를 드리우는 해까지)
+	let shadow = json!({ "resolution": 512, "strength": 0.8 });
+	let field = scene.find_object("field").expect("뿌리기");
+	scene.set_settings(gl, SceneSection3D::Shadow, shadow.clone()).expect("그림자");
+	let types = &foliage["types"];
+	for changes in [
+		json!({ "wind": null }), json!({ "wind": { "strength": 0.2 } }), json!({ "types": [types[1], types[0]] }), json!({ "types": [{ "levels": [{ "mesh": { "type": "crossPlane" } }] }] }), json!({ "types": null }), foliage.clone(),
+		json!({ "types": [{ "levels": [{ "model": "maps/fox.glb", "material": "leaf" }] }, { "levels": [types[0]["levels"][0]] }] }), foliage.clone(),
+	] {
+		field.set_settings(gl, json!({ "foliage": changes })).expect("고치기");
+		let current = field.get_settings()["foliage"].clone();
+		assert_eq!(count_differences(&target.draw_scene(&scene), &draw_fresh(create_data(json!({ "foliage": current }), json!({ "shadow": shadow })))), 0, "고친 뿌리기 {}", changes);
+	}
+	scene.set_material_settings(gl, "leaf", json!({ "baseColorFactor": [1, 0.2, 0.2] })).expect("재질");
+	let red_leaf = json!([{ "name": "leaf", "type": "lit", "roughnessFactor": 0.9, "baseColorFactor": [1, 0.2, 0.2] }]);
+	assert_eq!(count_differences(&target.draw_scene(&scene), &draw_fresh(create_data(json!({}), json!({ "shadow": shadow, "materials": red_leaf })))), 0, "고친 재질");
+	scene.set_material_settings(gl, "leaf", json!({ "baseColorFactor": null })).expect("재질");
+	field.set_settings(gl, json!({ "drawOptions": { "castsShadow": false } })).expect("그리기 꼴");
+	assert_eq!(count_differences(&target.draw_scene(&scene), &draw_fresh(create_data(json!({ "drawOptions": { "castsShadow": false } }), json!({ "shadow": shadow })))), 0, "그림자를 끈 뿌리기");
+	field.set_settings(gl, json!({ "drawOptions": null })).expect("그리기 꼴");
+	scene.set_settings(gl, SceneSection3D::Shadow, Value::Null).expect("그림자");
+	assert_eq!(count_differences(&target.draw_scene(&scene), &pixels), 0, "되돌린 뿌리기");
+
+	// 게임 중에 심고 지우고, 땅을 고친 뒤 붙이기.
+	let field_data = field.get_foliage_data().expect("자료");
+	let bounds_before = field.get_bounds().expect("상자");
+	check(field_data.borrow_mut().erase(&FoliageBrush::new(12.0, 8.0, 3.0), None).is_some(), "지우기");
+	let surface = field.create_foliage_surface(gl).expect("면");
+	field_data.borrow_mut().scatter(0, &create_brush(3.0, 3.0, 2.0, 9), &*surface);
+	field.update_foliage();
+	let edited_pixels = target.draw_scene(&scene);
+	check(count_differences(&edited_pixels, &pixels) > 100, "심고 지운 화면");
+	file_table.borrow_mut().insert(String::from("maps/field.foliage"), field_data.borrow().write_bytes());
+	assert_eq!(count_differences(&edited_pixels, &draw_fresh(create_data(json!({}), json!({})))), 0, "저장한 뿌리기");
+	file_table.borrow_mut().insert(String::from("maps/field.foliage"), original_bytes);
+	check(field.get_bounds().expect("상자").minimum[0] < bounds_before.minimum[0], "넓어진 상자");
+	let ground = scene.find_object("ground").expect("지형");
+	let read_gap = || {
+		let (data, surface) = (field_data.borrow(), field.create_foliage_surface(gl).expect("면"));
+		data.find_instances(12.0, 8.0, 30.0, None).into_iter().filter_map(|id| data.get_instance(id)).filter_map(|instance| surface.read_surface(instance.position.x, instance.position.z, None).map(|point| (instance.position.y - point.height).abs())).fold(0.0, f64::max)
+	};
+	let region = ground.get_terrain_data().expect("지형 자료").borrow_mut().raise_heights(&create_terrain_brush(9.0, 8.0, 4.0, 3.0)).expect("네모");
+	ground.update_terrain_heights_in(gl, region);
+	check(read_gap() > 1.0, "붙이기 전에는 떠 있다");
+	check(field.snap_foliage_in(gl, region).is_some() && read_gap() < 1e-4 && field.snap_foliage(gl).is_none(), "땅에 다시 붙이기");
+
+	// 옮긴 지형, 돌고 커진 도형, 모형 위에 심기.
+	for object in [
+		json!({ "name": "slope", "mesh": { "type": "box", "width": 4, "height": 1, "depth": 4 }, "position": [20, 2, 0], "rotation": [0, 0, 0.15f64.sin(), 0.15f64.cos()], "scale": [1, 2, 1] }),
+		json!({ "name": "onSlope", "position": [18, 1, 0], "foliage": { "file": "maps/empty.foliage", "surface": "slope", "types": [types[0]] } }),
+		json!({ "name": "shifted", "position": [-10, 4, -7], "foliage": { "file": "maps/field.foliage", "surface": "ground", "types": types } }),
+		json!({ "name": "statue", "model": "maps/fox.glb", "fit": { "size": 4 }, "position": [40, 0, 0] }),
+		json!({ "name": "onStatue", "foliage": { "file": "maps/empty.foliage", "surface": "statue" } }),
+		json!({ "name": "nowhere", "foliage": { "file": "maps/empty.foliage" } }),
+	] {
+		scene.add_object(gl, object).expect("물체");
+	}
+	let find_surface = |name: &str| scene.find_object(name).expect(name).create_foliage_surface(gl);
+	let is_near = |value: f64, expected: f64| (value - expected).abs() < 1e-4;
+	let slope_surface = find_surface("onSlope").expect("면");
+	let slope_point = slope_surface.read_surface(2.0, 0.0, None).expect("비탈");
+	check(is_near(slope_point.height, 1.0 + 1.0 / 0.3f64.cos()) && is_near(slope_point.normal.x, -0.3f64.sin()) && is_near(slope_point.normal.y, 0.3f64.cos()) && slope_surface.read_surface(6.0, 0.0, None).is_none(), "비탈 위의 면");
+	check(is_near(find_surface("shifted").expect("면").read_surface(4.0, 5.0, None).expect("지형").height, ground.read_terrain_height(-6.0, -2.0).expect("높이") - 4.0), "옮긴 지형 위의 면");
+	check(find_surface("onStatue").expect("면").read_surface(40.0, 0.0, None).is_some_and(|point| point.height > 0.5 && point.normal.y > 0.0), "모형 위의 면");
+	check(find_surface("nowhere").is_none(), "면을 적지 않은 뿌리기");
+	scene.rename_object("slope", "hill").expect("이름");
+	scene.rename_material("leaf", "blade").expect("재질 이름");
+	let renamed = scene.find_object("onSlope").expect("뿌리기").get_settings();
+	check(renamed["foliage"]["surface"] == json!("hill") && renamed["foliage"]["types"][0]["levels"][1]["material"] == json!("blade"), "이름을 바꾸면 심는 면과 단계의 재질도 따라간다");
+	scene.rename_material("blade", "leaf").expect("재질 이름");
+	for name in ["hill", "onSlope", "shifted", "statue", "onStatue", "nowhere"] {
+		scene.remove_object(gl, name);
+	}
+	check(field.get_foliage().expect("뿌리기").raycast(&field_data.borrow(), Vector3::create(0.0, 9.0, 17.0), Vector3::create(0.0, -8.0, -17.0), f64::INFINITY).is_some(), "광선으로 하나를 집는다");
+
+	// 프리팹은 제 폴더에서 경로를 풀고, 심는 면은 프리팹 안의 이름이다.
+	let mut island = create_data(json!({}), json!({}));
+	island["objects"].as_array_mut().expect("objects").iter_mut().for_each(|object| object["position"] = json!([0, 0, 0]));
+	file_table.borrow_mut().insert(String::from("maps/island.scene3d.json"), island.to_string().replace("maps/", "").into_bytes());
+	let nested_scene = open_scene(&create_data(json!({}), json!({ "objects": [{ "name": "island", "prefab": "maps/island.scene3d.json", "position": [-12, 0.5, -8] }] })).to_string());
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&nested_scene)), 0, "프리팹의 뿌리기");
+	check(nested_scene.find_object("island/field").expect("뿌리기").create_foliage_surface(gl).is_some(), "프리팹 안의 심는 면");
+	nested_scene.destroy(gl);
+
+	// 틀린 것은 거절되고 그대로다.
+	let before_error = target.draw_scene(&scene);
+	let half = std::f64::consts::FRAC_1_SQRT_2;
+	for (changes, message) in [
+		(json!({ "foliage": { "file": "nothing.foliage" } }), "nothing.foliage"), (json!({ "foliage": { "file": "broken.foliage" } }), "뿌리기 broken.foliage"), (json!({ "foliage": { "file": "maps/ground.terrain" } }), "뿌리기 maps/ground.terrain"),
+		(json!({ "foliage": { "types": [types[1], { "levels": [{ "model": "nothing.glb" }] }] } }), "nothing.glb"), (json!({ "foliage": { "types": [{ "levels": [{ "model": "broken.glb" }] }] } }), "broken.glb"),
+		(json!({ "rotation": [0, half, 0, half] }), "rotation 이 돌아 있다"), (json!({ "mesh": { "type": "box" } }), "foliage 와 mesh"), (json!({ "foliage": { "types": [{ "levels": [{ "model": "maps/fox.glb", "material": "none" }] }] } }), "none"),
+	] {
+		let error_message = field.set_settings(gl, changes).err().unwrap_or_default();
+		check(error_message.contains(message), &format!("{}: {}", message, error_message));
+	}
+	assert_eq!(count_differences(&before_error, &target.draw_scene(&scene)), 0, "거절한 뒤의 화면");
+	scene.destroy(gl);
+	check(field.get_foliage_data().is_none() && field.get_foliage().is_none(), "지운 씬의 뿌리기");
+	assert_eq!(unsafe { gl.get_error() }, 0);
+}
+
+//==============================================================================
 /// 17. VRM 의 툰 재질.
 //==============================================================================
 fn check_mtoon(target: &Target) {
@@ -1601,6 +1829,7 @@ fn main() {
 		check_tagged(&target);
 		check_prefabbed(&target);
 		check_terrained(&target);
+		check_planted(&target);
 		check_mtoon(&target);
 	}
 	check_attached(engine);

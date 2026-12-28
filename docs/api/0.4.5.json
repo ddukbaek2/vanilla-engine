@@ -129824,6 +129824,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/lightenvironment.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/lightenvironment",
+								"class": "LightEnvironment",
+								"name": "copyFrom"
+							},
 							"examples": [
 								{
 									"title": {
@@ -131805,6 +131811,11 @@
 					},
 					"since": "0.4.5",
 					"source": "src/graphics3d/lightenvironment.rs",
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/lightenvironment",
+						"name": "LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS"
+					},
 					"examples": [
 						{
 							"title": {
@@ -149287,8 +149298,8 @@
 		{
 			"name": "graphics3d/scene3d",
 			"summary": {
-				"ko": "3D 씬. (.scene3d.json 하나로 카메라, 빛, 환경, 그림자, 툰, 후처리, 재질, 물체를 짓고 그리고 저장한다, 원본 src/graphics3d/scene3d.js, 유니티의 씬 파일, 언리얼의 레벨 자리)\n- 같은 씬 파일과 같은 모형 파일이면 어느 도구에서 열어도 같은 화면이다. 팀마다 뷰어를 따로 짓지 않고 씬 파일 하나를 나눠 쓴다.\n- 새 렌더러가 아니다. ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, SkinnedModel 을 문서대로 조립한다.\n  그래서 화면은 같은 값으로 손수 조립한 것과 바이트까지 같다.\n- 문서가 하나뿐인 원본이다. 고치는 함수는 모두 문서를 고치고 엔진 객체를 문서에 맞춘다. 그래서 to_json_text 가 곧 지금 상태이고, 읽고 저장하고 다시 읽으면 같은 화면이다.\n  엔진 객체(get_renderer, get_post_process_mut 같은 것)를 바로 고친 것은 문서에 담기지 않는다.\n- 읽기: load_from_url(애셋 경로나 주소, 손잡이) 와 load_from_url_async(엔진 작업에서 await), create_from_files(글, 파일 읽는 함수). 파일 경로는 씬 파일이 든 폴더에서의 자리다. 빈 씬은 new 로 짓는다.\n- 고치기: 구역은 set_settings(gl, SceneSection3D::X, 값), 카메라는 set_camera_settings, 재질은 set_material_settings, 물체는 add_object, remove_object, find_object 다. 값은 씬 파일의 칸 이름을 쓰는 serde_json::Value 다.\n  준 칸만 고치고 null 은 그 칸을 지워 처음 값으로 돌린다. 파일을 읽는 고침은 부른 차례대로 하나씩 한다.\n- 그리기: 프레임마다 update(흐른 시간) 와 draw(gl, ...). 엔진 씬 안에서는 attach_to_view(ToonView3D) 로 노드 사각형에 그린다.\n- 적지 않은 구역은 쓰지 않는다. (postProcess, screenOutline, shadow, fog, 환경의 sky 와 file) 빈 객체를 적으면 엔진의 처음 값으로 켠다.\n- 빈 자리(isSlot): 모형을 갈아 끼우라고 비워 둔 물체다. fit 을 적으면 모형의 기본 자세를 그 크기로 맞춰 바닥 가운데를 물체의 자리에 놓으므로, 센티미터로 만든 모형도 미터로 만든 모형도 같은 크기로 선다.\n- 프리팹(prefab): 다른 씬 파일의 물체들을 통째로 놓은 물체다. 같은 파일을 몇 번이든 놓고, 저장에는 그 경로만 남아 원본 파일이 바뀌면 모두 따라 바뀐다. (유니티의 프리팹)\n  놓은 자리마다 고치는 것은 그 물체의 자리와 보임, tag, userData 다. 안의 물체는 \"놓은 물체/안의 물체\" 이름으로 찾아 읽기만 한다. 파일 안의 프리팹도 읽고, 자신을 가리키는 고리는 알리고 막는다.\n  그 파일의 카메라와 빛과 환경 같은 구역은 읽지 않는다. 모형과 텍스처의 경로는 프리팹 파일의 폴더에서 푼다.\n- 지형(terrain): 높이와 레이어 무게는 지형 파일(TerrainData::write_bytes)에 있고, 레이어의 값과 그림과 재질의 갈래는 씬 파일에 적는다. 물체의 자리는 지형의 첫 점(모서리)이 놓이는 곳이다.\n  지형은 옮기기만 한다. rotation 이나 scale 을 적으면 알리고 막는다. 부모가 돌거나 커도 지형은 부모가 옮긴 자리에 곧게 제 크기로 놓이고, 지형에 딸린 물체도 그 자리에서 셈한다. (유니티의 Terrain 과 같다)\n  땅의 높이는 SceneObject3D::read_terrain_height, 붓으로 고친 것은 update_terrain_heights 와 update_terrain_weights 로 올린다.\n- 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.\n- 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.\n- VRM 의 툰 재질: isMtoonFollowed 를 켜면 모형 파일의 MToon 재질(1.0 과 0.x)로 그린다. 바깥선과 텍스처의 흐름까지 나온다. 물체나 드로어블에 재질을 적은 것은 그 재질이 먼저다. MToon 이 없는 파일이면 켜도 그대로다.\n- 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다.\n- 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.\n  재질을 적지 않은 모형은 파일의 재질(LitMaterial), 기본 도형은 흰 Lit 이다.\n- 반사 프로브: faceFiles 를 적지 않은 것은 그릴 때 장면을 찍고, 씬을 고치면 다시 찍는다. (클립이 움직인 것만으로는 다시 찍지 않는다, 움직이는 것까지 비추려면 refresh 를 continuous 로)\n- 색 공간: 씬 파일의 colorSpace 로 그린다. (적지 않으면 gamma) 엔진의 색 공간과 다르면 한 번 알린다. (엔진이 그리는 2D 와 다른 3D 는 이 씬의 값 그대로 맞게 나온다)\n- 품질 단계: 엔진이 있으면 파일에 적지 않은 품질 항목(그림자 해상도 같은 것)은 엔진의 품질 단계를 따른다. 어디서나 똑같아야 하는 값은 파일에 적는다.\n- 컨텍스트를 잃으면(웹) 되살아난 뒤 첫 그리기에서 문서와 파일로 다시 짓는다. (그동안 draw 는 아무것도 하지 않는다)\n- glTF 2.0 과 같은 뜻: 오른손 좌표와 +Y 위, 회전 쿼터니언 [x, y, z, w], 라디안, 선형 색, 세로 시야각, 스포트라이트의 안팎 각, 빛이 나아가는 쪽, Lit 재질의 인자.\n  다른 것: 이름이 겹치지 않아야 하고(부모와 재질을 이름으로 가리킨다), 카메라와 빛은 노드에 붙지 않는 월드 값이며, 바탕색의 알파는 opacity, 직교 카메라의 orthographicHeight 는 ymag 의 두 배다.\n  빛의 세기는 칸델라가 아니라 엔진의 배다. (light.isEnergyNormalized 를 켜면 바탕색을 π 로 나눠 칸델라와 같은 셈이 된다)\n- 원본과 다른 점: GL 을 쓰는 함수는 gl 을 받는다. 원본이 프로미스를 돌려주는 고침은 여기서 Result<SceneTask3D> 다. 꼴이 틀렸거나 그 자리에서 읽어 실패하면 바로 Err 이고(문서와 화면은 앞의 값으로 돌아간다),\n  웹처럼 파일을 받는 동안이면 아직 끝나지 않은 SceneTask3D 다. 받는 동안의 일은 draw 와 SceneTask3D 의 await 가 이어 간다.\n  Scene3D 와 SceneObject3D 는 원본의 참조처럼 나눠 드는 손잡이다. (clone 은 같은 씬을 가리킨다) 다 쓰면 destroy 를 부른다.",
-				"en": "3D scene. (builds, draws, and saves the camera, light, environment, shadows, toon, post-processing, materials, and objects from one .scene3d.json, the original src/graphics3d/scene3d.js, the place of a Unity scene file and an Unreal level)\n- The same scene file and the same model file give the same picture in any tool. Teams share one scene file instead of building a viewer each.\n- It is not a new renderer. It assembles ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, and SkinnedModel as the document says.\n  So the picture is byte for byte the same as one assembled by hand with the same values.\n- The document is the single source. Every function that changes something changes the document and makes the engine objects match it. So to_json_text is the current state, and reading, saving, and reading again gives the same picture.\n  Changes made directly to engine objects (such as get_renderer or get_post_process_mut) are not carried into the document.\n- Reading: load_from_url(asset path or url, handle) and load_from_url_async(await in an engine task), create_from_files(text, file reading function). File paths are seen from the folder that holds the scene file. An empty scene is built with new.\n- Changing: sections with set_settings(gl, SceneSection3D::X, values), cameras with set_camera_settings, materials with set_material_settings, objects with add_object, remove_object, and find_object. Values are serde_json::Value using the field names of the scene file.\n  Only the fields that are passed change, and null removes the field and returns it to the initial value. Changes that read files run one at a time in the order they were called.\n- Drawing: update(elapsed time) and draw(gl, ...) every frame. Inside an engine scene, attach_to_view(ToonView3D) draws in the rectangle of a node.\n- A section that is not written is not used. (postProcess, screenOutline, shadow, fog, the sky and file of the environment) Writing an empty object turns it on with the initial values of the engine.\n- Slot (isSlot): an object left empty so a model can be swapped in. With fit, the default pose of the model is sized to that size and the middle of its floor is placed at the position of the object, so a model made in centimeters and one made in meters stand at the same size.\n- Prefab (prefab): an object that places the objects of another scene file as a whole. The same file can be placed any number of times, only its path remains when saved, and when the original file changes they all change with it. (Unity prefab)\n  What you change per placement is the position, visibility, tag, and userData of that object. Inner objects are only found by the name \"placed object/inner object\" and read. Prefabs inside the file are read too, and a loop that points to itself is reported and blocked.\n  Sections of that file such as cameras, lights, and environment are not read. Paths of models and textures are resolved from the folder of the prefab file.\n- Terrain (terrain): heights and layer weights are in the terrain file (TerrainData::write_bytes), and the values, pictures, and material type of the layers are written in the scene file. The position of the object is where the first point (corner) of the terrain is placed.\n  A terrain can only be moved. Writing rotation or scale is reported and blocked. Even if the parent is rotated or scaled, the terrain is placed upright at its own size at the position the parent moved it to, and objects attached to the terrain are computed from that position too. (same as Unity Terrain)\n  Read the ground height with SceneObject3D::read_terrain_height, and upload what was edited with a brush with update_terrain_heights and update_terrain_weights.\n- Automatic fitting: the fit of a camera sets the distance and the target so the object is in view, and a shadow without extent is fitted to cover every caster. Both include the places reached while a clip runs, so they are not shaken by the time of a clip.\n- Model files: GLB (.glb, .vrm) and binary FBX (.fbx). For FBX, the units and axes in the file are resolved to meters and +Y up, and meshes without a skin are drawn too. External textures are looked up at the relative path seen from the model file and next to the model. One that is not found is left out and reported by get_model_warning_list.\n- VRM toon materials: with isMtoonFollowed on, it draws with the MToon materials of the model file (1.0 and 0.x). Outlines and texture scrolling come out too. A material written on the object or a drawable comes first. For a file without MToon, turning it on changes nothing.\n- Animation: a model without animation is in the default pose of the model file. When written, that clip advances by the time of update.\n- Materials: lit, toon, unlit, skin. With isMaterialFollowed on, it inherits the material of the model file (base image, normal map, emission, faces and alpha) and only the fields that are written cover it. Whatever model comes to a slot becomes toon with its own picture.\n  A model without a written material uses the material of the file (LitMaterial), and a primitive shape is a white Lit.\n- Reflection probes: one without faceFiles photographs the scene when drawing and photographs it again when the scene changes. (a moving clip alone does not photograph again, set refresh to continuous to reflect moving things)\n- Color space: it draws in the colorSpace of the scene file. (gamma when omitted) If it differs from the color space of the engine a notice is shown once. (a 3D scene that differs from the 2D that the engine draws comes out right with this scene's value as it is)\n- Quality levels: when there is an engine, quality items that the file does not state (such as the shadow resolution) follow the quality level of the engine. Values that must be the same everywhere are written in the file.\n- When the context is lost (web), they are rebuilt from the document and the files at the first draw after it comes back. (draw does nothing in between)\n- Same meaning as glTF 2.0: right handed coordinates with +Y up, rotation quaternions [x, y, z, w], radians, linear colors, vertical field of view, inner and outer angles of a spot light, the way the light travels, the parameters of the Lit material.\n  Different: names must not repeat (parents and materials are pointed to by name), cameras and lights are world values not attached to a node, the alpha of the background color is opacity, and orthographicHeight of an orthographic camera is twice ymag.\n  The light intensity is a multiplier of the engine, not candela. (with light.isEnergyNormalized on the background color is divided by π and it matches candela)\n- Differences from the original: functions that use GL take gl. A change for which the original returns a promise is Result<SceneTask3D> here. If the shape is wrong or reading fails on the spot, it is Err at once (the document and the picture return to the previous values),\n  and while files are being received as on the web, it is a SceneTask3D that has not finished yet. The work during receiving is carried on by draw and by await of SceneTask3D.\n  Scene3D and SceneObject3D are handles held in common like references of the original. (clone points to the same scene) Call destroy when done."
+				"ko": "3D 씬. (.scene3d.json 하나로 카메라, 빛, 환경, 그림자, 툰, 후처리, 재질, 물체를 짓고 그리고 저장한다, 원본 src/graphics3d/scene3d.js, 유니티의 씬 파일, 언리얼의 레벨 자리)\n- 같은 씬 파일과 같은 모형 파일이면 어느 도구에서 열어도 같은 화면이다. 팀마다 뷰어를 따로 짓지 않고 씬 파일 하나를 나눠 쓴다.\n- 새 렌더러가 아니다. ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, SkinnedModel 을 문서대로 조립한다.\n  그래서 화면은 같은 값으로 손수 조립한 것과 바이트까지 같다.\n- 문서가 하나뿐인 원본이다. 고치는 함수는 모두 문서를 고치고 엔진 객체를 문서에 맞춘다. 그래서 to_json_text 가 곧 지금 상태이고, 읽고 저장하고 다시 읽으면 같은 화면이다.\n  엔진 객체(get_renderer, get_post_process_mut 같은 것)를 바로 고친 것은 문서에 담기지 않는다.\n- 읽기: load_from_url(애셋 경로나 주소, 손잡이) 와 load_from_url_async(엔진 작업에서 await), create_from_files(글, 파일 읽는 함수). 파일 경로는 씬 파일이 든 폴더에서의 자리다. 빈 씬은 new 로 짓는다.\n- 고치기: 구역은 set_settings(gl, SceneSection3D::X, 값), 카메라는 set_camera_settings, 재질은 set_material_settings, 물체는 add_object, remove_object, find_object 다. 값은 씬 파일의 칸 이름을 쓰는 serde_json::Value 다.\n  준 칸만 고치고 null 은 그 칸을 지워 처음 값으로 돌린다. 파일을 읽는 고침은 부른 차례대로 하나씩 한다.\n- 그리기: 프레임마다 update(흐른 시간) 와 draw(gl, ...). 엔진 씬 안에서는 attach_to_view(ToonView3D) 로 노드 사각형에 그린다.\n- 적지 않은 구역은 쓰지 않는다. (postProcess, screenOutline, shadow, fog, 환경의 sky 와 file) 빈 객체를 적으면 엔진의 처음 값으로 켠다.\n- 빈 자리(isSlot): 모형을 갈아 끼우라고 비워 둔 물체다. fit 을 적으면 모형의 기본 자세를 그 크기로 맞춰 바닥 가운데를 물체의 자리에 놓으므로, 센티미터로 만든 모형도 미터로 만든 모형도 같은 크기로 선다.\n- 프리팹(prefab): 다른 씬 파일의 물체들을 통째로 놓은 물체다. 같은 파일을 몇 번이든 놓고, 저장에는 그 경로만 남아 원본 파일이 바뀌면 모두 따라 바뀐다. (유니티의 프리팹)\n  놓은 자리마다 고치는 것은 그 물체의 자리와 보임, tag, userData 다. 안의 물체는 \"놓은 물체/안의 물체\" 이름으로 찾아 읽기만 한다. 파일 안의 프리팹도 읽고, 자신을 가리키는 고리는 알리고 막는다.\n  그 파일의 카메라와 빛과 환경 같은 구역은 읽지 않는다. 모형과 텍스처의 경로는 프리팹 파일의 폴더에서 푼다.\n- 지형(terrain): 높이와 레이어 무게는 지형 파일(TerrainData::write_bytes)에 있고, 레이어의 값과 그림과 재질의 갈래는 씬 파일에 적는다. 물체의 자리는 지형의 첫 점(모서리)이 놓이는 곳이다.\n  지형은 옮기기만 한다. rotation 이나 scale 을 적으면 알리고 막는다. 부모가 돌거나 커도 지형은 부모가 옮긴 자리에 곧게 제 크기로 놓이고, 지형에 딸린 물체도 그 자리에서 셈한다. (유니티의 Terrain 과 같다)\n  땅의 높이는 SceneObject3D::read_terrain_height, 붓으로 고친 것은 update_terrain_heights 와 update_terrain_weights 로 올린다.\n- 뿌리기(foliage): 심은 풀과 나무다. 심은 자리와 종류의 심는 값과 단계의 거리는 뿌리기 파일(FoliageData::write_bytes)에 있고, 종류마다 그릴 것(모형 파일이나 풀 다발과 엇갈린 판, 재질)과 바람과 심는 면은 씬 파일에 적는다.\n  types 와 levels 는 뿌리기 자료의 종류와 단계와 같은 차례다. 지형처럼 옮기기만 한다. 지형에 딸린 물체로 두면 지형과 같은 좌표로 심고 지형을 옮길 때 따라간다.\n  게임이 심고 지운 것은 update_foliage, 땅을 고친 뒤에는 snap_foliage 로 올린다.\n- 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.\n- 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.\n- VRM 의 툰 재질: isMtoonFollowed 를 켜면 모형 파일의 MToon 재질(1.0 과 0.x)로 그린다. 바깥선과 텍스처의 흐름까지 나온다. 물체나 드로어블에 재질을 적은 것은 그 재질이 먼저다. MToon 이 없는 파일이면 켜도 그대로다.\n- 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다.\n- 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.\n  재질을 적지 않은 모형은 파일의 재질(LitMaterial), 기본 도형은 흰 Lit 이다.\n- 반사 프로브: faceFiles 를 적지 않은 것은 그릴 때 장면을 찍고, 씬을 고치면 다시 찍는다. (클립이 움직인 것만으로는 다시 찍지 않는다, 움직이는 것까지 비추려면 refresh 를 continuous 로)\n- 색 공간: 씬 파일의 colorSpace 로 그린다. (적지 않으면 gamma) 엔진의 색 공간과 다르면 한 번 알린다. (엔진이 그리는 2D 와 다른 3D 는 이 씬의 값 그대로 맞게 나온다)\n- 품질 단계: 엔진이 있으면 파일에 적지 않은 품질 항목(그림자 해상도 같은 것)은 엔진의 품질 단계를 따른다. 어디서나 똑같아야 하는 값은 파일에 적는다.\n- 컨텍스트를 잃으면(웹) 되살아난 뒤 첫 그리기에서 문서와 파일로 다시 짓는다. (그동안 draw 는 아무것도 하지 않는다)\n- glTF 2.0 과 같은 뜻: 오른손 좌표와 +Y 위, 회전 쿼터니언 [x, y, z, w], 라디안, 선형 색, 세로 시야각, 스포트라이트의 안팎 각, 빛이 나아가는 쪽, Lit 재질의 인자.\n  다른 것: 이름이 겹치지 않아야 하고(부모와 재질을 이름으로 가리킨다), 카메라와 빛은 노드에 붙지 않는 월드 값이며, 바탕색의 알파는 opacity, 직교 카메라의 orthographicHeight 는 ymag 의 두 배다.\n  빛의 세기는 칸델라가 아니라 엔진의 배다. (light.isEnergyNormalized 를 켜면 바탕색을 π 로 나눠 칸델라와 같은 셈이 된다)\n- 원본과 다른 점: GL 을 쓰는 함수는 gl 을 받는다. 원본이 프로미스를 돌려주는 고침은 여기서 Result<SceneTask3D> 다. 꼴이 틀렸거나 그 자리에서 읽어 실패하면 바로 Err 이고(문서와 화면은 앞의 값으로 돌아간다),\n  웹처럼 파일을 받는 동안이면 아직 끝나지 않은 SceneTask3D 다. 받는 동안의 일은 draw 와 SceneTask3D 의 await 가 이어 간다.\n  Scene3D 와 SceneObject3D 는 원본의 참조처럼 나눠 드는 손잡이다. (clone 은 같은 씬을 가리킨다) 다 쓰면 destroy 를 부른다.",
+				"en": "3D scene. (builds, draws, and saves the camera, light, environment, shadows, toon, post-processing, materials, and objects from one .scene3d.json, the original src/graphics3d/scene3d.js, the place of a Unity scene file and an Unreal level)\n- The same scene file and the same model file give the same picture in any tool. Teams share one scene file instead of building a viewer each.\n- It is not a new renderer. It assembles ToonRenderer, DrawQueue3D, ShadowMap, ShadowAtlas, EnvironmentMap, PostProcessStack, ScreenOutline, and SkinnedModel as the document says.\n  So the picture is byte for byte the same as one assembled by hand with the same values.\n- The document is the single source. Every function that changes something changes the document and makes the engine objects match it. So to_json_text is the current state, and reading, saving, and reading again gives the same picture.\n  Changes made directly to engine objects (such as get_renderer or get_post_process_mut) are not carried into the document.\n- Reading: load_from_url(asset path or url, handle) and load_from_url_async(await in an engine task), create_from_files(text, file reading function). File paths are seen from the folder that holds the scene file. An empty scene is built with new.\n- Changing: sections with set_settings(gl, SceneSection3D::X, values), cameras with set_camera_settings, materials with set_material_settings, objects with add_object, remove_object, and find_object. Values are serde_json::Value using the field names of the scene file.\n  Only the fields that are passed change, and null removes the field and returns it to the initial value. Changes that read files run one at a time in the order they were called.\n- Drawing: update(elapsed time) and draw(gl, ...) every frame. Inside an engine scene, attach_to_view(ToonView3D) draws in the rectangle of a node.\n- A section that is not written is not used. (postProcess, screenOutline, shadow, fog, the sky and file of the environment) Writing an empty object turns it on with the initial values of the engine.\n- Slot (isSlot): an object left empty so a model can be swapped in. With fit, the default pose of the model is sized to that size and the middle of its floor is placed at the position of the object, so a model made in centimeters and one made in meters stand at the same size.\n- Prefab (prefab): an object that places the objects of another scene file as a whole. The same file can be placed any number of times, only its path remains when saved, and when the original file changes they all change with it. (Unity prefab)\n  What you change per placement is the position, visibility, tag, and userData of that object. Inner objects are only found by the name \"placed object/inner object\" and read. Prefabs inside the file are read too, and a loop that points to itself is reported and blocked.\n  Sections of that file such as cameras, lights, and environment are not read. Paths of models and textures are resolved from the folder of the prefab file.\n- Terrain (terrain): heights and layer weights are in the terrain file (TerrainData::write_bytes), and the values, pictures, and material type of the layers are written in the scene file. The position of the object is where the first point (corner) of the terrain is placed.\n  A terrain can only be moved. Writing rotation or scale is reported and blocked. Even if the parent is rotated or scaled, the terrain is placed upright at its own size at the position the parent moved it to, and objects attached to the terrain are computed from that position too. (same as Unity Terrain)\n  Read the ground height with SceneObject3D::read_terrain_height, and upload what was edited with a brush with update_terrain_heights and update_terrain_weights.\n- Foliage (foliage): planted grass and trees. The placed positions, the placement settings of each type and the level distances are in the foliage file (FoliageData::write_bytes). What to draw for each type (a model file, a grass tuft or crossed planes, and materials), the wind and the surface to plant on are written in the scene file.\n  types and levels are in the same order as the types and levels of the foliage data. Like terrain, it can only be moved. As a child of the terrain, it is planted in the coordinates of the terrain and follows when the terrain moves.\n  After the game plants or erases, call update_foliage. After changing the ground, call snap_foliage.\n- Automatic fitting: the fit of a camera sets the distance and the target so the object is in view, and a shadow without extent is fitted to cover every caster. Both include the places reached while a clip runs, so they are not shaken by the time of a clip.\n- Model files: GLB (.glb, .vrm) and binary FBX (.fbx). For FBX, the units and axes in the file are resolved to meters and +Y up, and meshes without a skin are drawn too. External textures are looked up at the relative path seen from the model file and next to the model. One that is not found is left out and reported by get_model_warning_list.\n- VRM toon materials: with isMtoonFollowed on, it draws with the MToon materials of the model file (1.0 and 0.x). Outlines and texture scrolling come out too. A material written on the object or a drawable comes first. For a file without MToon, turning it on changes nothing.\n- Animation: a model without animation is in the default pose of the model file. When written, that clip advances by the time of update.\n- Materials: lit, toon, unlit, skin. With isMaterialFollowed on, it inherits the material of the model file (base image, normal map, emission, faces and alpha) and only the fields that are written cover it. Whatever model comes to a slot becomes toon with its own picture.\n  A model without a written material uses the material of the file (LitMaterial), and a primitive shape is a white Lit.\n- Reflection probes: one without faceFiles photographs the scene when drawing and photographs it again when the scene changes. (a moving clip alone does not photograph again, set refresh to continuous to reflect moving things)\n- Color space: it draws in the colorSpace of the scene file. (gamma when omitted) If it differs from the color space of the engine a notice is shown once. (a 3D scene that differs from the 2D that the engine draws comes out right with this scene's value as it is)\n- Quality levels: when there is an engine, quality items that the file does not state (such as the shadow resolution) follow the quality level of the engine. Values that must be the same everywhere are written in the file.\n- When the context is lost (web), they are rebuilt from the document and the files at the first draw after it comes back. (draw does nothing in between)\n- Same meaning as glTF 2.0: right handed coordinates with +Y up, rotation quaternions [x, y, z, w], radians, linear colors, vertical field of view, inner and outer angles of a spot light, the way the light travels, the parameters of the Lit material.\n  Different: names must not repeat (parents and materials are pointed to by name), cameras and lights are world values not attached to a node, the alpha of the background color is opacity, and orthographicHeight of an orthographic camera is twice ymag.\n  The light intensity is a multiplier of the engine, not candela. (with light.isEnergyNormalized on the background color is divided by π and it matches candela)\n- Differences from the original: functions that use GL take gl. A change for which the original returns a promise is Result<SceneTask3D> here. If the shape is wrong or reading fails on the spot, it is Err at once (the document and the picture return to the previous values),\n  and while files are being received as on the web, it is a SceneTask3D that has not finished yet. The work during receiving is carried on by draw and by await of SceneTask3D.\n  Scene3D and SceneObject3D are handles held in common like references of the original. (clone points to the same scene) Call destroy when done."
 			},
 			"examples": [
 				{
@@ -149608,7 +149619,13 @@
 								"en": "Returns the tag. (a mark by which the game picks objects, tag of the scene file, found with Scene3D::find_objects_by_tag)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/scene3d.rs"
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "getTag"
+							}
 						},
 						{
 							"kind": "method",
@@ -149628,6 +149645,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "getUserData"
+							},
 							"examples": [
 								{
 									"title": {
@@ -149706,8 +149729,8 @@
 									"name": "values",
 									"type": "Value",
 									"description": {
-										"ko": "고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, terrain, model, isMtoonFollowed, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)",
-										"en": "Object of the fields to change. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, terrain, model, isMtoonFollowed, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)"
+										"ko": "고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, terrain, foliage, model, isMtoonFollowed, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)",
+										"en": "Object of fields to change. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, terrain, foliage, model, isMtoonFollowed, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)"
 									}
 								}
 							],
@@ -149834,6 +149857,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "getModelWarningList"
+							},
 							"examples": [
 								{
 									"title": {
@@ -149963,6 +149992,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "getPrefabObjectList"
+							},
 							"examples": [
 								{
 									"title": {
@@ -149991,7 +150026,13 @@
 								"en": "Returns the terrain being drawn. (the terrain of the object, for things such as ray hits and patch levels)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/scene3d.rs"
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "getTerrain"
+							}
 						},
 						{
 							"kind": "method",
@@ -150010,7 +150051,13 @@
 								"en": "Returns the terrain data. (heights and layer weights, objects using the same file share one)\n- After editing, pass the changed rectangle to update_terrain_heights_in or update_terrain_weights_in. Edits are kept not in the scene text but in the terrain file written with write_bytes."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/scene3d.rs"
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "getTerrainData"
+							}
 						},
 						{
 							"kind": "method",
@@ -150047,6 +150094,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "readTerrainHeight"
+							},
 							"examples": [
 								{
 									"title": {
@@ -150077,7 +150130,13 @@
 								"en": "Uploads all edited terrain heights. (for all objects using the same terrain data, the bounding boxes of the objects and the scene are measured again too)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/scene3d.rs"
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "updateTerrainHeights"
+							}
 						},
 						{
 							"kind": "method",
@@ -150144,7 +150203,13 @@
 								"en": "Uploads all edited terrain layer weights. (for all objects using the same terrain data, also call this after changing the number of layers)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/scene3d.rs"
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "updateTerrainWeights"
+							}
 						},
 						{
 							"kind": "method",
@@ -150184,6 +150249,198 @@
 						},
 						{
 							"kind": "method",
+							"name": "get_foliage",
+							"signature": "pub fn get_foliage(&self) -> Option<Ref<'_, Foliage3D>>",
+							"params": [],
+							"returns": {
+								"type": "Option<Ref<'_, Foliage3D>>",
+								"description": {
+									"ko": "뿌리기. (뿌리기가 아니거나 아직 읽는 중이면 None, 씬의 것이고 고친 값은 문서에 담기지 않는다)",
+									"en": "Foliage. (None if the object is not foliage or is still loading. It belongs to the scene, and changes to it are not kept in the document)"
+								}
+							},
+							"description": {
+								"ko": "그리는 뿌리기 반환. (물체의 foliage, 광선으로 하나 집기와 그린 수 같은 것을 볼 때)",
+								"en": "Returns the foliage being drawn. (foliage of the object, for picking one with a ray or reading draw counts)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "getFoliage"
+							}
+						},
+						{
+							"kind": "method",
+							"name": "get_foliage_data",
+							"signature": "pub fn get_foliage_data(&self) -> Option<Rc<RefCell<FoliageData>>>",
+							"params": [],
+							"returns": {
+								"type": "Option<Rc<RefCell<FoliageData>>>",
+								"description": {
+									"ko": "뿌리기 자료. (뿌리기가 아니거나 아직 읽는 중이면 None)",
+									"en": "Foliage data. (None if the object is not foliage or is still loading)"
+								}
+							},
+							"description": {
+								"ko": "뿌리기 자료 반환. (심은 것과 종류의 심는 값, 같은 파일을 쓰는 물체는 하나를 나눠 쓴다, 자리는 물체의 자리에서 잰다)\n- 고친 뒤에는 update_foliage 를 부른다. 고친 것은 씬의 글이 아니라 write_bytes 로 낸 뿌리기 파일에 담긴다.",
+								"en": "Returns the foliage data. (placed instances and the placement settings of each type. Objects that use the same file share one. Positions are measured from the position of the object)\n- Call update_foliage after changing it. Changes are kept in the foliage file made with write_bytes, not in the scene text."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "getFoliageData"
+							}
+						},
+						{
+							"kind": "method",
+							"name": "update_foliage",
+							"signature": "pub fn update_foliage(&self)",
+							"params": [],
+							"description": {
+								"ko": "고친 뿌리기 자료 알리기. (같은 자료를 쓰는 물체 모두, 물체와 장면의 경계 상자도 다시 잰다)",
+								"en": "Reports changed foliage data. (for every object that uses the same data. The bounding boxes of the objects and the scene are measured again too)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "updateFoliage"
+							},
+							"examples": [
+								{
+									"title": {
+										"ko": "게임 중에 풀을 심고 지나간 자리는 지우기",
+										"en": "Plant grass during the game and clear where something passed"
+									},
+									"code": "use serde_json::json;\nuse vanilla::{FoliageBrush, FoliageData, FoliageLevel, FoliageType, GlContext, Scene3D, Scene3DOptions};\n\nfn plant_field(gl: &GlContext) -> Result<(), String> {\n\tlet mut grass = FoliageType::new(\"Grass\");\n\tgrass.levels.push(FoliageLevel::new(\"\", 40.0));\n\tgrass.density = 4.0;\n\tlet mut foliage_data = FoliageData::create(32.0).ok_or(\"wrong size\")?;\n\tfoliage_data.add_type(&grass);\n\tlet scene = Scene3D::new(gl, Scene3DOptions::default())?;\n\tscene.set_file_bytes(\"field.foliage\", Some(foliage_data.write_bytes()));\n\tscene.add_object(gl, json!({ \"name\": \"ground\", \"mesh\": { \"type\": \"plane\", \"width\": 20, \"depth\": 20 } }))?;\n\tlet field = scene.add_object(gl, json!({ \"name\": \"field\", \"foliage\": { \"file\": \"field.foliage\", \"surface\": \"ground\", \"types\": [{ \"levels\": [{ \"mesh\": { \"type\": \"grassTuft\" } }] }] } }))?;\n\tlet surface = field.create_foliage_surface(gl).ok_or(\"no ground\")?;\n\tlet field_data = field.get_foliage_data().ok_or(\"no foliage\")?;\n\tfield_data.borrow_mut().scatter(0, &FoliageBrush::new(0.0, 0.0, 6.0), &*surface);\n\tfield_data.borrow_mut().erase(&FoliageBrush::new(0.0, 0.0, 1.0), None);\n\tfield.update_foliage();\n\tassert!(field.get_bounds().is_some());\n\tOk(())\n}",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "method",
+							"name": "create_foliage_surface",
+							"signature": "pub fn create_foliage_surface(&self, gl: &GlContext) -> Option<Box<dyn FoliageSurface>>",
+							"params": [
+								{
+									"name": "gl",
+									"type": "&GlContext",
+									"description": {
+										"ko": "GL 컨텍스트.",
+										"en": "GL context."
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<Box<dyn FoliageSurface>>",
+								"description": {
+									"ko": "면. (surface 를 적지 않았거나 그 물체가 없거나 아직 읽는 중이면 None)",
+									"en": "Surface. (None if surface is not written, the object does not exist, or it is still loading)"
+								}
+							},
+							"description": {
+								"ko": "뿌리기를 심을 면 짓기. (foliage 의 surface 가 가리키는 지형이나 물체, FoliageData 의 scatter 와 place_instance 와 snap_to_surface 에 준다)\n- 뿌리기의 좌표로 읽는다. 지형은 지금 높이를 그때그때 읽고, 모형과 도형은 지금 놓인 모습을 담아 둔다. (옮겼으면 다시 짓는다)",
+								"en": "Creates the surface to plant foliage on. (the terrain or object that surface of foliage points to. Pass it to scatter, place_instance and snap_to_surface of FoliageData)\n- It is read in the coordinates of the foliage. Terrain heights are read live, while models and shapes are captured as they stand now. (create it again after moving them)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "createFoliageSurface"
+							}
+						},
+						{
+							"kind": "method",
+							"name": "snap_foliage",
+							"signature": "pub fn snap_foliage(&self, gl: &GlContext) -> Option<FoliageChange>",
+							"params": [
+								{
+									"name": "gl",
+									"type": "&GlContext",
+									"description": {
+										"ko": "GL 컨텍스트.",
+										"en": "GL context."
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageChange>",
+								"description": {
+									"ko": "바뀐 것. (FoliageData::snap_to_surface 의 결과, revert_change 로 되돌린다, 없으면 None)",
+									"en": "What changed. (result of FoliageData::snap_to_surface, undone with revert_change, None if nothing changed)"
+								}
+							},
+							"description": {
+								"ko": "심은 것 모두를 땅에 다시 붙이기. (땅이 된 물체를 옮긴 뒤, update_foliage 까지 한다)",
+								"en": "Puts all placed instances back on the ground. (after moving the object that serves as ground. Also calls update_foliage)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "snapFoliage"
+							}
+						},
+						{
+							"kind": "method",
+							"name": "snap_foliage_in",
+							"signature": "pub fn snap_foliage_in(&self, gl: &GlContext, region: TerrainRegion) -> Option<FoliageChange>",
+							"params": [
+								{
+									"name": "gl",
+									"type": "&GlContext",
+									"description": {
+										"ko": "GL 컨텍스트.",
+										"en": "GL context."
+									}
+								},
+								{
+									"name": "region",
+									"type": "TerrainRegion",
+									"description": {
+										"ko": "바뀐 지형 높이의 네모. (TerrainData 의 편집 함수가 돌려준 것)",
+										"en": "Rectangle of changed terrain heights. (what an editing function of TerrainData returned)"
+									}
+								}
+							],
+							"returns": {
+								"type": "Option<FoliageChange>",
+								"description": {
+									"ko": "바뀐 것. (snap_foliage 와 같다)",
+									"en": "What changed. (same as snap_foliage)"
+								}
+							},
+							"description": {
+								"ko": "바뀐 네모 위에 심은 것만 땅에 다시 붙이기. (지형을 깎은 뒤, update_foliage 까지 한다)",
+								"en": "Puts only the instances on the changed rectangle back on the ground. (after sculpting the terrain. Also calls update_foliage)"
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/scene3d.rs",
+							"examples": [
+								{
+									"title": {
+										"ko": "언덕을 올리면 그 위의 풀이 따라 오르기",
+										"en": "Raise a hill and the grass on it follows"
+									},
+									"code": "use vanilla::{GlContext, SceneObject3D, TerrainBrush};\n\nfn raise_hill(gl: &GlContext, ground: &SceneObject3D, field: &SceneObject3D) {\n\tlet Some(terrain_data) = ground.get_terrain_data() else {\n\t\treturn;\n\t};\n\tlet region = terrain_data.borrow_mut().raise_heights(&TerrainBrush::new(20.0, 20.0, 4.0));\n\tif let Some(region) = region {\n\t\tground.update_terrain_heights_in(gl, region);\n\t\tfield.snap_foliage_in(gl, region);\n\t}\n}",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "method",
 							"name": "get_prefab_root",
 							"signature": "pub fn get_prefab_root(&self) -> Option<SceneObject3D>",
 							"params": [],
@@ -150199,7 +150456,13 @@
 								"en": "Returns the position of the prefab that holds this object. (the object written in the scene document, for checking whether something picked on screen is inside a prefab)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/scene3d.rs"
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "SceneObject3D",
+								"name": "getPrefabRoot"
+							}
 						},
 						{
 							"kind": "method",
@@ -151167,7 +151430,13 @@
 								"en": "Renames a material. (material and drawableMaterials of the objects using it change along, the picture stays the same)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/scene3d.rs"
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "Scene3D",
+								"name": "renameMaterial"
+							}
 						},
 						{
 							"kind": "method",
@@ -151297,6 +151566,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "Scene3D",
+								"name": "findObjectsByTag"
+							},
 							"examples": [
 								{
 									"title": {
@@ -151342,7 +151617,13 @@
 								"en": "Finds objects by user data."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/scene3d.rs"
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "Scene3D",
+								"name": "findObjectsByUserData"
+							}
 						},
 						{
 							"kind": "method",
@@ -151446,6 +151727,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "Scene3D",
+								"name": "addObjectList"
+							},
 							"examples": [
 								{
 									"title": {
@@ -151492,6 +151779,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "Scene3D",
+								"name": "setObjectSettingsList"
+							},
 							"examples": [
 								{
 									"title": {
@@ -151538,6 +151831,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "Scene3D",
+								"name": "renameObject"
+							},
 							"examples": [
 								{
 									"title": {
@@ -151584,6 +151883,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "Scene3D",
+								"name": "reorderObjectList"
+							},
 							"examples": [
 								{
 									"title": {
@@ -151657,7 +151962,13 @@
 								"en": "Removes several objects. (attached objects are removed too)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/scene3d.rs"
+							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "Scene3D",
+								"name": "removeObjectList"
+							}
 						},
 						{
 							"kind": "method",
@@ -151702,6 +152013,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/scene3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/scene3d",
+								"class": "Scene3D",
+								"name": "reloadPrefab"
+							},
 							"examples": [
 								{
 									"title": {
@@ -181709,6 +182026,11 @@
 						"PartialEq",
 						"Eq"
 					],
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/toon/mtoonmaterial",
+						"class": "MtoonOutlineWidthMode"
+					},
 					"source": "src/graphics3d/toon/mtoonmaterial.rs",
 					"values": [
 						{
@@ -181782,6 +182104,11 @@
 						"Debug",
 						"Default"
 					],
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/toon/mtoonmaterialset",
+						"class": "MtoonMaterialSet"
+					},
 					"source": "src/graphics3d/toon/mtoonmaterialset.rs",
 					"members": [
 						{
@@ -181834,7 +182161,13 @@
 								"en": "Build the textures and light bundles of the material ranges into one set. (decodes only the images in use)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/toon/mtoonmaterialset.rs"
+							"source": "src/graphics3d/toon/mtoonmaterialset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/toon/mtoonmaterialset",
+								"class": "MtoonMaterialSet",
+								"name": "load"
+							}
 						},
 						{
 							"kind": "static",
@@ -181878,7 +182211,13 @@
 								"en": "Set per drawable of a skeleton model (SkinnedModel). (material ranges need not be read separately, the original loadForSkinnedModel)\n- The options per drawable come from get_drawable_options_list. Each drawable is its own mesh, so there is no index range; the base color is kept in tint_color and the ToonMaterial that makes it draw as toon in material.\n- An outline appears only if the model was also read following MToon. (SkinnedModel::load_from_bytes_with_mtoon; a model not read that way has no shell, so only the body is drawn)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/toon/mtoonmaterialset.rs"
+							"source": "src/graphics3d/toon/mtoonmaterialset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/toon/mtoonmaterialset",
+								"class": "MtoonMaterialSet",
+								"name": "loadForSkinnedModel"
+							}
 						},
 						{
 							"kind": "method",
@@ -181897,7 +182236,13 @@
 								"en": "Returns the list of draw options. (the original getDrawOptionsList; the original always gives the same object, and Rust fills in the current values on every call)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/toon/mtoonmaterialset.rs"
+							"source": "src/graphics3d/toon/mtoonmaterialset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/toon/mtoonmaterialset",
+								"class": "MtoonMaterialSet",
+								"name": "getDrawOptionsList"
+							}
 						},
 						{
 							"kind": "method",
@@ -181916,7 +182261,13 @@
 								"en": "Returns the options per drawable of a skeleton model. (of a set built with load_for_skinned_model, the original getDrawableOptionsList)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/toon/mtoonmaterialset.rs"
+							"source": "src/graphics3d/toon/mtoonmaterialset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/toon/mtoonmaterialset",
+								"class": "MtoonMaterialSet",
+								"name": "getDrawableOptionsList"
+							}
 						},
 						{
 							"kind": "method",
@@ -181945,7 +182296,13 @@
 								"en": "Update. (moves the scrolling and rotating textures and follows the default light of the renderer; once per frame, after changing the default light and before drawing)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/toon/mtoonmaterialset.rs"
+							"source": "src/graphics3d/toon/mtoonmaterialset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/toon/mtoonmaterialset",
+								"class": "MtoonMaterialSet",
+								"name": "update"
+							}
 						},
 						{
 							"kind": "method",
@@ -181974,7 +182331,13 @@
 								"en": "Match the width of a screen ratio outline. (only materials whose outline_width_mode is ScreenCoordinates, one distance per model)\n- The shell was built with the ratio as a length. It is scaled by the length that falls on the screen height at that distance. Front and back within a model have the same width even though their distances differ.\n- A VRM 0.x material stops at the length of that distance when farther than _OutlineScaledMaxDistance, so it gets thinner with distance."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/toon/mtoonmaterialset.rs"
+							"source": "src/graphics3d/toon/mtoonmaterialset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/toon/mtoonmaterialset",
+								"class": "MtoonMaterialSet",
+								"name": "updateScreenOutline"
+							}
 						},
 						{
 							"kind": "method",
@@ -182003,7 +182366,13 @@
 								"en": "Delete the built textures. (the draw options are no longer used)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/toon/mtoonmaterialset.rs"
+							"source": "src/graphics3d/toon/mtoonmaterialset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/toon/mtoonmaterialset",
+								"class": "MtoonMaterialSet",
+								"name": "destroy"
+							}
 						}
 					],
 					"examples": [
@@ -188003,6 +188372,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/toon/toonrenderer.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/toon/toonrenderer",
+								"class": "ToonRenderer",
+								"name": "setRimLift"
+							},
 							"examples": [
 								{
 									"title": {
@@ -197137,6 +197512,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/toon/toonlightset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/toon/toonlightset",
+								"class": "ToonLightSet",
+								"name": "setRimLift"
+							},
 							"examples": [
 								{
 									"title": {
@@ -197165,7 +197546,13 @@
 								"en": "Returns the rim lift."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/toon/toonlightset.rs"
+							"source": "src/graphics3d/toon/toonlightset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/toon/toonlightset",
+								"class": "ToonLightSet",
+								"name": "getRimLift"
+							}
 						},
 						{
 							"kind": "method",
@@ -199968,6 +200355,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/toon/toonlightresponse.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/toon/toonlightresponse",
+								"class": "ToonLightResponse",
+								"name": "setRimLift"
+							},
 							"examples": [
 								{
 									"title": {
@@ -199996,7 +200389,13 @@
 								"en": "Returns the rim lift."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/toon/toonlightresponse.rs"
+							"source": "src/graphics3d/toon/toonlightresponse.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/toon/toonlightresponse",
+								"class": "ToonLightResponse",
+								"name": "getRimLift"
+							}
 						},
 						{
 							"kind": "method",
@@ -207553,6 +207952,25 @@
 						},
 						{
 							"kind": "field",
+							"name": "triangle_count",
+							"signature": "pub triangle_count: usize",
+							"params": [],
+							"returns": {
+								"type": "usize",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "화면에 담은 세모의 수.",
+								"en": "Number of triangles submitted for the view."
+							},
+							"since": "0.4.5",
+							"source": "src/graphics3d/foliage3d.rs"
+						},
+						{
+							"kind": "field",
 							"name": "uploaded_instance_count",
 							"signature": "pub uploaded_instance_count: usize",
 							"params": [],
@@ -207676,6 +208094,11 @@
 					"traits": [
 						"Default"
 					],
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/foliage3d",
+						"class": "Foliage3D"
+					},
 					"source": "src/graphics3d/foliage3d.rs",
 					"members": [
 						{
@@ -207695,7 +208118,13 @@
 								"en": "Creates it. (give the meshes of a type with set_type_levels)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliage3d.rs"
+							"source": "src/graphics3d/foliage3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliage3d",
+								"class": "Foliage3D",
+								"name": "constructor"
+							}
 						},
 						{
 							"kind": "method",
@@ -207733,6 +208162,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/foliage3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliage3d",
+								"class": "Foliage3D",
+								"name": "setTypeLevels"
+							},
 							"examples": [
 								{
 									"title": {
@@ -207779,7 +208214,13 @@
 								"en": "Changes the origin of the placed positions."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliage3d.rs"
+							"source": "src/graphics3d/foliage3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliage3d",
+								"class": "Foliage3D",
+								"name": "setPosition"
+							}
 						},
 						{
 							"kind": "method",
@@ -207798,7 +208239,13 @@
 								"en": "Returns the origin of the placed positions."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliage3d.rs"
+							"source": "src/graphics3d/foliage3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliage3d",
+								"class": "Foliage3D",
+								"name": "getPosition"
+							}
 						},
 						{
 							"kind": "method",
@@ -207819,7 +208266,13 @@
 								"en": "Changes the wind."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliage3d.rs"
+							"source": "src/graphics3d/foliage3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliage3d",
+								"class": "Foliage3D",
+								"name": "setWind"
+							}
 						},
 						{
 							"kind": "method",
@@ -207840,7 +208293,13 @@
 								"en": "Changes the time of the wind. (the engine time if not given)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliage3d.rs"
+							"source": "src/graphics3d/foliage3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliage3d",
+								"class": "Foliage3D",
+								"name": "setTime"
+							}
 						},
 						{
 							"kind": "method",
@@ -207892,7 +208351,13 @@
 								"en": "Selects and uploads the cells to draw this frame. (once per frame, before add_to_draw_queue)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliage3d.rs"
+							"source": "src/graphics3d/foliage3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliage3d",
+								"class": "Foliage3D",
+								"name": "update"
+							}
 						},
 						{
 							"kind": "method",
@@ -207913,7 +208378,13 @@
 								"en": "Puts into the draw queue. (what update selected, one per type, level and part, shadows separately as one)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliage3d.rs"
+							"source": "src/graphics3d/foliage3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliage3d",
+								"class": "Foliage3D",
+								"name": "addToDrawQueue"
+							}
 						},
 						{
 							"kind": "method",
@@ -207923,8 +208394,8 @@
 							"returns": {
 								"type": "FoliageStatistics",
 								"description": {
-									"ko": "화면과 그림자에 담은 수, 그리기 수, 이번에 올린 수.",
-									"en": "Number put in the screen and the shadows, number of draws, and number uploaded this time."
+									"ko": "화면과 그림자에 담은 수, 그리기 수, 화면의 세모 수, 이번에 올린 수.",
+									"en": "Number submitted for the view and shadows, number of draws, number of triangles in the view, and number uploaded this time."
 								}
 							},
 							"description": {
@@ -207932,7 +208403,13 @@
 								"en": "Statistics of the last update."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliage3d.rs"
+							"source": "src/graphics3d/foliage3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliage3d",
+								"class": "Foliage3D",
+								"name": "getStatistics"
+							}
 						},
 						{
 							"kind": "method",
@@ -207985,6 +208462,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/foliage3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliage3d",
+								"class": "Foliage3D",
+								"name": "raycast"
+							},
 							"examples": [
 								{
 									"title": {
@@ -208039,6 +208522,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/foliage3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliage3d",
+								"class": "Foliage3D",
+								"name": "createModelParts"
+							},
 							"examples": [
 								{
 									"title": {
@@ -208069,7 +208558,13 @@
 								"en": "Destroys it. (deletes the instance buffers, meshes and materials are kept)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliage3d.rs"
+							"source": "src/graphics3d/foliage3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliage3d",
+								"class": "Foliage3D",
+								"name": "destroy"
+							}
 						}
 					],
 					"examples": [
@@ -209594,6 +210089,11 @@
 						"Debug",
 						"Clone"
 					],
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/foliagedata",
+						"class": "FoliageData"
+					},
 					"source": "src/graphics3d/foliagedata.rs",
 					"members": [
 						{
@@ -209623,6 +210123,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "create"
+							},
 							"examples": [
 								{
 									"title": {
@@ -209661,6 +210167,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "createFromBytes"
+							},
 							"examples": [
 								{
 									"title": {
@@ -209689,7 +210201,13 @@
 								"en": "Writes as bytes. (the format in the module header comment, placed objects are in cell order, and in number order within a cell)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "writeBytes"
+							}
 						},
 						{
 							"kind": "static",
@@ -209726,6 +210244,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "uniteChanges"
+							},
 							"examples": [
 								{
 									"title": {
@@ -209771,7 +210295,13 @@
 								"en": "Converts a rectangle of the terrain into the rectangle to attach to the ground again. (the rectangle returned by a height edit, widened by one sample to the cells it touches)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "readTerrainArea"
+							}
 						},
 						{
 							"kind": "method",
@@ -209790,7 +210320,13 @@
 								"en": "Returns the length of one side of a cell."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "getCellSize"
+							}
 						},
 						{
 							"kind": "method",
@@ -209809,7 +210345,13 @@
 								"en": "Returns the change sequence number. (it goes up whenever a placed object or a type changes)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "getGeneration"
+							}
 						},
 						{
 							"kind": "method",
@@ -209837,7 +210379,13 @@
 								"en": "Adds a type."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "addType"
+							}
 						},
 						{
 							"kind": "method",
@@ -209873,7 +210421,13 @@
 								"en": "Inserts a type at the given position. (the numbers of the types after it are pushed back by one, for undoing a removed type)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "insertType"
+							}
 						},
 						{
 							"kind": "method",
@@ -209909,7 +210463,13 @@
 								"en": "Changes the values of a type. (placed objects stay as they are)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "setType"
+							}
 						},
 						{
 							"kind": "method",
@@ -209937,7 +210497,13 @@
 								"en": "Returns the values of a type."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "getType"
+							}
 						},
 						{
 							"kind": "method",
@@ -209966,6 +210532,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "removeType"
+							},
 							"examples": [
 								{
 									"title": {
@@ -209994,7 +210566,13 @@
 								"en": "Returns the type count."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "getTypeCount"
+							}
 						},
 						{
 							"kind": "method",
@@ -210022,7 +210600,13 @@
 								"en": "Returns the number of placed objects."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "getInstanceCount"
+							}
 						},
 						{
 							"kind": "method",
@@ -210066,7 +210650,13 @@
 								"en": "Scatters with a brush. (places that type only until the brush reaches the density, painting the same place again does not make it denser)\n- Nothing is placed where the spacing, slope, height or layer of the type rules it out."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "scatter"
+							}
 						},
 						{
 							"kind": "method",
@@ -210126,7 +210716,13 @@
 								"en": "Puts one on the surface. (picks size, rotation and tint from the values of the type, not restricted by slope or spacing)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "placeInstance"
+							}
 						},
 						{
 							"kind": "method",
@@ -210162,7 +210758,13 @@
 								"en": "Puts one with the values given as they are."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "addInstance"
+							}
 						},
 						{
 							"kind": "method",
@@ -210198,7 +210800,13 @@
 								"en": "Changes one placed object. (the number and type stay)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "updateInstance"
+							}
 						},
 						{
 							"kind": "method",
@@ -210226,7 +210834,13 @@
 								"en": "Removes placed objects."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "removeInstances"
+							}
 						},
 						{
 							"kind": "method",
@@ -210263,6 +210877,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "erase"
+							},
 							"examples": [
 								{
 									"title": {
@@ -210316,7 +210936,13 @@
 								"en": "Attaches to the ground again. (after the height of the surface changed, fits the height and the tilt that lies on the surface anew)\n- If surface_align of the type is greater than 0, the current tilt is undone and it is laid on the new surface. (the rotation remains) At 0 the rotation is not touched.\n- Objects where there is no surface are left as they are."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "snapToSurface"
+							}
 						},
 						{
 							"kind": "method",
@@ -210344,7 +210970,13 @@
 								"en": "Returns one placed object."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "getInstance"
+							}
 						},
 						{
 							"kind": "method",
@@ -210396,7 +211028,13 @@
 								"en": "Finds the placed objects inside a circle."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "findInstances"
+							}
 						},
 						{
 							"kind": "method",
@@ -210448,7 +211086,13 @@
 								"en": "Finds the nearest placed object. (distance seen from above, to pick by clicking on the screen use Foliage3D::raycast)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "findNearestInstance"
+							}
 						},
 						{
 							"kind": "method",
@@ -210476,7 +211120,13 @@
 								"en": "Redoes a change."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "applyChange"
+							}
 						},
 						{
 							"kind": "method",
@@ -210504,7 +211154,13 @@
 								"en": "Undoes a change. (the numbers come back the same too)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/foliagedata.rs"
+							"source": "src/graphics3d/foliagedata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/foliagedata",
+								"class": "FoliageData",
+								"name": "revertChange"
+							}
 						}
 					],
 					"examples": [
@@ -210537,7 +211193,12 @@
 						"en": "Number of types one data can have."
 					},
 					"since": "0.4.5",
-					"source": "src/graphics3d/foliagedata.rs"
+					"source": "src/graphics3d/foliagedata.rs",
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/foliagedata",
+						"name": "FOLIAGE_MAXIMUM_TYPES"
+					}
 				},
 				{
 					"kind": "field",
@@ -210556,7 +211217,12 @@
 						"en": "Number of levels one type can have."
 					},
 					"since": "0.4.5",
-					"source": "src/graphics3d/foliagedata.rs"
+					"source": "src/graphics3d/foliagedata.rs",
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/foliagedata",
+						"name": "FOLIAGE_MAXIMUM_LEVELS"
+					}
 				}
 			],
 			"enums": []
@@ -210955,6 +211621,11 @@
 					},
 					"since": "0.4.5",
 					"source": "src/graphics3d/foliagegeometry.rs",
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/foliagegeometry",
+						"name": "createGrassTuftArrays"
+					},
 					"examples": [
 						{
 							"title": {
@@ -210993,6 +211664,11 @@
 					},
 					"since": "0.4.5",
 					"source": "src/graphics3d/foliagegeometry.rs",
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/foliagegeometry",
+						"name": "createCrossPlaneArrays"
+					},
 					"examples": [
 						{
 							"title": {
@@ -211087,6 +211763,11 @@
 						"ko": "3D 지형. (머리말 참고)",
 						"en": "3D terrain. (see the header comment)"
 					},
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/terrain3d",
+						"class": "Terrain3D"
+					},
 					"source": "src/graphics3d/terrain3d.rs",
 					"members": [
 						{
@@ -211131,7 +211812,13 @@
 								"en": "Constructor. (builds the patch buffers, the weight map, and the normal map)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "constructor"
+							}
 						},
 						{
 							"kind": "method",
@@ -211167,7 +211854,13 @@
 								"en": "Uploads all heights again. (updateHeights of the original without a rectangle)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "updateHeights"
+							}
 						},
 						{
 							"kind": "method",
@@ -211247,7 +211940,13 @@
 								"en": "Builds the layer weight map anew. (updateWeights of the original without a rectangle, also call this after changing the number of layers)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "updateWeights"
+							}
 						},
 						{
 							"kind": "method",
@@ -211313,6 +212012,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "setMaterial"
+							},
 							"examples": [
 								{
 									"title": {
@@ -211341,7 +212046,13 @@
 								"en": "Returns the material."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "getMaterial"
+							}
 						},
 						{
 							"kind": "method",
@@ -211378,7 +212089,13 @@
 								"en": "Changes the world position where the first point of the grid is placed."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "setPosition"
+							}
 						},
 						{
 							"kind": "method",
@@ -211397,7 +212114,13 @@
 								"en": "Returns the world position where the first point of the grid is placed."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "getPosition"
+							}
 						},
 						{
 							"kind": "method",
@@ -211418,7 +212141,13 @@
 								"en": "Changes the height error allowed on screen. (smaller is finer and heavier)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "setPixelError"
+							}
 						},
 						{
 							"kind": "method",
@@ -211437,7 +212166,13 @@
 								"en": "Returns the height error allowed on screen."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "getPixelError"
+							}
 						},
 						{
 							"kind": "method",
@@ -211458,7 +212193,13 @@
 								"en": "Level color view. (gives red, orange, yellow, green, sky blue, blue, purple, and white as a tint from the finest level, for checking whether the levels are right)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "setLevelColored"
+							}
 						},
 						{
 							"kind": "method",
@@ -211477,7 +212218,13 @@
 								"en": "Returns the number of patches per side."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "getPatchCount"
+							}
 						},
 						{
 							"kind": "method",
@@ -211496,7 +212243,13 @@
 								"en": "Returns the number of cells per side of a patch."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "getPatchSize"
+							}
 						},
 						{
 							"kind": "method",
@@ -211532,7 +212285,13 @@
 								"en": "Returns the current level of a patch. (chosen by select_levels)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "getPatchLevel"
+							}
 						},
 						{
 							"kind": "method",
@@ -211551,7 +212310,13 @@
 								"en": "Number of triangles when all patches are drawn at their current levels. (off-screen patches are counted too)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "getTriangleCount"
+							}
 						},
 						{
 							"kind": "method",
@@ -211570,7 +212335,13 @@
 								"en": "Returns the layer weight map. (an array texture with four layers per sheet, read by the material)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "getWeightTexture"
+							}
 						},
 						{
 							"kind": "method",
@@ -211589,7 +212360,13 @@
 								"en": "Returns the normal map. (normal x, z of the finest level)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "getNormalTexture"
+							}
 						},
 						{
 							"kind": "method",
@@ -211608,7 +212385,13 @@
 								"en": "Returns the number of layers. (last read by update_weights)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "getLayerCount"
+							}
 						},
 						{
 							"kind": "method",
@@ -211637,7 +212420,13 @@
 								"en": "Chooses the level of each patch. (called by add_to_draw_queue; call it separately to see only the levels without adding)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "selectLevels"
+							}
 						},
 						{
 							"kind": "method",
@@ -211682,7 +212471,13 @@
 								"en": "Adds to the draw queue. (chooses the levels and adds one mesh per patch, the draw queue filters out off-screen patches)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "addToDrawQueue"
+							}
 						},
 						{
 							"kind": "method",
@@ -211702,6 +212497,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "getBounds"
+							},
 							"examples": [
 								{
 									"title": {
@@ -211755,7 +212556,13 @@
 								"en": "Reads the ground height at a world position."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "readWorldHeight"
+							}
 						},
 						{
 							"kind": "method",
@@ -211808,6 +212615,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "raycast"
+							},
 							"examples": [
 								{
 									"title": {
@@ -211838,7 +212651,13 @@
 								"en": "Destroys. (deletes the buffers and textures, keeps the material)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrain3d.rs"
+							"source": "src/graphics3d/terrain3d.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrain3d",
+								"class": "Terrain3D",
+								"name": "destroy"
+							}
 						}
 					],
 					"examples": [
@@ -212355,6 +213174,11 @@
 						"PartialEq",
 						"FoliageSurface"
 					],
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/terraindata",
+						"class": "TerrainData"
+					},
 					"source": "src/graphics3d/terraindata.rs",
 					"members": [
 						{
@@ -212384,6 +213208,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "create"
+							},
 							"examples": [
 								{
 									"title": {
@@ -212470,6 +213300,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "createFromHeightSamples"
+							},
 							"examples": [
 								{
 									"title": {
@@ -212508,6 +213344,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "createFromBytes"
+							},
 							"examples": [
 								{
 									"title": {
@@ -212554,6 +213396,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "uniteRegions"
+							},
 							"examples": [
 								{
 									"title": {
@@ -212582,7 +213430,13 @@
 								"en": "Returns the number of points per side of the height grid."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getResolution"
+							}
 						},
 						{
 							"kind": "method",
@@ -212601,7 +213455,13 @@
 								"en": "Returns the size along x."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getWidth"
+							}
 						},
 						{
 							"kind": "method",
@@ -212620,7 +213480,13 @@
 								"en": "Returns the size along z."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getDepth"
+							}
 						},
 						{
 							"kind": "method",
@@ -212639,7 +213505,13 @@
 								"en": "Returns the distance between points along x."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getCellWidth"
+							}
 						},
 						{
 							"kind": "method",
@@ -212658,7 +213530,13 @@
 								"en": "Returns the distance between points along z."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getCellDepth"
+							}
 						},
 						{
 							"kind": "method",
@@ -212677,7 +213555,13 @@
 								"en": "Returns the number of layers."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getLayerCount"
+							}
 						},
 						{
 							"kind": "method",
@@ -212696,7 +213580,13 @@
 								"en": "Returns the number of cells per side of the weight map."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getWeightResolution"
+							}
 						},
 						{
 							"kind": "method",
@@ -212715,7 +213605,13 @@
 								"en": "Returns the number of sheets of the weight map. (one sheet is four layers)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getWeightSliceCount"
+							}
 						},
 						{
 							"kind": "method",
@@ -212734,7 +213630,13 @@
 								"en": "Returns all heights."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getHeights"
+							}
 						},
 						{
 							"kind": "method",
@@ -212753,7 +213655,13 @@
 								"en": "Returns all heights as changeable. (if you change them in place, pass the changed rectangle to Terrain3D::update_heights yourself, the array editing of getHeights in the original)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getHeights"
+							}
 						},
 						{
 							"kind": "method",
@@ -212772,7 +213680,13 @@
 								"en": "Returns all weights. (four layers make one RGBA sheet and the sheets follow one another)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getWeights"
+							}
 						},
 						{
 							"kind": "method",
@@ -212791,7 +213705,13 @@
 								"en": "Returns all weights as changeable. (the sum of each cell must be 255)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getWeights"
+							}
 						},
 						{
 							"kind": "method",
@@ -212827,7 +213747,13 @@
 								"en": "Returns the height of a point."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getHeight"
+							}
 						},
 						{
 							"kind": "method",
@@ -212871,7 +213797,13 @@
 								"en": "Sets the height of a point."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "setHeight"
+							}
 						},
 						{
 							"kind": "method",
@@ -212900,6 +213832,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "readHeights"
+							},
 							"examples": [
 								{
 									"title": {
@@ -212945,7 +213883,13 @@
 								"en": "Writes the heights of a rectangle."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "writeHeights"
+							}
 						},
 						{
 							"kind": "method",
@@ -212973,7 +213917,13 @@
 								"en": "Copies the weights of a rectangle. (used for undo, number of sheets x 4 per cell)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "readWeights"
+							}
 						},
 						{
 							"kind": "method",
@@ -213009,7 +213959,13 @@
 								"en": "Writes the weights of a rectangle. (the format of read_weights, the sum of each cell must be 255)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "writeWeights"
+							}
 						},
 						{
 							"kind": "method",
@@ -213037,7 +213993,13 @@
 								"en": "Changes the number of layers. (when increased, the new layers have weight 0; when decreased, the remaining layers share the portion of the removed layers)\n- A cell with no weight left after decreasing is covered by layer 0."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "setLayerCount"
+							}
 						},
 						{
 							"kind": "method",
@@ -213066,6 +214028,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "removeLayer"
+							},
 							"examples": [
 								{
 									"title": {
@@ -213111,7 +214079,13 @@
 								"en": "Whether the position is inside the terrain."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "contains"
+							}
 						},
 						{
 							"kind": "method",
@@ -213148,6 +214122,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "readHeight"
+							},
 							"examples": [
 								{
 									"title": {
@@ -213230,6 +214210,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "readNormal"
+							},
 							"examples": [
 								{
 									"title": {
@@ -213276,6 +214262,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "readSlope"
+							},
 							"examples": [
 								{
 									"title": {
@@ -213329,7 +214321,13 @@
 								"en": "Returns the layer weight of a cell."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "getLayerWeight"
+							}
 						},
 						{
 							"kind": "method",
@@ -213373,7 +214371,13 @@
 								"en": "Reads the layer weight at a position. (smooth between cell centers, the same form as the value the shader reads)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "readLayerWeight"
+							}
 						},
 						{
 							"kind": "method",
@@ -213409,7 +214413,13 @@
 								"en": "Reads the strongest layer at a position. (for choosing footstep sounds, dust, or scattering)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "readDominantLayer"
+							}
 						},
 						{
 							"kind": "method",
@@ -213454,6 +214464,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "raycast"
+							},
 							"examples": [
 								{
 									"title": {
@@ -213491,7 +214507,13 @@
 								"en": "Rectangle of the height points the brush reaches. (for copying before editing)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "readBrushRegion"
+							}
 						},
 						{
 							"kind": "method",
@@ -213519,7 +214541,13 @@
 								"en": "Rectangle of the weight cells the brush reaches. (for copying before painting)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "readBrushWeightRegion"
+							}
 						},
 						{
 							"kind": "method",
@@ -213548,6 +214576,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "raiseHeights"
+							},
 							"examples": [
 								{
 									"title": {
@@ -213585,7 +214619,13 @@
 								"en": "Smooths. (toward the average of the surrounding nine points, computed from the heights before the brush was applied)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "smoothHeights"
+							}
 						},
 						{
 							"kind": "method",
@@ -213613,7 +214653,13 @@
 								"en": "Flattens. (toward the average height inside the brush, the average counts less by the edge falloff)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "flattenHeights"
+							}
 						},
 						{
 							"kind": "method",
@@ -213650,6 +214696,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "levelHeights"
+							},
 							"examples": [
 								{
 									"title": {
@@ -213703,7 +214755,13 @@
 								"en": "Adds noise. (four octaves of gradient noise, with the same seed it stays continuous when the brush moves)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "addHeightNoise"
+							}
 						},
 						{
 							"kind": "method",
@@ -213740,6 +214798,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "paintLayer"
+							},
 							"examples": [
 								{
 									"title": {
@@ -213768,7 +214832,13 @@
 								"en": "Exports as bytes. (a format with a version number common to both engines, little endian, module header comment)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terraindata.rs"
+							"source": "src/graphics3d/terraindata.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terraindata",
+								"class": "TerrainData",
+								"name": "writeBytes"
+							}
 						}
 					],
 					"examples": [
@@ -213801,7 +214871,12 @@
 						"en": "Number of layers one terrain can use. (one sheet of the weight map is four layers, so four sheets)"
 					},
 					"since": "0.4.5",
-					"source": "src/graphics3d/terraindata.rs"
+					"source": "src/graphics3d/terraindata.rs",
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/terraindata",
+						"name": "TERRAIN_MAXIMUM_LAYERS"
+					}
 				},
 				{
 					"kind": "field",
@@ -213820,7 +214895,12 @@
 						"en": "Largest number of points per side of the height grid."
 					},
 					"since": "0.4.5",
-					"source": "src/graphics3d/terraindata.rs"
+					"source": "src/graphics3d/terraindata.rs",
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/terraindata",
+						"name": "TERRAIN_MAXIMUM_RESOLUTION"
+					}
 				}
 			],
 			"enums": []
@@ -214133,6 +215213,11 @@
 						"ko": "지형 레이어 묶음. (머리말 참고)",
 						"en": "Terrain layer set. (see the header comment)"
 					},
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/terrainlayerset",
+						"class": "TerrainLayerSet"
+					},
 					"source": "src/graphics3d/terrainlayerset.rs",
 					"members": [
 						{
@@ -214177,7 +215262,13 @@
 								"en": "Constructor. (every layer is white, roughness 1, with a flat normal)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainlayerset.rs"
+							"source": "src/graphics3d/terrainlayerset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainlayerset",
+								"class": "TerrainLayerSet",
+								"name": "constructor"
+							}
 						},
 						{
 							"kind": "method",
@@ -214206,7 +215297,13 @@
 								"en": "Changes the values of a layer. (to change only some, edit and pass a copy from get_layer; fields that are not valid keep their previous values)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainlayerset.rs"
+							"source": "src/graphics3d/terrainlayerset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainlayerset",
+								"class": "TerrainLayerSet",
+								"name": "setLayer"
+							}
 						},
 						{
 							"kind": "method",
@@ -214234,7 +215331,13 @@
 								"en": "Returns the values of a layer."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainlayerset.rs"
+							"source": "src/graphics3d/terrainlayerset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainlayerset",
+								"class": "TerrainLayerSet",
+								"name": "getLayer"
+							}
 						},
 						{
 							"kind": "method",
@@ -214280,6 +215383,12 @@
 							},
 							"since": "0.4.5",
 							"source": "src/graphics3d/terrainlayerset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainlayerset",
+								"class": "TerrainLayerSet",
+								"name": "setLayerColorImages"
+							},
 							"examples": [
 								{
 									"title": {
@@ -214334,7 +215443,13 @@
 								"en": "Changes the normal, occlusion, and roughness images of a layer. (stored in one sheet so they change together)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainlayerset.rs"
+							"source": "src/graphics3d/terrainlayerset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainlayerset",
+								"class": "TerrainLayerSet",
+								"name": "setLayerDetailImages"
+							}
 						},
 						{
 							"kind": "method",
@@ -214353,7 +215468,13 @@
 								"en": "Returns the number of layers."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainlayerset.rs"
+							"source": "src/graphics3d/terrainlayerset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainlayerset",
+								"class": "TerrainLayerSet",
+								"name": "getLayerCount"
+							}
 						},
 						{
 							"kind": "method",
@@ -214372,7 +215493,13 @@
 								"en": "Returns the number of pixels per side of an image."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainlayerset.rs"
+							"source": "src/graphics3d/terrainlayerset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainlayerset",
+								"class": "TerrainLayerSet",
+								"name": "getTextureSize"
+							}
 						},
 						{
 							"kind": "method",
@@ -214391,7 +215518,13 @@
 								"en": "Returns the revision of the values. (the material checks it to decide whether to upload the uniforms again)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainlayerset.rs"
+							"source": "src/graphics3d/terrainlayerset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainlayerset",
+								"class": "TerrainLayerSet",
+								"name": "getVersion"
+							}
 						},
 						{
 							"kind": "method",
@@ -214410,7 +215543,13 @@
 								"en": "Returns the array texture of color and height."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainlayerset.rs"
+							"source": "src/graphics3d/terrainlayerset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainlayerset",
+								"class": "TerrainLayerSet",
+								"name": "getColorTexture"
+							}
 						},
 						{
 							"kind": "method",
@@ -214429,7 +215568,13 @@
 								"en": "Returns the array texture of normal, roughness, and occlusion."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainlayerset.rs"
+							"source": "src/graphics3d/terrainlayerset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainlayerset",
+								"class": "TerrainLayerSet",
+								"name": "getDetailTexture"
+							}
 						},
 						{
 							"kind": "method",
@@ -214450,7 +215595,13 @@
 								"en": "Destroys. (deletes the textures, call it when materials using this set will no longer draw)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainlayerset.rs"
+							"source": "src/graphics3d/terrainlayerset.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainlayerset",
+								"class": "TerrainLayerSet",
+								"name": "destroy"
+							}
 						}
 					],
 					"examples": [
@@ -214605,6 +215756,11 @@
 					"traits": [
 						"Deref"
 					],
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/terrainmaterial",
+						"class": "TerrainMaterial"
+					},
 					"source": "src/graphics3d/terrainmaterial.rs",
 					"members": [
 						{
@@ -214641,7 +215797,13 @@
 								"en": "Constructor."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainmaterial.rs"
+							"source": "src/graphics3d/terrainmaterial.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainmaterial",
+								"class": "TerrainMaterial",
+								"name": "constructor"
+							}
 						},
 						{
 							"kind": "method",
@@ -214660,7 +215822,13 @@
 								"en": "Makes a copy of the material. (the layer set is shared and the values become separate)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainmaterial.rs"
+							"source": "src/graphics3d/terrainmaterial.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainmaterial",
+								"class": "TerrainMaterial",
+								"name": "createInstance"
+							}
 						},
 						{
 							"kind": "method",
@@ -214679,7 +215847,13 @@
 								"en": "Returns the layer set."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainmaterial.rs"
+							"source": "src/graphics3d/terrainmaterial.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainmaterial",
+								"class": "TerrainMaterial",
+								"name": "getLayerSet"
+							}
 						},
 						{
 							"kind": "method",
@@ -214700,7 +215874,13 @@
 								"en": "Changes the width of height-based blending. (used only by materials built with is_height_blended)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainmaterial.rs"
+							"source": "src/graphics3d/terrainmaterial.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainmaterial",
+								"class": "TerrainMaterial",
+								"name": "setHeightTransition"
+							}
 						},
 						{
 							"kind": "method",
@@ -214719,7 +215899,13 @@
 								"en": "Returns the width of height-based blending."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainmaterial.rs"
+							"source": "src/graphics3d/terrainmaterial.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainmaterial",
+								"class": "TerrainMaterial",
+								"name": "getHeightTransition"
+							}
 						},
 						{
 							"kind": "method",
@@ -214740,7 +215926,13 @@
 								"en": "Changes the sharpness that separates the three directions. (used only by materials built with is_triplanar)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainmaterial.rs"
+							"source": "src/graphics3d/terrainmaterial.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainmaterial",
+								"class": "TerrainMaterial",
+								"name": "setTriplanarSharpness"
+							}
 						},
 						{
 							"kind": "method",
@@ -214759,7 +215951,13 @@
 								"en": "Returns the sharpness that separates the three directions."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainmaterial.rs"
+							"source": "src/graphics3d/terrainmaterial.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainmaterial",
+								"class": "TerrainMaterial",
+								"name": "getTriplanarSharpness"
+							}
 						}
 					],
 					"examples": [
@@ -214923,6 +216121,11 @@
 					"traits": [
 						"Deref"
 					],
+					"counterpart": {
+						"engine": "vanilla.js",
+						"module": "graphics3d/terrainmaterial",
+						"class": "TerrainToonMaterial"
+					},
 					"source": "src/graphics3d/terrainmaterial.rs",
 					"members": [
 						{
@@ -214959,7 +216162,13 @@
 								"en": "Constructor."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainmaterial.rs"
+							"source": "src/graphics3d/terrainmaterial.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainmaterial",
+								"class": "TerrainToonMaterial",
+								"name": "constructor"
+							}
 						},
 						{
 							"kind": "method",
@@ -214978,7 +216187,13 @@
 								"en": "Returns the layer set."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainmaterial.rs"
+							"source": "src/graphics3d/terrainmaterial.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainmaterial",
+								"class": "TerrainToonMaterial",
+								"name": "getLayerSet"
+							}
 						},
 						{
 							"kind": "method",
@@ -214999,7 +216214,13 @@
 								"en": "Changes the width of height-based blending. (used only by materials built with is_height_blended)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainmaterial.rs"
+							"source": "src/graphics3d/terrainmaterial.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainmaterial",
+								"class": "TerrainToonMaterial",
+								"name": "setHeightTransition"
+							}
 						},
 						{
 							"kind": "method",
@@ -215018,7 +216239,13 @@
 								"en": "Returns the width of height-based blending."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainmaterial.rs"
+							"source": "src/graphics3d/terrainmaterial.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainmaterial",
+								"class": "TerrainToonMaterial",
+								"name": "getHeightTransition"
+							}
 						},
 						{
 							"kind": "method",
@@ -215039,7 +216266,13 @@
 								"en": "Changes the sharpness that separates the three directions. (used only by materials built with is_triplanar)"
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainmaterial.rs"
+							"source": "src/graphics3d/terrainmaterial.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainmaterial",
+								"class": "TerrainToonMaterial",
+								"name": "setTriplanarSharpness"
+							}
 						},
 						{
 							"kind": "method",
@@ -215058,7 +216291,13 @@
 								"en": "Returns the sharpness that separates the three directions."
 							},
 							"since": "0.4.5",
-							"source": "src/graphics3d/terrainmaterial.rs"
+							"source": "src/graphics3d/terrainmaterial.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "graphics3d/terrainmaterial",
+								"class": "TerrainToonMaterial",
+								"name": "getTriplanarSharpness"
+							}
 						}
 					],
 					"examples": [

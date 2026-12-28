@@ -17,6 +17,9 @@
 //! - 지형(terrain): 높이와 레이어 무게는 지형 파일(TerrainData::write_bytes)에 있고, 레이어의 값과 그림과 재질의 갈래는 씬 파일에 적는다. 물체의 자리는 지형의 첫 점(모서리)이 놓이는 곳이다.
 //!   지형은 옮기기만 한다. rotation 이나 scale 을 적으면 알리고 막는다. 부모가 돌거나 커도 지형은 부모가 옮긴 자리에 곧게 제 크기로 놓이고, 지형에 딸린 물체도 그 자리에서 셈한다. (유니티의 Terrain 과 같다)
 //!   땅의 높이는 SceneObject3D::read_terrain_height, 붓으로 고친 것은 update_terrain_heights 와 update_terrain_weights 로 올린다.
+//! - 뿌리기(foliage): 심은 풀과 나무다. 심은 자리와 종류의 심는 값과 단계의 거리는 뿌리기 파일(FoliageData::write_bytes)에 있고, 종류마다 그릴 것(모형 파일이나 풀 다발과 엇갈린 판, 재질)과 바람과 심는 면은 씬 파일에 적는다.
+//!   types 와 levels 는 뿌리기 자료의 종류와 단계와 같은 차례다. 지형처럼 옮기기만 한다. 지형에 딸린 물체로 두면 지형과 같은 좌표로 심고 지형을 옮길 때 따라간다.
+//!   게임이 심고 지운 것은 update_foliage, 땅을 고친 뒤에는 snap_foliage 로 올린다.
 //! - 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.
 //! - 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.
 //! - VRM 의 툰 재질: isMtoonFollowed 를 켜면 모형 파일의 MToon 재질(1.0 과 0.x)로 그린다. 바깥선과 텍스처의 흐름까지 나온다. 물체나 드로어블에 재질을 적은 것은 그 재질이 먼저다. MToon 이 없는 파일이면 켜도 그대로다.
@@ -102,6 +105,8 @@ use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::drawqueue3d::DrawQueue3D;
 use crate::graphics3d::environmentmap::{EnvironmentMap, EnvironmentMapOptions};
 use crate::graphics3d::hdrimage::HdrImage;
+use crate::graphics3d::foliage3d::Foliage3D;
+use crate::graphics3d::foliagedata::{FoliageArea, FoliageChange, FoliageData, FoliageSurface};
 use crate::graphics3d::lightmap::LightmapBake;
 use crate::graphics3d::lightprobegroup::{LightProbeGroup, LightProbeGroupOptions};
 use crate::graphics3d::litmaterial::{decode_image_bytes, flip_pixel_rows, LitMaterial};
@@ -110,8 +115,9 @@ use crate::graphics3d::proceduralsky::ProceduralSky;
 use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeOptions, ReflectionProbeRefresh};
 use crate::graphics3d::renderer3d::{ToonMesh, ToonTextureOptions};
 use crate::graphics3d::scene3dbounds::{read_fit_shadow, read_fit_transform, read_fit_view, read_skinned_bounds, unite_bounds, FitViewSource, SceneBounds3D};
-use crate::graphics3d::scene3ddocument::{check_scene_camera, check_scene_material, check_scene_object, check_scene_parents, check_scene_section, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, read_scene_prefab, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
+use crate::graphics3d::scene3ddocument::{check_scene_camera, check_scene_material, check_scene_object, check_scene_parents, check_scene_section, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_foliage_levels, read_foliage_types, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, read_scene_prefab, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
 use crate::graphics3d::scene3dfbx::{create_fbx_material_json, read_scene_fbx, read_scene_model_format, write_scene_fbx_texture, MissingTexture, SceneFbx, SceneModelFormat};
+use crate::graphics3d::scene3dfoliage::{create_foliage_mesh_part, delete_plan_meshes, list_foliage_files, list_plan_model_keys, read_foliage_surface_name, read_model_triangles, transform_triangles, SceneFoliage, SceneFoliageLevelPlan, SceneFoliagePlan, SceneTerrainSurface, SceneTriangleSurface};
 use crate::graphics3d::scene3dsettings::{apply_draw_options, apply_environment_settings, apply_light_settings, apply_post_process_settings, apply_screen_outline_settings, apply_sky_settings, apply_toon_settings, create_material_options, create_post_process, create_scene_geometry, encode_display_color, has_removed_setting, read_boolean, read_group, read_hair_shadow, read_integer, read_material_texture_entries, read_number, read_reflection_probe_options, read_scene_color_space, read_shadow_filter, read_shadow_update_mode, read_text, read_vector, FollowedMaterial, SceneDrawOptions, SceneTextureTable};
 use crate::graphics3d::scene3dterrain::{list_terrain_files, SceneTerrain, SceneTerrainPlan};
 use crate::graphics3d::screenoutline::{ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
@@ -156,7 +162,7 @@ const DEFAULT_PROBE_EXTENT: f64 = 5.0;
 /// 클립이 지나는 자리를 재는 자세의 수.
 const MOTION_SAMPLE_COUNT: usize = 12;
 /// 바뀌면 모형과 그리기 꼴을 다시 짓는 물체의 칸.
-const SOURCE_VALUE_NAME_LIST: [&str; 9] = ["prefab", "terrain", "model", "isMtoonFollowed", "mesh", "material", "drawableMaterials", "drawOptions", "lightmapName"];
+const SOURCE_VALUE_NAME_LIST: [&str; 10] = ["prefab", "terrain", "foliage", "model", "isMtoonFollowed", "mesh", "material", "drawableMaterials", "drawOptions", "lightmapName"];
 
 /// 적지 않은 구역.
 static EMPTY_VALUE: Value = Value::Null;
@@ -374,11 +380,11 @@ struct SceneModel {
 }
 
 //==============================================================================
-/// 지형 자료 표의 칸. (같은 파일은 하나를 나눠 쓴다)
+/// 지형이나 뿌리기의 자료 표의 칸. (같은 파일은 하나를 나눠 쓴다)
 //==============================================================================
-struct SceneTerrainData {
+struct SceneFieldData<T> {
 	file: String,
-	data: Rc<RefCell<TerrainData>>,
+	data: Rc<RefCell<T>>,
 	/// 쓰는 물체의 수.
 	count: usize,
 	/// 읽은 뒤에 고쳤는지. (파일에 없는 것이라 물체를 빼도 남긴다)
@@ -415,6 +421,7 @@ struct SceneObjectSource {
 	model: Option<SkinnedModel>,
 	mesh: Option<Rc<ToonMesh>>,
 	terrain: Option<SceneTerrain>,
+	foliage: Option<SceneFoliage>,
 	/// 기본 자세의 상자. (모형 좌표)
 	rest_bounds: Option<SceneBounds3D>,
 }
@@ -439,6 +446,8 @@ struct SceneObjectDrawing {
 	is_uv_transform_given: bool,
 	/// 걸린 지형을 문서에 맞출 계획. (물체에 걸 때 쓰고 비운다)
 	terrain_plan: Option<SceneTerrainPlan>,
+	/// 걸린 뿌리기를 문서에 맞출 계획. (물체에 걸 때 쓰고 비운다)
+	foliage_plan: Option<SceneFoliagePlan>,
 }
 
 //==============================================================================
@@ -485,6 +494,8 @@ struct SceneRecord {
 	part_name: String,
 	/// 놓은 물체에서 본 부모의 이름. (놓은 물체에 바로 달렸으면 빈 글)
 	part_parent_name: String,
+	/// 놓은 물체에서 본, 뿌리기를 심는 면의 이름. (뿌리기가 아니면 빈 글)
+	part_surface_name: String,
 	/// 프리팹 안의 물체의 수. (안의 프리팹까지, record_list 에서 이 물체 바로 뒤에 있다)
 	part_count: usize,
 	/// 지금 펼친 프리팹. (문서와 다르면 다시 펼친다)
@@ -602,7 +613,9 @@ struct SceneState {
 	/// 원본 열쇠 → 도형.
 	mesh_table: HashMap<String, SceneMesh>,
 	/// 지형 파일의 열쇠 → 지형 자료. (GPU 자원이 없어 컨텍스트를 잃어도 남는다, 고친 것은 물체를 빼도 남는다)
-	terrain_data_table: HashMap<String, SceneTerrainData>,
+	terrain_data_table: HashMap<String, SceneFieldData<TerrainData>>,
+	/// 뿌리기 파일의 열쇠 → 자료. (지형과 같은 규칙)
+	foliage_data_table: HashMap<String, SceneFieldData<FoliageData>>,
 	/// 툰 재질의 움직임에 아직 걸지 않은 시간. (그릴 때 건다)
 	mtoon_delta_time: f64,
 	/// 읽은 프리팹 파일. (경로 → 안의 것, GPU 자원이 없어 컨텍스트를 잃어도 남는다)
@@ -749,6 +762,7 @@ fn list_section_files(data: &Map<String, Value>, section: SceneSection3D, bake_d
 //==============================================================================
 fn list_object_files<'m>(data: &Map<String, Value>, object: &Value, bake_data: Option<&Value>, find_material: impl Fn(&str) -> Option<&'m Value>) -> Vec<String> {
 	let mut file_list: Vec<String> = read_given(object, "terrain").map_or(Vec::new(), list_terrain_files);
+	file_list.extend(read_given(object, "foliage").map_or(Vec::new(), list_foliage_files));
 	if let Some(model_path) = read_text(object, "model") {
 		let baked_file = bake_data.and_then(|bake_data| find_baked_mesh_file(bake_data, model_path)).map(|file| join_scene_path(read_scene_directory(data.get("lightmap").and_then(Value::as_str).unwrap_or("")), file));
 		file_list.push(baked_file.unwrap_or_else(|| String::from(model_path)));
@@ -759,6 +773,27 @@ fn list_object_files<'m>(data: &Map<String, Value>, object: &Value, bake_data: O
 		}
 	}
 	file_list
+}
+
+//==============================================================================
+/// 행렬이 옮기는 자리.
+//==============================================================================
+fn read_matrix_position(matrix: &Matrix4) -> [f64; 3] {
+	let elements = matrix.get_elements();
+	[elements[12] as f64, elements[13] as f64, elements[14] as f64]
+}
+
+//==============================================================================
+/// 모형의 드로어블에서 재질을 고르는 데 쓰는 값들.
+//==============================================================================
+fn read_scene_drawables(model: &SkinnedModel) -> Vec<SceneDrawable> {
+	let node_list = model.get_node_list();
+	model.get_drawable_list().iter().map(|drawable| SceneDrawable {
+		material_name: drawable.material_name.clone(),
+		node_name: drawable.node_index.and_then(|node_index| node_list.get(node_index)).map_or(String::new(), |node| node.name.clone()),
+		material_index: drawable.mesh_description.material_index,
+		material: drawable.material.clone(),
+	}).collect()
 }
 
 //==============================================================================
@@ -807,6 +842,7 @@ impl SceneRecord {
 			root_id: None,
 			part_name: String::new(),
 			part_parent_name: String::new(),
+			part_surface_name: String::new(),
 			part_count: 0,
 			prefab_key: String::new(),
 			prefab_file_list: Vec::new(),
@@ -827,6 +863,9 @@ impl SceneRecord {
 		self.data["name"] = Value::from(format!("{}/{}", root_name, self.part_name));
 		self.data["parent"] = Value::from(if self.part_parent_name.is_empty() { String::from(root_name) } else { format!("{}/{}", root_name, self.part_parent_name) });
 		self.data["lightmapName"] = Value::from(format!("{}/{}", root_lightmap_name, self.part_name));
+		if !self.part_surface_name.is_empty() {
+			self.data["foliage"]["surface"] = Value::from(format!("{}/{}", root_name, self.part_surface_name));
+		}
 	}
 
 	//==============================================================================
@@ -938,6 +977,10 @@ impl SceneRecord {
 			terrain.add_to_draw_queue(queue, camera, viewport_height, self.drawing.options.read_draw_options());
 			return;
 		}
+		if let Some(foliage) = &self.source.foliage {
+			foliage.get_foliage().add_to_draw_queue(queue);
+			return;
+		}
 		if let Some(mesh) = &self.source.mesh {
 			queue.add_mesh(mesh, &self.model_matrix, self.drawing.options.read_draw_options());
 			return;
@@ -1013,6 +1056,7 @@ impl SceneState {
 			model_table: HashMap::new(),
 			mesh_table: HashMap::new(),
 			terrain_data_table: HashMap::new(),
+			foliage_data_table: HashMap::new(),
 			mtoon_delta_time: 0.0,
 			prefab_table: HashMap::new(),
 			prefab_material_table: HashMap::new(),
@@ -1150,7 +1194,7 @@ impl SceneState {
 		for (data, previous_data) in change_list {
 			check_scene_object(data, &format!("물체 \"{}\"", read_scene_name(data)))?;
 			let is_changed = |name: &str| previous_data.is_none_or(|previous_data| previous_data.get(name) != data.get(name));
-			if is_changed("material") || is_changed("drawableMaterials") {
+			if is_changed("material") || is_changed("drawableMaterials") || is_changed("foliage") {
 				let material_name_set = material_name_set.get_or_insert_with(|| read_scene_list(&self.data, "materials").iter().map(read_scene_name).collect());
 				for material_name in read_object_material_names(data) {
 					if !material_name_set.contains(material_name) {
@@ -1315,6 +1359,11 @@ impl SceneState {
 			for entry in data.get_mut("drawableMaterials").and_then(Value::as_array_mut).into_iter().flatten() {
 				replace_scene_text(entry, "material", name, new_name);
 			}
+			for foliage_type in data.get_mut("foliage").and_then(|foliage| foliage.get_mut("types")).and_then(Value::as_array_mut).into_iter().flatten() {
+				for level in foliage_type.get_mut("levels").and_then(Value::as_array_mut).into_iter().flatten() {
+					replace_scene_text(level, "material", name, new_name);
+				}
+			}
 		};
 		self.record_list.iter_mut().for_each(|record| rename_material(&mut record.data));
 		let (object_list, material_list) = self.list_held_values();
@@ -1368,6 +1417,9 @@ impl SceneState {
 				replace_scene_text(data, "name", name, new_name);
 			}
 			replace_scene_text(data, "parent", name, new_name);
+			if let Some(foliage) = data.get_mut("foliage") {
+				replace_scene_text(foliage, "surface", name, new_name);
+			}
 		};
 		self.record_list.iter_mut().for_each(|record| rename_object(&mut record.data));
 		self.list_held_values().0.into_iter().for_each(rename_object);
@@ -2477,6 +2529,9 @@ impl SceneState {
 		if let Some(terrain_file) = read_given(data, "terrain").and_then(|terrain| read_text(terrain, "file")) {
 			return (format!("terrain:{}", self.read_terrain_data_key(terrain_file)), None);
 		}
+		if let Some(foliage_file) = read_given(data, "foliage").and_then(|foliage| read_text(foliage, "file")) {
+			return (format!("foliage:{}", self.read_terrain_data_key(foliage_file)), None);
+		}
 		if let Some(mesh_settings) = read_given(data, "mesh") {
 			// 저만의 도형을 쓰는 것. (구운 두 번째 UV 는 구울 때의 이름마다 다르고, 그리는 차례를 지키는 것은 나눠 쓰지 않는다)
 			let owner_key = if self.is_order_fixed(data) { record_id.to_string() } else { String::new() };
@@ -2502,7 +2557,7 @@ impl SceneState {
 		if !self.terrain_data_table.contains_key(&key) {
 			let bytes = self.read_bytes(file)?;
 			let data = TerrainData::create_from_bytes(&bytes).ok_or_else(|| format!("Scene3D: 지형 {} 을(를) 읽지 못했다. (지형 자료의 꼴이 아니거나 깨졌다)", file))?;
-			self.terrain_data_table.insert(key.clone(), SceneTerrainData { file: String::from(file), data: Rc::new(RefCell::new(data)), count: 0, is_edited: false });
+			self.terrain_data_table.insert(key.clone(), SceneFieldData { file: String::from(file), data: Rc::new(RefCell::new(data)), count: 0, is_edited: false });
 		}
 		let data_entry = self.terrain_data_table.get_mut(&key).ok_or("Scene3D: 지형 자료가 없다.")?;
 		data_entry.count += 1;
@@ -2524,6 +2579,234 @@ impl SceneState {
 		if !is_edited || self.read_terrain_data_key(&file) != key {
 			self.terrain_data_table.remove(key);
 		}
+	}
+
+	//==============================================================================
+	/// 뿌리기 자료 꺼내기. (같은 파일은 하나를 나눠 쓴다, 다 쓰면 release_foliage_data)
+	//==============================================================================
+	fn acquire_foliage_data(&mut self, file: &str) -> Result<SceneFoliage, String> {
+		let key = self.read_terrain_data_key(file);
+		if !self.foliage_data_table.contains_key(&key) {
+			let bytes = self.read_bytes(file)?;
+			let data = FoliageData::create_from_bytes(&bytes).ok_or_else(|| format!("Scene3D: 뿌리기 {} 을(를) 읽지 못했다. (뿌리기 자료의 꼴이 아니거나 깨졌다)", file))?;
+			self.foliage_data_table.insert(key.clone(), SceneFieldData { file: String::from(file), data: Rc::new(RefCell::new(data)), count: 0, is_edited: false });
+		}
+		let data_entry = self.foliage_data_table.get_mut(&key).ok_or("Scene3D: 뿌리기 자료가 없다.")?;
+		data_entry.count += 1;
+		Ok(SceneFoliage::new(key, Rc::clone(&data_entry.data)))
+	}
+
+	//==============================================================================
+	/// 뿌리기 자료 놓기. (지형 자료와 같은 규칙)
+	//==============================================================================
+	fn release_foliage_data(&mut self, key: &str) {
+		let Some(data_entry) = self.foliage_data_table.get_mut(key) else {
+			return;
+		};
+		data_entry.count -= 1;
+		if data_entry.count > 0 {
+			return;
+		}
+		let (is_edited, file) = (data_entry.is_edited, data_entry.file.clone());
+		if !is_edited || self.read_terrain_data_key(&file) != key {
+			self.foliage_data_table.remove(key);
+		}
+	}
+
+	//==============================================================================
+	/// 뿌리기를 문서에 맞출 계획 짓기. (종류마다 단계의 모형과 재질을 읽고 새 메시를 올린다, 아직 걸지 않는다)
+	///
+	/// # 인자
+	/// - `data`: 물체의 값.
+	/// - `placed_id`: 메시를 이어 쓸 물체의 번호. (없으면 None)
+	//==============================================================================
+	fn load_foliage_plan(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, data: &Value, placed_id: Option<u64>) -> Result<SceneFoliagePlan, String> {
+		let mut plan: SceneFoliagePlan = Vec::new();
+		for (type_index, foliage_type) in read_foliage_types(read_group(data, "foliage")).iter().enumerate() {
+			plan.push(Vec::new());
+			for (level_index, level) in read_foliage_levels(foliage_type).iter().enumerate() {
+				match self.load_foliage_level(gl, renderer, data, level, (placed_id, type_index, level_index)) {
+					Ok(level_plan) => {
+						plan[type_index].push(level_plan);
+					}
+					Err(error_message) => {
+						self.release_foliage_plan(gl, renderer, plan);
+						return Err(error_message);
+					}
+				}
+			}
+		}
+		Ok(plan)
+	}
+
+	//==============================================================================
+	/// 단계 하나의 계획 짓기. (place 는 메시를 이어 쓸 물체의 번호와 종류와 단계의 번호)
+	//==============================================================================
+	fn load_foliage_level(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, data: &Value, level: &Value, place: (Option<u64>, usize, usize)) -> Result<SceneFoliageLevelPlan, String> {
+		let material_name = read_text(level, "material");
+		let model_file = read_text(level, "model");
+		let key = match model_file {
+			Some(model_file) => format!("model:{}", self.read_terrain_data_key(model_file)),
+			None => format!("mesh:{}", storagetext::stringify_json(read_group(level, "mesh"), &JsonSurrogateTable::new())),
+		};
+		let is_mesh_kept = place.0.and_then(|placed_id| self.find_record(placed_id)).and_then(|record| record.source.foliage.as_ref()).is_some_and(|foliage| foliage.has_level_mesh(place.1, place.2, &key));
+		let mut level_plan = SceneFoliageLevelPlan { key: key.clone(), model_key: None, part_list: Vec::new(), options_list: Vec::new() };
+		let result = match model_file {
+			Some(model_file) => {
+				self.acquire_model(gl, renderer, &key, &join_scene_path("", model_file), false)?;
+				level_plan.model_key = Some(key.clone());
+				self.load_foliage_model(gl, renderer, &key, material_name, is_mesh_kept, &mut level_plan)
+			}
+			None => {
+				let options = match material_name {
+					Some(material_name) => self.read_material_options(gl, renderer, material_name, None)?,
+					None => self.read_default_mesh_options(),
+				};
+				level_plan.options_list.push(options);
+				if is_mesh_kept { Ok(()) } else { create_foliage_mesh_part(gl, renderer, read_group(level, "mesh")).map(|part| level_plan.part_list.push(part)) }
+			}
+		};
+		if let Err(error_message) = result {
+			self.release_foliage_plan(gl, renderer, vec![vec![level_plan]]);
+			return Err(error_message);
+		}
+		for options in &mut level_plan.options_list {
+			apply_draw_options(&mut options.values, read_group(data, "drawOptions"), COMMON_DRAW_OPTION_TABLE, &SceneTextureTable::new());
+		}
+		Ok(level_plan)
+	}
+
+	//==============================================================================
+	/// 모형인 단계의 부분과 그리기 꼴. (드로어블마다 하나)
+	//==============================================================================
+	fn load_foliage_model(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, model_key: &str, material_name: Option<&str>, is_mesh_kept: bool, level_plan: &mut SceneFoliageLevelPlan) -> Result<(), String> {
+		self.refresh_rest_model(model_key);
+		let model_entry = &self.model_table[model_key];
+		if !is_mesh_kept {
+			level_plan.part_list = Foliage3D::create_model_parts(gl, renderer, model_entry.rest_model.as_ref().unwrap_or(&model_entry.source))?;
+		}
+		for drawable in read_scene_drawables(&model_entry.source) {
+			level_plan.options_list.push(match material_name {
+				Some(material_name) => self.read_material_options(gl, renderer, material_name, Some((model_key, &drawable)))?,
+				None => SceneDrawOptions::default(),
+			});
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 걸지 않은 뿌리기 계획 놓기. (올린 메시와 모형)
+	//==============================================================================
+	fn release_foliage_plan(&mut self, gl: &GlContext, renderer: &ToonRenderer, plan: SceneFoliagePlan) {
+		let model_key_list = list_plan_model_keys(&plan);
+		delete_plan_meshes(gl, renderer, plan);
+		model_key_list.iter().for_each(|model_key| self.release_model(gl, renderer, model_key));
+	}
+
+	//==============================================================================
+	/// 기본 자세로 서 있는 인스턴스 짓기. (모형마다 하나, 있으면 그대로)
+	//==============================================================================
+	fn refresh_rest_model(&mut self, model_key: &str) {
+		if let Some(model_entry) = self.model_table.get_mut(model_key).filter(|model_entry| model_entry.rest_model.is_none()) {
+			model_entry.rest_model = model_entry.source.create_instance().ok().map(|mut rest_model| {
+				rest_model.apply_pose(&[]);
+				rest_model
+			});
+		}
+	}
+
+	//==============================================================================
+	/// 고친 뿌리기 자료를 경계에 옮기기. (그리기는 자료의 바뀐 칸을 프레임마다 스스로 올린다, SceneObject3D 가 부른다)
+	///
+	/// # 인자
+	/// - `record_id`: 뿌리기인 물체의 번호. (뿌리기가 아니면 하지 않는다)
+	//==============================================================================
+	fn update_object_foliage(&mut self, record_id: u64) {
+		let Some(key) = self.find_record(record_id).and_then(|record| record.source.foliage.as_ref()).map(|foliage| String::from(foliage.get_data_key())) else {
+			return;
+		};
+		if let Some(data_entry) = self.foliage_data_table.get_mut(&key) {
+			data_entry.is_edited = true;
+		}
+		for record in &mut self.record_list {
+			if let Some(foliage) = record.source.foliage.as_ref().filter(|foliage| foliage.get_data_key() == key) {
+				record.source.rest_bounds = foliage.read_bounds();
+				record.is_layout_dirty = true;
+				self.is_layout_dirty = true;
+			}
+		}
+		self.is_probe_dirty = true;
+	}
+
+	//==============================================================================
+	/// 뿌리기를 심는 면의 물체의 차례. (없으면 None)
+	//==============================================================================
+	fn find_surface_index(&self, record: &SceneRecord) -> Option<usize> {
+		read_foliage_surface_name(&record.data).and_then(|surface_name| self.find_record_index(surface_name))
+	}
+
+	//==============================================================================
+	/// 뿌리기를 심을 면 짓기. (뿌리기의 좌표로 읽는다, SceneObject3D 가 부른다)
+	//==============================================================================
+	fn create_object_foliage_surface(&mut self, gl: &GlContext, record_id: u64) -> Option<Box<dyn FoliageSurface>> {
+		self.refresh_layout();
+		let record = self.find_record(record_id).filter(|record| record.source.foliage.is_some())?;
+		let origin = read_matrix_position(&record.world_matrix);
+		let surface_index = self.find_surface_index(record)?;
+		let surface_record = &self.record_list[surface_index];
+		if let Some(terrain) = &surface_record.source.terrain {
+			let surface_origin = read_matrix_position(&surface_record.world_matrix);
+			return Some(Box::new(SceneTerrainSurface { data: Rc::clone(terrain.get_data()), offset: std::array::from_fn(|axis| origin[axis] - surface_origin[axis]) }));
+		}
+		let mut triangles_list: Vec<Vec<f64>> = Vec::new();
+		for part_index in surface_index..=surface_index + surface_record.part_count {
+			let mut matrix = Matrix4::create_translation(-origin[0], -origin[1], -origin[2]);
+			matrix.multiply(&self.record_list[part_index].model_matrix);
+			let part = &mut self.record_list[part_index];
+			if part.source.mesh.is_some() {
+				let geometry = create_scene_geometry(read_group(&part.data, "mesh"));
+				triangles_list.push(transform_triangles(&geometry.positions, &geometry.indices, matrix.get_elements()));
+			}
+			else if part.is_rest_model_drawn() {
+				let model_key = part.source.model_key.clone().unwrap_or_default();
+				self.refresh_rest_model(&model_key);
+				if let Some(rest_model) = self.model_table.get(&model_key).and_then(|model_entry| model_entry.rest_model.as_ref()) {
+					triangles_list.extend(read_model_triangles(rest_model, matrix.get_elements()));
+				}
+			}
+			else {
+				part.refresh_pose(gl, &self.model_table);
+				if let Some(model) = &part.source.model {
+					triangles_list.extend(read_model_triangles(model, matrix.get_elements()));
+				}
+			}
+		}
+		if triangles_list.is_empty() { None } else { Some(Box::new(SceneTriangleSurface::new(&triangles_list))) }
+	}
+
+	//==============================================================================
+	/// 심은 것을 땅에 다시 붙이기. (SceneObject3D 가 부른다)
+	///
+	/// # 인자
+	/// - `record_id`: 뿌리기인 물체의 번호.
+	/// - `region`: 바뀐 지형 높이의 네모. (None 이면 모두)
+	///
+	/// # 돌려줌
+	/// 바뀐 것. (없으면 None)
+	//==============================================================================
+	fn snap_object_foliage(&mut self, gl: &GlContext, record_id: u64, region: Option<TerrainRegion>) -> Option<FoliageChange> {
+		let surface = self.create_object_foliage_surface(gl, record_id)?;
+		let record = self.find_record(record_id)?;
+		let surface_record = &self.record_list[self.find_surface_index(record)?];
+		let area = region.zip(surface_record.source.terrain.as_ref()).map(|(region, terrain)| {
+			let (origin, surface_origin) = (read_matrix_position(&record.world_matrix), read_matrix_position(&surface_record.world_matrix));
+			let area = FoliageData::read_terrain_area(&terrain.get_data().borrow(), &region);
+			FoliageArea { x: area.x - (origin[0] - surface_origin[0]), z: area.z - (origin[2] - surface_origin[2]), ..area }
+		});
+		let data = Rc::clone(record.source.foliage.as_ref()?.get_data());
+		let change = data.borrow_mut().snap_to_surface(&*surface, area.as_ref(), None)?;
+		self.update_object_foliage(record_id);
+		Some(change)
 	}
 
 	//==============================================================================
@@ -2631,7 +2914,10 @@ impl SceneState {
 			}
 		}
 		if let Err(error_message) = result.and_then(|_| self.check_part_names(expansion_list.iter().chain(loaded_list.iter().filter_map(|loaded| loaded.expansion.as_ref())))) {
-			for loaded in loaded_list {
+			for mut loaded in loaded_list {
+				if let Some(foliage_plan) = loaded.drawing.foliage_plan.take() {
+					self.release_foliage_plan(gl, renderer, foliage_plan);
+				}
 				if let Some(source) = loaded.source {
 					self.release_source(gl, renderer, source);
 				}
@@ -2645,6 +2931,7 @@ impl SceneState {
 		for SceneLoadedObject { record_id, source, drawing, expansion } in loaded_list {
 			expansion_list.extend(expansion);
 			let mut previous_source = None;
+			let mut previous_model_key_list = Vec::new();
 			if let Some(record) = self.find_record_mut(record_id) {
 				if let Some(source) = source {
 					previous_source = Some(std::mem::replace(&mut record.source, source));
@@ -2656,9 +2943,15 @@ impl SceneState {
 					terrain_result = terrain_result.and(terrain.apply(gl, renderer, read_group(&record.data, "terrain"), &terrain_plan));
 					record.source.rest_bounds = terrain.get_terrain().map(Terrain3D::get_bounds);
 				}
+				if let (Some(foliage_plan), Some(foliage)) = (record.drawing.foliage_plan.take(), record.source.foliage.as_mut()) {
+					previous_model_key_list = foliage.list_model_keys();
+					foliage.apply(gl, renderer, read_group(&record.data, "foliage"), foliage_plan);
+					record.source.rest_bounds = foliage.read_bounds();
+				}
 				record.is_pose_dirty = true;
 				record.is_layout_dirty = true;
 			}
+			previous_model_key_list.iter().for_each(|model_key| self.release_model(gl, renderer, model_key));
 			if let Some(previous_source) = previous_source {
 				self.release_source(gl, renderer, previous_source);
 			}
@@ -2766,6 +3059,7 @@ impl SceneState {
 			part.root_id = Some(root.0);
 			part.part_name = read_part_name(read_scene_name(object));
 			part.part_parent_name = read_text(object, "parent").map_or_else(|| String::from(owner_name), read_part_name);
+			part.part_surface_name = read_foliage_surface_name(object).map_or(String::new(), read_part_name);
 			part.write_part_name(read_scene_name(root.1), read_lightmap_name(root.1));
 			part.object_name = Rc::new(SceneObjectName { name: String::from(part.get_name()), next: OnceCell::new() });
 			let part_name = part.part_name.clone();
@@ -2918,6 +3212,10 @@ impl SceneState {
 					let terrain = self.acquire_terrain_data(read_text(read_group(data, "terrain"), "file").unwrap_or(""))?;
 					SceneObjectSource { terrain: Some(terrain), source_key, ..SceneObjectSource::default() }
 				}
+				None if source_key.starts_with("foliage:") => {
+					let foliage = self.acquire_foliage_data(read_text(read_group(data, "foliage"), "file").unwrap_or(""))?;
+					SceneObjectSource { foliage: Some(foliage), source_key, ..SceneObjectSource::default() }
+				}
 				None => {
 					let (mesh, rest_bounds) = self.acquire_mesh(gl, renderer, &source_key, data)?;
 					SceneObjectSource { mesh: Some(mesh), rest_bounds, source_key, ..SceneObjectSource::default() }
@@ -2950,6 +3248,21 @@ impl SceneState {
 				if let (Some(terrain_plan), Some(terrain)) = (drawing.terrain_plan.take(), new_source.terrain.as_mut()) {
 					terrain.apply(gl, renderer, &terrain_settings, &terrain_plan)?;
 					new_source.rest_bounds = terrain.get_terrain().map(Terrain3D::get_bounds);
+				}
+			}
+			if source.as_ref().or_else(|| self.find_record(record_id).map(|record| &record.source)).is_some_and(|drawn_source| drawn_source.foliage.is_some()) {
+				let foliage_plan = self.load_foliage_plan(gl, renderer, data, if source.is_some() { None } else { Some(record_id) })?;
+				match source.as_mut().and_then(|new_source| new_source.foliage.as_mut()) {
+					Some(foliage) => {
+						foliage.apply(gl, renderer, read_group(data, "foliage"), foliage_plan);
+						let rest_bounds = foliage.read_bounds();
+						if let Some(new_source) = source.as_mut() {
+							new_source.rest_bounds = rest_bounds;
+						}
+					}
+					None => {
+						drawing.foliage_plan = Some(foliage_plan);
+					}
 				}
 			}
 			Ok(drawing)
@@ -3038,13 +3351,7 @@ impl SceneState {
 			return Ok(SceneObjectDrawing { is_shadow_caster: read_boolean(object_settings, "castsShadow") != Some(false), options: complete_options(SceneDrawOptions::default()), ..SceneObjectDrawing::default() });
 		};
 		let source = &self.model_table[model_key].source;
-		let node_list = source.get_node_list();
-		let drawable_list: Vec<SceneDrawable> = source.get_drawable_list().iter().map(|drawable| SceneDrawable {
-			material_name: drawable.material_name.clone(),
-			node_name: drawable.node_index.and_then(|node_index| node_list.get(node_index)).map_or(String::new(), |node| node.name.clone()),
-			material_index: drawable.mesh_description.material_index,
-			material: drawable.material.clone(),
-		}).collect();
+		let drawable_list = read_scene_drawables(source);
 		let override_list = read_group(data, "drawableMaterials").as_array().map_or(&[][..], Vec::as_slice);
 		let mut drawing = SceneObjectDrawing { is_order_fixed, is_uv_transform_given: read_given(object_settings, "uvTransform").is_some(), ..SceneObjectDrawing::default() };
 		for (drawable_index, drawable) in drawable_list.iter().enumerate() {
@@ -3098,6 +3405,12 @@ impl SceneState {
 			let data_key = String::from(terrain.get_data_key());
 			terrain.destroy(gl, renderer);
 			self.release_terrain_data(&data_key);
+		}
+		if let Some(foliage) = source.foliage.take() {
+			let (data_key, model_key_list) = (String::from(foliage.get_data_key()), foliage.list_model_keys());
+			foliage.destroy(gl, renderer);
+			model_key_list.iter().for_each(|model_key| self.release_model(gl, renderer, model_key));
+			self.release_foliage_data(&data_key);
 		}
 		if source.mesh.take().is_some() && self.mesh_table.get(&source.source_key).is_some_and(|mesh_entry| Rc::strong_count(&mesh_entry.mesh) == 1) {
 			if let Some(mesh) = self.mesh_table.remove(&source.source_key).and_then(|mesh_entry| Rc::try_unwrap(mesh_entry.mesh).ok()) {
@@ -3207,13 +3520,15 @@ impl SceneState {
 		if let Some([x, y, z]) = read_vector(&record.data, "scale") {
 			world_matrix.scale(x, y, z);
 		}
-		if read_given(&record.data, "terrain").is_some() {
-			// 지형은 옮기기만 한다. (부모가 돌거나 커도 그 자리에 곧게 놓인다)
-			let elements = world_matrix.get_elements();
-			world_matrix = Matrix4::create_translation(elements[12] as f64, elements[13] as f64, elements[14] as f64);
+		if read_given(&record.data, "terrain").is_some() || read_given(&record.data, "foliage").is_some() {
+			// 지형과 뿌리기는 옮기기만 한다. (부모가 돌거나 커도 그 자리에 곧게 놓인다)
+			let [x, y, z] = read_matrix_position(&world_matrix);
+			world_matrix = Matrix4::create_translation(x, y, z);
 			if let Some(terrain) = record.source.terrain.as_mut().and_then(SceneTerrain::get_terrain_mut) {
-				let elements = world_matrix.get_elements();
-				terrain.set_position(elements[12] as f64, elements[13] as f64, elements[14] as f64);
+				terrain.set_position(x, y, z);
+			}
+			if let Some(foliage) = record.source.foliage.as_mut() {
+				foliage.get_foliage_mut().set_position(x, y, z);
 			}
 		}
 		record.world_matrix = world_matrix;
@@ -3531,15 +3846,20 @@ impl SceneState {
 		}
 		match result {
 			Ok(()) => {
+				let mut foliage_result = Ok(());
 				for record in self.record_list.iter_mut().filter(|record| record.is_shown) {
 					record.refresh_pose(gl, &self.model_table);
-					if let Some(model_entry) = record.source.model_key.as_ref().filter(|_| record.is_rest_model_drawn()).and_then(|model_key| self.model_table.get_mut(model_key)).filter(|model_entry| model_entry.rest_model.is_none()) {
-						model_entry.rest_model = model_entry.source.create_instance().ok().map(|mut rest_model| {
-							rest_model.apply_pose(&[]);
-							rest_model
-						});
+					if let Some(foliage) = record.source.foliage.as_mut() {
+						let data = Rc::clone(foliage.get_data());
+						foliage.get_foliage_mut().set_time(Some(self.elapsed_time));
+						foliage_result = foliage_result.and(foliage.get_foliage_mut().update(gl, renderer, &data.borrow(), &self.camera.borrow()));
 					}
 				}
+				if let Err(error_message) = foliage_result {
+					self.report_error(error_message);
+				}
+				let rest_model_key_list: Vec<String> = self.record_list.iter().filter(|record| record.is_shown && record.is_rest_model_drawn()).filter_map(|record| record.source.model_key.as_ref()).filter(|model_key| self.model_table.get(*model_key).is_some_and(|model_entry| model_entry.rest_model.is_none())).cloned().collect();
+				rest_model_key_list.iter().for_each(|model_key| self.refresh_rest_model(model_key));
 				renderer.clear_screen_rect();
 				renderer.set_frame_time(self.elapsed_time);
 				self.draw_records(gl, renderer, output_framebuffer, output_viewport, is_overlay);
@@ -3999,7 +4319,7 @@ impl SceneObject3D {
 	///
 	/// # 인자
 	/// - `gl`: 씬을 지은 GL 컨텍스트.
-	/// - `values`: 고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, terrain, model, isMtoonFollowed, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)
+	/// - `values`: 고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, terrain, foliage, model, isMtoonFollowed, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)
 	///
 	/// # 돌려줌
 	/// 고침의 손잡이. (꼴이 틀렸거나 그 자리에서 읽지 못하면 Err)
@@ -4057,7 +4377,7 @@ impl SceneObject3D {
 	/// 고침의 손잡이. (그 자리에서 읽지 못하면 앞의 모형을 두고 Err)
 	//==============================================================================
 	pub fn set_model(&self, gl: &GlContext, file: Option<&str>, bytes: Option<&[u8]>) -> Result<SceneTask3D, String> {
-		let values = serde_json::json!({ "prefab": null, "terrain": null, "model": file, "mesh": null, "animation": null, "morphWeights": null });
+		let values = serde_json::json!({ "prefab": null, "terrain": null, "foliage": null, "model": file, "mesh": null, "animation": null, "morphWeights": null });
 		self.change(gl, &values, file.zip(bytes))
 	}
 
@@ -4303,6 +4623,119 @@ impl SceneObject3D {
 	//==============================================================================
 	pub fn update_terrain_weights_in(&self, gl: &GlContext, region: TerrainRegion) -> Result<(), String> {
 		self.state.borrow_mut().update_object_terrain(gl, self.record_id, Some(region), false)
+	}
+
+	//==============================================================================
+	/// 그리는 뿌리기 반환. (물체의 foliage, 광선으로 하나 집기와 그린 수 같은 것을 볼 때)
+	///
+	/// # 돌려줌
+	/// 뿌리기. (뿌리기가 아니거나 아직 읽는 중이면 None, 씬의 것이고 고친 값은 문서에 담기지 않는다)
+	//==============================================================================
+	pub fn get_foliage(&self) -> Option<Ref<'_, Foliage3D>> {
+		self.state.borrow_mut().refresh_layout();
+		Ref::filter_map(self.state.borrow(), |state| state.find_record(self.record_id).and_then(|record| record.source.foliage.as_ref()).map(SceneFoliage::get_foliage)).ok()
+	}
+
+	//==============================================================================
+	/// 뿌리기 자료 반환. (심은 것과 종류의 심는 값, 같은 파일을 쓰는 물체는 하나를 나눠 쓴다, 자리는 물체의 자리에서 잰다)
+	/// - 고친 뒤에는 update_foliage 를 부른다. 고친 것은 씬의 글이 아니라 write_bytes 로 낸 뿌리기 파일에 담긴다.
+	///
+	/// # 돌려줌
+	/// 뿌리기 자료. (뿌리기가 아니거나 아직 읽는 중이면 None)
+	//==============================================================================
+	pub fn get_foliage_data(&self) -> Option<Rc<RefCell<FoliageData>>> {
+		self.read_record(|record| record.source.foliage.as_ref().map(|foliage| Rc::clone(foliage.get_data()))).flatten()
+	}
+
+	//==============================================================================
+	/// 고친 뿌리기 자료 알리기. (같은 자료를 쓰는 물체 모두, 물체와 장면의 경계 상자도 다시 잰다)
+	///
+	/// # 예제
+	/// 게임 중에 풀을 심고 지나간 자리는 지우기
+	/// ```rust
+	/// use serde_json::json;
+	/// use vanilla::{FoliageBrush, FoliageData, FoliageLevel, FoliageType, GlContext, Scene3D, Scene3DOptions};
+	///
+	/// fn plant_field(gl: &GlContext) -> Result<(), String> {
+	/// 	let mut grass = FoliageType::new("Grass");
+	/// 	grass.levels.push(FoliageLevel::new("", 40.0));
+	/// 	grass.density = 4.0;
+	/// 	let mut foliage_data = FoliageData::create(32.0).ok_or("wrong size")?;
+	/// 	foliage_data.add_type(&grass);
+	/// 	let scene = Scene3D::new(gl, Scene3DOptions::default())?;
+	/// 	scene.set_file_bytes("field.foliage", Some(foliage_data.write_bytes()));
+	/// 	scene.add_object(gl, json!({ "name": "ground", "mesh": { "type": "plane", "width": 20, "depth": 20 } }))?;
+	/// 	let field = scene.add_object(gl, json!({ "name": "field", "foliage": { "file": "field.foliage", "surface": "ground", "types": [{ "levels": [{ "mesh": { "type": "grassTuft" } }] }] } }))?;
+	/// 	let surface = field.create_foliage_surface(gl).ok_or("no ground")?;
+	/// 	let field_data = field.get_foliage_data().ok_or("no foliage")?;
+	/// 	field_data.borrow_mut().scatter(0, &FoliageBrush::new(0.0, 0.0, 6.0), &*surface);
+	/// 	field_data.borrow_mut().erase(&FoliageBrush::new(0.0, 0.0, 1.0), None);
+	/// 	field.update_foliage();
+	/// 	assert!(field.get_bounds().is_some());
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn update_foliage(&self) {
+		self.state.borrow_mut().update_object_foliage(self.record_id);
+	}
+
+	//==============================================================================
+	/// 뿌리기를 심을 면 짓기. (foliage 의 surface 가 가리키는 지형이나 물체, FoliageData 의 scatter 와 place_instance 와 snap_to_surface 에 준다)
+	/// - 뿌리기의 좌표로 읽는다. 지형은 지금 높이를 그때그때 읽고, 모형과 도형은 지금 놓인 모습을 담아 둔다. (옮겼으면 다시 짓는다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	///
+	/// # 돌려줌
+	/// 면. (surface 를 적지 않았거나 그 물체가 없거나 아직 읽는 중이면 None)
+	//==============================================================================
+	pub fn create_foliage_surface(&self, gl: &GlContext) -> Option<Box<dyn FoliageSurface>> {
+		self.state.borrow_mut().create_object_foliage_surface(gl, self.record_id)
+	}
+
+	//==============================================================================
+	/// 심은 것 모두를 땅에 다시 붙이기. (땅이 된 물체를 옮긴 뒤, update_foliage 까지 한다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	///
+	/// # 돌려줌
+	/// 바뀐 것. (FoliageData::snap_to_surface 의 결과, revert_change 로 되돌린다, 없으면 None)
+	//==============================================================================
+	pub fn snap_foliage(&self, gl: &GlContext) -> Option<FoliageChange> {
+		self.state.borrow_mut().snap_object_foliage(gl, self.record_id, None)
+	}
+
+	//==============================================================================
+	/// 바뀐 네모 위에 심은 것만 땅에 다시 붙이기. (지형을 깎은 뒤, update_foliage 까지 한다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `region`: 바뀐 지형 높이의 네모. (TerrainData 의 편집 함수가 돌려준 것)
+	///
+	/// # 돌려줌
+	/// 바뀐 것. (snap_foliage 와 같다)
+	///
+	/// # 예제
+	/// 언덕을 올리면 그 위의 풀이 따라 오르기
+	/// ```rust
+	/// use vanilla::{GlContext, SceneObject3D, TerrainBrush};
+	///
+	/// fn raise_hill(gl: &GlContext, ground: &SceneObject3D, field: &SceneObject3D) {
+	/// 	let Some(terrain_data) = ground.get_terrain_data() else {
+	/// 		return;
+	/// 	};
+	/// 	let region = terrain_data.borrow_mut().raise_heights(&TerrainBrush::new(20.0, 20.0, 4.0));
+	/// 	if let Some(region) = region {
+	/// 		ground.update_terrain_heights_in(gl, region);
+	/// 		field.snap_foliage_in(gl, region);
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn snap_foliage_in(&self, gl: &GlContext, region: TerrainRegion) -> Option<FoliageChange> {
+		self.state.borrow_mut().snap_object_foliage(gl, self.record_id, Some(region))
 	}
 
 	//==============================================================================

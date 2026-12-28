@@ -10,6 +10,7 @@ use crate::core::graphic::GlFramebuffer;
 use crate::graphics3d::scene3d::{Scene3D, SceneFileFetcher, SceneFileSource};
 use crate::graphics3d::scene3dfbx::tests::{create_pattern_png, create_test_fbx, TestFbxOptions};
 use crate::graphics3d::scene3ddocument::{parse_scene_text, SceneSection3D};
+use crate::graphics3d::foliagedata::FoliageBrush;
 use crate::graphics3d::terraindata::TerrainBrush;
 use crate::GlContext;
 use serde_json::{json, Value};
@@ -431,6 +432,10 @@ fn restored_context_rebuilds_the_same_screen() {
 	let ground = scene.add_object(gl, json!({ "name": "field", "position": [-16, -1.5, -12], "terrain": { "file": "tests/assets/terraindata.bin", "layers": [{ "baseColorTexture": "examples/assets/atlas/icons.png" }], "textureSize": 32 } })).expect("지형");
 	let height_region = ground.get_terrain_data().expect("지형 자료").borrow_mut().raise_heights(&TerrainBrush::new(16.0, 12.0, 6.0)).expect("네모");
 	ground.update_terrain_heights_in(gl, height_region);
+	// 게임 중에 지운 뿌리기.
+	let meadow = scene.add_object(gl, json!({ "name": "meadow", "parent": "field", "foliage": { "file": "tests/assets/foliagedata.bin", "surface": "field", "types": [{ "levels": [{ "mesh": { "type": "grassTuft" } }, { "mesh": { "type": "crossPlane" } }] }, { "levels": [{ "model": "examples/assets/ancientmountain/fox.glb" }] }] } })).expect("뿌리기");
+	meadow.get_foliage_data().expect("뿌리기 자료").borrow_mut().erase(&FoliageBrush::new(8.0, 8.0, 3.0), None);
+	meadow.update_foliage();
 	scene.add_object(gl, json!({ "name": "actor", "model": "examples/assets/toonshading/VRM1_Constraint_Twist_Sample.vrm", "isMtoonFollowed": true, "position": [0.6, 0, 0] })).expect("모형");
 	let pixels = draw_scene(gl, framebuffer, &scene);
 	let text = scene.to_json_text();
