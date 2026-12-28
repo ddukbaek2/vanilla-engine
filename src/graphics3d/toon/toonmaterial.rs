@@ -67,6 +67,7 @@
 //! ```
 //! <!-- image: toon-material.webp -->
 //==============================================================================
+use crate::graphics3d::toon::toonuvmotion::ToonUvMotion;
 use crate::graphics3d::materialbase::{CullMode, MaterialBase};
 
 pub use crate::graphics3d::renderer3d::{ToonInstanceAttribute, TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION, TOON_INSTANCE_LINE_ID_LOCATION, TOON_INSTANCE_LINE_ID_NAME, TOON_INSTANCE_MATRIX_NAME, TOON_INSTANCE_TINT_NAME, TOON_MAXIMUM_INSTANCE_ATTRIBUTES};
@@ -396,6 +397,8 @@ pub struct ToonMaterialChunks {
 pub struct ToonMaterial {
 	/// 번호, 이름, 조각과 재질 상태, 샘플러 수. (원본은 MaterialBase 를 상속한다, 면 버리기 처음 값 Back, 안개 받음 처음 값 false)
 	material_base: MaterialBase,
+	/// 텍스처 좌표의 움직임. (주지 않았으면 None)
+	uv_motion: Option<ToonUvMotion>,
 }
 
 impl ToonMaterial {
@@ -411,7 +414,7 @@ impl ToonMaterial {
 	pub fn new(chunks: ToonMaterialChunks) -> ToonMaterial {
 		let material_base = MaterialBase::new(chunks);
 		material_base.initialize_defaults(CullMode::Back, false);
-		ToonMaterial { material_base }
+		ToonMaterial { material_base, uv_motion: None }
 	}
 
 	//==============================================================================
@@ -434,6 +437,42 @@ impl ToonMaterial {
 	//==============================================================================
 	pub fn get_material_base(&self) -> &MaterialBase {
 		&self.material_base
+	}
+
+	//==============================================================================
+	/// 텍스처 좌표의 움직임 설정. (돌림과 움직임 마스크, 원본은 그리기 꼴의 uvMotion, 처음 값 None)
+	/// - 그리기 꼴의 uv_transform 의 배를 건 UV 를 돌린 뒤 그 옮김을 더한다. 바탕색, 빛남, 노멀 맵, 마스크, 그늘 색, 컨트롤 텍스처, 해칭과, 껍데기 바깥선의 텍스처, 알파 시험 그림자와 선의 판의 알파 시험이 같이 움직인다.
+	/// - 데칼, 라이트맵, 디졸브는 제 UV 그대로고 상자 투영에는 걸리지 않는다. 움직임을 든 재질의 그리기만 기능 비트 uvMotion 으로 그린다. (VRM MToon 의 UV Animation)
+	/// - 셰이더를 고르는 것은 번호라, 베낀(clone) 재질끼리는 프로그램을 같이 쓰면서 저마다 다르게 움직일 수 있다.
+	///
+	/// # 인자
+	/// - `uv_motion`: 움직임. (None 이면 끔)
+	///
+	/// # 예제
+	/// 한 셰이더로 서로 다르게 도는 두 재질
+	/// ```rust
+	/// use vanilla::{ToonMaterial, ToonMaterialChunks, ToonUvMotion};
+	///
+	/// let mut left_material = ToonMaterial::new(ToonMaterialChunks::default());
+	/// let mut right_material = left_material.clone();
+	/// left_material.set_uv_motion(Some(ToonUvMotion { rotation: 0.5, ..ToonUvMotion::default() }));
+	/// right_material.set_uv_motion(Some(ToonUvMotion { rotation: -0.5, ..ToonUvMotion::default() }));
+	/// assert_eq!(left_material.get_id(), right_material.get_id());
+	/// assert_eq!(right_material.get_uv_motion().map(|uv_motion| uv_motion.rotation), Some(-0.5));
+	/// ```
+	//==============================================================================
+	pub fn set_uv_motion(&mut self, uv_motion: Option<ToonUvMotion>) {
+		self.uv_motion = uv_motion;
+	}
+
+	//==============================================================================
+	/// 텍스처 좌표의 움직임 반환.
+	///
+	/// # 돌려줌
+	/// 움직임. (주지 않았으면 None)
+	//==============================================================================
+	pub fn get_uv_motion(&self) -> Option<ToonUvMotion> {
+		self.uv_motion
 	}
 
 	//==============================================================================

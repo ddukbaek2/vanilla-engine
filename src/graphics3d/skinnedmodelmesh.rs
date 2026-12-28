@@ -8,11 +8,13 @@
 //!   스킨 꼭짓점은 관절마다 옮긴 자리의 가중 평균이라 옮긴 구들을 두른 구 안에 늘 든다.
 //! - 그리기 꼴은 모형 전체의 꼴이나 드로어블마다의 꼴에 재질과 관절 행렬을 채운 것이다. (read_skinned_draw_options)
 //==============================================================================
+use crate::base::matrix4::Matrix4;
 use crate::core::colorspace::ColorSpace;
-use crate::core::graphic::GlBuffer;
+use crate::core::graphic::{GlBuffer, GlTexture, GlVertexArray};
 use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, VertexFormat, VertexInputBuilder};
-use crate::graphics3d::renderer3d::{float_slice_to_bytes, ToonMesh, ToonMorphTexture, NEXT_MESH_ID};
+use crate::graphics3d::renderer3d::{float_slice_to_bytes, read_outline_vertex_data, ToonMesh, ToonMorphTexture, NEXT_MESH_ID};
 use crate::graphics3d::skinnedmodel::{Drawable, MeshDescription, MorphTarget, SkinnedModel};
+use crate::graphics3d::toon::meshbuilder::MeshBuilder;
 use crate::graphics3d::toon::toonrenderer::ToonDrawOptions;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -96,6 +98,36 @@ pub(crate) struct JointBounds {
 	pub(crate) sphere_list: Vec<(usize, [f64; 3], f64)>,
 	/// 가중치 합이 1 에서 벗어난 가장 큰 값.
 	pub(crate) weight_error: f64,
+}
+
+//==============================================================================
+/// 메시 서술에 딸린 바깥선 껍데기의 꼴. (MToon 을 따르며 읽은 바깥선 재질의 프리미티브만, 원본 메시 서술의 outlineShell)
+/// - 원본은 메시 서술의 칸이다. 러스트는 낸 판의 MeshDescription 을 칸을 다 적어 짓는 코드가 그대로 돌게 서술과 같은 차례의 목록으로 따로 둔다.
+//==============================================================================
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutlineShell {
+	/// 굵기. (matrix 를 곱한 뒤의 길이)
+	pub(crate) width: f64,
+	/// 굵기를 재는 좌표로 옮기는 행렬. (스킨 없는 메시는 노드의 쉬는 월드 행렬, 스킨 메시는 단위 행렬)
+	pub(crate) matrix: Matrix4,
+}
+
+//==============================================================================
+/// 드로어블의 바깥선 껍데기. (자산이 쥐고 인스턴스가 나눠 쓴다, 원본 드로어블의 outlineVertexArray, outlineBuffer, outlineIndexBuffer, outlineIndexCount, outlineMorphTexture)
+/// - 껍데기의 점은 몸의 꼭짓점과 같은 차례라 관절, 가중치, UV 는 몸의 버퍼를 같이 읽고 자리와 번호 버퍼만 더 올린다.
+//==============================================================================
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DrawableOutline {
+	/// 버텍스 어레이.
+	pub(crate) vertex_array: GlVertexArray,
+	/// 꼭짓점마다 [바탕 자리 3, 미는 쪽 3].
+	pub(crate) buffer: GlBuffer,
+	/// 번호 버퍼. (u32)
+	pub(crate) index_buffer: GlBuffer,
+	/// 번호 수.
+	pub(crate) index_count: usize,
+	/// 노멀 델타를 뺀 모프 텍스처. (노멀 델타가 없으면 None 이고 몸의 텍스처를 같이 읽는다, 나눠 쓰는지는 드로어블의 is_morph_texture_shared 와 같다)
+	pub(crate) morph_texture: Option<GlTexture>,
 }
 
 //==============================================================================
@@ -217,16 +249,50 @@ pub(crate) fn read_morph_reach(morph_target_list: &[MorphTarget], vertex_count: 
 }
 
 //==============================================================================
+/// 메시 서술의 몸으로 바깥선 껍데기의 자료 짓기. (read_glb_arrays 가 짓는 껍데기와 같은 셈 MeshBuilder::add_triangle_shell, 점은 몸의 꼭짓점과 같은 차례, 원본 createOutlineShellData)
+/// - 굵기는 outline_shell 의 matrix 를 곱한 뒤의 길이다. 미는 쪽은 메시 좌표로 되돌려 담는다.
+/// - 돌려주는 것은 꼭짓점마다 [바탕 자리 3, 미는 쪽 3] 과 껍데기 번호다. (남은 세모가 없으면 None)
+//==============================================================================
+pub(crate) fn create_outline_shell_data(mesh_description: &MeshDescription, normals: &[f64], outline_shell: &OutlineShell) -> Option<(Vec<f32>, Vec<u32>)> {
+	let positions = &mesh_description.positions;
+	let vertex_count = positions.len() / 3;
+	let indices: Vec<u32> = match mesh_description.indices.as_ref() {
+		Some(indices) => {
+			(0..indices.len()).map(|position| indices.get(position) as u32).collect()
+		}
+		None => {
+			(0..vertex_count as u32).collect()
+		}
+	};
+	let mut builder = MeshBuilder::new();
+	builder.add_triangle_shell(positions, normals, &indices, &outline_shell.matrix, outline_shell.width, None, None);
+	let arrays = builder.read_arrays();
+	if arrays.outline_index_data.is_empty() {
+		return None;
+	}
+	let mut vertex_data = read_outline_vertex_data(&arrays.outline_vertex_data, &arrays.outline_base_data);
+	let inverse_elements = Matrix4::create_inverse(&outline_shell.matrix).elements.map(|value| value as f64);
+	for (vertex_index, vertex) in vertex_data.chunks_exact_mut(6).enumerate() {
+		let push: [f64; 3] = std::array::from_fn(|axis| vertex[3 + axis] as f64);
+		for axis in 0..3 {
+			vertex[axis] = positions[vertex_index * 3 + axis] as f32;
+			vertex[3 + axis] = (inverse_elements[axis] * push[0] + inverse_elements[4 + axis] * push[1] + inverse_elements[8 + axis] * push[2]) as f32;
+		}
+	}
+	Some((vertex_data, arrays.outline_index_data))
+}
+
+//==============================================================================
 /// 드로어블의 공통 길 모형 짓기. (인스턴스마다, Renderer3D::create_mesh 의 결과와 같은 타입, 버퍼와 버텍스 어레이는 자산의 것이라 지우지 않는다)
 /// - sync_drawable_mesh 로 모프 칸을, write_pose_bounds 로 경계 구를 채운다.
 //==============================================================================
-pub(crate) fn create_drawable_mesh(drawable: &Drawable, constant_attribute_buffer: GlBuffer, uv_component_count: usize) -> ToonMesh {
+pub(crate) fn create_drawable_mesh(drawable: &Drawable, outline: Option<&DrawableOutline>, constant_attribute_buffer: GlBuffer, uv_component_count: usize) -> ToonMesh {
 	ToonMesh {
 		mesh_id: NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed),
 		body_vertex_array: drawable.vertex_array,
 		body_index_count: if drawable.is_indexed { drawable.index_count } else { drawable.vertex_count } as i32,
-		outline_vertex_array: None,
-		outline_index_count: 0,
+		outline_vertex_array: outline.map(|outline| outline.vertex_array),
+		outline_index_count: outline.map_or(0, |outline| outline.index_count) as i32,
 		instance_buffer: constant_attribute_buffer,
 		buffer_list: Vec::new(),
 		is_skinned: true,
@@ -262,18 +328,22 @@ pub(crate) fn create_drawable_mesh(drawable: &Drawable, constant_attribute_buffe
 //==============================================================================
 /// 공통 길 모형의 모프 칸을 드로어블에 맞추기. (모프 텍스처를 올렸거나 타깃을 더했거나 가중치를 바꾼 뒤)
 //==============================================================================
-pub(crate) fn sync_drawable_mesh(mesh: &mut ToonMesh, drawable: &Drawable) {
+pub(crate) fn sync_drawable_mesh(mesh: &mut ToonMesh, drawable: &Drawable, outline: Option<&DrawableOutline>) {
 	mesh.morph_weights.clear();
 	mesh.morph_weights.extend_from_slice(&drawable.morph_weights);
 	let Some(texture) = drawable.morph_texture else {
 		mesh.morph = None;
+		mesh.outline_morph = None;
 		return;
 	};
 	let target_count = drawable.morph_target_list.len();
 	if mesh.morph.as_ref().is_some_and(|morph| morph.texture == texture && morph.target_count == target_count) {
 		return;
 	}
-	mesh.morph = Some(ToonMorphTexture { texture, texture_width: drawable.morph_texture_width as usize, rows_per_target: drawable.morph_rows_per_target as usize, first_vertex: 0, vertex_count: drawable.vertex_count, target_count });
+	let morph = ToonMorphTexture { texture, texture_width: drawable.morph_texture_width as usize, rows_per_target: drawable.morph_rows_per_target as usize, first_vertex: 0, vertex_count: drawable.vertex_count, target_count };
+	mesh.morph = Some(morph);
+	// 껍데기의 점은 몸의 꼭짓점과 같은 차례다. (노멀 델타가 있으면 그것을 뺀 텍스처로, 껍데기의 노멀 칸은 미는 쪽이다)
+	mesh.outline_morph = outline.map(|outline| ToonMorphTexture { texture: outline.morph_texture.unwrap_or(texture), ..morph });
 	mesh.morph_target_names = drawable.morph_target_list.iter().map(|morph_target| morph_target.name.clone()).collect();
 }
 

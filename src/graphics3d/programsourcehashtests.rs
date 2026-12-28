@@ -40,6 +40,7 @@ use crate::graphics3d::lightenvironment::ToonPointLight;
 use crate::graphics3d::litmaterial::{LitMaterial, LitMaterialOptions};
 use crate::graphics3d::multilevelbloomeffect::MultiLevelBloomEffect;
 use crate::graphics3d::shader::{IndirectMode, Shader, ShaderLibrary, ShaderPass, ShaderProgramRequest};
+use crate::graphics3d::screenoutline::{read_line_variant_sources, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_DOUBLE_SIDED, LINE_VARIANT_MATERIAL, LINE_VARIANT_MATERIAL_TARGET, LINE_VARIANT_MORPH, LINE_VARIANT_UV_MOTION};
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowMap};
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
 use crate::graphics3d::subsurfacescatteringeffect::SubsurfaceScatteringEffect;
@@ -302,6 +303,19 @@ fn program_source_hash_matches_table() {
 	let surface_coverage_bit = toon_shader.read_material_keyword_bit("surfaceCoverage");
 	add_sources(table, "toon/drawon/surfaceCoverage", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | surface_coverage_bit), light_feature_all, false)[..1], Some(&TOON_SET_NAMES));
 	add_sources(table, "toon/drawon/surfaceCoverageNormals", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | surface_coverage_bit | toon_shader.read_material_keyword_bit("parallax")), light_feature_all | toon_shader.read_scene_keyword_bit("rimShade") | toon_shader.read_scene_keyword_bit("lightmapDiffuse"), false)[..1], Some(&TOON_SET_NAMES));
+	// 텍스처 좌표의 움직임. (몸, 바깥선, 알파 시험 그림자 깊이, 알파 시험 선의 판이 같은 갈래를 켠다, 바깥선은 읽는 텍스처마다와 모두 켠 것, 바깥선 낱말 비트 32)
+	let uv_motion_bit = toon_shader.read_material_keyword_bit("uvMotion");
+	add_sources(table, "toon/uvmotion", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | uv_motion_bit), light_feature_all, true), Some(&TOON_SET_NAMES));
+	add_sources(table, "toon/uvmotiondissolve", &ToonRenderer::read_variant_program_sources(None, None, false, ColorSpace::Linear, true, Some(draw_feature_all | 16384 | uv_motion_bit | dissolve_bit), light_feature_all, true), Some(&TOON_SET_NAMES));
+	for (name, outline_mask) in [("width", 1), ("color", 2), ("basecolor", 4), ("all", outline_feature_all | 8)] {
+		add_sources(table, "toon/outlineon/uvmotion", &[ToonRenderer::read_outline_program_sources(None, None, gamma, false, false, outline_mask | 32)], Some(&[name]));
+	}
+	for (name, variant_index) in [("alphatest", LINE_VARIANT_ALPHA_TEST | LINE_VARIANT_UV_MOTION), ("all", LINE_VARIANT_MORPH | LINE_VARIANT_DISSOLVE | LINE_VARIANT_DOUBLE_SIDED | LINE_VARIANT_ALPHA_TEST | LINE_VARIANT_MATERIAL_TARGET | LINE_VARIANT_MATERIAL | LINE_VARIANT_UV_MOTION)] {
+		let (vertex_source, fragment_source) = read_line_variant_sources(variant_index);
+		add_sources(table, "screenoutline/uvmotion", &[(vertex_source.into_owned(), fragment_source.into_owned())], Some(&[name]));
+	}
+	// 림 들기. (림 갈래와 같이 켠 몸)
+	add_sources(table, "toon/lighton/rimLift", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all), light_feature_all | toon_shader.read_scene_keyword_bit("rimLift"), false)[..1], Some(&TOON_SET_NAMES));
 	// 가짜 그림자. (그림자 깊이의 글에 밀기와 색을 넣은 것)
 	add_sources(table, "toon/fakeshadow", &[ToonRenderer::read_fake_shadow_program_sources(None, None, gamma, false, false, false, false)], Some(&["default"]));
 	add_sources(table, "toon/fakeshadow", &[ToonRenderer::read_fake_shadow_program_sources(None, None, ColorSpace::Linear, false, false, false, false)], Some(&["linear"]));

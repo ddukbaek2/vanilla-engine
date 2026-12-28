@@ -408,14 +408,33 @@ impl Clone for LightEnvironment {
 
 impl LightEnvironment {
 	//==============================================================================
-	/// 다른 장면 빛의 값 베끼기. (번호는 그대로, 바뀜 차례 번호와 그림자 판 번호는 오른다, 렌더러가 품은 렌더러의 빛을 제 것과 맞출 때)
+	/// 다른 장면 빛의 값을 모두 베끼기. (값과 품질 따름, 그림자 판과 환경맵과 프로브와 라이트맵은 같은 것을 함께 쓴다)
+	/// - 물체마다 조금 다른 빛을 줄 때, 장면 빛을 베낀 뒤 다른 값만 고친다. 번호는 그대로이고 빛, 그림자, 환경의 판 번호가 오른다.
+	///
+	/// # 인자
+	/// - `source`: 베낄 장면 빛. (고치지 않는다)
+	///
+	/// # 예제
+	/// 장면 빛을 베껴 하늘색만 바꾸기
+	/// ```rust
+	/// use vanilla::LightEnvironment;
+	///
+	/// let mut scene_light = LightEnvironment::new();
+	/// scene_light.set_light([0.0, -1.0, 0.0], [1.0, 0.9, 0.8], [0.3, 0.3, 0.4], [0.1, 0.1, 0.1]);
+	/// let mut object_light = LightEnvironment::new();
+	/// object_light.copy_from(&scene_light);
+	/// object_light.set_light(object_light.get_sun_direction(), object_light.get_sun_color(), [0.5, 0.2, 0.2], object_light.get_ground_color());
+	/// assert_eq!(object_light.get_sun_color()[1], 0.9);
+	/// assert_eq!(scene_light.get_sky_color()[0], 0.3);
+	/// ```
 	//==============================================================================
-	pub(crate) fn copy_from(&mut self, source: &LightEnvironment) {
-		let (id, version, shadow_version) = (self.id, self.version.get(), self.shadow_version);
+	pub fn copy_from(&mut self, source: &LightEnvironment) {
+		let (id, version, shadow_version, environment_version) = (self.id, self.version.get(), self.shadow_version, self.environment_version);
 		*self = source.clone();
 		self.id = id;
 		self.version.set(version.max(source.version.get()) + 1);
 		self.shadow_version = shadow_version.max(source.shadow_version) + 1;
+		self.environment_version = environment_version.max(source.environment_version) + 1;
 	}
 
 	//==============================================================================
