@@ -15,12 +15,14 @@
 //! - 12. 묶어 그리기: 같은 도형과 같은 모형이 하나씩 그린 것과 바이트까지 같은 화면을 몇 번 안 되는 그리기로 낸다. 클립을 돌리는 물체는 따로 그린다.
 //! - 13. 이름과 차례: 이름을 바꾸면 부모와 카메라와 재질이 따라 바뀌고 화면은 그대로다. 읽지 못해 되돌린 값도 새 이름이다. 차례를 바꾸면 문서의 차례가 바뀐다.
 //! - 14. 표시: 태그와 사용자 데이터를 적고 고치고 찾고 저장한다.
+//! - 15. 프리팹: 놓은 화면이 손으로 적은 것과 바이트까지 같다. 경로와 재질과 이름과 상자, 저장, 이름과 차례 바꾸기, 원본 다시 읽기, 고리와 틀린 파일.
 //! - 받는 동안의 일과 9. 컨텍스트 잃음은 크레이트 안의 것을 써야 해서 src/graphics3d/scene3dtests.rs 다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test scene3d
 //==============================================================================
 use serde_json::{json, Value};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use vanilla::core::graphic::GlFramebuffer;
 use vanilla::{
@@ -750,6 +752,18 @@ fn check_released(target: &Target) {
 		check(!scene.is_ready() && scene.get_object_name_list().is_empty(), "지운 씬");
 		assert_eq!(read_live_counts(gl), start_counts, "{} 을 지운 뒤 남은 GL 객체 (텍스처, 버퍼, 렌더버퍼, 프레임버퍼, 프로그램)", name);
 	}
+	// 프리팹을 놓고, 원본을 갈고, 틀린 원본으로 되돌아온 씬.
+	let write_prefab = |object_list: Value, picture: &str| write_bytes(&json!({ "kind": "scene3d", "version": 1, "materials": [{ "name": "skin", "baseColorTexture": picture }], "objects": object_list }));
+	let (box_object, fox_object) = (json!({ "name": "box", "mesh": { "type": "box" }, "material": "skin" }), json!({ "name": "fox", "parent": "box", "model": format!("../{}", FOX_PATH), "scale": [0.01, 0.01, 0.01] }));
+	let scene = create_scene(gl, &json!({ "kind": "scene3d", "version": 1, "cameras": [{ "name": "main", "eyePosition": [0, 2, 6], "targetPosition": [0, 0, 0] }] }));
+	scene.set_file_bytes("parts/pair.scene3d.json", Some(write_prefab(json!([box_object, fox_object]), "../examples/assets/atlas/icons.png")));
+	scene.add_object_list(gl, vec![json!({ "name": "pair 1", "prefab": "parts/pair.scene3d.json" }), json!({ "name": "pair 2", "prefab": "parts/pair.scene3d.json", "position": [1, 0, 0] })]).expect("프리팹");
+	scene.reload_prefab(gl, "parts/pair.scene3d.json", Some(&write_prefab(json!([fox_object, box_object]), "../examples/assets/atlas/icons.png"))).expect("다시 읽기");
+	scene.reload_prefab(gl, "parts/pair.scene3d.json", Some(&write_prefab(json!([box_object, fox_object, { "name": "last", "model": "missing.glb" }]), "../examples/assets/atlas/icons.png"))).expect_err("없는 모형");
+	scene.reload_prefab(gl, "parts/pair.scene3d.json", Some(&write_prefab(json!([box_object]), "missing.png"))).expect_err("없는 텍스처");
+	target.draw_scene(&scene);
+	scene.destroy(gl);
+	assert_eq!(read_live_counts(gl), start_counts, "프리팹을 갈아 끼운 씬을 지운 뒤 남은 GL 객체");
 	// 파일이 없어 지어지지 않은 씬.
 	let failed_text = Scene3D::create_from_files(gl, &json!({ "kind": "scene3d", "version": 1, "objects": [{ "name": "ball", "mesh": { "type": "sphere" } }, { "name": "fox", "model": "missing.glb" }] }).to_string(), read_file).expect_err("없는 모형");
 	check(failed_text.contains("missing.glb"), &format!("없는 모형의 오류: {}", failed_text));
@@ -1109,6 +1123,152 @@ fn check_tagged(target: &Target) {
 }
 
 //==============================================================================
+/// 문서를 파일의 바이트로.
+//==============================================================================
+fn write_bytes(data: &Value) -> Vec<u8> {
+	data.to_string().into_bytes()
+}
+
+//==============================================================================
+/// 15. 프리팹.
+//==============================================================================
+fn check_prefabbed(target: &Target) {
+	let gl = target.gl;
+	let mut leaf = json!({ "kind": "scene3d", "version": 1, "materials": [{ "name": "skin", "type": "toon", "tintColor": [0.4, 0.8, 0.3, 1] }], "objects": [{ "name": "ball", "mesh": { "type": "sphere", "radius": 0.4 }, "material": "skin", "tag": "leaf" }] });
+	let tree = json!({
+		"kind": "scene3d", "version": 1, "light": { "sunColor": [1, 0, 0] }, "cameras": [{ "name": "own", "eyePosition": [9, 9, 9] }], "environment": { "backgroundColor": [1, 0, 1] },
+		"materials": [{ "name": "skin", "baseColorTexture": "../pictures/icons.png" }],
+		"objects": [
+			{ "name": "trunk", "mesh": { "type": "box", "height": 2 }, "material": "skin", "isSlot": true }, { "name": "crown", "parent": "trunk", "prefab": "parts/leaf.scene3d.json", "position": [0, 1.4, 0], "userData": { "fruit": 3 } },
+			{ "name": "fox", "model": "../fox.glb", "scale": [0.01, 0.01, 0.01], "position": [1, 0, 0], "animation": { "clip": "Survey", "time": 1 } },
+		],
+	});
+	let file_table: Rc<RefCell<HashMap<String, Vec<u8>>>> = Rc::new(RefCell::new(HashMap::from([
+		(String::from("maps/tree.scene3d.json"), write_bytes(&tree)), (String::from("maps/parts/leaf.scene3d.json"), write_bytes(&leaf)),
+		(String::from("pictures/icons.png"), read_file("examples/assets/atlas/icons.png").expect("그림")), (String::from("fox.glb"), read_file(FOX_PATH).expect("여우")),
+	])));
+	let read_list: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+	let open_prefab_scene = |json_text: &str| {
+		let (file_table, read_list) = (file_table.clone(), read_list.clone());
+		let scene = Scene3D::create_from_files(gl, json_text, move |path| {
+			read_list.borrow_mut().push(String::from(path));
+			file_table.borrow().get(path).cloned().ok_or_else(|| format!("missing file {}", path))
+		}).expect("프리팹 씬");
+		scene.get_renderer().expect("렌더러").borrow_mut().set_async_program_build(false);
+		scene
+	};
+	let data = json!({
+		"kind": "scene3d", "version": 1, "cameras": [{ "name": "main", "eyePosition": [0, 3, 8], "targetPosition": [0, 0, 0] }], "shadow": { "resolution": 512 }, "materials": [{ "name": "skin", "baseColorFactor": [0.2, 0.2, 0.9] }],
+		"objects": [
+			{ "name": "ground", "mesh": { "type": "plane", "width": 12, "depth": 12 }, "material": "skin" }, { "name": "tree 1", "prefab": "maps/tree.scene3d.json", "position": [-2, 0, 0], "tag": "tree" },
+			{ "name": "tree 2", "prefab": "maps/tree.scene3d.json", "position": [2, 0, 0], "rotation": [0, 0.38268343, 0, 0.92387953], "scale": [1, 1.5, 1], "userData": { "age": 7 } }, { "name": "last", "mesh": { "type": "box" }, "position": [0, 0.5, 2] },
+		],
+	});
+	// 손으로 적은 같은 씬.
+	let mut written = data.clone();
+	written["materials"].as_array_mut().expect("materials").extend([json!({ "name": "bark", "baseColorTexture": "pictures/icons.png" }), json!({ "name": "green", "type": "toon", "tintColor": [0.4, 0.8, 0.3, 1] })]);
+	let written_object_list = written["objects"].as_array().expect("objects").iter().flat_map(|object| {
+		let mut object = object.clone();
+		if object.as_object_mut().expect("물체").shift_remove("prefab").is_none() {
+			return vec![object];
+		}
+		let name = String::from(object["name"].as_str().expect("이름"));
+		vec![
+			object, json!({ "name": format!("{}/trunk", name), "parent": name, "mesh": { "type": "box", "height": 2 }, "material": "bark" }), json!({ "name": format!("{}/crown", name), "parent": format!("{}/trunk", name), "position": [0, 1.4, 0] }),
+			json!({ "name": format!("{}/crown/ball", name), "parent": format!("{}/crown", name), "mesh": { "type": "sphere", "radius": 0.4 }, "material": "green" }),
+			json!({ "name": format!("{}/fox", name), "parent": name, "model": "fox.glb", "scale": [0.01, 0.01, 0.01], "position": [1, 0, 0], "animation": { "clip": "Survey", "time": 1 } }),
+		]
+	}).collect::<Vec<Value>>();
+	written["objects"] = Value::Array(written_object_list);
+	let written_scene = open_prefab_scene(&written.to_string());
+	let pixels = target.draw_scene(&written_scene);
+	read_list.borrow_mut().clear();
+	let scene = open_prefab_scene(&data.to_string());
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&scene)), 0, "프리팹 화면의 다른 화소");
+	let mut read_name_list = read_list.borrow().clone();
+	read_name_list.sort();
+	assert_eq!(read_name_list, ["fox.glb", "maps/parts/leaf.scene3d.json", "maps/tree.scene3d.json", "pictures/icons.png"], "읽은 파일");
+	assert_eq!(scene.get_bounds(), written_scene.get_bounds(), "프리팹의 상자");
+	written_scene.destroy(gl);
+	let read_names = |object_list: Vec<SceneObject3D>| object_list.iter().map(|object| String::from(object.get_name())).collect::<Vec<String>>().join("+");
+	let first = scene.find_object("tree 1").expect("물체");
+	check(first.get_bounds().expect("상자").maximum[1] > 1.79, "놓은 물체의 상자");
+	let ball = scene.find_object("tree 2/crown/ball").expect("안쪽 물체");
+	assert_eq!([scene.get_object_name_list().join("+"), read_names(first.get_prefab_object_list()), read_names(scene.find_objects_by_tag("leaf")), read_names(scene.find_objects_by_user_data("fruit", Some(&json!(3))))], ["ground+tree 1+tree 2+last", "tree 1/trunk+tree 1/crown+tree 1/crown/ball+tree 1/fox", "tree 1/crown/ball+tree 2/crown/ball", "tree 1/crown+tree 2/crown"], "프리팹의 이름");
+	assert_eq!(ball.get_prefab_root().expect("뿌리").get_name(), "tree 2");
+	check(first.get_prefab_root().is_none() && scene.find_slot().is_none(), "문서의 물체와 빈 자리");
+	assert_eq!(ball.get_settings()["material"], "maps/parts/leaf.scene3d.json#skin");
+	assert_eq!(scene.get_material_name_list(), ["skin"]);
+	assert_eq!(scene.get_material_settings("maps/tree.scene3d.json#skin").expect("재질")["baseColorTexture"], "pictures/icons.png");
+	assert_eq!(serde_json::from_str::<Value>(&scene.to_json_text()).expect("글")["objects"], data["objects"], "프리팹의 저장");
+	// 놓은 자리의 값, 이름, 차례, 더하고 빼기.
+	first.set_settings(gl, json!({ "position": [-3, 0, 0], "isVisible": false })).expect("옮기기");
+	assert_eq!(scene.find_object("tree 1/crown/ball").expect("안쪽 물체").get_world_matrix().get_elements()[12], -3.0, "옮긴 프리팹");
+	check(first.get_bounds().expect("상자").minimum[0] < -3.4, "숨긴 프리팹의 상자");
+	first.set_settings(gl, json!({ "position": [-2, 0, 0], "isVisible": null })).expect("되돌리기");
+	let first_ball = scene.find_object("tree 1/crown/ball").expect("안쪽 물체");
+	scene.rename_object("tree 1", "oak").expect("이름");
+	assert_eq!(first_ball.get_name(), "oak/crown/ball");
+	scene.reorder_object_list(&["last", "oak"], None).expect("차례");
+	assert_eq!([read_names(scene.find_objects_by_tag("leaf")), scene.get_object_name_list().join("+")], ["tree 2/crown/ball+oak/crown/ball", "ground+tree 2+last+oak"], "차례를 바꾼 프리팹");
+	assert_eq!(first_ball.get_settings()["parent"], "oak/crown");
+	check(scene.find_object("tree 1/trunk").is_none(), "앞의 이름");
+	scene.reorder_object_list(&["ground", "oak", "tree 2", "last"], None).expect("차례");
+	scene.add_object(gl, json!({ "name": "tree 3", "prefab": "maps/tree.scene3d.json" })).expect("더하기");
+	assert_eq!(scene.find_objects_by_tag("leaf").len(), 3);
+	scene.remove_object(gl, "tree 3");
+	check(scene.find_object("tree 3/trunk").is_none(), "뺀 프리팹");
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&scene)), 0, "되돌린 프리팹 화면의 다른 화소");
+	// 막는 것.
+	let check_error = |result: Result<(), String>, message: &str| {
+		let error_message = result.expect_err(message);
+		check(error_message.contains(message), &format!("{}: {}", message, error_message));
+	};
+	let add_object = |settings: Value| scene.add_object(gl, settings).map(|_| ());
+	check_error(ball.set_settings(gl, json!({ "position": [0, 0, 0] })).map(|_| ()), "프리팹 안의 물체 \"tree 2/crown/ball\"");
+	check_error(scene.rename_object("oak/trunk", "a"), "프리팹 안의 물체");
+	scene.remove_object(gl, "oak/trunk");
+	check_error(scene.reorder_object_list(&["oak/trunk"], None), "프리팹 안의 물체");
+	check_error(add_object(json!({ "name": "nest", "parent": "oak/trunk" })), "부모 \"oak/trunk\" 이(가) 없다");
+	check_error(add_object(json!({ "name": "both", "prefab": "maps/tree.scene3d.json", "mesh": { "type": "box" } })), "prefab 과 mesh 이(가) 같이 있다");
+	check_error(add_object(json!({ "name": "none", "prefab": "nothing.scene3d.json" })), "nothing.scene3d.json");
+	check_error(scene.set_material_settings(gl, "maps/tree.scene3d.json#skin", json!({ "roughnessFactor": 1 })).map(|_| ()), "프리팹 안의 재질");
+	for (path, object) in [("wrong.scene3d.json", json!({ "name": "a", "parent": "b" })), ("a.scene3d.json", json!({ "name": "b", "prefab": "b.scene3d.json" })), ("b.scene3d.json", json!({ "name": "a", "prefab": "./a.scene3d.json" }))] {
+		file_table.borrow_mut().insert(String::from(path), write_bytes(&json!({ "kind": "scene3d", "version": 1, "objects": [object] })));
+	}
+	check_error(add_object(json!({ "name": "wrong", "prefab": "wrong.scene3d.json" })), "wrong.scene3d.json 을(를) 읽지 못했다");
+	check_error(add_object(json!({ "name": "loop", "prefab": "a.scene3d.json" })), "(a.scene3d.json → b.scene3d.json → a.scene3d.json)");
+	scene.add_object(gl, json!({ "name": "tree 4/trunk" })).expect("더하기");
+	check_error(add_object(json!({ "name": "tree 4", "prefab": "maps/tree.scene3d.json" })), "\"tree 4/trunk\" 이(가) 겹친다");
+	scene.remove_object(gl, "tree 4/trunk");
+	assert_eq!(scene.get_object_name_list().join("+"), "ground+oak+tree 2+last");
+	// 원본 다시 읽기. (안의 프리팹을 고치면 그것을 품은 것이 모두 바뀐다, 틀린 파일이면 그대로)
+	let wrong_leaf = write_bytes(&json!({ "kind": "scene3d", "version": 1, "objects": [{ "name": "ball", "mesh": { "type": "sphere" }, "material": "nothing" }] }));
+	check_error(scene.reload_prefab(gl, "maps/parts/leaf.scene3d.json", Some(&wrong_leaf)).map(|_| ()), "leaf.scene3d.json 을(를) 읽지 못했다");
+	let mut wrong_tree = tree.clone();
+	wrong_tree["materials"] = json!([{ "name": "skin" }]);
+	wrong_tree["objects"].as_array_mut().expect("objects").push(json!({ "name": "extra", "model": "nothing.glb" }));
+	check_error(scene.reload_prefab(gl, "maps/tree.scene3d.json", Some(&write_bytes(&wrong_tree))).map(|_| ()), "nothing.glb");
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&scene)), 0, "읽지 못한 프리팹 화면의 다른 화소");
+	leaf["materials"][0]["tintColor"] = json!([0.9, 0.2, 0.2, 1]);
+	leaf["objects"].as_array_mut().expect("objects").push(json!({ "name": "worm", "tag": "worm" }));
+	scene.reload_prefab(gl, "maps/parts/leaf.scene3d.json", Some(&write_bytes(&leaf))).expect("다시 읽기");
+	let changed_pixels = target.draw_scene(&scene);
+	check(count_differences(&pixels, &changed_pixels) > 20, "원본을 고친 화면");
+	assert_eq!(read_names(scene.find_objects_by_tag("worm")), "oak/crown/worm+tree 2/crown/worm");
+	check(first.get_name() == "oak" && first.get_prefab_object_list().len() == 5 && ball.get_settings() == json!({}), "다시 읽은 뒤의 손잡이");
+	file_table.borrow_mut().insert(String::from("maps/parts/leaf.scene3d.json"), write_bytes(&leaf));
+	let reopened_scene = open_prefab_scene(&scene.to_json_text());
+	assert_eq!(count_differences(&changed_pixels, &target.draw_scene(&reopened_scene)), 0, "다시 연 화면의 다른 화소");
+	reopened_scene.destroy(gl);
+	// 프리팹을 떼고 모형 끼우기.
+	first.set_model(gl, Some("fox.glb"), None).expect("모형");
+	check(first.get_prefab_object_list().is_empty() && first.get_settings().get("prefab").is_none() && first.get_model().is_some(), "프리팹을 뗀 물체");
+	scene.destroy(gl);
+	assert_eq!(unsafe { gl.get_error() }, 0, "GL 오류");
+}
+
+//==============================================================================
 /// 시험 돌리기. (숨긴 창의 GL 컨텍스트는 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다)
 //==============================================================================
 fn main() {
@@ -1138,6 +1298,7 @@ fn main() {
 		check_batched(&target);
 		check_renamed(&target);
 		check_tagged(&target);
+		check_prefabbed(&target);
 	}
 	check_attached(engine);
 	println!("3D 씬 시험 통과");

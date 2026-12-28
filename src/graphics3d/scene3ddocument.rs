@@ -316,10 +316,12 @@ const MESH_TABLE: SceneTable = &[
 ];
 /// 물체.
 const OBJECT_TABLE: SceneTable = &[
-	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("model", File), ("mesh", Table(MESH_TABLE)),
+	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("model", File), ("mesh", Table(MESH_TABLE)),
 	("fit", Table(&[("size", Number), ("axis", Choice(&["largest", "height"]))])), ("material", Text), ("drawableMaterials", List(&Table(&[("drawable", Drawable), ("material", Text), ("isVisible", Boolean)]))),
 	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
 ];
+/// 프리팹을 놓은 물체가 함께 적지 못하는 칸. (안의 물체는 원본 파일이 정한다)
+const PREFAB_EXCLUDED_NAME_LIST: [&str; 9] = ["model", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "drawOptions", "isSlot"];
 /// 맨 위. (materials 는 type 마다 표가 달라 따로 살핀다)
 pub(crate) const SCENE_TABLE: SceneTable = &[
 	("kind", Text), ("version", Number), ("name", Text), ("colorSpace", Choice(COLOR_SPACE_LIST)), ("activeCamera", Text), ("cameras", List(&Table(CAMERA_TABLE))), ("light", Table(LIGHT_TABLE)),
@@ -498,6 +500,11 @@ pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), Strin
 	if object.get("model").is_some_and(Value::is_string) && object.get("mesh").is_some_and(Value::is_object) {
 		return Err(format!("Scene3D: {} 에 model 과 mesh 가 같이 있다. 하나만 적는다.", path));
 	}
+	if object.get("prefab").is_some_and(Value::is_string) {
+		if let Some(excluded_name) = PREFAB_EXCLUDED_NAME_LIST.into_iter().find(|name| read_given(object, name).is_some()) {
+			return Err(format!("Scene3D: {} 에 prefab 과 {} 이(가) 같이 있다. 프리팹을 놓은 물체에는 자리와 보임, tag, userData 만 적는다.", path, excluded_name));
+		}
+	}
 	Ok(())
 }
 
@@ -640,6 +647,56 @@ pub(crate) fn parse_scene_text(json_text: &str) -> Result<Map<String, Value>, St
 	let object_table: HashMap<&str, &Value> = object_list.iter().map(|object| (read_scene_name(object), object)).collect();
 	check_scene_parents(&object_list.iter().collect::<Vec<&Value>>(), |name| object_table.get(name).copied())?;
 	Ok(data)
+}
+
+//==============================================================================
+/// 프리팹 파일의 물체와 재질을 씬에서 본 것으로. (파일의 경로는 프리팹의 폴더에서 풀고, 재질의 이름은 파일마다 따로인 "파일#이름" 이 된다)
+/// - 카메라와 빛, 환경, 후처리 같은 구역은 읽지 않는다. 빈 자리(isSlot)와 구울 때의 이름은 그 파일의 것이라 뺀다.
+///
+/// # 인자
+/// - `data`: parse_scene_text 가 돌려준 문서.
+/// - `file`: 프리팹 파일의 경로. (씬 파일의 폴더에서 본 자리)
+///
+/// # 돌려줌
+/// 재질과 물체. (물체의 이름과 부모는 파일의 것 그대로)
+//==============================================================================
+pub(crate) fn read_scene_prefab(data: &Map<String, Value>, file: &str) -> (Vec<Value>, Vec<Value>) {
+	let directory = read_scene_directory(file);
+	let join_file = |record: &mut Value, name: &str| {
+		if let Some(path) = record.get(name).and_then(Value::as_str).map(|path| join_scene_path(directory, path)) {
+			record[name] = Value::from(path);
+		}
+	};
+	let join_material_name = |record: &mut Value, name: &str| {
+		if let Some(material_name) = record.get(name).and_then(Value::as_str).map(|material_name| format!("{}#{}", file, material_name)) {
+			record[name] = Value::from(material_name);
+		}
+	};
+	let mut material_list = read_scene_list(data, "materials").to_vec();
+	for material in &mut material_list {
+		join_material_name(material, "name");
+		let table = read_material_table(read_material_type(material));
+		for (name, _) in table.iter().filter(|(_, value_type)| *value_type == Texture) {
+			join_file(material, name);
+			if let Some(texture) = material.get_mut(name).filter(|texture| texture.is_object()) {
+				join_file(texture, "file");
+			}
+		}
+	}
+	let mut object_list = read_scene_list(data, "objects").to_vec();
+	for object in &mut object_list {
+		if let Some(record) = object.as_object_mut() {
+			record.shift_remove("isSlot");
+			record.shift_remove("lightmapName");
+		}
+		join_file(object, "model");
+		join_file(object, "prefab");
+		join_material_name(object, "material");
+		for entry in object.get_mut("drawableMaterials").and_then(Value::as_array_mut).into_iter().flatten() {
+			join_material_name(entry, "material");
+		}
+	}
+	(material_list, object_list)
 }
 
 //==============================================================================

@@ -11,6 +11,9 @@
 //! - 그리기: 프레임마다 update(흐른 시간) 와 draw(gl, ...). 엔진 씬 안에서는 attach_to_view(ToonView3D) 로 노드 사각형에 그린다.
 //! - 적지 않은 구역은 쓰지 않는다. (postProcess, screenOutline, shadow, fog, 환경의 sky 와 file) 빈 객체를 적으면 엔진의 처음 값으로 켠다.
 //! - 빈 자리(isSlot): 모형을 갈아 끼우라고 비워 둔 물체다. fit 을 적으면 모형의 기본 자세를 그 크기로 맞춰 바닥 가운데를 물체의 자리에 놓으므로, 센티미터로 만든 모형도 미터로 만든 모형도 같은 크기로 선다.
+//! - 프리팹(prefab): 다른 씬 파일의 물체들을 통째로 놓은 물체다. 같은 파일을 몇 번이든 놓고, 저장에는 그 경로만 남아 원본 파일이 바뀌면 모두 따라 바뀐다. (유니티의 프리팹)
+//!   놓은 자리마다 고치는 것은 그 물체의 자리와 보임, tag, userData 다. 안의 물체는 "놓은 물체/안의 물체" 이름으로 찾아 읽기만 한다. 파일 안의 프리팹도 읽고, 자신을 가리키는 고리는 알리고 막는다.
+//!   그 파일의 카메라와 빛과 환경 같은 구역은 읽지 않는다. 모형과 텍스처의 경로는 프리팹 파일의 폴더에서 푼다.
 //! - 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.
 //! - 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.
 //! - 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다.
@@ -103,7 +106,7 @@ use crate::graphics3d::proceduralsky::ProceduralSky;
 use crate::graphics3d::reflectionprobe::{ReflectionProbeGroup, ReflectionProbeOptions, ReflectionProbeRefresh};
 use crate::graphics3d::renderer3d::{ToonMesh, ToonTextureOptions};
 use crate::graphics3d::scene3dbounds::{read_fit_shadow, read_fit_transform, read_fit_view, read_skinned_bounds, unite_bounds, FitViewSource, SceneBounds3D};
-use crate::graphics3d::scene3ddocument::{check_scene_camera, check_scene_material, check_scene_object, check_scene_parents, check_scene_section, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
+use crate::graphics3d::scene3ddocument::{check_scene_camera, check_scene_material, check_scene_object, check_scene_parents, check_scene_section, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, read_scene_prefab, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
 use crate::graphics3d::scene3dfbx::{create_fbx_material_json, read_scene_fbx, read_scene_model_format, write_scene_fbx_texture, MissingTexture, SceneFbx, SceneModelFormat};
 use crate::graphics3d::scene3dsettings::{apply_draw_options, apply_environment_settings, apply_light_settings, apply_post_process_settings, apply_screen_outline_settings, apply_sky_settings, apply_toon_settings, create_material_options, create_post_process, create_scene_geometry, encode_display_color, has_removed_setting, read_boolean, read_group, read_hair_shadow, read_integer, read_material_texture_entries, read_number, read_reflection_probe_options, read_scene_color_space, read_shadow_filter, read_shadow_update_mode, read_text, read_vector, FollowedMaterial, SceneDrawOptions, SceneTextureTable};
 use crate::graphics3d::screenoutline::{ScreenOutline, ScreenOutlineOptions, SCREEN_OUTLINE_MAXIMUM_LINE_ID};
@@ -144,7 +147,7 @@ const DEFAULT_PROBE_EXTENT: f64 = 5.0;
 /// 클립이 지나는 자리를 재는 자세의 수.
 const MOTION_SAMPLE_COUNT: usize = 12;
 /// 바뀌면 모형과 그리기 꼴을 다시 짓는 물체의 칸.
-const SOURCE_VALUE_NAME_LIST: [&str; 6] = ["model", "mesh", "material", "drawableMaterials", "drawOptions", "lightmapName"];
+const SOURCE_VALUE_NAME_LIST: [&str; 7] = ["prefab", "model", "mesh", "material", "drawableMaterials", "drawOptions", "lightmapName"];
 
 /// 적지 않은 구역.
 static EMPTY_VALUE: Value = Value::Null;
@@ -190,10 +193,37 @@ pub(super) struct SceneFileFetcher {
 	pub(super) table: HashMap<String, AssetLoadHandle>,
 	/// 받은 FBX 가 가리키는 바깥 텍스처. (경로 → 읽은 바이트와 그 텍스처들, 프레임마다 다시 풀지 않는다)
 	pub(super) fbx_texture_table: SceneFbxTextureTable,
+	/// 받은 프리팹 파일. (경로 → 읽은 바이트와 그 안의 것, 꼴이 틀리면 None, 프레임마다 다시 풀지 않는다)
+	pub(super) prefab_table: ScenePrefabDraftTable,
 }
 
 /// 받은 FBX 의 바깥 텍스처 표.
 pub(super) type SceneFbxTextureTable = HashMap<String, (Rc<Vec<u8>>, Vec<MissingTexture>)>;
+
+/// 받은 프리팹 파일의 표.
+pub(super) type ScenePrefabDraftTable = HashMap<String, (Rc<Vec<u8>>, Option<Rc<ScenePrefab>>)>;
+
+//==============================================================================
+/// 읽은 프리팹 파일.
+//==============================================================================
+pub(super) struct ScenePrefab {
+	color_space: ColorSpace,
+	/// 재질. (이름은 "파일#이름")
+	material_list: Vec<Value>,
+	/// 물체. (이름과 부모는 파일의 것 그대로)
+	object_list: Vec<Value>,
+}
+
+impl ScenePrefab {
+	//==============================================================================
+	/// 파일에서 읽기.
+	//==============================================================================
+	fn read(bytes: &[u8], file: &str) -> Result<ScenePrefab, String> {
+		let data = parse_scene_text(&String::from_utf8_lossy(bytes)).map_err(|error_message| format!("Scene3D: 프리팹 {} 을(를) 읽지 못했다. ({})", file, error_message))?;
+		let (material_list, object_list) = read_scene_prefab(&data, file);
+		Ok(ScenePrefab { color_space: read_scene_color_space(data.get("colorSpace").and_then(Value::as_str)), material_list, object_list })
+	}
+}
 
 impl SceneFileFetcher {
 	//==============================================================================
@@ -221,6 +251,41 @@ impl SceneFileFetcher {
 			}
 		}
 		self.request_files(&texture_file_list) && is_finished
+	}
+
+	//==============================================================================
+	/// 프리팹이 쓸 파일들. (파일 자신과, 받았으면 그 안의 모형과 텍스처와 프리팹까지)
+	///
+	/// # 인자
+	/// - `prefab_list`: 프리팹 파일의 경로.
+	/// - `data`, `bake_data`: 씬 문서와 받은 lightmap.json.
+	/// - `given_file_table`: 이미 받은 파일.
+	/// - `find_prefab`: 이미 읽어 둔 프리팹 찾기.
+	//==============================================================================
+	fn list_prefab_files(&mut self, mut prefab_list: Vec<String>, data: &Map<String, Value>, bake_data: Option<&Value>, given_file_table: &HashMap<String, Rc<Vec<u8>>>, find_prefab: impl Fn(&str) -> Option<Rc<ScenePrefab>>) -> Vec<String> {
+		let mut file_list: Vec<String> = Vec::new();
+		let mut read_file_set: HashSet<String> = HashSet::new();
+		while let Some(file) = prefab_list.pop() {
+			let key = join_scene_path("", &file);
+			if !read_file_set.insert(key.clone()) {
+				continue;
+			}
+			let prefab = find_prefab(&key).or_else(|| {
+				file_list.push(key.clone());
+				let bytes = given_file_table.get(&key).cloned().or_else(|| self.table.get(&key).and_then(AssetLoadHandle::get_bytes))?;
+				if !self.prefab_table.get(&key).is_some_and(|(read_bytes, _)| Rc::ptr_eq(read_bytes, &bytes)) {
+					// 읽지 못한 까닭은 프리팹을 펼치는 일이 알린다.
+					let prefab = ScenePrefab::read(&bytes, &key).ok().map(Rc::new);
+					self.prefab_table.insert(key.clone(), (bytes, prefab));
+				}
+				self.prefab_table[&key].1.clone()
+			});
+			for object in prefab.iter().flat_map(|prefab| &prefab.object_list) {
+				file_list.extend(list_object_files(data, object, bake_data, |name| prefab.as_ref()?.material_list.iter().find(|material| read_scene_name(material) == name)));
+				prefab_list.extend(read_text(object, "prefab").map(String::from));
+			}
+		}
+		file_list
 	}
 
 	//==============================================================================
@@ -384,6 +449,18 @@ struct SceneRecord {
 	/// 마지막 셈에서 바뀌었는지. (딸린 물체도 다시 셈한다)
 	is_layout_changed: bool,
 	layout_serial: u64,
+	/// 이 물체를 품은 프리팹을 놓은 문서의 물체의 번호. (문서의 물체면 None)
+	root_id: Option<u64>,
+	/// 놓은 물체에서 본 이름. ("가지/잎", 문서의 물체면 빈 글)
+	part_name: String,
+	/// 놓은 물체에서 본 부모의 이름. (놓은 물체에 바로 달렸으면 빈 글)
+	part_parent_name: String,
+	/// 프리팹 안의 물체의 수. (안의 프리팹까지, record_list 에서 이 물체 바로 뒤에 있다)
+	part_count: usize,
+	/// 지금 펼친 프리팹. (문서와 다르면 다시 펼친다)
+	prefab_key: String,
+	/// 펼치며 읽은 프리팹 파일. (안의 프리팹까지)
+	prefab_file_list: Vec<String>,
 }
 
 //==============================================================================
@@ -396,12 +473,23 @@ struct SceneObjectChange {
 }
 
 //==============================================================================
-/// 지었지만 아직 걸지 않은 물체. (원본이 그대로면 source 는 None)
+/// 지었지만 아직 걸지 않은 물체. (원본이 그대로면 source 는 None, 펼친 프리팹이 그대로면 expansion 은 None)
 //==============================================================================
 struct SceneLoadedObject {
 	record_id: u64,
 	source: Option<SceneObjectSource>,
 	drawing: SceneObjectDrawing,
+	expansion: Option<SceneExpansion>,
+}
+
+//==============================================================================
+/// 펼쳤지만 아직 씬에 넣지 않은 프리팹. (안의 물체는 모형과 재질까지 다 지은 것)
+//==============================================================================
+struct SceneExpansion {
+	root_id: u64,
+	prefab_key: String,
+	file_list: Vec<String>,
+	record_list: Vec<SceneRecord>,
 }
 
 //==============================================================================
@@ -416,6 +504,8 @@ enum SceneTaskKind {
 	Material { name: String, previous: Option<(Value, u64)>, serial: u64 },
 	/// 물체들을 문서에 맞추기. (하나라도 읽지 못하면 모두 되돌린다)
 	Objects { change_list: Vec<SceneObjectChange>, source_id_list: Vec<u64>, previous_file: Option<(String, Option<Rc<Vec<u8>>>)> },
+	/// 프리팹 파일을 다시 읽어 놓은 자리마다 갈아 끼우기. (given_file 은 함께 준 파일과 그 앞의 것)
+	Prefab { file: String, given_file: Option<(Rc<Vec<u8>>, Option<Rc<Vec<u8>>>)> },
 }
 
 /// 일의 결과. (끝나기 전에는 None)
@@ -481,6 +571,10 @@ struct SceneState {
 	model_table: HashMap<String, SceneModel>,
 	/// 원본 열쇠 → 도형.
 	mesh_table: HashMap<String, SceneMesh>,
+	/// 읽은 프리팹 파일. (경로 → 안의 것, GPU 자원이 없어 컨텍스트를 잃어도 남는다)
+	prefab_table: HashMap<String, Rc<ScenePrefab>>,
+	/// 프리팹의 재질. ("파일#이름" → 값과 그 번호)
+	prefab_material_table: HashMap<String, (Value, u64)>,
 	/// 재질을 적지 않은 기본 도형의 흰 Lit.
 	default_mesh_options: Option<SceneDrawOptions>,
 	/// 물체의 지금 상태. (문서의 objects 와 같은 차례)
@@ -617,17 +711,16 @@ fn list_section_files(data: &Map<String, Value>, section: SceneSection3D, bake_d
 }
 
 //==============================================================================
-/// 물체 하나가 읽을 파일들. (모형과 쓰는 재질의 텍스처)
+/// 물체 하나가 읽을 파일들. (모형과 쓰는 재질의 텍스처, 프리팹은 SceneFileFetcher::list_prefab_files)
 //==============================================================================
-fn list_object_files(data: &Map<String, Value>, object: &Value, bake_data: Option<&Value>) -> Vec<String> {
+fn list_object_files<'m>(data: &Map<String, Value>, object: &Value, bake_data: Option<&Value>, find_material: impl Fn(&str) -> Option<&'m Value>) -> Vec<String> {
 	let mut file_list: Vec<String> = Vec::new();
 	if let Some(model_path) = read_text(object, "model") {
 		let baked_file = bake_data.and_then(|bake_data| find_baked_mesh_file(bake_data, model_path)).map(|file| join_scene_path(read_scene_directory(data.get("lightmap").and_then(Value::as_str).unwrap_or("")), file));
 		file_list.push(baked_file.unwrap_or_else(|| String::from(model_path)));
 	}
-	let material_list = read_scene_list(data, "materials");
 	for material_name in read_object_material_names(object) {
-		if let Some(material) = material_list.iter().find(|material| read_scene_name(material) == material_name) {
+		if let Some(material) = find_material(material_name) {
 			file_list.extend(read_material_texture_entries(material).into_iter().map(|entry| entry.file));
 		}
 	}
@@ -635,12 +728,19 @@ fn list_object_files(data: &Map<String, Value>, object: &Value, bake_data: Optio
 }
 
 //==============================================================================
+/// 문서의 재질 찾기.
+//==============================================================================
+fn find_document_material<'m>(data: &'m Map<String, Value>, name: &str) -> Option<&'m Value> {
+	read_scene_list(data, "materials").iter().find(|material| read_scene_name(material) == name)
+}
+
+//==============================================================================
 /// 문서 전체가 읽을 파일들. (씬 파일의 폴더에서 본 경로)
 //==============================================================================
-fn list_document_files(data: &Map<String, Value>, object_list: &[&Value], bake_data: Option<&Value>) -> Vec<String> {
+fn list_document_files<'m>(data: &Map<String, Value>, object_list: &[&Value], bake_data: Option<&Value>, find_material: impl Fn(&str) -> Option<&'m Value>) -> Vec<String> {
 	let mut file_list: Vec<String> = SceneSection3D::ALL.into_iter().flat_map(|section| list_section_files(data, section, bake_data)).collect();
 	for object in object_list {
-		file_list.extend(list_object_files(data, object, bake_data));
+		file_list.extend(list_object_files(data, object, bake_data, &find_material));
 	}
 	file_list.iter().map(|file| join_scene_path("", file)).collect()
 }
@@ -670,6 +770,12 @@ impl SceneRecord {
 			is_layout_dirty: true,
 			is_layout_changed: false,
 			layout_serial: 0,
+			root_id: None,
+			part_name: String::new(),
+			part_parent_name: String::new(),
+			part_count: 0,
+			prefab_key: String::new(),
+			prefab_file_list: Vec::new(),
 		}
 	}
 
@@ -678,6 +784,15 @@ impl SceneRecord {
 	//==============================================================================
 	fn get_name(&self) -> &str {
 		read_scene_name(&self.data)
+	}
+
+	//==============================================================================
+	/// 안쪽 물체의 이름과 부모, 구울 때의 이름 쓰기. (놓은 물체의 이름에서)
+	//==============================================================================
+	fn write_part_name(&mut self, root_name: &str, root_lightmap_name: &str) {
+		self.data["name"] = Value::from(format!("{}/{}", root_name, self.part_name));
+		self.data["parent"] = Value::from(if self.part_parent_name.is_empty() { String::from(root_name) } else { format!("{}/{}", root_name, self.part_parent_name) });
+		self.data["lightmapName"] = Value::from(format!("{}/{}", root_lightmap_name, self.part_name));
 	}
 
 	//==============================================================================
@@ -838,6 +953,8 @@ impl SceneState {
 			toon_material_table: HashMap::new(),
 			model_table: HashMap::new(),
 			mesh_table: HashMap::new(),
+			prefab_table: HashMap::new(),
+			prefab_material_table: HashMap::new(),
 			default_mesh_options: None,
 			record_list: Vec::new(),
 			record_name_table: HashMap::new(),
@@ -913,7 +1030,7 @@ impl SceneState {
 	fn read_document(&self) -> Value {
 		let mut data = self.data.clone();
 		if let Some(Value::Array(object_list)) = data.get_mut("objects") {
-			*object_list = self.record_list.iter().map(|record| record.data.clone()).collect();
+			*object_list = self.record_list.iter().filter(|record| record.root_id.is_none()).map(|record| record.data.clone()).collect();
 		}
 		Value::Object(data)
 	}
@@ -985,7 +1102,7 @@ impl SceneState {
 			}
 		}
 		let next_table: HashMap<&str, &Value> = change_list.iter().map(|(data, _)| (read_scene_name(data), *data)).collect();
-		check_scene_parents(&parent_changed_list, |name| next_table.get(name).copied().or_else(|| self.find_record_index(name).map(|record_index| &self.record_list[record_index].data)))
+		check_scene_parents(&parent_changed_list, |name| next_table.get(name).copied().or_else(|| self.find_record_index(name).map(|record_index| &self.record_list[record_index]).filter(|record| record.root_id.is_none()).map(|record| &record.data)))
 	}
 
 	//==============================================================================
@@ -1026,6 +1143,10 @@ impl SceneState {
 			let Some(record) = self.find_record_mut(record_id) else {
 				return Err(String::from("Scene3D: 뺀 물체는 고치지 못한다."));
 			};
+			if record.root_id.is_some() {
+				let name = String::from(record.get_name());
+				return Err(self.create_part_error(&name));
+			}
 			if changes.get("name").is_some_and(|name| name.as_str() != Some(record.get_name())) {
 				return Err(String::from("Scene3D: 물체의 이름은 바꾸지 못한다. (rename_object 로 바꾼다)"));
 			}
@@ -1125,7 +1246,7 @@ impl SceneState {
 		if new_name == name {
 			return Ok(());
 		}
-		if read_scene_list(&self.data, "materials").iter().any(|material| is_named(material, new_name)) {
+		if read_scene_list(&self.data, "materials").iter().any(|material| is_named(material, new_name)) || self.prefab_material_table.contains_key(new_name) {
 			return Err(format!("Scene3D: 재질의 이름 \"{}\" 이(가) 겹친다.", new_name));
 		}
 		let rename_material = |data: &mut Value| {
@@ -1165,16 +1286,22 @@ impl SceneState {
 		if new_name.is_empty() {
 			return Err(String::from("Scene3D: 물체의 name 이(가) 없다."));
 		}
+		if self.record_list[record_index].root_id.is_some() {
+			return Err(self.create_part_error(name));
+		}
 		if new_name == name {
 			return Ok(());
 		}
-		if self.find_record_index(new_name).is_some() {
-			return Err(format!("Scene3D: 물체의 이름 \"{}\" 이(가) 겹친다.", new_name));
+		let part_range = record_index + 1..record_index + 1 + self.record_list[record_index].part_count;
+		for next_name in std::iter::once(String::from(new_name)).chain(self.record_list[part_range.clone()].iter().map(|part| format!("{}/{}", new_name, part.part_name))) {
+			if self.find_record_index(&next_name).is_some() {
+				return Err(format!("Scene3D: 물체의 이름 \"{}\" 이(가) 겹친다.", next_name));
+			}
 		}
 		let has_lightmap = self.read_section(SceneSection3D::Lightmap).is_string();
 		let rename_object = |data: &mut Value| {
 			if read_scene_name(data) == name {
-				if has_lightmap && read_given(data, "lightmapName").is_none() && (read_given(data, "mesh").is_some() || read_given(data, "model").is_some()) {
+				if has_lightmap && read_given(data, "lightmapName").is_none() && ["mesh", "model", "prefab"].into_iter().any(|name| read_given(data, name).is_some()) {
 					data["lightmapName"] = Value::from(name);
 				}
 				replace_scene_text(data, "name", name, new_name);
@@ -1192,6 +1319,13 @@ impl SceneState {
 		let object_name = Rc::new(SceneObjectName { name: String::from(new_name), next: OnceCell::new() });
 		let previous_name = std::mem::replace(&mut record.object_name, object_name.clone());
 		let _ = previous_name.next.set(object_name);
+		let lightmap_name = String::from(read_lightmap_name(&record.data));
+		for part in &mut self.record_list[part_range] {
+			part.write_part_name(new_name, &lightmap_name);
+			let part_name = Rc::new(SceneObjectName { name: String::from(part.get_name()), next: OnceCell::new() });
+			let previous_name = std::mem::replace(&mut part.object_name, part_name.clone());
+			let _ = previous_name.next.set(part_name);
+		}
 		self.refresh_record_tables();
 		Ok(())
 	}
@@ -1204,6 +1338,9 @@ impl SceneState {
 		let mut is_moved_list = vec![false; self.record_list.len()];
 		for name in name_list {
 			let record_index = self.find_record_index(name).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 이(가) 없다.", name))?;
+			if self.record_list[record_index].root_id.is_some() {
+				return Err(self.create_part_error(name));
+			}
 			if !std::mem::replace(&mut is_moved_list[record_index], true) {
 				moved_index_list.push(record_index);
 			}
@@ -1212,9 +1349,15 @@ impl SceneState {
 			Some(next_name) => self.find_record_index(next_name).filter(|next_index| !is_moved_list[*next_index]).ok_or_else(|| format!("Scene3D: 물체 \"{}\" 앞에 놓지 못한다. (없거나 옮기는 물체다)", next_name))?,
 			None => self.record_list.len(),
 		};
+		if self.record_list.get(next_index).is_some_and(|record| record.root_id.is_some()) {
+			return Err(self.create_part_error(next_name.unwrap_or("")));
+		}
+		// 프리팹 안의 물체는 놓은 물체를 따라간다.
+		let part_count_list: Vec<usize> = self.record_list.iter().map(|record| record.part_count).collect();
+		let is_document_list: Vec<bool> = self.record_list.iter().map(|record| record.root_id.is_none()).collect();
 		let mut slot_list: Vec<Option<SceneRecord>> = std::mem::take(&mut self.record_list).into_iter().map(Some).collect();
 		let index_list = (0..next_index).filter(|record_index| !is_moved_list[*record_index]).chain(moved_index_list).chain((next_index..is_moved_list.len()).filter(|record_index| !is_moved_list[*record_index]));
-		self.record_list = index_list.filter_map(|record_index| slot_list[record_index].take()).collect();
+		self.record_list = index_list.filter(|record_index| is_document_list[*record_index]).flat_map(|record_index| record_index..=record_index + part_count_list[record_index]).filter_map(|record_index| slot_list[record_index].take()).collect();
 		self.refresh_record_tables();
 		self.is_probe_dirty = true;
 		Ok(())
@@ -1329,13 +1472,13 @@ impl SceneState {
 			let file_list: Vec<String> = match kind {
 				SceneTaskKind::Build => {
 					let object_list: Vec<&Value> = self.record_list.iter().map(|record| &record.data).collect();
-					list_document_files(&self.data, &object_list, bake_data.as_ref())
+					list_document_files(&self.data, &object_list, bake_data.as_ref(), |name| self.find_material(name))
 				}
 				SceneTaskKind::Section { section, .. } => {
 					let mut file_list = list_section_files(&self.data, *section, bake_data.as_ref());
 					if *section == SceneSection3D::Lightmap {
 						// 구운 폴더가 바뀌면 모형 파일도 바뀔 수 있다.
-						file_list.extend(self.record_list.iter().flat_map(|record| list_object_files(&self.data, &record.data, bake_data.as_ref())));
+						file_list.extend(self.record_list.iter().flat_map(|record| list_object_files(&self.data, &record.data, bake_data.as_ref(), |name| self.find_material(name))));
 					}
 					else if *section == SceneSection3D::Environment {
 						file_list.extend(list_section_files(&self.data, SceneSection3D::ReflectionProbes, None));
@@ -1343,16 +1486,26 @@ impl SceneState {
 					file_list
 				}
 				SceneTaskKind::Material { name, .. } => {
-					self.record_list.iter().filter(|record| read_object_material_names(&record.data).contains(&name.as_str())).flat_map(|record| list_object_files(&self.data, &record.data, bake_data.as_ref())).collect()
+					self.record_list.iter().filter(|record| read_object_material_names(&record.data).contains(&name.as_str())).flat_map(|record| list_object_files(&self.data, &record.data, bake_data.as_ref(), |name| self.find_material(name))).collect()
 				}
 				SceneTaskKind::Objects { source_id_list, .. } => {
-					source_id_list.iter().filter_map(|record_id| self.find_record(*record_id)).flat_map(|record| list_object_files(&self.data, &record.data, bake_data.as_ref())).collect()
+					source_id_list.iter().filter_map(|record_id| self.find_record(*record_id)).flat_map(|record| list_object_files(&self.data, &record.data, bake_data.as_ref(), |name| self.find_material(name))).collect()
 				}
+				SceneTaskKind::Prefab { .. } => Vec::new(),
 			};
-			let key_list: Vec<String> = file_list.iter().map(|file| join_scene_path("", file)).collect();
+			let is_prefab_user = |record: &SceneRecord| match kind {
+				SceneTaskKind::Build => true,
+				SceneTaskKind::Objects { source_id_list, .. } => source_id_list.contains(&record.id),
+				SceneTaskKind::Prefab { file, .. } => record.prefab_file_list.contains(file),
+				_ => false,
+			};
+			let prefab_list: Vec<String> = self.record_list.iter().filter(|record| record.root_id.is_none()).filter_map(|record| read_text(&record.data, "prefab").filter(|_| is_prefab_user(record))).map(String::from).collect();
 			let SceneFileSource::Fetch(fetcher) = &mut self.file_source else {
 				return true;
 			};
+			let reloaded_file = if let SceneTaskKind::Prefab { file, .. } = kind { Some(file.as_str()) } else { None };
+			let mut key_list: Vec<String> = file_list.iter().map(|file| join_scene_path("", file)).collect();
+			key_list.extend(fetcher.list_prefab_files(prefab_list, &self.data, bake_data.as_ref(), &self.given_file_table, |file| self.prefab_table.get(file).filter(|_| reloaded_file != Some(file)).cloned()).iter().map(|file| join_scene_path("", file)));
 			let previous_count = fetcher.table.len();
 			let is_finished = fetcher.request_files_with_textures(&key_list, &self.given_file_table);
 			if !is_finished {
@@ -1374,6 +1527,9 @@ impl SceneState {
 		let result: SceneTaskResult = Rc::new(RefCell::new(None));
 		if !self.is_context_alive() {
 			// 잃은 동안의 고침은 문서에만 남는다. 되살리면 문서대로 다시 짓는다.
+			if let SceneTaskKind::Prefab { file, .. } = &kind {
+				self.forget_prefab(file);
+			}
 			*result.borrow_mut() = Some(Ok(()));
 			return Ok(result);
 		}
@@ -1402,6 +1558,7 @@ impl SceneState {
 			if let SceneFileSource::Fetch(fetcher) = &mut self.file_source {
 				fetcher.table.clear();
 				fetcher.fbx_texture_table.clear();
+				fetcher.prefab_table.clear();
 			}
 			if let Err(error_message) = &result {
 				self.revert_task(gl, renderer, task.kind);
@@ -1441,6 +1598,9 @@ impl SceneState {
 			SceneTaskKind::Objects { source_id_list, .. } => {
 				self.sync_records(gl, renderer, source_id_list)
 			}
+			SceneTaskKind::Prefab { file, .. } => {
+				self.reload_prefab(gl, renderer, file)
+			}
 		}
 	}
 
@@ -1461,6 +1621,13 @@ impl SceneState {
 			SceneTaskKind::Material { name, previous, serial } => {
 				if self.material_serial_table.get(&name) == Some(&serial) {
 					self.replace_material_data(&name, previous);
+				}
+			}
+			SceneTaskKind::Prefab { file, given_file } => {
+				if let Some((bytes, previous_bytes)) = given_file {
+					if self.given_file_table.get(&file).is_some_and(|given_bytes| Rc::ptr_eq(given_bytes, &bytes)) {
+						self.write_given_file(&file, previous_bytes);
+					}
 				}
 			}
 			SceneTaskKind::Objects { change_list, previous_file, .. } => {
@@ -1526,7 +1693,10 @@ impl SceneState {
 	/// GPU 자원 모두 놓기. (지울 때와 컨텍스트를 되살릴 때, 문서는 그대로)
 	//==============================================================================
 	fn release_resources(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) {
-		for task in self.task_list.drain(..) {
+		for task in std::mem::take(&mut self.task_list) {
+			if let SceneTaskKind::Prefab { file, .. } = &task.kind {
+				self.forget_prefab(file);
+			}
 			*task.result.borrow_mut() = Some(Ok(()));
 		}
 		if let SceneFileSource::Fetch(fetcher) = &mut self.file_source {
@@ -1988,11 +2158,11 @@ impl SceneState {
 	/// 재질의 칸 맞추기. (문서의 값이 바뀌었으면 텍스처를 읽어 새로 짓는다)
 	//==============================================================================
 	fn sync_material_entry(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, name: &str) -> Result<(), String> {
-		let serial = self.material_serial_table.get(name).copied().unwrap_or(0);
+		let serial = self.prefab_material_table.get(name).map(|(_, serial)| *serial).or_else(|| self.material_serial_table.get(name).copied()).unwrap_or(0);
 		if self.material_table.get(name).is_some_and(|entry| entry.serial == serial) {
 			return Ok(());
 		}
-		let settings = read_scene_list(&self.data, "materials").iter().find(|material| read_scene_name(material) == name).cloned().unwrap_or(Value::Null);
+		let settings = self.find_material(name).cloned().unwrap_or(Value::Null);
 		let mut textures = SceneTextureTable::new();
 		let mut texture_key_list: Vec<String> = Vec::new();
 		for entry in read_material_texture_entries(&settings) {
@@ -2238,35 +2408,56 @@ impl SceneState {
 	}
 
 	//==============================================================================
-	/// 여러 물체를 문서에 맞추기.
+	/// 여러 물체를 문서에 하나씩 맞추기. (읽지 못하면 거기서 멈추고, 앞의 것은 걸린 채다)
 	//==============================================================================
 	fn sync_objects(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, is_target: impl Fn(&SceneRecord) -> bool) -> Result<(), String> {
 		let record_id_list: Vec<u64> = self.record_list.iter().filter(|record| is_target(record)).map(|record| record.id).collect();
-		for record_id in record_id_list {
-			self.sync_records(gl, renderer, &[record_id])?;
-		}
-		Ok(())
+		let mut expansion_list: Vec<SceneExpansion> = Vec::new();
+		let result = record_id_list.into_iter().try_for_each(|record_id| self.sync_record_group(gl, renderer, &[record_id], &mut expansion_list));
+		self.place_expansions(gl, renderer, expansion_list);
+		result
 	}
 
 	//==============================================================================
 	/// 물체들을 문서에 맞추기. (모형과 도형과 그리기 꼴을 모두 지은 뒤에 한꺼번에 건다, 하나라도 읽지 못하면 모두 앞의 모습 그대로)
 	//==============================================================================
 	fn sync_records(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, record_id_list: &[u64]) -> Result<(), String> {
+		let mut expansion_list: Vec<SceneExpansion> = Vec::new();
+		self.sync_record_group(gl, renderer, record_id_list, &mut expansion_list)?;
+		self.place_expansions(gl, renderer, expansion_list);
+		Ok(())
+	}
+
+	//==============================================================================
+	/// sync_records 의 몸통. (펼친 프리팹은 씬에 넣지 않고 expansion_list 에 모은다)
+	//==============================================================================
+	fn sync_record_group(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, record_id_list: &[u64], expansion_list: &mut Vec<SceneExpansion>) -> Result<(), String> {
 		let mut loaded_list: Vec<SceneLoadedObject> = Vec::with_capacity(record_id_list.len());
+		let mut result = Ok(());
 		for record_id in record_id_list {
 			match self.load_object(gl, renderer, *record_id) {
 				Ok(loaded) => {
 					loaded_list.extend(loaded);
 				}
 				Err(error_message) => {
-					for source in loaded_list.into_iter().filter_map(|loaded| loaded.source) {
-						self.release_source(gl, renderer, source);
-					}
-					return Err(error_message);
+					result = Err(error_message);
+					break;
 				}
 			}
 		}
-		for SceneLoadedObject { record_id, source, drawing } in loaded_list {
+		if let Err(error_message) = result.and_then(|_| self.check_part_names(expansion_list.iter().chain(loaded_list.iter().filter_map(|loaded| loaded.expansion.as_ref())))) {
+			for loaded in loaded_list {
+				if let Some(source) = loaded.source {
+					self.release_source(gl, renderer, source);
+				}
+				if let Some(expansion) = loaded.expansion {
+					expansion.record_list.into_iter().for_each(|part| self.release_source(gl, renderer, part.source));
+				}
+			}
+			return Err(error_message);
+		}
+		for SceneLoadedObject { record_id, source, drawing, expansion } in loaded_list {
+			expansion_list.extend(expansion);
 			let mut previous_source = None;
 			if let Some(record) = self.find_record_mut(record_id) {
 				if let Some(source) = source {
@@ -2288,6 +2479,202 @@ impl SceneState {
 	}
 
 	//==============================================================================
+	/// 새로 펼친 프리팹의 안쪽 이름이 겹치는지 살피기. (걸기 바로 앞에)
+	//==============================================================================
+	fn check_part_names<'e>(&self, expansion_list: impl Iterator<Item = &'e SceneExpansion>) -> Result<(), String> {
+		let mut name_set: HashSet<&str> = HashSet::new();
+		for expansion in expansion_list {
+			for name in expansion.record_list.iter().map(SceneRecord::get_name) {
+				if !name_set.insert(name) || self.find_record_index(name).is_some_and(|record_index| self.record_list[record_index].root_id != Some(expansion.root_id)) {
+					let file = self.find_record(expansion.root_id).and_then(|root| read_text(&root.data, "prefab")).unwrap_or("");
+					return Err(format!("Scene3D: 프리팹 {} 안의 물체의 이름 \"{}\" 이(가) 겹친다.", file, name));
+				}
+			}
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 펼친 프리팹을 씬에 넣기. (놓은 물체 바로 뒤에, 앞에 펼쳤던 것은 놓는다)
+	//==============================================================================
+	fn place_expansions(&mut self, gl: &GlContext, renderer: &ToonRenderer, expansion_list: Vec<SceneExpansion>) {
+		if expansion_list.is_empty() {
+			return;
+		}
+		let mut expansion_table: HashMap<u64, SceneExpansion> = expansion_list.into_iter().map(|expansion| (expansion.root_id, expansion)).collect();
+		let replaced_id_set: HashSet<u64> = expansion_table.keys().copied().collect();
+		for mut record in std::mem::take(&mut self.record_list) {
+			if record.root_id.is_some_and(|root_id| replaced_id_set.contains(&root_id)) {
+				self.release_source(gl, renderer, record.source);
+				continue;
+			}
+			let expansion = expansion_table.remove(&record.id);
+			if let Some(expansion) = &expansion {
+				record.part_count = expansion.record_list.len();
+				record.prefab_key.clone_from(&expansion.prefab_key);
+				record.prefab_file_list.clone_from(&expansion.file_list);
+			}
+			self.record_list.push(record);
+			self.record_list.extend(expansion.into_iter().flat_map(|expansion| expansion.record_list));
+		}
+		self.refresh_record_tables();
+		self.is_layout_dirty = true;
+	}
+
+	//==============================================================================
+	/// 프리팹 펼치기. (안의 물체를 짓고 모형과 재질까지 읽는다, 아직 씬에 넣지 않는다)
+	//==============================================================================
+	fn expand_prefab(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, root_id: u64, data: &Value, prefab_key: String) -> Result<SceneExpansion, String> {
+		let mut expansion = SceneExpansion { root_id, prefab_key, file_list: Vec::new(), record_list: Vec::new() };
+		let Some(file) = read_text(data, "prefab") else {
+			return Ok(expansion);
+		};
+		let mut chain_list: Vec<String> = Vec::new();
+		self.create_parts((root_id, data), &join_scene_path("", file), "", &mut chain_list, &mut expansion)?;
+		for part_index in 0..expansion.record_list.len() {
+			let part = &expansion.record_list[part_index];
+			match self.load_object_data(gl, renderer, part.id, &part.data, None) {
+				Ok((source, drawing)) => {
+					let part = &mut expansion.record_list[part_index];
+					part.source = source.unwrap_or_default();
+					part.drawing = drawing;
+					part.refresh_clip();
+				}
+				Err(error_message) => {
+					expansion.record_list.into_iter().for_each(|part| self.release_source(gl, renderer, part.source));
+					return Err(error_message);
+				}
+			}
+		}
+		Ok(expansion)
+	}
+
+	//==============================================================================
+	/// 프리팹 파일 하나의 물체들 짓기. (안의 프리팹까지 그리는 차례로 expansion 에 담는다)
+	///
+	/// # 인자
+	/// - `root`: 문서에 적힌 놓은 물체의 번호와 값.
+	/// - `file`: 프리팹 파일의 경로.
+	/// - `owner_name`: 이 파일을 가리키는 물체의 놓은 물체에서 본 이름. (놓은 물체 자신이면 빈 글)
+	/// - `chain_list`: 여기까지 거친 프리팹 파일. (고리를 막는다)
+	/// - `expansion`: 담을 곳.
+	//==============================================================================
+	fn create_parts(&mut self, root: (u64, &Value), file: &str, owner_name: &str, chain_list: &mut Vec<String>, expansion: &mut SceneExpansion) -> Result<(), String> {
+		let is_looped = chain_list.iter().any(|chain_file| chain_file == file);
+		chain_list.push(String::from(file));
+		if is_looped {
+			return Err(format!("Scene3D: 프리팹이 자신을 품고 있다. ({})", chain_list.join(" → ")));
+		}
+		let prefab = self.acquire_prefab(file)?;
+		if !expansion.file_list.iter().any(|read_file| read_file == file) {
+			expansion.file_list.push(String::from(file));
+		}
+		let read_part_name = |name: &str| if owner_name.is_empty() { String::from(name) } else { format!("{}/{}", owner_name, name) };
+		for object in &prefab.object_list {
+			let serial = self.create_serial();
+			let mut part = SceneRecord::new(serial, object.clone(), serial);
+			part.root_id = Some(root.0);
+			part.part_name = read_part_name(read_scene_name(object));
+			part.part_parent_name = read_text(object, "parent").map_or_else(|| String::from(owner_name), read_part_name);
+			part.write_part_name(read_scene_name(root.1), read_lightmap_name(root.1));
+			part.object_name = Rc::new(SceneObjectName { name: String::from(part.get_name()), next: OnceCell::new() });
+			let part_name = part.part_name.clone();
+			let part_index = expansion.record_list.len();
+			expansion.record_list.push(part);
+			if let Some(part_file) = read_text(object, "prefab") {
+				self.create_parts(root, &join_scene_path("", part_file), &part_name, chain_list, expansion)?;
+				expansion.record_list[part_index].part_count = expansion.record_list.len() - part_index - 1;
+			}
+		}
+		chain_list.pop();
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 프리팹 파일 얻기. (파일마다 한 번만 읽는다)
+	//==============================================================================
+	fn acquire_prefab(&mut self, file: &str) -> Result<Rc<ScenePrefab>, String> {
+		if let Some(prefab) = self.prefab_table.get(file) {
+			return Ok(prefab.clone());
+		}
+		let prefab = Rc::new(ScenePrefab::read(&self.read_bytes(file)?, file)?);
+		if prefab.color_space != self.color_space {
+			eprintln!("Scene3D: 프리팹 {} 의 색 공간({:?})이 씬의 색 공간({:?})과 다릅니다. 씬의 색 공간으로 그립니다.", file, prefab.color_space, self.color_space);
+		}
+		let serial = self.create_serial();
+		self.write_prefab(file, prefab.clone(), serial);
+		Ok(prefab)
+	}
+
+	//==============================================================================
+	/// 읽은 프리팹을 표에 넣기.
+	//==============================================================================
+	fn write_prefab(&mut self, file: &str, prefab: Rc<ScenePrefab>, serial: u64) {
+		self.prefab_material_table.extend(prefab.material_list.iter().map(|material| (String::from(read_scene_name(material)), (material.clone(), serial))));
+		self.prefab_table.insert(String::from(file), prefab);
+	}
+
+	//==============================================================================
+	/// 읽은 프리팹 잊기. (쓰는 물체는 다음에 맞출 때 파일을 다시 읽어 펼친다)
+	//==============================================================================
+	fn forget_prefab(&mut self, file: &str) -> Option<Rc<ScenePrefab>> {
+		let prefab = self.prefab_table.remove(file);
+		for material in prefab.iter().flat_map(|prefab| &prefab.material_list) {
+			self.prefab_material_table.remove(read_scene_name(material));
+		}
+		for record in self.record_list.iter_mut().filter(|record| record.prefab_file_list.iter().any(|prefab_file| prefab_file == file)) {
+			record.prefab_key.clear();
+		}
+		prefab
+	}
+
+	//==============================================================================
+	/// 프리팹 파일을 다시 읽어 놓은 자리마다 갈아 끼우기. (Scene3D::reload_prefab, 읽지 못하면 앞의 모습 그대로)
+	//==============================================================================
+	fn reload_prefab(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, file: &str) -> Result<(), String> {
+		let user_list: Vec<(u64, String)> = self.record_list.iter().filter(|record| record.prefab_file_list.iter().any(|prefab_file| prefab_file == file)).map(|record| (record.id, record.prefab_key.clone())).collect();
+		let user_id_list: Vec<u64> = user_list.iter().map(|(record_id, _)| *record_id).collect();
+		let prefab = self.forget_prefab(file);
+		let Err(error_message) = self.sync_records(gl, renderer, &user_id_list) else {
+			for material in prefab.iter().flat_map(|prefab| &prefab.material_list) {
+				if !self.prefab_material_table.contains_key(read_scene_name(material)) {
+					self.delete_material_entry(gl, renderer, read_scene_name(material));
+				}
+			}
+			return Ok(());
+		};
+		self.forget_prefab(file);
+		if let Some(prefab) = prefab {
+			let serial = self.create_serial();
+			self.write_prefab(file, prefab, serial);
+		}
+		for (record_id, prefab_key) in user_list {
+			if let Some(record) = self.find_record_mut(record_id) {
+				record.prefab_key = prefab_key;
+			}
+		}
+		// 새 재질을 지으며 놓은 앞의 재질을 되돌린다.
+		let part_id_list: Vec<u64> = self.record_list.iter().filter(|record| record.root_id.is_some_and(|root_id| user_id_list.contains(&root_id))).map(|record| record.id).collect();
+		self.sync_records(gl, renderer, &part_id_list)?;
+		Err(error_message)
+	}
+
+	//==============================================================================
+	/// 재질의 값 찾기. (씬의 재질, 없으면 프리팹의 재질)
+	//==============================================================================
+	fn find_material(&self, name: &str) -> Option<&Value> {
+		find_document_material(&self.data, name).or_else(|| self.prefab_material_table.get(name).map(|(material, _)| material))
+	}
+
+	//==============================================================================
+	/// 프리팹 안의 물체를 고치려 할 때의 글.
+	//==============================================================================
+	fn create_part_error(&self, name: &str) -> String {
+		let root = self.find_record_index(name).and_then(|record_index| self.record_list[record_index].root_id).and_then(|root_id| self.find_record(root_id));
+		format!("Scene3D: 프리팹 안의 물체 \"{}\" 은(는) 고치지 못한다. (원본 파일 {} 을(를) 고친다)", name, root.and_then(|root| read_text(&root.data, "prefab")).unwrap_or(""))
+	}
+
+	//==============================================================================
 	/// 물체 하나의 모형이나 도형과 그리기 꼴 짓기. (아직 걸지 않는다, 뺀 물체면 None)
 	//==============================================================================
 	fn load_object(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, record_id: u64) -> Result<Option<SceneLoadedObject>, String> {
@@ -2295,8 +2682,36 @@ impl SceneState {
 			return Ok(None);
 		};
 		let data = record.data.clone();
-		let (source_key, model_file) = self.read_source_key(record_id, &data);
-		let source = if source_key == record.source.source_key {
+		// 안쪽의 프리팹은 놓은 물체가 한꺼번에 펼친다.
+		let prefab_key = read_text(&data, "prefab").filter(|_| record.root_id.is_none()).map_or(String::new(), |file| format!("{}|{}", join_scene_path("", file), read_text(&data, "lightmapName").unwrap_or("")));
+		let is_expanded = prefab_key == record.prefab_key;
+		let expansion = if is_expanded { None } else { Some(self.expand_prefab(gl, renderer, record_id, &data, prefab_key)?) };
+		match self.load_object_data(gl, renderer, record_id, &data, Some(record_id)) {
+			Ok((source, drawing)) => {
+				Ok(Some(SceneLoadedObject { record_id, source, drawing, expansion }))
+			}
+			Err(error_message) => {
+				expansion.into_iter().flat_map(|expansion| expansion.record_list).for_each(|part| self.release_source(gl, renderer, part.source));
+				Err(error_message)
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 물체의 값대로 모형이나 도형과 그리기 꼴 짓기.
+	///
+	/// # 인자
+	/// - `record_id`: 물체의 번호.
+	/// - `data`: 물체의 값.
+	/// - `placed_id`: 이미 걸린 모형을 이어 쓸 물체의 번호. (아직 씬에 없는 물체면 None)
+	///
+	/// # 돌려줌
+	/// 모형이나 도형과 꼴. (걸린 것이 그대로면 앞은 None)
+	//==============================================================================
+	fn load_object_data(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, record_id: u64, data: &Value, placed_id: Option<u64>) -> Result<(Option<SceneObjectSource>, SceneObjectDrawing), String> {
+		let (source_key, model_file) = self.read_source_key(record_id, data);
+		let placed_source = placed_id.and_then(|placed_id| self.find_record(placed_id)).map(|record| &record.source);
+		let source = if placed_source.is_some_and(|placed_source| placed_source.source_key == source_key) {
 			None
 		}
 		else {
@@ -2310,18 +2725,16 @@ impl SceneState {
 					SceneObjectSource::default()
 				}
 				None => {
-					let (mesh, rest_bounds) = self.acquire_mesh(gl, renderer, &source_key, &data)?;
+					let (mesh, rest_bounds) = self.acquire_mesh(gl, renderer, &source_key, data)?;
 					SceneObjectSource { mesh: Some(mesh), rest_bounds, source_key, ..SceneObjectSource::default() }
 				}
 			})
 		};
-		let Some(drawn_source) = source.as_ref().or_else(|| self.find_record(record_id).map(|record| &record.source)) else {
-			return Ok(None);
-		};
-		let (has_mesh, model_key) = (drawn_source.mesh.is_some(), drawn_source.model_key.clone());
-		match self.create_drawing(gl, renderer, &data, has_mesh, model_key.as_deref()) {
+		let drawn_source = source.as_ref().or_else(|| self.find_record(record_id).map(|record| &record.source));
+		let (has_mesh, model_key) = drawn_source.map_or((false, None), |drawn_source| (drawn_source.mesh.is_some(), drawn_source.model_key.clone()));
+		match self.create_drawing(gl, renderer, data, has_mesh, model_key.as_deref()) {
 			Ok(drawing) => {
-				Ok(Some(SceneLoadedObject { record_id, source, drawing }))
+				Ok((source, drawing))
 			}
 			Err(error_message) => {
 				if let Some(source) = source {
@@ -2339,8 +2752,7 @@ impl SceneState {
 		if is_draw_order_fixed(read_group(data, "drawOptions")) {
 			return true;
 		}
-		let material_name_list = read_object_material_names(data);
-		!material_name_list.is_empty() && read_scene_list(&self.data, "materials").iter().any(|material| is_draw_order_fixed(material) && material_name_list.contains(&read_scene_name(material)))
+		read_object_material_names(data).into_iter().any(|name| self.find_material(name).is_some_and(is_draw_order_fixed))
 	}
 
 	//==============================================================================
@@ -2465,7 +2877,7 @@ impl SceneState {
 	/// 물체들 빼기. (딸린 물체도 같이 뺀다, 없는 이름은 건너뛴다)
 	//==============================================================================
 	fn delete_objects<'n>(&mut self, gl: &GlContext, renderer: &ToonRenderer, name_list: impl Iterator<Item = &'n str>) {
-		let mut removed_index_list: Vec<usize> = name_list.filter_map(|name| self.find_record_index(name)).collect();
+		let mut removed_index_list: Vec<usize> = name_list.filter_map(|name| self.find_record_index(name)).filter(|record_index| self.record_list[*record_index].root_id.is_none()).collect();
 		if removed_index_list.is_empty() {
 			return;
 		}
@@ -2508,12 +2920,25 @@ impl SceneState {
 		for record_index in 0..self.record_list.len() {
 			self.refresh_record_layout(record_index);
 			let record = &self.record_list[record_index];
-			if !record.is_shown {
-				continue;
+			if !record.is_shown || record.part_count > 0 {
+				continue; // 프리팹을 놓은 물체의 상자는 안의 물체가 이미 든다.
 			}
 			self.scene_bounds = unite_bounds(self.scene_bounds, record.world_motion_bounds);
 			if record.drawing.is_shadow_caster {
 				self.caster_bounds = unite_bounds(self.caster_bounds, record.world_motion_bounds);
+			}
+		}
+		for record_index in 0..self.record_list.len() {
+			let part_count = self.record_list[record_index].part_count;
+			if part_count > 0 {
+				// 프리팹을 놓은 물체의 상자. (안의 보이는 것 모두, 통째로 숨겼으면 안의 것 모두)
+				let is_shown = self.record_list[record_index].is_shown;
+				let mut bounds = (None, None);
+				for part in self.record_list[record_index + 1..=record_index + part_count].iter().filter(|part| (part.is_shown || !is_shown) && !part.source.source_key.is_empty()) {
+					bounds = (unite_bounds(bounds.0, part.world_bounds), unite_bounds(bounds.1, part.world_motion_bounds));
+				}
+				let record = &mut self.record_list[record_index];
+				(record.world_bounds, record.world_motion_bounds) = bounds;
 			}
 		}
 	}
@@ -3110,11 +3535,12 @@ struct SceneLoad {
 	request: Rc<RefCell<dyn FnMut(&str) -> AssetLoadHandle>>,
 	table: HashMap<String, AssetLoadHandle>,
 	fbx_texture_table: SceneFbxTextureTable,
+	prefab_table: ScenePrefabDraftTable,
 }
 
 impl SceneLoad {
 	//==============================================================================
-	/// 받기 이어 가기. (씬 글 → 딸린 파일 → 라이트맵 자료의 파일과 FBX 의 텍스처, 다 끝났으면 true)
+	/// 받기 이어 가기. (씬 글 → 딸린 파일 → 라이트맵 자료의 파일과 FBX 의 텍스처와 프리팹이 쓰는 파일, 다 끝났으면 true)
 	//==============================================================================
 	fn advance(&mut self) -> bool {
 		if !self.text_handle.is_finished() {
@@ -3128,17 +3554,21 @@ impl SceneLoad {
 			return true;
 		};
 		let object_list: Vec<&Value> = read_scene_list(data, "objects").iter().collect();
-		let mut fetcher = SceneFileFetcher { request: self.request.clone(), table: std::mem::take(&mut self.table), fbx_texture_table: std::mem::take(&mut self.fbx_texture_table) };
+		let mut fetcher = SceneFileFetcher { request: self.request.clone(), table: std::mem::take(&mut self.table), fbx_texture_table: std::mem::take(&mut self.fbx_texture_table), prefab_table: std::mem::take(&mut self.prefab_table) };
 		let is_finished = loop {
 			let bake_data = data.get("lightmap").and_then(Value::as_str).and_then(|file| fetcher.table.get(&join_scene_path("", file))).and_then(AssetLoadHandle::get_bytes).and_then(|bytes| serde_json::from_slice(&bytes).ok());
 			let previous_count = fetcher.table.len();
-			let is_finished = fetcher.request_files_with_textures(&list_document_files(data, &object_list, bake_data.as_ref()), &HashMap::new());
+			let mut file_list = list_document_files(data, &object_list, bake_data.as_ref(), |name| find_document_material(data, name));
+			let prefab_list: Vec<String> = object_list.iter().filter_map(|object| read_text(object, "prefab")).map(String::from).collect();
+			file_list.extend(fetcher.list_prefab_files(prefab_list, data, bake_data.as_ref(), &HashMap::new(), |_| None).iter().map(|file| join_scene_path("", file)));
+			let is_finished = fetcher.request_files_with_textures(&file_list, &HashMap::new());
 			if !is_finished || fetcher.table.len() == previous_count {
 				break is_finished;
 			}
 		};
 		self.table = fetcher.table;
 		self.fbx_texture_table = fetcher.fbx_texture_table;
+		self.prefab_table = fetcher.prefab_table;
 		is_finished
 	}
 }
@@ -3180,7 +3610,7 @@ impl Scene3DLoadHandle {
 		let load = self.load.borrow();
 		match load.document.clone()? {
 			Ok(data) => {
-				Some(Scene3D::create_from_document(gl, data, SceneFileSource::Fetch(SceneFileFetcher { request: load.request.clone(), table: load.table.clone(), fbx_texture_table: load.fbx_texture_table.clone() })))
+				Some(Scene3D::create_from_document(gl, data, SceneFileSource::Fetch(SceneFileFetcher { request: load.request.clone(), table: load.table.clone(), fbx_texture_table: load.fbx_texture_table.clone(), prefab_table: load.prefab_table.clone() })))
 			}
 			Err(error_message) => {
 				Some(Err(error_message))
@@ -3322,7 +3752,7 @@ impl SceneObject3D {
 	///
 	/// # 인자
 	/// - `gl`: 씬을 지은 GL 컨텍스트.
-	/// - `values`: 고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, model, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)
+	/// - `values`: 고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, model, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)
 	///
 	/// # 돌려줌
 	/// 고침의 손잡이. (꼴이 틀렸거나 그 자리에서 읽지 못하면 Err)
@@ -3380,7 +3810,7 @@ impl SceneObject3D {
 	/// 고침의 손잡이. (그 자리에서 읽지 못하면 앞의 모형을 두고 Err)
 	//==============================================================================
 	pub fn set_model(&self, gl: &GlContext, file: Option<&str>, bytes: Option<&[u8]>) -> Result<SceneTask3D, String> {
-		let values = serde_json::json!({ "model": file, "mesh": null, "animation": null, "morphWeights": null });
+		let values = serde_json::json!({ "prefab": null, "model": file, "mesh": null, "animation": null, "morphWeights": null });
 		self.change(gl, &values, file.zip(bytes))
 	}
 
@@ -3463,7 +3893,59 @@ impl SceneObject3D {
 	}
 
 	//==============================================================================
-	/// 월드의 경계 상자 반환. (기본 자세의 모형이나 도형, 클립으로 움직여도 그대로다)
+	/// 이 물체가 놓은 프리팹 안의 물체 반환. (프리팹 안의 프리팹까지 모두)
+	/// - 이름은 "놓은 물체/안의 물체" 꼴이라 Scene3D::find_object 로도 찾는다. 읽기만 한다. (고치려면 원본 파일을 고치고 Scene3D::reload_prefab)
+	///
+	/// # 돌려줌
+	/// 안의 물체. (그리는 차례, 프리팹이 아니거나 아직 읽는 중이면 빈 목록)
+	///
+	/// # 예제
+	/// 나무 하나를 두 자리에 놓기
+	/// ```rust,no_run
+	/// use serde_json::json;
+	/// use vanilla::{GlContext, Scene3D, Scene3DOptions};
+	///
+	/// fn plant_trees(gl: &GlContext) -> Result<(), String> {
+	/// 	let tree_text = json!({ "kind": "scene3d", "version": 1, "objects": [{ "name": "trunk", "mesh": { "type": "cylinder" } }, { "name": "leaf", "parent": "trunk", "tag": "leaf", "mesh": { "type": "sphere" }, "position": [0, 1, 0] }] }).to_string();
+	/// 	let scene = Scene3D::new(gl, Scene3DOptions::default())?;
+	/// 	scene.set_file_bytes("tree.scene3d.json", Some(tree_text.into_bytes()));
+	/// 	let tree_list = scene.add_object_list(gl, vec![json!({ "name": "tree 1", "prefab": "tree.scene3d.json" }), json!({ "name": "tree 2", "prefab": "tree.scene3d.json", "position": [3, 0, 0] })])?;
+	/// 	assert_eq!(tree_list[1].get_prefab_object_list()[1].get_name(), "tree 2/leaf");
+	/// 	assert_eq!(scene.find_objects_by_tag("leaf").len(), 2);
+	/// 	assert_eq!(scene.find_object("tree 1/leaf").and_then(|leaf| leaf.get_prefab_root()).ok_or("no root")?.get_name(), "tree 1");
+	/// 	scene.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn get_prefab_object_list(&self) -> Vec<SceneObject3D> {
+		let state = self.state.borrow();
+		let Some(record_index) = state.record_id_table.get(&self.record_id).copied() else {
+			return Vec::new();
+		};
+		state.record_list[record_index + 1..=record_index + state.record_list[record_index].part_count].iter().map(|part| self.create_neighbor(part)).collect()
+	}
+
+	//==============================================================================
+	/// 이 물체를 품은 프리팹의 자리 반환. (씬 문서에 적힌 물체, 화면에서 고른 것이 프리팹의 안쪽인지 볼 때)
+	///
+	/// # 돌려줌
+	/// 프리팹을 놓은 물체. (프리팹 안의 물체가 아니면 None)
+	//==============================================================================
+	pub fn get_prefab_root(&self) -> Option<SceneObject3D> {
+		let state = self.state.borrow();
+		state.find_record(self.record_id).and_then(|record| record.root_id).and_then(|root_id| state.find_record(root_id)).map(|root| self.create_neighbor(root))
+	}
+
+	//==============================================================================
+	/// 같은 씬의 다른 물체의 손잡이 짓기.
+	//==============================================================================
+	fn create_neighbor(&self, record: &SceneRecord) -> SceneObject3D {
+		SceneObject3D { state: self.state.clone(), record_id: record.id, name: record.object_name.clone() }
+	}
+
+	//==============================================================================
+	/// 월드의 경계 상자 반환. (기본 자세의 모형이나 도형, 클립으로 움직여도 그대로다, 프리팹을 놓은 물체면 안의 것 모두)
 	///
 	/// # 돌려줌
 	/// 상자. (비었거나 아직 읽는 중이면 None)
@@ -3585,7 +4067,7 @@ impl Scene3D {
 				}
 			}
 		};
-		Scene3DLoadHandle { load: Rc::new(RefCell::new(SceneLoad { text_handle, document: None, request: Rc::new(RefCell::new(request)), table: HashMap::new(), fbx_texture_table: HashMap::new() })) }
+		Scene3DLoadHandle { load: Rc::new(RefCell::new(SceneLoad { text_handle, document: None, request: Rc::new(RefCell::new(request)), table: HashMap::new(), fbx_texture_table: HashMap::new(), prefab_table: HashMap::new() })) }
 	}
 
 	//==============================================================================
@@ -4005,10 +4487,10 @@ impl Scene3D {
 	/// - `name`: 재질의 이름.
 	///
 	/// # 돌려줌
-	/// 적은 칸. (없는 이름이면 None)
+	/// 적은 칸. (없는 이름이면 None, 프리팹 안의 물체가 쓰는 "파일#이름" 도 읽는다)
 	//==============================================================================
 	pub fn get_material_settings(&self, name: &str) -> Option<Value> {
-		read_scene_list(&self.state.borrow().data, "materials").iter().find(|material| read_scene_name(material) == name).cloned()
+		self.state.borrow().find_material(name).cloned()
 	}
 
 	//==============================================================================
@@ -4026,6 +4508,9 @@ impl Scene3D {
 		let mut changes = values.as_object().cloned().ok_or("Scene3D: 재질의 값은 객체여야 한다.")?;
 		changes.insert(String::from("name"), Value::from(name));
 		edit_scene(&self.state, gl, |state, renderer| {
+			if state.prefab_material_table.contains_key(name) {
+				return Err(format!("Scene3D: 프리팹 안의 재질은 고치지 못한다. (\"{}\", 원본 파일을 고친다)", name));
+			}
 			let previous = read_scene_list(&state.data, "materials").iter().find(|material| read_scene_name(material) == name).cloned().map(|material| (material, state.material_serial_table.get(name).copied().unwrap_or(0)));
 			let named_record = serde_json::json!({ "name": name });
 			let next_material = merge_scene_record(Some(previous.as_ref().map_or(&named_record, |(material, _)| material)), &changes);
@@ -4075,10 +4560,10 @@ impl Scene3D {
 	/// 물체 이름 목록 반환.
 	///
 	/// # 돌려줌
-	/// 이름. (그리는 차례)
+	/// 이름. (그리는 차례, 씬 문서에 적힌 물체만, 프리팹 안의 물체는 SceneObject3D::get_prefab_object_list)
 	//==============================================================================
 	pub fn get_object_name_list(&self) -> Vec<String> {
-		self.state.borrow().record_list.iter().map(|record| String::from(record.get_name())).collect()
+		self.state.borrow().record_list.iter().filter(|record| record.root_id.is_none()).map(|record| String::from(record.get_name())).collect()
 	}
 
 	//==============================================================================
@@ -4099,7 +4584,7 @@ impl Scene3D {
 	/// 이름으로 물체 찾기.
 	///
 	/// # 인자
-	/// - `name`: 물체의 이름.
+	/// - `name`: 물체의 이름. (프리팹 안의 물체는 "놓은 물체/안의 물체")
 	///
 	/// # 돌려줌
 	/// 물체. (없으면 None)
@@ -4353,7 +4838,7 @@ impl Scene3D {
 	///
 	/// # 인자
 	/// - `gl`: 씬을 지은 GL 컨텍스트.
-	/// - `name`: 물체의 이름. (없으면 아무것도 하지 않는다)
+	/// - `name`: 물체의 이름. (없거나 프리팹 안의 물체면 아무것도 하지 않는다)
 	//==============================================================================
 	pub fn remove_object(&self, gl: &GlContext, name: &str) {
 		self.remove_object_list(gl, &[name]);
@@ -4364,11 +4849,54 @@ impl Scene3D {
 	///
 	/// # 인자
 	/// - `gl`: 씬을 지은 GL 컨텍스트.
-	/// - `name_list`: 물체의 이름. (없는 이름은 건너뛴다)
+	/// - `name_list`: 물체의 이름. (없는 이름과 프리팹 안의 물체는 건너뛴다)
 	//==============================================================================
 	pub fn remove_object_list(&self, gl: &GlContext, name_list: &[&str]) {
 		let renderer = self.state.borrow().renderer.clone();
 		self.state.borrow_mut().delete_objects(gl, &renderer.borrow(), name_list.iter().copied());
+	}
+
+	//==============================================================================
+	/// 프리팹 파일을 다시 읽어 놓은 자리마다 갈아 끼우기. (편집기가 원본을 고쳐 저장했을 때, 놓은 물체의 값은 그대로)
+	/// - 안의 물체는 새로 짓는다. 앞서 받은 안쪽 물체의 손잡이는 뺀 물체가 되니 다시 찾는다.
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `file`: 프리팹 파일의 경로. (씬 파일의 폴더에서 본 자리, 다른 프리팹이 품은 것이어도 된다)
+	/// - `bytes`: 새 파일. (None 이면 앞에 받은 것이나 읽는 함수로 읽는다)
+	///
+	/// # 돌려줌
+	/// 고침의 손잡이. (그 자리에서 읽지 못하면 모두 앞의 모습 그대로 두고 Err)
+	///
+	/// # 예제
+	/// 놓인 나무를 모두 키 큰 나무로 바꾸기
+	/// ```rust,no_run
+	/// use serde_json::json;
+	/// use vanilla::{GlContext, Scene3D, Scene3DOptions};
+	///
+	/// fn grow_trees(gl: &GlContext) -> Result<(), String> {
+	/// 	let write_tree = |height: f64| json!({ "kind": "scene3d", "version": 1, "objects": [{ "name": "trunk", "mesh": { "type": "box", "height": height } }] }).to_string().into_bytes();
+	/// 	let scene = Scene3D::new(gl, Scene3DOptions::default())?;
+	/// 	scene.set_file_bytes("tree.scene3d.json", Some(write_tree(1.0)));
+	/// 	let tree = scene.add_object(gl, json!({ "name": "tree", "prefab": "tree.scene3d.json" }))?;
+	/// 	scene.reload_prefab(gl, "tree.scene3d.json", Some(&write_tree(4.0)))?;
+	/// 	assert_eq!(tree.get_bounds().ok_or("no bounds")?.maximum[1], 2.0);
+	/// 	scene.destroy(gl);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn reload_prefab(&self, gl: &GlContext, file: &str, bytes: Option<&[u8]>) -> Result<SceneTask3D, String> {
+		edit_scene(&self.state, gl, |state, renderer| {
+			let key = join_scene_path("", file);
+			let given_file = bytes.map(|bytes| {
+				let previous_bytes = state.given_file_table.get(&key).cloned();
+				let bytes = Rc::new(bytes.to_vec());
+				state.write_given_file(&key, Some(bytes.clone()));
+				(bytes, previous_bytes)
+			});
+			state.submit_task(gl, renderer, SceneTaskKind::Prefab { file: key, given_file })
+		})
 	}
 
 	//==============================================================================
