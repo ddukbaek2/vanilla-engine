@@ -5,12 +5,15 @@
 //! - 해(주광): 방향(sun_direction)은 빛이 나아가는 쪽이다. 면에서 해 쪽을 가리키는 방향의 반대다. (위에서 내리쬐면 [0, -1, 0]) 그림자를 받는다.
 //! - 바탕빛: 하늘색과 땅색을 노멀의 위아래(N.y x 0.5 + 0.5)로 섞는다. (반구 빛, IndirectMode::Hemisphere)
 //! - 채움 빛(fill): 그림자를 받지 않는 둘째 방향광. 방향의 뜻은 해와 같다. 기본 색 0 이면 없다.
-//! - 점광과 스포트라이트: LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS 까지. (ToonPointLight, 툰에서 먼저 쓴 이름이고 모든 셰이딩 모형이 같은 빛을 받는다)
+//! - 점광과 스포트라이트: 장면에 LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS 까지, 물체 하나에는 닿는 빛 가운데 센 것부터 LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS 까지. (ToonPointLight, 툰에서 먼저 쓴 이름이고 모든 셰이딩 모형이 같은 빛을 받는다)
 //!   감쇠는 창 x 거리 감쇠다. 창은 range 가 0 보다 크면 (1 - (거리 / range)^range_exponent) 를 0 ~ 1 로 막아 제곱, 0 이면 1. 거리 감쇠는 decay 가 0 보다 크면 1 / max(거리^decay, 0.01), 0 이면 1.
 //!   casts_shadow 가 true 인 빛은 ShadowAtlas::update_lights(read_shadow_light_sources()) 가 그림자 칸을 준다. (점광은 큐브 여섯 면, 스포트라이트는 원근 한 칸)
 //!   direction(빛이 나아가는 쪽)이 있으면 스포트라이트다. 각 감쇠는 glTF KHR_lights_punctual 꼴로 clamp(cos 각 x scale + offset, 0, 1) 의 제곱이다.
 //!   받는 몫은 감싸기(wrap) (dot(N, L) + wrap) / (1 + wrap) 이다. (0 이면 램버트, GPU Gems 1 의 wrap lighting)
 //! - 점광 수의 한도: 품질 항목 PointLightLimit 을 따른다. (유니티 URP 의 Per Object Limit, set_point_light_limit 을 부르면 따르지 않는다)
+//!   장면의 점광이 LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS 이하면 앞에서부터 한도까지 모든 물체가 같은 빛을 받는다. 그보다 많으면 물체(인스턴스)마다 닿는 빛을 골라 센 것부터 한도까지 받는다.
+//!   세기는 밝기 x 범위 창 x 거리 감쇠를 물체의 경계 구로 셈한 것이다. range 를 주어야 멀리 있는 빛을 거르고, 빛이 물체에서 멀어질 때 밝기가 0 이 된 뒤에 빠진다.
+//!   지형 조각, 바닥 평면, 영구 인스턴스 버퍼는 통째로 물체 하나다. 한 물체에 한도보다 많은 빛이 닿으면 약한 빛이 빠져 이웃 물체와의 경계에서 밝기가 갈릴 수 있다. (작게 나누거나 range 를 줄인다)
 //! - 색은 모두 선형 색이다. (HDR 이면 1 을 넘어도 된다)
 //! - 고치면 판 번호(get_version)가 오른다. (품질 따름이 &self 로 한도를 바꿀 때도 올라 Cell)
 //! - 받는 그림자: 해 그림자 판(ShadowMap)과 점광, 스포트라이트 그림자 아틀라스(ShadowAtlas)를 세기와 함께 쥔다. (set_shadow_map, set_shadow_atlas)
@@ -65,6 +68,23 @@ use crate::graphics3d::shadowmap::{read_point_light_shadow_near, ReceivedAtlasVa
 /// 한 그리기에 받는 점광과 스포트라이트 수의 상한. (셰이더의 유니폼 배열 크기, 모든 셰이딩 모형이 같다)
 pub const LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS: usize = 8;
 
+/// 장면 빛 하나가 드는 점광과 스포트라이트 수의 상한. (넘는 것은 버린다)
+/// - 물체 하나에는 그 물체에 닿는 빛 가운데 센 것부터 LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS 개까지 걸린다.
+///
+/// # 예제
+/// 장면에 등 백 개 걸기
+/// ```rust
+/// use vanilla::{LightEnvironment, ToonPointLight, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS, LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS};
+///
+/// let point_light_list: Vec<ToonPointLight> = (0..100).map(|index| ToonPointLight { position: [(index % 10) as f64 * 4.0, 2.0, (index / 10) as f64 * 4.0], color: [1.0, 0.8, 0.6], intensity: 2.0, range: 5.0, ..ToonPointLight::default() }).collect();
+/// let mut light_environment = LightEnvironment::new();
+/// light_environment.set_point_lights(&point_light_list);
+/// assert_eq!(light_environment.get_point_lights().len(), 100);
+/// assert_eq!(light_environment.get_point_light_count(), LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS);
+/// assert_eq!(LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS, 512);
+/// ```
+pub const LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS: usize = 512;
+
 /// 장면 빛마다 다른 번호를 주는 셈. (0 은 쓰지 않는다)
 static NEXT_LIGHT_ENVIRONMENT_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -118,6 +138,8 @@ impl LightBakeMode {
 pub(crate) const BAKED_SUN_BIT: u32 = 256;
 pub(crate) const BAKED_FILL_BIT: u32 = 512;
 pub(crate) const BAKED_POINT_LIGHT_MASK: u32 = 255;
+/// 물체마다 점광을 고르는 장면에 구운 점광이 있다는 비트. (원본 BAKED_LISTED_POINT_BIT, 빛 올리기의 열쇠로만 쓴다)
+const BAKED_LISTED_POINT_BIT: u32 = 1024;
 
 //==============================================================================
 /// 점광이나 스포트라이트 하나. (원본 setPointLights 의 객체 하나)
@@ -208,6 +230,8 @@ pub struct LightEnvironment {
 	fill_direction: [f64; 3],
 	fill_color: [f64; 3],
 	point_light_list: Vec<ToonPointLight>,
+	/// 점광 목록을 바꿀 때마다 오르는 번호. (물체마다 점광을 고르는 렌더러가 목록이 그대로인지 본다, 원본은 배열 객체가 같은지 본다)
+	point_light_version: u64,
 	/// 셰이더에 넣을 점광 수의 한도. (품질 항목 PointLightLimit 을 따르면 그리기 입구에서 &self 로 바뀌어 Cell)
 	point_light_limit: Cell<usize>,
 	/// 점광 수의 한도가 품질 항목 PointLightLimit 을 따르는지. (처음 따름, set_point_light_limit 을 부르면 끈다)
@@ -369,6 +393,7 @@ impl Clone for LightEnvironment {
 			fill_direction: self.fill_direction,
 			fill_color: self.fill_color,
 			point_light_list: self.point_light_list.clone(),
+			point_light_version: self.point_light_version,
 			point_light_limit: self.point_light_limit.clone(),
 			is_point_light_limit_quality_following: self.is_point_light_limit_quality_following.clone(),
 			applied_quality_change_serial: self.applied_quality_change_serial.clone(),
@@ -430,8 +455,10 @@ impl LightEnvironment {
 	//==============================================================================
 	pub fn copy_from(&mut self, source: &LightEnvironment) {
 		let (id, version, shadow_version, environment_version) = (self.id, self.version.get(), self.shadow_version, self.environment_version);
+		let point_light_version = self.point_light_version.max(source.point_light_version) + 1;
 		*self = source.clone();
 		self.id = id;
+		self.point_light_version = point_light_version;
 		self.version.set(version.max(source.version.get()) + 1);
 		self.shadow_version = shadow_version.max(source.shadow_version) + 1;
 		self.environment_version = environment_version.max(source.environment_version) + 1;
@@ -454,6 +481,7 @@ impl LightEnvironment {
 			fill_direction: [0.0, -1.0, 0.0],
 			fill_color: [0.0; 3],
 			point_light_list: Vec::new(),
+			point_light_version: 0,
 			point_light_limit: Cell::new(LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS),
 			is_point_light_limit_quality_following: Cell::new(true),
 			applied_quality_change_serial: Cell::new(None),
@@ -621,7 +649,8 @@ impl LightEnvironment {
 	}
 
 	//==============================================================================
-	/// 점광과 스포트라이트 설정. (LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS 를 넘는 것은 버린다, 범위와 지수와 각은 0 밑으로 내리지 않고 방향은 길이 1 로)
+	/// 점광과 스포트라이트 설정. (LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS 를 넘는 것은 버린다, 범위와 지수와 각은 0 밑으로 내리지 않고 방향은 길이 1 로)
+	/// - LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS 보다 많으면 물체마다 닿는 빛 가운데 센 것부터 한도(set_point_light_limit)까지 받는다.
 	///
 	/// # 인자
 	/// - `point_light_list`: 점광과 스포트라이트의 목록. (direction 이 Some 이면 스포트라이트)
@@ -643,7 +672,7 @@ impl LightEnvironment {
 	pub fn set_point_lights(&mut self, point_light_list: &[ToonPointLight]) {
 		self.point_light_list = point_light_list
 			.iter()
-			.take(LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS)
+			.take(LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS)
 			.map(|point_light| ToonPointLight {
 				range: point_light.range.max(0.0),
 				decay: point_light.decay.max(0.0),
@@ -656,6 +685,7 @@ impl LightEnvironment {
 				..*point_light
 			})
 			.collect();
+		self.point_light_version += 1;
 		self.mark_changed();
 	}
 
@@ -684,6 +714,7 @@ impl LightEnvironment {
 
 	//==============================================================================
 	/// 셰이더에 넣을 점광 수의 한도 설정. (0 ~ LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS, 가벼운 길에서 줄인다)
+	/// - 장면의 점광이 LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS 보다 많으면 물체마다의 한도다. (물체마다 닿는 빛 가운데 센 것부터)
 	/// - 부르면 품질 항목 PointLightLimit 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자
@@ -890,8 +921,12 @@ impl LightEnvironment {
 	//==============================================================================
 	/// 점광 수의 한도 가운데 변형을 가를 수 있는 것. (0 과, 앞에서부터 센 점광들의 꼴이 달라지는 수)
 	/// - 셰이더는 점광의 수가 아니라 있는지와, 그 가운데 스포트라이트, 거리 감쇠, 반지름, 구운 빛이 있는지로 갈린다.
+	/// - 물체마다 점광을 고르는 장면은 한도가 0 인지로만 갈린다.
 	//==============================================================================
 	fn list_point_light_limits(&self) -> Vec<usize> {
+		if self.point_light_list.len() > LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS {
+			return vec![0, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS];
+		}
 		let mut limit_list = vec![0];
 		let mut known_shape = None;
 		let mut shape = (false, false, false, false, false);
@@ -916,20 +951,34 @@ impl LightEnvironment {
 			(point_light.direction.is_some(), point_light.decay > 0.0, point_light.range > 0.0, point_light.bake_mode == LightBakeMode::Baked)
 		}).collect();
 		(
-			(is_following_list, self.read_quality_state(), point_light_shape_list, self.read_baked_light_mask()),
+			(is_following_list, self.read_quality_state(), point_light_shape_list, self.read_baked_light_mask(), self.point_light_list.len() > LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS),
 			(self.fill_color != [0.0; 3], self.fog.is_some(), self.environment_map.is_some(), self.is_reflection_active(), self.read_active_indirect_mode(), self.indirect_mode),
 			(self.reflection_probes.is_some(), self.read_active_reflection_probes().is_some(), self.read_active_light_probes().is_some(), self.light_probes.as_ref().is_some_and(LightProbeGroup::has_baked_lights)),
 		)
 	}
 
 	//==============================================================================
-	/// 셰이더에 넣을 점광 수. (설정한 수와 한도 가운데 작은 것)
+	/// 셰이더에 넣을 점광 수. (설정한 수와 한도 가운데 작은 것, 점광이 더 많은 장면에서는 물체 하나가 받는 수의 한도)
 	///
 	/// # 돌려줌
 	/// 셰이더에 넣을 점광 수.
 	//==============================================================================
 	pub fn get_point_light_count(&self) -> usize {
 		self.point_light_list.len().min(self.point_light_limit.get())
+	}
+
+	//==============================================================================
+	/// 물체마다 받을 점광을 고르는 장면인지. (원본 isPointLightListed, 점광이 LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS 보다 많고 한도가 0 이 아닐 때, 아니면 모든 물체가 같은 점광을 받는다)
+	//==============================================================================
+	pub(crate) fn is_point_light_listed(&self) -> bool {
+		self.point_light_list.len() > LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS && self.point_light_limit.get() > 0
+	}
+
+	//==============================================================================
+	/// 점광 목록의 판 번호. (set_point_lights 와 copy_from 마다 오른다, 다른 빛 값을 고칠 때는 그대로)
+	//==============================================================================
+	pub(crate) fn get_point_light_version(&self) -> u64 {
+		self.point_light_version
 	}
 
 	//==============================================================================
@@ -1391,9 +1440,14 @@ impl LightEnvironment {
 
 	//==============================================================================
 	/// 직접 빛까지 구운 빛의 비트. (원본 readBakedLightMask, 구운 것을 받는 그리기가 뺄 빛, 비트 0 ~ 7 은 점광, 비트 8 은 해, 비트 9 는 채움 빛)
+	/// - 점광이 LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS 보다 많으면 비트 0 ~ 7 은 모두 구웠을 때만 함께 켠다. (일부만 구웠으면 물체마다 고를 때 구운 것을 뺀다, 비트 10 은 구운 점광이 있다는 표시)
 	//==============================================================================
 	pub(crate) fn read_baked_light_mask(&self) -> u32 {
 		let directional_mask = if self.sun_bake_mode == LightBakeMode::Baked { BAKED_SUN_BIT } else { 0 } | if self.fill_bake_mode == LightBakeMode::Baked { BAKED_FILL_BIT } else { 0 };
+		if self.point_light_list.len() > LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS {
+			let is_baked = |point_light: &ToonPointLight| point_light.bake_mode == LightBakeMode::Baked;
+			return directional_mask | if !self.point_light_list.iter().any(is_baked) { 0 } else if self.point_light_list.iter().all(is_baked) { BAKED_LISTED_POINT_BIT | BAKED_POINT_LIGHT_MASK } else { BAKED_LISTED_POINT_BIT };
+		}
 		self.point_light_list.iter().enumerate().filter(|(_, point_light)| point_light.bake_mode == LightBakeMode::Baked).fold(directional_mask, |mask, (index, _)| mask | 1 << index)
 	}
 
@@ -1651,13 +1705,44 @@ mod tests {
 		let first_version = light_environment.get_version();
 		let point_light_list = vec![ToonPointLight { range: 3.0, ..ToonPointLight::default() }; 10];
 		light_environment.set_point_lights(&point_light_list);
-		assert_eq!(light_environment.get_point_lights().len(), LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS);
+		assert_eq!(light_environment.get_point_lights().len(), 10);
+		assert_eq!(light_environment.get_point_light_count(), LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS);
+		assert!(light_environment.is_point_light_listed());
 		assert!(light_environment.get_version() > first_version);
+		light_environment.set_point_lights(&vec![ToonPointLight::default(); LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS + 7]);
+		assert_eq!(light_environment.get_point_lights().len(), LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS);
 		light_environment.set_point_light_limit(3);
 		assert_eq!(light_environment.get_point_light_count(), 3);
+		assert!(light_environment.is_point_light_listed());
 		assert!(!light_environment.is_quality_following(QualityItem::PointLightLimit));
 		let cloned_environment = light_environment.clone();
 		assert_ne!(cloned_environment.get_id(), light_environment.get_id());
 		assert_eq!(cloned_environment.get_point_light_count(), 3);
+		light_environment.set_point_light_limit(0);
+		assert!(!light_environment.is_point_light_listed());
+		light_environment.set_point_light_limit(8);
+		light_environment.set_point_lights(&point_light_list[..8]);
+		assert!(!light_environment.is_point_light_listed());
+	}
+
+	//==============================================================================
+	/// 점광이 여덟을 넘으면 구운 빛의 비트가 모두 구웠을 때만 여덟을 함께 켜고, 일부면 표시만 켜는지. (여덟 이하는 빛마다 한 비트)
+	//==============================================================================
+	#[test]
+	fn baked_mask_covers_many_point_lights() {
+		let mut light_environment = LightEnvironment::new();
+		let mut point_light_list = vec![ToonPointLight { range: 3.0, ..ToonPointLight::default() }; 40];
+		light_environment.set_point_lights(&point_light_list);
+		assert_eq!(light_environment.read_baked_light_mask(), 0);
+		point_light_list[33].bake_mode = LightBakeMode::Baked;
+		light_environment.set_point_lights(&point_light_list);
+		assert_eq!(light_environment.read_baked_light_mask(), BAKED_LISTED_POINT_BIT);
+		for point_light in &mut point_light_list {
+			point_light.bake_mode = LightBakeMode::Baked;
+		}
+		light_environment.set_point_lights(&point_light_list);
+		assert_eq!(light_environment.read_baked_light_mask(), BAKED_LISTED_POINT_BIT | BAKED_POINT_LIGHT_MASK);
+		light_environment.set_point_lights(&point_light_list[..3]);
+		assert_eq!(light_environment.read_baked_light_mask(), 7);
 	}
 }

@@ -268,3 +268,14 @@ fn every_table_field_is_applied() {
 	// 공통 칸은 툰 재질의 표에도 모두 있다.
 	assert!(COMMON_DRAW_OPTION_TABLE.iter().all(|field| read_material_table("toon").contains(field)));
 }
+
+//==============================================================================
+/// 점광이 물체마다의 한도보다 많은 씬도 읽고 모두 지키는지.
+//==============================================================================
+#[test]
+fn scenes_keep_many_point_lights() {
+	let point_light_list: Vec<Value> = (0..300).map(|index| json!({ "position": [index, 2, 0], "range": 4 })).collect();
+	let scene_text = json!({ "kind": "scene3d", "version": 1, "light": { "pointLights": point_light_list } }).to_string();
+	let data = parse_scene_text(&scene_text).expect("점광 300 개의 씬");
+	assert_eq!(data["light"]["pointLights"].as_array().map(Vec::len), Some(300));
+}

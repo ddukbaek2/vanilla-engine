@@ -56,7 +56,8 @@ use crate::graphics3d::lightmap::Lightmap;
 use crate::graphics3d::litshader::{insert_skinned_environment, insert_skinned_lightmap_uv, is_skinned_environment_supported, is_skinned_lightmap_supported, morph_glsl_source, read_lit_shader};
 // 옛 자리에서도 같은 글. (모프 타깃 GLSL 과 스킨 모형 꼴의 본 패스 원본)
 pub use crate::graphics3d::litshader::{MORPH_GLSL, SKINNED_FRAGMENTSHADER_SOURCE, SKINNED_VERTEXSHADER_SOURCE};
-use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, create_on_unit, upload_light_environment};
+use crate::graphics3d::pointlightlist::{read_empty_place_mask, PointLightList};
+use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, create_on_unit, upload_light_environment, upload_point_lights};
 use crate::graphics3d::drawqueue3d::DrawQueue3D;
 use crate::graphics3d::legacylitmaterial::{LegacyLitMaterial, LegacyLitView};
 use crate::graphics3d::litmaterial::TEXTURE_UNIT_SHADOWMAP;
@@ -248,6 +249,10 @@ pub struct SkinnedModelRenderer {
 	supported_variant_mask: u32,
 	/// 환경광 블록과 반사 큐브맵의 묶음.
 	environment_block_buffer: EnvironmentBlockBuffer,
+	/// 점광을 고를 값. (점광이 LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS 보다 많은 장면에서만 쓴다)
+	point_light_list: RefCell<PointLightList>,
+	/// 점광을 고를 구. (렌더 원점을 뺀 자리, draw 안에서만)
+	point_light_sphere: Cell<[f64; 4]>,
 	/// 받을 라이트맵의 자리와 그 안의 자리. (None 이면 받지 않는다)
 	lightmap_index: Option<usize>,
 	lightmap_scale_offset: [f64; 4],
@@ -422,6 +427,8 @@ impl SkinnedModelRenderer {
 			is_lit_light_read,
 			supported_variant_mask,
 			environment_block_buffer: EnvironmentBlockBuffer::default(),
+			point_light_list: RefCell::new(PointLightList::default()),
+			point_light_sphere: Cell::new([0.0; 4]),
 			lightmap_index: None,
 			lightmap_scale_offset: [1.0, 1.0, 0.0, 0.0],
 			is_lightmap_drawn: Cell::new(false),
@@ -709,6 +716,9 @@ impl SkinnedModelRenderer {
 			self.light_environment.prepare_environment(gl);
 		}
 		self.select_draw_probes(skinned_model, model_matrix_elements);
+		if self.light_environment.is_point_light_listed() {
+			self.point_light_sphere.set(SkinnedModelRenderer::read_joint_sphere(skinned_model, model_matrix_elements));
+		}
 		self.draw_drawables(gl, skinned_model, &|_drawable| true, &read_default_render_queue, &|shader_program: &ShaderProgram| {
 			let view_projection_location = shader_program.get_uniform_location(gl, "viewProjectionMatrix");
 			let model_matrix_location = shader_program.get_uniform_location(gl, "modelMatrix");
@@ -1213,8 +1223,10 @@ impl SkinnedModelRenderer {
 			// 해의 색은 π 를 곱해 넘긴다. (확산이 바탕색 x 해 색 x N.L 이 되는 꼴, f32 로 먼저 곱해 셰이더 상수로 접히던 값과 같다)
 			let baked_light_mask = self.read_received_baked_light_mask();
 			clear_baked_light_uniforms(gl, shader_program, baked_light_mask);
+			let placed_indices = if light_environment.is_point_light_listed() { Some(self.apply_placed_point_lights(gl, shader_program, light_environment, baked_light_mask != 0)) } else { None };
+			let point_light_culled_mask = placed_indices.as_ref().map_or(baked_light_mask & BAKED_POINT_LIGHT_MASK, read_empty_place_mask);
 			unsafe {
-				gl.uniform_1_i32(shader_program.get_uniform_location(gl, "pointLightCulledMask").as_ref(), (baked_light_mask & BAKED_POINT_LIGHT_MASK) as i32);
+				gl.uniform_1_i32(shader_program.get_uniform_location(gl, "pointLightCulledMask").as_ref(), point_light_culled_mask as i32);
 			}
 			let sun_color = if baked_light_mask & BAKED_SUN_BIT != 0 { [0.0; 3] } else { light_environment.get_sun_color() };
 			let sun_radiance = sun_color.map(|value| value as f32 * LIGHT_COLOR_SCALE);
@@ -1223,7 +1235,7 @@ impl SkinnedModelRenderer {
 				gl.uniform_3_f32(sun_radiance_location.as_ref(), sun_radiance[0], sun_radiance[1], sun_radiance[2]);
 			}
 			if shader_program.get_uniform_location(gl, "localShadowTexture").is_some() {
-				self.apply_local_shadow_uniforms(gl, shader_program, light_environment);
+				self.apply_local_shadow_uniforms(gl, shader_program, light_environment, placed_indices.as_ref());
 			}
 			let draw_probe_selection = self.draw_probe_selection.borrow();
 			let probe_features = ProbeFeatures { is_light_probe: self.draw_light_probe_sphere.get().is_some(), is_reflection_probe: draw_probe_selection.is_some(), is_blending: draw_probe_selection.is_some() && light_environment.is_reflection_probe_blending(), is_lightmap: self.is_lightmap_drawn.get(), ..ProbeFeatures::default() };
@@ -1265,11 +1277,32 @@ impl SkinnedModelRenderer {
 	}
 
 	//==============================================================================
+	/// 점광이 여덟보다 많은 장면에서 이 모델에 걸 점광을 골라 여덟 칸 유니폼에 올리기. (원본 applyPlacedPointLights, 지금 자세의 뼈 자리들을 두르는 구에 센 것부터 한도까지)
+	///
+	/// # 인자
+	/// - `shader_program`: 지금 쓰는 본 패스 프로그램.
+	/// - `light_environment`: 장면 빛.
+	/// - `is_baked_skipped`: 직접까지 구운 점광을 뺄지.
+	///
+	/// # 돌려줌
+	/// 칸마다 놓은 빛 번호. (빈 칸은 -1)
+	//==============================================================================
+	fn apply_placed_point_lights(&self, gl: &GlContext, shader_program: &ShaderProgram, light_environment: &LightEnvironment, is_baked_skipped: bool) -> [i32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS] {
+		let mut point_light_list = self.point_light_list.borrow_mut();
+		let record_index = point_light_list.read_record(gl, light_environment, self.render_origin, std::iter::empty());
+		let record = point_light_list.get_record(record_index);
+		let placed_indices = record.read_placed_indices(&record.select_point_lights(&self.point_light_sphere.get(), light_environment.get_point_light_count(), false, is_baked_skipped));
+		upload_point_lights(gl, shader_program, light_environment.get_point_lights(), Some(&placed_indices), placed_indices.len(), self.render_origin, 0);
+		placed_indices
+	}
+
+	//==============================================================================
 	/// 점광과 스포트라이트 그림자의 유니폼 적용. (원본 applyLocalShadowUniforms, 장면 빛이 받는 아틀라스의 칸 자리와 깊이 텍스처)
 	/// - 칸 자리의 뜻은 툰 렌더러의 프레임 블록과 같다. (localShadowAtlas 는 격자 수, 칸 크기, 텍셀 크기, 세기, 점광마다 pointLightShadowSlots 는 칸 번호 + 1)
 	/// - 빛의 자리와 칸 나눔은 깊이를 마지막으로 그린 때의 것이다. (ReceivedAtlasValues)
+	/// - `placed_indices` 는 점광 칸마다 놓은 빛 번호다. (apply_placed_point_lights, None 이면 칸 번호와 같은 빛)
 	//==============================================================================
-	fn apply_local_shadow_uniforms(&self, gl: &GlContext, shader_program: &ShaderProgram, light_environment: &LightEnvironment) {
+	fn apply_local_shadow_uniforms(&self, gl: &GlContext, shader_program: &ShaderProgram, light_environment: &LightEnvironment, placed_indices: Option<&[i32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS]>) {
 		let Some(shadow_atlas) = light_environment.get_received_shadow_atlas() else {
 			return;
 		};
@@ -1283,8 +1316,9 @@ impl SkinnedModelRenderer {
 		let mut tile_values = [0.0f32; SHADOW_ATLAS_MAXIMUM_LIGHTS];
 		let mut slot_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS];
 		for (slot, light) in received.light_list.iter().take(SHADOW_ATLAS_MAXIMUM_LIGHTS).enumerate() {
-			if light.light_index < LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS {
-				slot_values[light.light_index] = (slot + 1) as f32;
+			let place = placed_indices.map_or(Some(light.light_index), |placed_indices| placed_indices.iter().position(|light_index| *light_index == light.light_index as i32));
+			if let Some(place) = place.filter(|place| *place < LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS) {
+				slot_values[place] = (slot + 1) as f32;
 			}
 			let offset = slot * 4;
 			for axis in 0..3 {
@@ -1547,6 +1581,18 @@ impl SkinnedModelRenderer {
 	/// 모델의 월드 경계 구. (지금 자세의 뼈 자리들을 두르는 구, 뼈가 없으면 모델 행렬의 자리, set_probe_anchor 를 정했으면 가운데가 그 자리)
 	//==============================================================================
 	fn read_model_sphere(&self, skinned_model: &SkinnedModel, model_elements: &[f32; 16]) -> [f64; 4] {
+		let mut sphere = SkinnedModelRenderer::read_joint_sphere(skinned_model, model_elements);
+		for (axis, value) in sphere.iter_mut().take(3).enumerate() {
+			let center = self.render_origin[axis] + *value;
+			*value = self.probe_anchor.map_or(center, |probe_anchor| probe_anchor[axis]);
+		}
+		sphere
+	}
+
+	//==============================================================================
+	/// 지금 자세의 뼈 자리들을 두르는 구. (원본 writeJointSphere, 모델 행렬과 같은 원점, 뼈가 없으면 모델의 자리와 반지름 0)
+	//==============================================================================
+	fn read_joint_sphere(skinned_model: &SkinnedModel, model_elements: &[f32; 16]) -> [f64; 4] {
 		let mut minimum = [f64::INFINITY; 3];
 		let mut maximum = [f64::NEG_INFINITY; 3];
 		let node_list = skinned_model.get_node_list();
@@ -1563,8 +1609,7 @@ impl SkinnedModelRenderer {
 		let has_joint = minimum[0] <= maximum[0];
 		let mut sphere = [0.0; 4];
 		for axis in 0..3 {
-			let center = self.render_origin[axis] + if has_joint { (minimum[axis] + maximum[axis]) * 0.5 } else { model_elements[12 + axis] as f64 };
-			sphere[axis] = self.probe_anchor.map_or(center, |probe_anchor| probe_anchor[axis]);
+			sphere[axis] = if has_joint { (minimum[axis] + maximum[axis]) * 0.5 } else { model_elements[12 + axis] as f64 };
 		}
 		if has_joint {
 			let extent: [f64; 3] = std::array::from_fn(|axis| maximum[axis] - minimum[axis]);

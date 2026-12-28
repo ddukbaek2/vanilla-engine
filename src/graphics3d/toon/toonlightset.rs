@@ -27,7 +27,7 @@
 //! - 빛 세기 막기(set_light_intensity_limited): 빛마다 받은 몫을 1 로 막는다. 해와 채움 빛은 채널마다 1 로 자르고, 점광과 스포트라이트는 감쇠까지 곱한 색의 세기가 1 을 넘으면 세기로 나눈다.
 //!   (유니티 툰 셰이더의 Limit Light Intensity, 기본 켬) HDR 블룸에 센 빛을 쓰려면 끈다.
 //!   옛 게임 셰이더(빛 세기를 막지 않던 것)를 옮길 때나 세기 1 을 넘는 점광, HDR 블룸을 쓸 때는 set_light_intensity_limited(false).
-//! - 점광과 스포트라이트: TOON_MAXIMUM_POINT_LIGHTS 까지. (ToonPointLight)
+//! - 점광과 스포트라이트: 장면에 LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS 까지, 물체 하나에는 닿는 빛 가운데 센 것부터 TOON_MAXIMUM_POINT_LIGHTS 까지. (ToonPointLight, LightEnvironment 의 설명)
 //!   감쇠는 창 x 거리 감쇠다. 창은 range 가 0 보다 크면 (1 - (거리 / range)^range_exponent) 를 0 ~ 1 로 막아 제곱, 0 이면 1. 거리 감쇠는 decay 가 0 보다 크면 1 / max(거리^decay, 0.01), 0 이면 1.
 //!   casts_shadow 가 true 인 빛은 ShadowAtlas::update_lights(read_shadow_light_sources()) 가 그림자 칸을 준다. (점광은 큐브 여섯 면, 스포트라이트는 원근 한 칸)
 //!   direction(빛이 나아가는 쪽)이 있으면 스포트라이트다. 각 감쇠는 glTF KHR_lights_punctual 꼴로 clamp(cos 각 x scale + offset, 0, 1) 의 제곱이다.
@@ -64,7 +64,7 @@ pub use crate::graphics3d::toon::toonlightresponse::{ToonLightColorUsage, ToonLi
 pub use crate::graphics3d::toon::toonlightresponse::{ToonRampTextureOptions, ToonSpecularRamp, TOON_MAXIMUM_SPECULAR_RAMP_STEPS};
 pub use crate::graphics3d::toon::toonlightresponse::{ToonBacklight, ToonRimShade};
 
-/// 한 그리기에 받는 점광과 스포트라이트 수의 상한. (셰이더의 유니폼 배열 크기, 장면 빛의 상한과 같다)
+/// 한 그리기에 받는 점광과 스포트라이트 수의 상한. (셰이더의 유니폼 배열 크기, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS 와 같다, 장면이 드는 수의 상한은 LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS)
 pub const TOON_MAXIMUM_POINT_LIGHTS: usize = LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS;
 
 /// 빛 묶음마다 다른 번호를 주는 셈. (0 은 쓰지 않는다)
@@ -533,7 +533,8 @@ impl ToonLightSet {
 	}
 
 	//==============================================================================
-	/// 점광과 스포트라이트 설정. (TOON_MAXIMUM_POINT_LIGHTS 를 넘는 것은 버린다, 범위와 지수와 각은 0 밑으로 내리지 않고 방향은 길이 1 로)
+	/// 점광과 스포트라이트 설정. (LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS 를 넘는 것은 버린다, 범위와 지수와 각은 0 밑으로 내리지 않고 방향은 길이 1 로)
+	/// - TOON_MAXIMUM_POINT_LIGHTS 보다 많으면 물체마다 닿는 빛 가운데 센 것부터 한도(set_point_light_limit)까지 받는다.
 	///
 	/// # 인자
 	/// - `point_light_list`: 점광과 스포트라이트의 목록. (direction 이 Some 이면 스포트라이트)
@@ -563,7 +564,7 @@ impl ToonLightSet {
 	}
 
 	//==============================================================================
-	/// 셰이더에 넣을 점광 수의 한도 설정. (0 ~ TOON_MAXIMUM_POINT_LIGHTS, 가벼운 길에서 줄인다)
+	/// 셰이더에 넣을 점광 수의 한도 설정. (0 ~ TOON_MAXIMUM_POINT_LIGHTS, 가벼운 길에서 줄인다, 점광이 TOON_MAXIMUM_POINT_LIGHTS 보다 많은 장면에서는 물체마다의 한도)
 	/// - 부르면 품질 항목 PointLightLimit 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자
@@ -630,7 +631,7 @@ impl ToonLightSet {
 	}
 
 	//==============================================================================
-	/// 셰이더에 넣을 점광 수. (설정한 수와 한도 가운데 작은 것)
+	/// 셰이더에 넣을 점광 수. (설정한 수와 한도 가운데 작은 것, 점광이 더 많은 장면에서는 물체 하나가 받는 수의 한도)
 	///
 	/// # 돌려줌
 	/// 셰이더에 넣을 점광 수.
@@ -856,7 +857,8 @@ mod tests {
 		let mut light_set = ToonLightSet::new();
 		let point_light_list = vec![ToonPointLight { range: -1.0, direction: Some([0.0, -2.0, 0.0]), ..ToonPointLight::default() }; 10];
 		light_set.set_point_lights(&point_light_list);
-		assert_eq!(light_set.get_point_lights().len(), TOON_MAXIMUM_POINT_LIGHTS);
+		assert_eq!(light_set.get_point_lights().len(), 10);
+		assert_eq!(light_set.get_point_light_count(), TOON_MAXIMUM_POINT_LIGHTS);
 		assert_eq!(light_set.get_point_lights()[0].range, 0.0);
 		assert_eq!(light_set.get_point_lights()[0].direction, Some([0.0, -1.0, 0.0]));
 		light_set.set_point_light_limit(4);

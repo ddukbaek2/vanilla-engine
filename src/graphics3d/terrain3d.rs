@@ -503,6 +503,7 @@ impl Terrain3D {
 			morph_weights: Vec::new(),
 			body_index_component_type: glow::UNSIGNED_SHORT,
 			probe_bounds: None,
+			point_lights: RefCell::new(None),
 			// 섞어 담은 몸 꼭짓점 버퍼가 없어 인스턴스 여럿으로 묶지 않는다.
 			is_skinned_drawable: true,
 			drawable_input: None,

@@ -32,7 +32,8 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::shaderprogram::ShaderProgram;
-use crate::graphics3d::shader::{IndirectMode, Shader, ShaderPass, ShaderProgramRequest};
+use crate::graphics3d::pointlightlist::{self, POINT_LIGHT_LIST_KEYWORD_BIT};
+use crate::graphics3d::shader::{IndirectMode, Shader, ShaderPass, ShaderPassSources, ShaderProgramRequest};
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use web_time::Instant;
@@ -225,11 +226,25 @@ impl ShaderProgramCache {
 	/// 프로그램. (맡겼으면 ShaderProgram::finish_build 로 끝낸다, 짓지 못하면 오류 글)
 	//==============================================================================
 	pub fn start_program(gl: &GlContext, shader: &Shader, request: &ShaderProgramRequest, is_deferred: bool) -> Result<ShaderProgram, String> {
-		let Some(sources) = shader.read_program_sources(request) else {
+		let Some(sources) = ShaderProgramCache::read_request_sources(shader, request) else {
 			return Err(format!("ShaderProgramCache: 셰이더 {} 는 패스 {} 를 내지 않는다", shader.get_name(), request.pass.map(|pass| pass.as_str()).unwrap_or("none")));
 		};
 		let attribute_locations: Vec<(&str, u32)> = sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect();
 		ShaderProgram::create_named(gl, &ShaderProgramCache::describe_request(shader, request), &sources.vertex_shader, &sources.fragment_shader, &attribute_locations, is_deferred)
+	}
+
+	//==============================================================================
+	/// 요청의 셰이더 글. (Shader::read_program_sources 의 글, 물체마다의 점광 번호 목록을 바라는 요청이면 그 목록을 도는 글로 바꾼 것)
+	/// - 바꿔 넣을 자리가 없거나 재질 조각이 점광 유니폼을 직접 읽으면 보통 글이다. (pointlightlist.rs)
+	/// - 짓는 자리(start_program)와 나중에 지을 것을 적는 자리(ReachablePrograms::add_request)가 같이 써, 적은 글과 짓는 글이 같다.
+	//==============================================================================
+	pub(crate) fn read_request_sources(shader: &Shader, request: &ShaderProgramRequest) -> Option<ShaderPassSources> {
+		if !pointlightlist::is_listed_request(request) {
+			return shader.read_program_sources(request);
+		}
+		let plain_request = ShaderProgramRequest { scene_keyword_mask: request.scene_keyword_mask.map(|scene_keyword_mask| scene_keyword_mask & !POINT_LIGHT_LIST_KEYWORD_BIT), ..*request };
+		let sources = shader.read_program_sources(&plain_request)?;
+		Some(pointlightlist::insert_point_light_list(&sources, &plain_request).unwrap_or(sources))
 	}
 
 	//==============================================================================
@@ -247,7 +262,9 @@ impl ShaderProgramCache {
 			}
 		}
 		if let Some(material_keyword_mask) = request.material_keyword_mask {
-			name.push_str(&format!(" {:x}:{:x}", material_keyword_mask, request.scene_keyword_mask.unwrap_or(0)));
+			let is_listed = pointlightlist::is_listed_request(request);
+			let scene_keyword_mask = request.scene_keyword_mask.unwrap_or(0) & if is_listed { !POINT_LIGHT_LIST_KEYWORD_BIT } else { u32::MAX };
+			name.push_str(&format!(" {:x}:{:x}{}", material_keyword_mask, scene_keyword_mask, if is_listed { " pointLightList" } else { "" }));
 		}
 		name
 	}
