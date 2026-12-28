@@ -344,13 +344,16 @@ impl DeviceState {
 
 	//==============================================================================
 	/// 옮겨 둔 버퍼를 창에 넘기기.
+	///
+	/// # 돌려줌
+	/// 넘겼으면 true. 실패했거나, 아직 받을 자리가 없어 넘기지 않았으면 false.
 	//==============================================================================
 	fn present_window(&mut self) -> bool {
 		let Some(window) = &mut self.window else {
 			return false;
 		};
 		let result = window.present();
-		self.commands.check_result("화면 넘기기", result).is_some()
+		self.commands.check_result("화면 넘기기", result).unwrap_or(false)
 	}
 
 	//==============================================================================
@@ -1257,7 +1260,7 @@ impl GraphicsDevice for DirectX12Device {
 			return Err(DeviceError::DeviceLost);
 		}
 		if let Some(window) = &mut state.window {
-			window.wait_for_next_frame(is_presented);
+			window.wait_for_next_frame(is_presented, || state.commands.is_running(serial));
 		}
 		Ok(())
 	}
