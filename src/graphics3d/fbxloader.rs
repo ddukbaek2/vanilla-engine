@@ -1230,6 +1230,23 @@ struct AnimationStack {
 }
 
 //==============================================================================
+/// 노멀이 없는 지오메트리에 면의 노멀 채우기. (삼각형마다 하나, 넓이가 없는 삼각형은 0)
+//==============================================================================
+fn write_flat_normals(positions: &[f64], normals: &mut [f64]) {
+	for (corners, triangle_normals) in positions.chunks_exact(9).zip(normals.chunks_exact_mut(9)) {
+		let first = [corners[3] - corners[0], corners[4] - corners[1], corners[5] - corners[2]];
+		let second = [corners[6] - corners[0], corners[7] - corners[1], corners[8] - corners[2]];
+		let cross = [first[1] * second[2] - first[2] * second[1], first[2] * second[0] - first[0] * second[2], first[0] * second[1] - first[1] * second[0]];
+		let length = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+		if length > 0.0 {
+			for normal in triangle_normals.chunks_exact_mut(3) {
+				normal.copy_from_slice(&cross.map(|component| component / length));
+			}
+		}
+	}
+}
+
+//==============================================================================
 /// 레이어 리더. (노멀/UV, 매핑/참조 방식별 조회, 원본 buildLayerReader 가 돌려주는 함수)
 //==============================================================================
 struct LayerReader<'a> {
@@ -1244,7 +1261,7 @@ impl LayerReader<'_> {
 	//==============================================================================
 	/// 코너 하나의 값 읽기. (레이어가 없으면 0)
 	//==============================================================================
-	fn read(&self, original_vertex_index: usize, polygon_vertex_position: usize, component_values: &mut [f64]) {
+	fn read(&self, original_vertex_index: usize, polygon_vertex_position: usize, polygon_index: usize, component_values: &mut [f64]) {
 		let data_array = match self.data_array {
 			Some(data_array) => {
 				data_array
@@ -1260,6 +1277,9 @@ impl LayerReader<'_> {
 		}
 		else if self.mapping_type == "ByPolygonVertex" {
 			mapped_index = polygon_vertex_position;
+		}
+		else if self.mapping_type == "ByPolygon" {
+			mapped_index = polygon_index;
 		}
 		else if self.mapping_type == "AllSame" {
 			mapped_index = 0;
@@ -1957,17 +1977,18 @@ impl FbxLoader {
 				output_positions[corner_index * 3 + component_index] = positions.get_number_at(position_offset + component_index).unwrap_or(0.0);
 			}
 
-			normal_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, &mut normal);
+			let polygon_order = triangle_polygon_indices[corner_index / 3];
+			normal_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, polygon_order, &mut normal);
 			output_normals[corner_index * 3] = normal[0];
 			output_normals[corner_index * 3 + 1] = normal[1];
 			output_normals[corner_index * 3 + 2] = normal[2];
 
-			uv_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, &mut texture_coordinate);
+			uv_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, polygon_order, &mut texture_coordinate);
 			output_texture_coordinates[corner_index * 2] = texture_coordinate[0];
 			output_texture_coordinates[corner_index * 2 + 1] = texture_coordinate[1];
 
 			if let (Some(second_uv_reader), Some(output_second_texture_coordinates)) = (second_uv_reader.as_ref(), output_second_texture_coordinates.as_mut()) {
-				second_uv_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, &mut texture_coordinate);
+				second_uv_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, polygon_order, &mut texture_coordinate);
 				output_second_texture_coordinates[corner_index * 2] = texture_coordinate[0];
 				output_second_texture_coordinates[corner_index * 2 + 1] = texture_coordinate[1];
 			}
@@ -1975,6 +1996,9 @@ impl FbxLoader {
 
 		for (triangle_index, material_index) in material_index_per_triangle.iter_mut().enumerate() {
 			*material_index = material_layer(triangle_polygon_indices[triangle_index]);
+		}
+		if normal_reader.data_array.is_none() {
+			write_flat_normals(&output_positions, &mut output_normals);
 		}
 
 		Some(FbxGeometry {
@@ -3048,6 +3072,38 @@ pub(crate) mod tests {
 		assert_eq!(channel.times, vec![0.0, 1.0]);
 		// 커브가 없는 X 와 Z 는 노드의 멈춘 값 (1, 3) 에 머문다.
 		assert_eq!(channel.values, vec![1.0, 1.0, 3.0, 1.0, 3.0, 3.0]);
+	}
+
+	//==============================================================================
+	/// 노멀과 UV 의 폴리곤마다 하나(ByPolygon)를 폴리곤의 순번으로 읽고, 노멀이 없는 파일은 면의 노멀을 채운다.
+	//==============================================================================
+	#[test]
+	fn polygon_mapping_and_missing_normals() {
+		let create_layer = |name: &str, data_name: &str, values: &[f64]| {
+			test_node(name, vec![], vec![string_node("MappingInformationType", "ByPolygon"), string_node("ReferenceInformationType", "Direct"), test_node(data_name, vec![property_double_array(values, false)], Vec::new())])
+		};
+		let read_geometry = |layer_list: Vec<TestNode>| {
+			let mut children = vec![
+				test_node("Vertices", vec![property_double_array(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0], false)], Vec::new()),
+				test_node("PolygonVertexIndex", vec![property_integer_array(&[0, 1, 2, -4, 1, 4, -3])], Vec::new()),
+			];
+			children.extend(layer_list);
+			let geometry_node = test_node("Geometry", vec![property_long(100), property_string("Fold"), property_string("Mesh")], children);
+			let mut file_bytes = b"Kaydara FBX Binary  \x00\x1a\x00".to_vec();
+			file_bytes.extend_from_slice(&7400u32.to_le_bytes());
+			for top_node in [test_node("Objects", vec![], vec![geometry_node]), test_node("Connections", vec![], vec![connection_node("OO", 100, 0, None)])] {
+				let encoded_top_node = encode_node(&top_node, file_bytes.len());
+				file_bytes.extend_from_slice(&encoded_top_node);
+			}
+			file_bytes.extend_from_slice(&[0u8; 189]);
+			FbxLoader::new().parse(&file_bytes).expect("FBX").geometry_by_id.get(100).cloned().expect("지오메트리")
+		};
+		let repeat = |first: &[f64], second: &[f64]| [first.repeat(6), second.repeat(3)].concat();
+		let flat_normals = repeat(&[0.0, 0.0, 1.0], &[1.0, 0.0, 0.0]);
+		let mapped = read_geometry(vec![create_layer("LayerElementNormal", "Normals", &[0.0, 0.0, 1.0, 1.0, 0.0, 0.0]), create_layer("LayerElementUV", "UV", &[0.25, 0.5, 0.75, 1.0])]);
+		assert_eq!(mapped.normals, flat_normals);
+		assert_eq!(mapped.texture_coordinates, repeat(&[0.25, 0.5], &[0.75, 1.0]));
+		assert_eq!(read_geometry(Vec::new()).normals, flat_normals);
 	}
 
 	//==============================================================================
