@@ -68,7 +68,7 @@ pub(crate) use uv_motion_vertex_glsl_source;
 ///
 /// let mut material = ToonMaterial::new(Default::default());
 /// let options = create_spinning_options(&mut material, 0.5);
-/// let uv_motion = options.material.and_then(|material| material.get_uv_motion()).expect("움직임");
+/// let uv_motion = options.material.and_then(|material| material.get_uv_motion()).expect("uv motion");
 /// assert_eq!((uv_motion.pivot, uv_motion.axes), ([0.5, 0.5], [1.0, 0.0, 0.0, 1.0]));
 /// assert!((uv_motion.rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
 /// ```
