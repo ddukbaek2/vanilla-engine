@@ -79,6 +79,7 @@ use crate::misc::platformerbody::PlatformerBody;
 use crate::misc::spriteanimator::SpriteAnimator;
 use crate::misc::toucheffect::TouchEffect;
 use crate::misc::visual::Visual;
+use crate::physics2d::rigidbody2d::RigidBody2D;
 use crate::ui::buttonmotion::ButtonMotion;
 use crate::ui::toastmotion::ToastMotion;
 use crate::ui::uibutton::UIButton;
@@ -921,6 +922,7 @@ impl UIDocument {
 		self.register_editor_component_type("ParticleSystem", ParticleSystem::new);
 		self.register_editor_component_type("PlatformerBody", PlatformerBody::new);
 		self.register_editor_component_type("RichText", RichText::new);
+		self.register_editor_component_type("RigidBody2D", RigidBody2D::new);
 		self.register_editor_component_type("ShaderSprite", ShaderSprite::new);
 		self.register_editor_component_type("ShadowImage", ShadowImage::new);
 		self.register_editor_component_type("ShadowText", ShadowText::new);
@@ -4558,7 +4560,7 @@ mod tests {
 	}
 
 	//==============================================================================
-	/// 원본 에디터가 등록하는 컴포넌트 37 종을 빈 노드에 붙여 쓰면 원본과 같고, 원본 글을 읽어 다시 쓰면 원본과 같다.
+	/// 원본 에디터가 등록하는 컴포넌트 38 종을 빈 노드에 붙여 쓰면 원본과 같고, 원본 글을 읽어 다시 쓰면 원본과 같다.
 	//==============================================================================
 	#[test]
 	fn editor_components_match_original() {
@@ -4571,7 +4573,7 @@ mod tests {
 			assert!(document.create_component(&mut node_tree, node_id, type_name).is_some(), "{} 를 지을 수 없다", type_name);
 			assert_built_and_round_trip_match(&mut document, &mut node_tree, node_id, expected_node_data, type_name);
 		}
-		assert_eq!(expected_data.as_object().map(|components| components.len()), Some(37));
+		assert_eq!(expected_data.as_object().map(|components| components.len()), Some(38));
 	}
 
 	//==============================================================================

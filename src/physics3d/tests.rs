@@ -1433,6 +1433,42 @@ fn physics3d_events() {
 }
 
 //==============================================================================
+// advance 의 사건. (한 프레임에 여러 걸음을 돌아도, 걸음이 없는 프레임이 끼어도 사건마다 한 번)
+//==============================================================================
+#[test]
+fn physics3d_advance_events() {
+	for frames_per_second in [16, 64, 256] {
+		let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+		world.set_fixed_step_seconds(1.0 / 64.0);
+		create_ground(&mut world);
+		let mut sensor_definition = ShapeDefinition3D::new();
+		sensor_definition.is_sensor = true;
+		let sensor_options = Options {
+			shape: Some(sensor_definition),
+			..Options::default()
+		};
+		create_body(&mut world, BodyType3D::Static, vector(0.0, 2.0, 0.0), Box3D::make_box(2.0, 0.5, 2.0), &sensor_options);
+		let mut hit_definition = ShapeDefinition3D::new();
+		hit_definition.enable_hit_events = true;
+		let hit_options = Options {
+			shape: Some(hit_definition),
+			..Options::default()
+		};
+		create_body(&mut world, BodyType3D::Dynamic, vector(0.0, 4.0, 0.0), Box3D::make_box(0.25, 0.25, 0.25), &hit_options);
+		let mut counts = [0; 5];
+		for _ in 0..frames_per_second * 2 {
+			world.advance(1.0 / frames_per_second as f64);
+			counts[0] += world.get_contact_begin_events().len();
+			counts[1] += world.get_contact_end_events().len();
+			counts[2] += world.get_sensor_begin_events().len();
+			counts[3] += world.get_sensor_end_events().len();
+			counts[4] += world.get_contact_hit_events().len();
+		}
+		assert_eq!(counts, [1, 0, 1, 1, 1], "1 초에 {frames_per_second} 프레임일 때의 사건");
+	}
+}
+
+//==============================================================================
 /// 두 상자의 거리는 답의 법선으로 잰 틈과 같다. (그 틈은 참 거리의 아래 한계다)
 //==============================================================================
 #[test]

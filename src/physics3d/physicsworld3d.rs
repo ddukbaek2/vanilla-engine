@@ -26,7 +26,7 @@ use crate::base::quaternion::Quaternion;
 use crate::base::vector3::Vector3;
 use crate::base::jsmath::{js_max, js_min};
 use crate::physics3d::body3d::NO_INDEX;
-use crate::physics3d::softness::make_softness;
+use crate::base::softness::make_softness;
 use crate::base::aabb3d::AABB3D;
 use crate::base::dynamictree3d::DynamicTree3D;
 use crate::misc::fixedstepper::FixedStepper;
@@ -1404,7 +1404,7 @@ impl PhysicsWorld3D {
 	}
 
 	//==============================================================================
-	/// 지난 걸음의 닿기 시작 사건 목록. (다음 step 까지 쓴다)
+	/// 지난 걸음의 닿기 시작 사건 목록. (다음 step 이나 advance 까지 쓴다)
 	///
 	/// # 돌려줌
 	/// 닿기 시작 사건.
@@ -1424,7 +1424,7 @@ impl PhysicsWorld3D {
 	}
 
 	//==============================================================================
-	/// 지난 걸음의 센서 들어옴 사건 목록. (다음 step 까지 쓴다)
+	/// 지난 걸음의 센서 들어옴 사건 목록. (다음 step 이나 advance 까지 쓴다)
 	///
 	/// # 돌려줌
 	/// 센서 들어옴 사건.
@@ -1486,6 +1486,7 @@ impl PhysicsWorld3D {
 	//==============================================================================
 	/// 프레임 시간만큼 고정 걸음으로 나아가기. (그리기 보간 몫을 돌려준다)
 	/// - 원본처럼 FixedStepper 로 돈다. 한 프레임에 5 걸음까지 돌고, 그러고도 남은 시간은 버린다.
+	/// - 사건 목록은 이번에 돈 걸음 모두의 것이다. 걸음이 없던 프레임에는 비어 있다.
 	///
 	/// # 인자
 	/// - `time_delta`: 이번 프레임의 시간. (초)
@@ -1497,10 +1498,26 @@ impl PhysicsWorld3D {
 		let sub_step_count = self.sub_step_count;
 		// 걸음 함수가 월드를 빌려야 해서 고정 걸음을 잠깐 꺼내 돌리고 돌려 넣는다.
 		let mut fixed_stepper = std::mem::take(&mut self.fixed_stepper);
+		// step 은 앞 걸음의 사건을 비운다. 여러 걸음의 사건을 모두 모으고, 걸음이 없으면 비워 지난 사건을 다시 읽지 않게 한다.
+		let mut contact_begin_event_list = Vec::new();
+		let mut contact_end_event_list = Vec::new();
+		let mut contact_hit_event_list = Vec::new();
+		let mut sensor_begin_event_list = Vec::new();
+		let mut sensor_end_event_list = Vec::new();
 		self.interpolation_alpha = fixed_stepper.advance(time_delta, |step_seconds| {
 			self.step(step_seconds, sub_step_count);
+			contact_begin_event_list.append(&mut self.contact_begin_event_list);
+			contact_end_event_list.append(&mut self.contact_end_event_list);
+			contact_hit_event_list.append(&mut self.contact_hit_event_list);
+			sensor_begin_event_list.append(&mut self.sensor_begin_event_list);
+			sensor_end_event_list.append(&mut self.sensor_end_event_list);
 			true
 		});
+		self.contact_begin_event_list = contact_begin_event_list;
+		self.contact_end_event_list = contact_end_event_list;
+		self.contact_hit_event_list = contact_hit_event_list;
+		self.sensor_begin_event_list = sensor_begin_event_list;
+		self.sensor_end_event_list = sensor_end_event_list;
 		self.fixed_stepper = fixed_stepper;
 		self.interpolation_alpha
 	}

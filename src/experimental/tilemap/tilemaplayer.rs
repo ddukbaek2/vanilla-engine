@@ -9,7 +9,7 @@
 use crate::base::color::Color;
 use crate::base::rect::Rect;
 use crate::core::graphic::BlendMode;
-use crate::experimental::physics2d::PhysicsVector2;
+use crate::base::vector2::Vector2;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -50,7 +50,7 @@ pub struct TilemapLayer {
 	is_visible: bool,
 	opacity: f64,
 	color: Color,
-	offset: PhysicsVector2,
+	offset: Vector2,
 	blend_mode: BlendMode,
 	properties: Map<String, Value>,
 	chunk_size: i32,
@@ -87,7 +87,7 @@ impl TilemapLayer {
 			is_visible: true,
 			opacity: 1.0,
 			color: Color::white(),
-			offset: PhysicsVector2::zero(),
+			offset: Vector2::zero(),
 			blend_mode: BlendMode::Normal,
 			properties: Map::new(),
 			chunk_size: chunk_size.max(1),
@@ -181,7 +181,7 @@ impl TilemapLayer {
 	/// # 인자
 	/// - `offset`: 오프셋. (픽셀)
 	//==============================================================================
-	pub fn set_offset(&mut self, offset: impl Into<PhysicsVector2>) {
+	pub fn set_offset(&mut self, offset: impl Into<Vector2>) {
 		self.offset = offset.into();
 	}
 
@@ -191,7 +191,7 @@ impl TilemapLayer {
 	/// # 돌려줌
 	/// 오프셋. (픽셀, 처음은 0, 0)
 	//==============================================================================
-	pub fn get_offset(&self) -> PhysicsVector2 {
+	pub fn get_offset(&self) -> Vector2 {
 		self.offset
 	}
 

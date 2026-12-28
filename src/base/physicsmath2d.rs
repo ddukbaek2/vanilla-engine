@@ -7,6 +7,7 @@
 //==============================================================================
 // 옮긴 원문: Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
 use crate::base::jsmath::{js_max, js_min};
+use crate::base::vector2::Vector2;
 use std::f64::consts::PI;
 
 /// 2 파이.
@@ -17,6 +18,8 @@ const HALF_PI: f64 = 0.5 * PI;
 const QUARTER_PI: f64 = 0.25 * PI;
 /// tan(파이 / 8). (아크탄젠트를 이 값 위에서는 파이 / 4 쪽으로 옮겨 줄인다)
 const TANGENT_EIGHTH_PI: f64 = 0.414213562373095;
+/// 셈에 넣어도 되는 수의 한도. (제곱하고 곱해도 넘치지 않는 크기)
+const MAXIMUM_USABLE_NUMBER: f64 = 1000000000000000.0;
 
 //==============================================================================
 /// 2D 물리의 결정론 수학. (정적 함수 묶음)
@@ -24,7 +27,7 @@ const TANGENT_EIGHTH_PI: f64 = 0.414213562373095;
 /// # 예제
 /// 결정론 코사인, 사인, 아크탄젠트
 /// ```rust
-/// use vanilla::experimental::physics2d::PhysicsMath2D;
+/// use vanilla::PhysicsMath2D;
 ///
 /// let rotation = PhysicsMath2D::compute_rotation(1.0);
 /// assert!((rotation.cosine - 1.0f64.cos()).abs() < 1e-14);
@@ -157,7 +160,7 @@ impl PhysicsMath2D {
 /// # 예제
 /// 회전을 만들고 각도로 되돌리기
 /// ```rust
-/// use vanilla::experimental::physics2d::Rotation2D;
+/// use vanilla::Rotation2D;
 ///
 /// let rotation = Rotation2D::from_angle(0.5);
 /// assert!((rotation.get_angle() - 0.5).abs() < 1e-15);
@@ -247,5 +250,47 @@ impl Rotation2D {
 	//==============================================================================
 	pub fn multiply(&self, other: &Rotation2D) -> Rotation2D {
 		Rotation2D::create(self.cosine * other.cosine - self.sine * other.sine, self.sine * other.cosine + self.cosine * other.sine)
+	}
+}
+
+//==============================================================================
+/// 셈에 넣어도 되는 수인지. (NaN, 무한, 한도보다 큰 수가 아닌지)
+//==============================================================================
+#[inline]
+pub(crate) fn is_usable_number(value: f64) -> bool {
+	value >= -MAXIMUM_USABLE_NUMBER && value <= MAXIMUM_USABLE_NUMBER
+}
+
+//==============================================================================
+/// 셈에 넣어도 되는 벡터인지.
+//==============================================================================
+#[inline]
+pub(crate) fn is_usable_vector_2d(vector: Vector2) -> bool {
+	is_usable_number(vector.x) && is_usable_number(vector.y)
+}
+
+//==============================================================================
+/// 셈에 넣어도 되는 수면 그대로, 아니면 대신할 수.
+//==============================================================================
+#[inline]
+pub(crate) fn choose_usable_number(value: f64, fallback: f64) -> f64 {
+	if is_usable_number(value) {
+		value
+	}
+	else {
+		fallback
+	}
+}
+
+//==============================================================================
+/// NaN 이 아니면 그대로, NaN 이면 대신할 수. (무한이어도 되는 한도 값에)
+//==============================================================================
+#[inline]
+pub(crate) fn choose_number(value: f64, fallback: f64) -> f64 {
+	if value.is_nan() {
+		fallback
+	}
+	else {
+		value
 	}
 }

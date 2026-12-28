@@ -561,6 +561,224 @@ assert_eq!(removed_count, 2);
 assert_eq!(node_tree.get_child_count(enemies_id), 1);
 ```
 
+## 2D 물리
+
+`PhysicsWorld2D` 가 몸과 모양을 들고 부딪힘을 셈하고, `RigidBody2D` 컴포넌트가 몸의 자리를 노드로 옮깁니다. 셈은 그리기와 상관이 없어 서버나 도구에서도 돕니다.
+
+![physics2d 예제: 캐릭터가 움직이는 발판에서 다이빙대로 뛰고, 다리와 풍차와 수레와 승강기가 이음매로 움직인다](../images/physics2d.webp)
+
+### 방향과 단위
+
+- 자리는 노드와 같은 화면 좌표입니다. x 는 오른쪽, **y 는 아래로** 큽니다. 처음 중력은 `(0, 10)` 미터/초² 이고 화면 아래로 떨어집니다. 뛰어오르는 속도는 y 가 음수입니다.
+- 각도는 라디안이고 **양수가 화면에서 시계 방향**입니다. 노드의 각도와 같습니다. 표면 속도와 모터의 양수도 시계 방향입니다.
+- `WorldDefinition2D::new(50.0)` 의 50 은 1 미터의 길이입니다. 화소를 그대로 쓰려면 1 미터가 몇 화소인지 넘깁니다. 중력, 가장 빠른 속력, 겹침 여유, 잠드는 속력이 모두 이 값에 맞춰집니다. 적지 않으면 1 이라 화소를 넣으면 몸이 아주 느리게 떨어지는 것처럼 보입니다.
+- 3D 물리는 y 가 위입니다. 나머지 이름과 짜임은 같고 끝의 `2D` 와 `3D` 만 다릅니다.
+
+### 노드를 몸에 맡기기
+
+```rust,no_run
+use std::cell::RefCell;
+use std::rc::Rc;
+use vanilla::{BodyDefinition2D, BodyType2D, Color, Engine, EngineConfiguration, Paint, PhysicsWorld2D, Pivot, Polygon2D, RigidBody2D, Scene, SceneBase, Segment2D, ShapeDefinition2D, Vector2, WorldDefinition2D};
+
+struct MainScene {
+	scene_base: SceneBase,
+	world: Rc<RefCell<PhysicsWorld2D>>,
+}
+
+impl Scene for MainScene {
+	fn get_scene_base(&self) -> &SceneBase {
+		&self.scene_base
+	}
+
+	fn get_scene_base_mut(&mut self) -> &mut SceneBase {
+		&mut self.scene_base
+	}
+
+	fn initialize(&mut self, _engine: &Engine) {
+		let body_id = {
+			let mut world = self.world.borrow_mut();
+			let ground_id = world.create_body(&BodyDefinition2D::new());
+			world.create_shape(ground_id, &ShapeDefinition2D::new(), Segment2D::create(Vector2::create(0.0, 600.0), Vector2::create(1280.0, 600.0)));
+
+			let mut body_definition = BodyDefinition2D::new();
+			body_definition.body_type = BodyType2D::Dynamic;
+			body_definition.position = Vector2::create(640.0, 100.0);
+			body_definition.angle = 0.4;
+			let body_id = world.create_body(&body_definition);
+			world.create_shape(body_id, &ShapeDefinition2D::new(), Polygon2D::make_box(40.0, 40.0));
+			body_id
+		};
+
+		let root_id = self.scene_base.get_root_id();
+		let node_tree = self.scene_base.get_node_tree_mut();
+		let box_id = node_tree.create_child(root_id, "box");
+		node_tree[box_id].set_pivot(Pivot::MIDDLE_CENTER);
+		node_tree[box_id].set_content_size(Vector2::create(80.0, 80.0));
+		node_tree[box_id].add_component(Paint::new()).set_color(Color::create(0.9, 0.7, 0.3, 1.0));
+		let mut rigid_body = RigidBody2D::new();
+		rigid_body.set_body(self.world.clone(), body_id);
+		node_tree[box_id].add_component(rigid_body);
+	}
+
+	fn tick(&mut self, time_delta: f64) {
+		// Move the world first, then the nodes that follow its bodies.
+		self.world.borrow_mut().advance(time_delta);
+		self.scene_base.tick(time_delta);
+	}
+}
+
+fn main() {
+	// 50 pixels are 1 meter, so gravity is 500 pixels per second squared, down the screen.
+	let world = PhysicsWorld2D::new(&WorldDefinition2D::new(50.0));
+	let scene = MainScene { scene_base: SceneBase::new(), world: Rc::new(RefCell::new(world)) };
+	Engine::new(EngineConfiguration::new()).run(Box::new(scene)).expect("engine");
+}
+```
+
+- `advance` 는 고정 걸음(처음 값 1/60 초, 하위 걸음 4)으로 돌고 남은 시간을 쌓아 둡니다. 걸음을 스스로 세려면 `step(1.0 / 60.0, 4)` 를 부릅니다.
+- 노드는 지난 걸음과 이번 걸음의 사이를 이어 그려 화면 주사율이 달라도 매끄럽습니다. `set_interpolation_enabled(false)` 로 끕니다.
+- 몸의 원점이 노드의 자리입니다. 기준점을 가운데로 두면 `Polygon2D::make_box` 와 겹칩니다. 부모 노드가 옮겨지거나 돌거나 커져 있어도 월드의 자리를 맞춥니다.
+- 노드를 지워도 몸은 남습니다. `world.destroy_body(body_id)` 를 같이 부릅니다.
+- `PhysicsDebugDraw2D::draw(&world, graphic, 2.0)` 는 씬의 `draw` 안에서 모양과 이음매를 그립니다. 정적 초록, 운동학 파랑, 동적 주황, 잠든 몸 회색, 센서 하늘색입니다.
+
+### 몸과 모양
+
+| 몸 | 쓰는 곳 |
+| --- | --- |
+| `BodyType2D::Static` | 움직이지 않는 맵 (처음 값) |
+| `BodyType2D::Kinematic` | 정한 속도로 움직이고 밀리지 않는 발판. `set_target_transform` 으로 자리를 따라가게 한다 |
+| `BodyType2D::Dynamic` | 중력과 힘을 받는 것 |
+
+| 모양 | |
+| --- | --- |
+| `Circle2D`, `Capsule2D` | 원과 캡슐 |
+| `Polygon2D` | 볼록 다각형. 꼭짓점 8 개까지, 모서리를 둥글릴 수 있다 |
+| `Segment2D` | 두 면을 모두 막는 선분 |
+| `create_chain` | 이어진 선분의 바닥. 이음새에 걸리지 않는다 |
+
+`ShapeDefinition2D` 에 적는 것입니다.
+
+- `friction`, `restitution`, `density`, `rolling_resistance`(구르는 공이 멈추게).
+- `surface_speed`: 컨베이어 벨트. 양수면 윗면이 화면 오른쪽으로 나릅니다.
+- `is_one_way`: 한쪽만 막는 발판. `one_way_direction`(처음 값 위) 쪽에서 온 것만 받칩니다.
+- `is_sensor`: 막지 않고 겹친 것만 알려 줍니다. 걸음 뒤에 `get_sensor_begin_events`, `get_sensor_end_events` 로 읽습니다.
+- `filter`: `category_bits`, `mask_bits`, `group_index` 로 부딪힐 것을 가릅니다.
+- `enable_hit_events`: 세게 부딪힌 자리와 속력을 `get_contact_hit_events` 로 받습니다. 소리나 부서짐에 씁니다.
+
+닿기의 시작과 끝은 `get_contact_begin_events` 와 `get_contact_end_events` 입니다. 사건은 다음 걸음까지만 남습니다. `advance` 가 걸음을 여러 번 돌면 그 안의 사건이 모두 들어 있습니다.
+
+동적 몸은 빠르게 움직여도 정적 모양을 뚫지 않습니다. 움직이는 몸끼리도 뚫지 않게 하려면 몸의 `is_bullet` 을 켭니다. 얇은 벽은 `Segment2D` 나 사슬로 만들어도 됩니다.
+
+### 걷고 뛰는 캐릭터
+
+`CharacterController2D` 는 힘이 아니라 정한 이동으로 걷는 캡슐입니다. 벽을 따라 미끄러지고, 턱을 오르고, 내리막에서 땅에 붙습니다.
+
+```rust
+use vanilla::{BodyDefinition2D, BodyType2D, CharacterController2D, PhysicsWorld2D, Polygon2D, ShapeDefinition2D, Vector2, WorldDefinition2D};
+
+let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(50.0));
+let map_id = world.create_body(&BodyDefinition2D::new());
+world.create_shape(map_id, &ShapeDefinition2D::new(), Polygon2D::make_offset_box(400.0, 10.0, Vector2::create(400.0, 610.0), 0.0));
+
+// A platform that holds only what comes from above.
+let mut one_way_definition = ShapeDefinition2D::new();
+one_way_definition.is_one_way = true;
+world.create_shape(map_id, &one_way_definition, Polygon2D::make_offset_box(60.0, 5.0, Vector2::create(200.0, 535.0), 0.0));
+
+// A platform that moves to the right at 40 pixels per second.
+let mut lift_definition = BodyDefinition2D::new();
+lift_definition.body_type = BodyType2D::Kinematic;
+lift_definition.position = Vector2::create(500.0, 590.0);
+lift_definition.linear_velocity = Vector2::create(40.0, 0.0);
+let lift_id = world.create_body(&lift_definition);
+world.create_shape(lift_id, &ShapeDefinition2D::new(), Polygon2D::make_box(50.0, 5.0));
+
+let mut controller = CharacterController2D::new(14.0, 52.0);
+controller.set_foot_position(Vector2::create(200.0, 599.0));
+let step_seconds = 1.0 / 60.0;
+let mut fall_speed = 0.0;
+let mut walk = |controller: &mut CharacterController2D, direction: f64, is_jumping: bool| {
+	world.step(step_seconds, 4);
+	controller.follow_ground(&mut world, step_seconds);
+	if controller.is_grounded() {
+		fall_speed = if is_jumping { -480.0 } else { 0.0 };
+	}
+	fall_speed += 1000.0 * step_seconds;
+	controller.move_by(&mut world, Vector2::create(direction * 180.0 * step_seconds, fall_speed * step_seconds));
+};
+
+walk(&mut controller, 0.0, false);
+walk(&mut controller, 0.0, true);
+for _ in 0..90 {
+	walk(&mut controller, 0.0, false);
+}
+assert!(controller.is_grounded());
+assert!(controller.get_foot_position().y < 530.0);
+```
+
+- 중력과 점프는 게임이 세로 속도로 셈해 이동에 더합니다. 땅에 서 있으면 세로 속도를 0 으로 되돌립니다.
+- 처음 크기는 반지름 0.4, 키 1.8 입니다. 화소를 쓰면 위처럼 화소로 넘깁니다. 겉두께와 턱의 높이는 크기에 맞춰 정해지고 `set_skin_width`, `set_step_height`, `set_slope_limit`, `set_ground_snap_distance` 로 바꿉니다.
+- `follow_ground` 는 움직이는 발판, 도는 발판, 벨트를 타게 합니다. 월드의 걸음 뒤, `move_by` 앞에 부릅니다.
+- 한쪽만 막는 발판은 아래에서 뛰어 지나갑니다. 발판 아래로 내려가려면 아래 키를 누르는 동안 `set_one_way_ignored(true)` 를 켭니다.
+- 동적 몸은 막기만 합니다. 밀려면 `get_hits` 가 준 자리에 `apply_force` 로 힘을 줍니다.
+- 월드에 몸을 만들지 않으므로 센서와 다른 몸은 캐릭터를 모릅니다. 알게 하려면 같은 크기의 운동학 몸을 만들어 `set_target_transform` 으로 따라가게 하고 `set_ignored_body` 로 캐릭터에서 뺍니다.
+
+### 이음매
+
+| 이음매 | 하는 일 |
+| --- | --- |
+| `create_distance_joint` | 두 점의 거리를 지킨다. 줄, 스프링 |
+| `create_hinge_joint` | 한 점에서 돈다. 문, 다리, 풍차 |
+| `create_slider_joint` | 한 축으로 민다. 승강기, 피스톤 |
+| `create_weld_joint` | 붙인다. 진동수를 주면 휜다 |
+| `create_wheel_joint` | 바퀴와 서스펜션 |
+
+모터와 한계와 스프링은 정의에 적거나 `get_joint` 로 꺼내 바꿉니다. 힘은 월드의 길이 단위로 적으므로 화소를 쓰면 숫자가 커집니다.
+
+```rust
+use vanilla::{BodyDefinition2D, BodyType2D, HingeJointDefinition2D, PhysicsWorld2D, Polygon2D, ShapeDefinition2D, Vector2, WorldDefinition2D};
+
+let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(50.0));
+let wall_id = world.create_body(&BodyDefinition2D::new());
+let mut door_definition = BodyDefinition2D::new();
+door_definition.body_type = BodyType2D::Dynamic;
+door_definition.position = Vector2::create(640.0, 300.0);
+let door_id = world.create_body(&door_definition);
+world.create_shape(door_id, &ShapeDefinition2D::new(), Polygon2D::make_box(50.0, 5.0));
+
+let mut hinge_definition = HingeJointDefinition2D::new();
+hinge_definition.body_id_a = Some(wall_id);
+hinge_definition.body_id_b = Some(door_id);
+hinge_definition.set_world_frame(&world, Vector2::create(590.0, 300.0));
+hinge_definition.enable_limit = true;
+hinge_definition.lower_angle = 0.0;
+hinge_definition.upper_angle = std::f64::consts::FRAC_PI_4;
+let hinge_id = world.create_hinge_joint(&hinge_definition).expect("joint");
+
+for _ in 0..240 {
+	world.step(1.0 / 60.0, 4);
+}
+// Gravity turns the door clockwise until it reaches the limit.
+assert!((world.get_joint_angle(hinge_id) - std::f64::consts::FRAC_PI_4).abs() < 0.02);
+```
+
+### 찾기
+
+- `cast_ray_closest`, `cast_ray_all`: 광선. 이동을 넘기고 맞은 모양, 점, 법선, 비율을 받습니다.
+- `cast_shape_closest`, `cast_shape_all`: 모양을 밀어 봅니다. 뚱뚱한 총알이나 칼의 궤적에 씁니다.
+- `overlap_point`, `overlap_shape`, `overlap_aabb`: 겹친 모양마다 콜백을 부릅니다. 폭발의 범위나 눌러서 고르기에 씁니다.
+- `find_closest_point`: 거리 안에서 가장 가까운 모양과 그 점입니다.
+- 모두 `QueryFilter2D` 로 찾을 분류를 좁힙니다.
+
+### 알아 둘 것
+
+- 멈춘 몸은 잠들어 셈에서 빠집니다. 부딪히거나 힘을 받거나 받침이 사라지면 깹니다. `set_transform` 으로 자리를 바꾸면 그 몸은 지나는 길을 보지 않고 바로 옮겨집니다.
+- NaN 과 무한은 받지 않습니다. 설정하는 함수는 옛 값을 지키고, 정의에 적힌 것은 처음 값으로 바꿉니다. 크기가 0 인 모양은 만들지 않고 `None` 을 돌려줍니다. `Polygon2D::make_polygon` 은 점들을 볼록하게 감싸므로 오목한 것은 볼록한 조각 여럿으로 나눠 한 몸에 붙입니다.
+- 64 비트 실수와 직접 짠 삼각함수로 셈해, 같은 차례로 만들고 같은 걸음을 부르면 vanilla.js 와 vanilla-engine 의 결과가 비트까지 같습니다.
+
+이 절의 것이 모두 든 장면은 예제 [`examples/physics2d.rs`](https://github.com/ddukbaek2/vanilla-engine/blob/release/examples/physics2d.rs) 에 있습니다.
+
 ## 주의할 점
 
 - `node_tree[node_id]` 는 지운 노드면 패닉합니다. 지워졌을지 모르는 노드는 `get_node`, `get_node_mut` 의 `Option` 으로 꺼내거나 `contains(node_id)` 로 먼저 봅니다.
@@ -575,4 +793,4 @@ assert_eq!(node_tree.get_child_count(enemies_id), 1);
 
 ## 관련 타입
 
-NodeTree, NodeId, WorldNode, NodeTransform, Component, ComponentBase, ComponentContext, RequiredComponent, TouchKind, Pivot, Paint, SceneBase, UINode
+NodeTree, NodeId, WorldNode, NodeTransform, Component, ComponentBase, ComponentContext, RequiredComponent, TouchKind, Pivot, Paint, SceneBase, UINode, BodyDefinition2D, BodyType2D, CharacterController2D, PhysicsDebugDraw2D, PhysicsWorld2D, RigidBody2D, ShapeDefinition2D, WorldDefinition2D

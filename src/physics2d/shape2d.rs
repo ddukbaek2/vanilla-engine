@@ -1,15 +1,17 @@
 //==============================================================================
 //! 2D 물리의 모양 정의, 거르기, 모양.
-//! - 초안: 0.4.0 뒤 기능, API 가 바뀔 수 있다. 원본 src/experimental/physics2d/shape2d.js 와 같은 API, 같은 셈이다.
+//! - 원본 src/physics2d/shape2d.js 와 같은 API, 같은 셈이다.
 //! - 원본과 다른 점: 사용자 값(user_data)은 PhysicsUserData2D(Rc<dyn Any>, 견줌은 같은 값을 가리키는지)다. 거르기 비트는 u32, 무리 번호는 i32 다.
 //==============================================================================
 // 옮긴 원문: Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
 use crate::base::jsmath::{js_max, js_min};
-use super::geometry2d::{Capsule2D, Circle2D, Polygon2D, Segment2D, ShapeGeometry2D, ShapeType2D};
+use super::geometry2d::{Capsule2D, Circle2D, Polygon2D, Segment2D, ShapeGeometry2D, ShapeType2D, PHYSICS2D_MAXIMUM_POLYGON_VERTICES};
+use super::narrowphase2d::{fill_world_shape, WorldShape2D};
 use super::physicsid2d::{BodyId2D, ShapeId2D};
 use super::physicsuserdata2d::PhysicsUserData2D;
-use super::physicsvector2::PhysicsVector2;
-use crate::experimental::spatial::aabb2d::AABB2D;
+use crate::base::physicsmath2d::{is_usable_number, is_usable_vector_2d};
+use crate::base::vector2::Vector2;
+use crate::base::aabb2d::AABB2D;
 
 //==============================================================================
 /// 충돌 거르기. (분류, 마스크, 무리)
@@ -19,7 +21,7 @@ use crate::experimental::spatial::aabb2d::AABB2D;
 /// # 예제
 /// 플레이어와 적만 부딪히게
 /// ```rust
-/// use vanilla::experimental::physics2d::CollisionFilter2D;
+/// use vanilla::CollisionFilter2D;
 ///
 /// let mut player_filter = CollisionFilter2D::new();
 /// player_filter.category_bits = 0x0002;
@@ -96,7 +98,7 @@ pub(crate) fn should_filters_collide(category_bits_a: u32, mask_bits_a: u32, gro
 /// # 예제
 /// 2 번 분류만 찾는 질의
 /// ```rust
-/// use vanilla::experimental::physics2d::QueryFilter2D;
+/// use vanilla::QueryFilter2D;
 ///
 /// let mut query_filter = QueryFilter2D::new();
 /// query_filter.mask_bits = 0x0002;
@@ -141,7 +143,7 @@ impl QueryFilter2D {
 /// # 예제
 /// 잘 튀는 모양
 /// ```rust
-/// use vanilla::experimental::physics2d::ShapeDefinition2D;
+/// use vanilla::ShapeDefinition2D;
 ///
 /// let mut shape_definition = ShapeDefinition2D::new();
 /// shape_definition.density = 2.0;
@@ -160,14 +162,22 @@ pub struct ShapeDefinition2D {
 	pub restitution: f64,
 	/// 구름 저항. (보통 0 ~ 1, 기본 0 이면 구르는 원과 캡슐이 평지에서 멈추지 않는다. 두 모양의 값은 큰 쪽을 쓰고, 버티는 돌림힘의 한도는 이 값 x 두 모양의 반지름 가운데 큰 것 x 누르는 힘이다. 반지름은 원, 캡슐, 모서리가 둥근 다각형에 있다)
 	pub rolling_resistance: f64,
+	/// 표면 속도. (컨베이어 벨트, 초당 길이, 기본 0. 양수면 겉면이 화면에서 시계 방향으로 돌아 윗면이 오른쪽으로 간다)
+	pub surface_speed: f64,
 	/// 충돌 거르기.
 	pub filter: CollisionFilter2D,
+	/// 한쪽만 막는 발판인지. (기본 거짓, one_way_direction 쪽에서 온 것만 받치고 나머지는 지나간다)
+	pub is_one_way: bool,
+	/// 한쪽만 막는 발판이 받치는 쪽. (몸 기준 방향, 기본 (0, -1) 은 화면의 위)
+	pub one_way_direction: Vector2,
 	/// 센서인지. (부딪히지 않고 겹침 사건만 낸다, 기본 false)
 	pub is_sensor: bool,
 	/// 센서에 들어가고 나갈 때 사건을 낼지. (기본 true)
 	pub enable_sensor_events: bool,
 	/// 닿기 시작과 끝 사건을 낼지. (기본 true)
 	pub enable_contact_events: bool,
+	/// 세게 부딪힌 사건을 낼지. (기본 거짓, 두 모양 가운데 하나만 켜도 낸다)
+	pub enable_hit_events: bool,
 	/// 사용자 값.
 	pub user_data: PhysicsUserData2D,
 }
@@ -194,10 +204,14 @@ impl ShapeDefinition2D {
 			friction: 0.6,
 			restitution: 0.0,
 			rolling_resistance: 0.0,
+			surface_speed: 0.0,
 			filter: CollisionFilter2D::new(),
+			is_one_way: false,
+			one_way_direction: Vector2::create(0.0, -1.0),
 			is_sensor: false,
 			enable_sensor_events: true,
 			enable_contact_events: true,
+			enable_hit_events: false,
 			user_data: PhysicsUserData2D::default(),
 		}
 	}
@@ -206,30 +220,35 @@ impl ShapeDefinition2D {
 //==============================================================================
 /// 사슬 정의. (create_chain 에 넘기는 값, 이은 선분들)
 /// - 점 i 와 i + 1 을 잇는 선분 모양을 하나씩 만든다. is_loop 면 마지막 점과 첫 점도 잇는다. (땅의 굴곡, 방의 벽)
-/// - 선분은 양면이다. Box2D 사슬의 한쪽 면과 유령 꼭짓점(이음매에서 걸리지 않게 하는 것)은 아직 없다.
+/// - 이웃한 선분을 서로 알아서 평평하거나 오목한 이음매에 걸려 튀지 않는다. (Box2D 의 유령 꼭짓점과 같은 뜻)
+/// - 처음에는 양쪽을 막는다. is_one_sided 면 앞면에서 온 것만 막고 뒤에서 온 것은 지나간다. 점을 왼쪽에서 오른쪽으로 적으면 앞면이 화면의 위다.
 ///
 /// # 예제
 /// 굽은 땅 사슬
 /// ```rust
-/// use vanilla::experimental::physics2d::{ChainDefinition2D, PhysicsVector2};
+/// use vanilla::{ChainDefinition2D, Vector2};
 ///
 /// let mut chain_definition = ChainDefinition2D::new();
-/// chain_definition.points = vec![PhysicsVector2::create(0.0, 300.0), PhysicsVector2::create(200.0, 320.0), PhysicsVector2::create(400.0, 300.0)];
+/// chain_definition.points = vec![Vector2::create(0.0, 300.0), Vector2::create(200.0, 320.0), Vector2::create(400.0, 300.0)];
 /// assert!(!chain_definition.is_loop);
 /// ```
 //==============================================================================
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChainDefinition2D {
 	/// 점들. (몸 기준, 2 개 이상)
-	pub points: Vec<PhysicsVector2>,
+	pub points: Vec<Vector2>,
 	/// 끝과 처음을 이을지. (기본 false)
 	pub is_loop: bool,
+	/// 앞면만 막을지. (기본 거짓)
+	pub is_one_sided: bool,
 	/// 마찰 계수. (기본 0.6)
 	pub friction: f64,
 	/// 반발 계수. (기본 0)
 	pub restitution: f64,
 	/// 구름 저항. (기본 0, ShapeDefinition2D 와 같다)
 	pub rolling_resistance: f64,
+	/// 표면 속도. (기본 0, 양수면 앞면이 점을 적은 차례로 간다)
+	pub surface_speed: f64,
 	/// 충돌 거르기.
 	pub filter: CollisionFilter2D,
 	/// 사용자 값. (선분마다 같은 값)
@@ -256,9 +275,11 @@ impl ChainDefinition2D {
 		ChainDefinition2D {
 			points: Vec::new(),
 			is_loop: false,
+			is_one_sided: false,
 			friction: 0.6,
 			restitution: 0.0,
 			rolling_resistance: 0.0,
+			surface_speed: 0.0,
 			filter: CollisionFilter2D::new(),
 			user_data: PhysicsUserData2D::default(),
 		}
@@ -272,11 +293,11 @@ impl ChainDefinition2D {
 /// # 예제
 /// 모양의 재질 바꾸기
 /// ```rust
-/// use vanilla::experimental::physics2d::{BodyDefinition2D, Circle2D, PhysicsVector2, PhysicsWorld2D, ShapeDefinition2D, ShapeType2D, WorldDefinition2D};
+/// use vanilla::{BodyDefinition2D, Circle2D, PhysicsWorld2D, ShapeDefinition2D, ShapeType2D, Vector2, WorldDefinition2D};
 ///
 /// let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(1.0));
 /// let body_id = world.create_body(&BodyDefinition2D::new());
-/// let shape_id = world.create_shape(body_id, &ShapeDefinition2D::new(), Circle2D::create(PhysicsVector2::zero(), 2.0)).expect("shape");
+/// let shape_id = world.create_shape(body_id, &ShapeDefinition2D::new(), Circle2D::create(Vector2::zero(), 2.0)).expect("shape");
 /// let shape = world.get_shape_mut(shape_id).expect("shape");
 /// shape.set_friction(0.2);
 /// shape.set_restitution(0.5);
@@ -308,11 +329,28 @@ pub struct Shape2D {
 	pub(crate) is_sensor: bool,
 	pub(crate) enable_sensor_events: bool,
 	pub(crate) enable_contact_events: bool,
+	pub(crate) enable_hit_events: bool,
+	pub(crate) surface_speed: f64,
+	pub(crate) is_one_way: bool,
+	pub(crate) one_way_x: f64,
+	pub(crate) one_way_y: f64,
+	pub(crate) is_chain: bool,
+	pub(crate) is_one_sided: bool,
+	pub(crate) has_previous: bool,
+	pub(crate) previous_x: f64,
+	pub(crate) previous_y: f64,
+	pub(crate) has_next: bool,
+	pub(crate) next_x: f64,
+	pub(crate) next_y: f64,
 	pub(crate) user_data: PhysicsUserData2D,
 	pub(crate) proxy_id: usize,
+	/// 지금 자리의 모양.
+	pub(crate) world_shape: WorldShape2D,
 	pub(crate) aabb: AABB2D,
 	pub(crate) fat_aabb: AABB2D,
 	pub(crate) is_filter_dirty: bool,
+	/// 표면 속도나 한쪽 막기가 바뀌었는지. (닿은 몸을 깨운다)
+	pub(crate) is_surface_dirty: bool,
 }
 
 impl Shape2D {
@@ -343,11 +381,26 @@ impl Shape2D {
 			is_sensor: false,
 			enable_sensor_events: true,
 			enable_contact_events: true,
+			enable_hit_events: false,
+			surface_speed: 0.0,
+			is_one_way: false,
+			one_way_x: 0.0,
+			one_way_y: -1.0,
+			is_chain: false,
+			is_one_sided: false,
+			has_previous: false,
+			previous_x: 0.0,
+			previous_y: 0.0,
+			has_next: false,
+			next_x: 0.0,
+			next_y: 0.0,
 			user_data: PhysicsUserData2D::default(),
 			proxy_id: usize::MAX,
+			world_shape: WorldShape2D::new(),
 			aabb: AABB2D::new(),
 			fat_aabb: AABB2D::new(),
 			is_filter_dirty: false,
+			is_surface_dirty: false,
 		}
 	}
 
@@ -389,15 +442,15 @@ impl Shape2D {
 	//==============================================================================
 	pub fn get_geometry(&self) -> ShapeGeometry2D {
 		match self.shape_type {
-			ShapeType2D::Circle => ShapeGeometry2D::Circle(Circle2D::create(PhysicsVector2::create(self.center_x, self.center_y), self.radius)),
-			ShapeType2D::Capsule => ShapeGeometry2D::Capsule(Capsule2D::create(PhysicsVector2::create(self.vertex_x[0], self.vertex_y[0]), PhysicsVector2::create(self.vertex_x[1], self.vertex_y[1]), self.radius)),
-			ShapeType2D::Segment => ShapeGeometry2D::Segment(Segment2D::create(PhysicsVector2::create(self.vertex_x[0], self.vertex_y[0]), PhysicsVector2::create(self.vertex_x[1], self.vertex_y[1]))),
+			ShapeType2D::Circle => ShapeGeometry2D::Circle(Circle2D::create(Vector2::create(self.center_x, self.center_y), self.radius)),
+			ShapeType2D::Capsule => ShapeGeometry2D::Capsule(Capsule2D::create(Vector2::create(self.vertex_x[0], self.vertex_y[0]), Vector2::create(self.vertex_x[1], self.vertex_y[1]), self.radius)),
+			ShapeType2D::Segment => ShapeGeometry2D::Segment(Segment2D::create(Vector2::create(self.vertex_x[0], self.vertex_y[0]), Vector2::create(self.vertex_x[1], self.vertex_y[1]))),
 			ShapeType2D::Polygon => {
 				let mut vertices = Vec::with_capacity(self.count);
 				let mut normals = Vec::with_capacity(self.count);
 				for index in 0..self.count {
-					vertices.push(PhysicsVector2::create(self.vertex_x[index], self.vertex_y[index]));
-					normals.push(PhysicsVector2::create(self.normal_x[index], self.normal_y[index]));
+					vertices.push(Vector2::create(self.vertex_x[index], self.vertex_y[index]));
+					normals.push(Vector2::create(self.normal_x[index], self.normal_y[index]));
 				}
 				let centroid = Polygon2D::compute_centroid(&vertices);
 				ShapeGeometry2D::Polygon(Polygon2D {
@@ -427,6 +480,9 @@ impl Shape2D {
 	/// - `friction`: 마찰 계수. (0 이상)
 	//==============================================================================
 	pub fn set_friction(&mut self, friction: f64) {
+		if !is_usable_number(friction) {
+			return;
+		}
 		self.friction = js_max(friction, 0.0);
 	}
 
@@ -447,6 +503,9 @@ impl Shape2D {
 	/// - `restitution`: 반발 계수. (0 이상, 1 이면 튄 속력을 거의 그대로 돌려준다)
 	//==============================================================================
 	pub fn set_restitution(&mut self, restitution: f64) {
+		if !is_usable_number(restitution) {
+			return;
+		}
 		self.restitution = js_max(restitution, 0.0);
 	}
 
@@ -469,17 +528,17 @@ impl Shape2D {
 	/// # 예제
 	/// 평지에서 멈추는 공
 	/// ```rust
-	/// use vanilla::experimental::physics2d::{BodyDefinition2D, BodyType2D, Circle2D, PhysicsVector2, PhysicsWorld2D, Segment2D, ShapeDefinition2D, WorldDefinition2D};
+	/// use vanilla::{BodyDefinition2D, BodyType2D, Circle2D, PhysicsWorld2D, Segment2D, ShapeDefinition2D, Vector2, WorldDefinition2D};
 	///
 	/// let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(1.0));
 	/// let ground_id = world.create_body(&BodyDefinition2D::new());
-	/// world.create_shape(ground_id, &ShapeDefinition2D::new(), Segment2D::create(PhysicsVector2::create(-20.0, 0.0), PhysicsVector2::create(20.0, 0.0)));
+	/// world.create_shape(ground_id, &ShapeDefinition2D::new(), Segment2D::create(Vector2::create(-20.0, 0.0), Vector2::create(20.0, 0.0)));
 	/// let mut body_definition = BodyDefinition2D::new();
 	/// body_definition.body_type = BodyType2D::Dynamic;
-	/// body_definition.position = PhysicsVector2::create(0.0, -0.5);
-	/// body_definition.linear_velocity = PhysicsVector2::create(2.0, 0.0);
+	/// body_definition.position = Vector2::create(0.0, -0.5);
+	/// body_definition.linear_velocity = Vector2::create(2.0, 0.0);
 	/// let ball_id = world.create_body(&body_definition);
-	/// let shape_id = world.create_shape(ball_id, &ShapeDefinition2D::new(), Circle2D::create(PhysicsVector2::create(0.0, 0.0), 0.5)).expect("shape");
+	/// let shape_id = world.create_shape(ball_id, &ShapeDefinition2D::new(), Circle2D::create(Vector2::create(0.0, 0.0), 0.5)).expect("shape");
 	/// world.get_shape_mut(shape_id).expect("shape").set_rolling_resistance(0.1);
 	/// for _ in 0..300 {
 	/// 	world.step(1.0 / 60.0, 4);
@@ -488,6 +547,9 @@ impl Shape2D {
 	/// ```
 	//==============================================================================
 	pub fn set_rolling_resistance(&mut self, rolling_resistance: f64) {
+		if !is_usable_number(rolling_resistance) {
+			return;
+		}
 		self.rolling_resistance = js_max(0.0, rolling_resistance);
 	}
 
@@ -499,6 +561,92 @@ impl Shape2D {
 	//==============================================================================
 	pub fn get_rolling_resistance(&self) -> f64 {
 		self.rolling_resistance
+	}
+
+	//==============================================================================
+	/// 표면 속도 설정. (컨베이어 벨트, 닿은 몸을 깨운다)
+	///
+	/// # 인자
+	/// - `surface_speed`: 표면 속도. (초당 길이, 양수면 겉면이 화면에서 시계 방향으로 돌아 윗면이 오른쪽으로 간다)
+	///
+	/// # 예제
+	/// 상자를 오른쪽으로 나르는 벨트
+	/// ```rust
+	/// use vanilla::{BodyDefinition2D, BodyType2D, PhysicsWorld2D, Polygon2D, ShapeDefinition2D, Vector2, WorldDefinition2D};
+	///
+	/// let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(1.0));
+	/// let belt_id = world.create_body(&BodyDefinition2D::new());
+	/// let belt_shape_id = world.create_shape(belt_id, &ShapeDefinition2D::new(), Polygon2D::make_box(20.0, 0.5)).expect("shape");
+	/// world.get_shape_mut(belt_shape_id).expect("shape").set_surface_speed(2.0);
+	/// let mut body_definition = BodyDefinition2D::new();
+	/// body_definition.body_type = BodyType2D::Dynamic;
+	/// body_definition.position = Vector2::create(0.0, -1.0);
+	/// let box_id = world.create_body(&body_definition);
+	/// world.create_shape(box_id, &ShapeDefinition2D::new(), Polygon2D::make_box(0.5, 0.5));
+	/// for _ in 0..120 {
+	/// 	world.step(1.0 / 60.0, 4);
+	/// }
+	/// assert!((world.get_body(box_id).expect("body").get_linear_velocity().x - 2.0).abs() < 0.01);
+	/// ```
+	//==============================================================================
+	pub fn set_surface_speed(&mut self, surface_speed: f64) {
+		if !is_usable_number(surface_speed) || self.surface_speed == surface_speed {
+			return;
+		}
+		self.surface_speed = surface_speed;
+		self.is_surface_dirty = true;
+	}
+
+	//==============================================================================
+	/// 표면 속도 반환.
+	///
+	/// # 돌려줌
+	/// 표면 속도.
+	//==============================================================================
+	pub fn get_surface_speed(&self) -> f64 {
+		self.surface_speed
+	}
+
+	//==============================================================================
+	/// 한쪽만 막는 발판으로 둘지 설정. (이미 지나가던 것은 빠져나갈 때까지 지나간다)
+	///
+	/// # 인자
+	/// - `is_one_way`: 참이면 한쪽만 막는다.
+	//==============================================================================
+	pub fn set_one_way(&mut self, is_one_way: bool) {
+		self.is_one_way = is_one_way;
+		self.is_surface_dirty = true;
+	}
+
+	//==============================================================================
+	/// 한쪽만 막는 발판인지.
+	///
+	/// # 돌려줌
+	/// 한쪽만 막으면 참.
+	//==============================================================================
+	pub fn is_one_way(&self) -> bool {
+		self.is_one_way
+	}
+
+	//==============================================================================
+	/// 한쪽만 막는 발판이 받치는 쪽 설정.
+	///
+	/// # 인자
+	/// - `direction`: 받치는 쪽. (몸 기준 방향, 길이는 맞춘다. 0 이면 무시)
+	//==============================================================================
+	pub fn set_one_way_direction(&mut self, direction: Vector2) {
+		set_one_way_direction(self, direction);
+		self.is_surface_dirty = true;
+	}
+
+	//==============================================================================
+	/// 한쪽만 막는 발판이 받치는 쪽 반환.
+	///
+	/// # 돌려줌
+	/// 단위 방향. (몸 기준)
+	//==============================================================================
+	pub fn get_one_way_direction(&self) -> Vector2 {
+		Vector2::create(self.one_way_x, self.one_way_y)
 	}
 
 	//==============================================================================
@@ -570,11 +718,62 @@ impl Shape2D {
 }
 
 //==============================================================================
+/// 한쪽만 막는 발판의 방향을 단위 벡터로 넣기. (안에서 쓴다)
+//==============================================================================
+pub(crate) fn set_one_way_direction(data: &mut Shape2D, direction: Vector2) {
+	if !is_usable_vector_2d(direction) {
+		return;
+	}
+	let length = (direction.x * direction.x + direction.y * direction.y).sqrt();
+	if !(length > 0.0) {
+		return;
+	}
+	data.one_way_x = direction.x / length;
+	data.one_way_y = direction.y / length;
+}
+
+//==============================================================================
+/// 볼록 다각형으로 쓸 수 있는 값인지. (꼭짓점이 도는 방향, 볼록함, 법선, 안에서 쓴다)
+//==============================================================================
+fn is_usable_polygon(polygon: &Polygon2D) -> bool {
+	let count = polygon.vertices.len();
+	if count < 3 || count > PHYSICS2D_MAXIMUM_POLYGON_VERTICES || polygon.normals.len() != count {
+		return false;
+	}
+	if !is_usable_number(polygon.radius) || polygon.radius < 0.0 || !is_usable_vector_2d(polygon.centroid) {
+		return false;
+	}
+	for index in 0..count {
+		if !is_usable_vector_2d(polygon.vertices[index]) || !is_usable_vector_2d(polygon.normals[index]) {
+			return false;
+		}
+	}
+	for index in 0..count {
+		let vertex = polygon.vertices[index];
+		let next_vertex = polygon.vertices[(index + 1) % count];
+		let last_vertex = polygon.vertices[(index + 2) % count];
+		let normal = polygon.normals[index];
+		let edge_x = next_vertex.x - vertex.x;
+		let edge_y = next_vertex.y - vertex.y;
+		let length = (edge_x * edge_x + edge_y * edge_y).sqrt();
+		let turn = edge_x * (last_vertex.y - next_vertex.y) - edge_y * (last_vertex.x - next_vertex.x);
+		let alignment = normal.x * edge_y - normal.y * edge_x;
+		if !(length > 0.0) || !(turn > 0.0) || !(alignment > 0.999 * length) || !(alignment < 1.001 * length) {
+			return false;
+		}
+	}
+	true
+}
+
+//==============================================================================
 /// 모양 자료에 모양을 넣기. (받을 수 있는 모양이면 true)
 //==============================================================================
 pub(crate) fn set_shape_geometry(data: &mut Shape2D, geometry: &ShapeGeometry2D) -> bool {
 	match geometry {
 		ShapeGeometry2D::Circle(circle) => {
+			if !(circle.radius > 0.0) || !is_usable_number(circle.radius) || !is_usable_vector_2d(circle.center) {
+				return false;
+			}
 			data.shape_type = ShapeType2D::Circle;
 			data.center_x = circle.center.x;
 			data.center_y = circle.center.y;
@@ -591,8 +790,14 @@ pub(crate) fn set_shape_geometry(data: &mut Shape2D, geometry: &ShapeGeometry2D)
 			let axis_x = point2.x - point1.x;
 			let axis_y = point2.y - point1.y;
 			let length = (axis_x * axis_x + axis_y * axis_y).sqrt();
-			if length <= 0.0 || length.is_nan() {
+			if !is_usable_vector_2d(point1) || !is_usable_vector_2d(point2) {
 				return false;
+			}
+			if is_capsule && (!(radius > 0.0) || !is_usable_number(radius)) {
+				return false;
+			}
+			if !(length > 0.0) {
+				return is_capsule && set_shape_geometry(data, &ShapeGeometry2D::Circle(Circle2D::create(point1, radius)));
 			}
 			data.shape_type = if is_capsule {
 				ShapeType2D::Capsule
@@ -616,7 +821,7 @@ pub(crate) fn set_shape_geometry(data: &mut Shape2D, geometry: &ShapeGeometry2D)
 		}
 		ShapeGeometry2D::Polygon(polygon) => {
 			let count = polygon.vertices.len();
-			if !(3..=8).contains(&count) || polygon.normals.len() != count {
+			if !is_usable_polygon(polygon) {
 				return false;
 			}
 			data.shape_type = ShapeType2D::Polygon;
@@ -739,6 +944,16 @@ pub(crate) fn compute_shape_aabb(data: &Shape2D, position_x: f64, position_y: f6
 }
 
 //==============================================================================
+/// 모양을 몸의 자리로 옮기기. (월드 모양과 경계 상자, 안에서 쓴다)
+//==============================================================================
+pub(crate) fn move_shape(data: &mut Shape2D, position_x: f64, position_y: f64, cosine: f64, sine: f64) {
+	data.world_shape = fill_world_shape(data, position_x, position_y, cosine, sine);
+	let mut aabb = data.aabb;
+	compute_shape_aabb(data, position_x, position_y, cosine, sine, &mut aabb);
+	data.aabb = aabb;
+}
+
+//==============================================================================
 /// 몸 질량 중심에서 모양의 가장 먼 거리. (잠자기 속력에 쓴다)
 //==============================================================================
 pub(crate) fn compute_shape_extent(data: &Shape2D, local_center_x: f64, local_center_y: f64) -> f64 {
@@ -754,4 +969,19 @@ pub(crate) fn compute_shape_extent(data: &Shape2D, local_center_x: f64, local_ce
 		maximum_distance_squared = js_max(maximum_distance_squared, difference_x * difference_x + difference_y * difference_y);
 	}
 	maximum_distance_squared.sqrt() + data.radius
+}
+
+//==============================================================================
+/// 모양 속에 드는 원의 반지름. (안에서 쓴다, 빠른 몸인지 가르고 뚫지 않게 볼 때의 크기)
+//==============================================================================
+pub(crate) fn compute_shape_core_radius(data: &Shape2D) -> f64 {
+	if data.count < 3 {
+		return data.radius;
+	}
+	let mut minimum_distance = f64::MAX;
+	for index in 0..data.count {
+		let distance = data.normal_x[index] * (data.vertex_x[index] - data.center_x) + data.normal_y[index] * (data.vertex_y[index] - data.center_y);
+		minimum_distance = js_min(minimum_distance, distance);
+	}
+	js_max(0.0, minimum_distance) + data.radius
 }

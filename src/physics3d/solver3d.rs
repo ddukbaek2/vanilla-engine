@@ -10,7 +10,7 @@ use super::body3d::{Body3D, MotionLock3D};
 use super::physicsmath3d::write_rotation_matrix;
 use crate::base::jsmath::js_max;
 use crate::physics3d::body3d::NO_INDEX;
-use crate::physics3d::softness::Softness;
+use crate::base::softness::Softness;
 
 /// 층을 셈하며 닿음을 훑는 최대 수. (앞뒤로 번갈아 훑어 보통 두세 번이면 끝난다)
 const MAXIMUM_LEVEL_SWEEPS: usize = 32;

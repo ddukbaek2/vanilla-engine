@@ -40,6 +40,7 @@ src/ui/              UIView, UIControl, UILabel, UIButton, UIToggleButton, UISli
                      UIDialog, UIToast, UISpinner, UIContextMenu, UIChart, UIDraggable, UIHitArea, PopupMotion, ButtonMotion, ToastMotion, UIScale,
                      UIWindow, UIWindowLayer, UIConfirmWindow, UIDocument, UINode, UIScene(UISceneBase), autolayout(LayoutSolver 등)
 src/game/            GameSceneBase, GameScene 트레이트와 game_scene! (원본 GameScene: 로딩 화면, 터치 라우팅, 세이프 에어리어, 크기 바뀌면 다시 놓기, 페이드, 놀이 입력, 개발자 도구)
+src/physics2d/       2D 강체 물리: PhysicsWorld2D, Body2D, Shape2D(원, 캡슐, 선분, 다각형, 사슬), Joint2D, CharacterController2D, RigidBody2D(노드에 잇는 컴포넌트), PhysicsDebugDraw2D
 src/physics3d/       3D 강체 물리: PhysicsWorld3D, Body3D, Shape3D(공, 캡슐, 상자, 다면체, 메시, 높이판), Joint3D, CharacterController3D, PhysicsDebugDraw3D
 src/navigation3d/    3D 길 찾기: NavigationMeshSource3D, NavigationMesh3D, NavigationMeshBuilder3D(나눠 굽기), NavigationCrowd3D, NavigationDebugDraw3D
 src/scenecollision3d/ 씬 파일의 충돌과 길 찾기: ScenePhysics3D(Scene3D 의 collider 를 PhysicsWorld3D 에), SceneNavigation3D(같은 모양으로 굽고 저장하고 읽기)

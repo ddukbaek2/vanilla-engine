@@ -16,7 +16,7 @@ use crate::base::vector3::Vector3;
 use crate::base::jsmath::{js_max, js_min};
 use crate::physics3d::body3d::NO_INDEX;
 use crate::base::physicsmath2d::PhysicsMath2D;
-use crate::physics3d::softness::{make_softness, Softness};
+use crate::base::softness::{make_softness, Softness};
 
 /// 푸는 때. (웜 스타트)
 pub(crate) const JOINT_MODE_WARM_START: u8 = 0;

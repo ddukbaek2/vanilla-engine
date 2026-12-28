@@ -1,12 +1,12 @@
 //==============================================================================
 //! 2D 물리 그리기 도구. (확인용 선과 면)
-//! - 초안: 0.4.0 뒤 기능, API 가 바뀔 수 있다. 원본 src/experimental/physics2d/physicsdebugdraw2d.js 와 같은 API, 같은 색이다.
-//! - 모양을 몸 상태 색으로 칠하고(정적 초록, 운동학 파랑, 동적 주황, 잠든 몸 회색, 센서 하늘색), 원은 돌림을 보이는 반지름 선을, 관절은 두 닻을 잇는 선을 긋는다.
+//! - 원본 src/physics2d/physicsdebugdraw2d.js 와 같은 API, 같은 색이다.
+//! - 모양을 몸 상태 색으로 칠하고(정적 초록, 운동학 파랑, 동적 주황, 잠든 몸 회색, 센서 하늘색), 원은 돌림을 보이는 반지름 선을, 이음매는 두 닻을 잇는 선을 긋는다.
 //! - 월드 좌표를 그대로 그리므로 그래픽의 좌표계가 월드와 같아야 한다. (화소 단위 월드면 씬의 draw 에서 바로 부른다)
 //==============================================================================
 use super::body2d::BodyType2D;
 use super::geometry2d::ShapeType2D;
-use super::narrowphase2d::{fill_world_shape, WorldShape};
+use super::narrowphase2d::{fill_world_shape, WorldShape2D};
 use super::physicsworld2d::PhysicsWorld2D;
 use crate::base::color::Color;
 use crate::base::vector2::Vector2;
@@ -24,8 +24,10 @@ const DYNAMIC_COLOR: Color = Color::create(0.90, 0.70, 0.30, 1.0);
 const SLEEPING_COLOR: Color = Color::create(0.55, 0.55, 0.60, 1.0);
 /// 센서 색.
 const SENSOR_COLOR: Color = Color::create(0.30, 0.80, 0.90, 1.0);
-/// 관절 색.
+/// 이음매 색.
 const JOINT_COLOR: Color = Color::create(0.85, 0.85, 0.85, 1.0);
+/// 닿음점 색.
+const CONTACT_COLOR: Color = Color::create(1.0, 0.35, 0.30, 1.0);
 /// 채우기는 선 색을 이만큼 옅게.
 const FILL_ALPHA: f64 = 0.45;
 
@@ -36,7 +38,7 @@ const FILL_ALPHA: f64 = 0.45;
 /// 씬의 draw 에서 월드 그리기
 /// ```rust
 /// use vanilla::Graphic;
-/// use vanilla::experimental::physics2d::{PhysicsDebugDraw2D, PhysicsWorld2D};
+/// use vanilla::{PhysicsDebugDraw2D, PhysicsWorld2D};
 ///
 /// fn draw_physics(world: &PhysicsWorld2D, graphic: &mut Graphic) {
 /// 	PhysicsDebugDraw2D::draw(world, graphic, 2.0);
@@ -55,7 +57,6 @@ impl PhysicsDebugDraw2D {
 	/// - `line_width`: 선 굵기. (그래픽 좌표 단위)
 	//==============================================================================
 	pub fn draw(world: &PhysicsWorld2D, graphic: &mut Graphic, line_width: f64) {
-		let mut world_shape = WorldShape::new();
 		for body_data in world.body_list.iter().flatten() {
 			let body_color = if body_data.body_type == BodyType2D::Static {
 				STATIC_COLOR
@@ -80,7 +81,7 @@ impl PhysicsDebugDraw2D {
 					body_color
 				};
 				let fill_color = Color::create(line_color.red, line_color.green, line_color.blue, FILL_ALPHA);
-				fill_world_shape(shape_data, body_data.position_x, body_data.position_y, body_data.rotation_cosine, body_data.rotation_sine, &mut world_shape);
+				let world_shape = fill_world_shape(shape_data, body_data.position_x, body_data.position_y, body_data.rotation_cosine, body_data.rotation_sine);
 				PhysicsDebugDraw2D::draw_world_shape(graphic, &world_shape, body_data.rotation_cosine, body_data.rotation_sine, fill_color, line_color, line_width);
 			}
 		}
@@ -99,9 +100,36 @@ impl PhysicsDebugDraw2D {
 	}
 
 	//==============================================================================
+	/// 닿음점과 법선 그리기. (정적, 지난 걸음에 닿아 있던 점)
+	///
+	/// # 인자
+	/// - `world`: 그릴 월드.
+	/// - `graphic`: 그릴 그래픽.
+	/// - `normal_length`: 법선을 긋는 길이. (그래픽 좌표 단위, 0 이면 점만)
+	/// - `line_width`: 선 굵기. (그래픽 좌표 단위)
+	//==============================================================================
+	pub fn draw_contacts(world: &PhysicsWorld2D, graphic: &mut Graphic, normal_length: f64, line_width: f64) {
+		graphic.set_stroke_color(CONTACT_COLOR);
+		graphic.set_fill_color(CONTACT_COLOR);
+		for contact in world.contact_list.iter() {
+			if !contact.is_alive || contact.is_sensor || !contact.is_touching {
+				continue;
+			}
+			let manifold = &contact.manifold;
+			for manifold_point in manifold.points[..manifold.point_count].iter() {
+				let point = Vector2::create(manifold_point.point_x, manifold_point.point_y);
+				graphic.draw_circle(point, line_width * 1.5);
+				if normal_length > 0.0 {
+					graphic.draw_line(&[point, Vector2::create(point.x + normal_length * manifold.normal_x, point.y + normal_length * manifold.normal_y)], line_width);
+				}
+			}
+		}
+	}
+
+	//==============================================================================
 	/// 월드 모양 하나 그리기.
 	//==============================================================================
-	fn draw_world_shape(graphic: &mut Graphic, world_shape: &WorldShape, rotation_cosine: f64, rotation_sine: f64, fill_color: Color, line_color: Color, line_width: f64) {
+	fn draw_world_shape(graphic: &mut Graphic, world_shape: &WorldShape2D, rotation_cosine: f64, rotation_sine: f64, fill_color: Color, line_color: Color, line_width: f64) {
 		graphic.set_stroke_color(line_color);
 		if world_shape.shape_type == ShapeType2D::Circle {
 			let center = Vector2::create(world_shape.center_x, world_shape.center_y);

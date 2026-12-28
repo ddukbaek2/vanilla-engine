@@ -185,7 +185,7 @@ EngineRunner
 
 - 버전 번호는 vanilla.js 와 같이 갑니다(0.3.2 에서 이어 받음). 지금 버전은 [UPDATE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/UPDATE.md) 맨 위에 있습니다.
 - vanilla.js 의 원본 200 파일 가운데 182 파일을 옮겼습니다. (같은 이름 176, 다른 파일에 합친 것 6) 18 파일은 빈 파일, 죽은 코드, 러스트 표준이 맡는 것(컬렉션, 객체 모델 도우미)이라 일부러 옮기지 않았습니다. 목록과 까닭은 [ARCHITECTURE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/ARCHITECTURE.md) 9장에 있습니다.
-- `vanilla::experimental` 은 0.4.0 뒤 기능의 초안 자리입니다. (vanilla.js 의 `Experimental` 이름 공간과 같은 자리, API 가 바뀔 수 있습니다) 다 자란 기능은 제자리 모듈로 옮겨 바로 내보냅니다. 지금 초안은 2D 물리, 3D 뼈대 애니메이션의 상위 기능, 타일맵, 2D 뼈대, 공간 소리, 공간 분할(spatial) 여섯입니다.
+- `vanilla::experimental` 은 0.4.0 뒤 기능의 초안 자리입니다. (vanilla.js 의 `Experimental` 이름 공간과 같은 자리, API 가 바뀔 수 있습니다) 다 자란 기능은 제자리 모듈로 옮겨 바로 내보냅니다. 지금 초안은 3D 뼈대 애니메이션의 상위 기능, 타일맵, 2D 뼈대, 공간 소리 넷입니다.
 - 두 엔진은 기능 차이를 두지 않습니다. 언어나 플랫폼 때문에 정말 맞출 수 없는 것과 러스트에 맞게 정한 꼴은 [ARCHITECTURE.md](https://github.com/ddukbaek2/vanilla-engine/blob/release/ARCHITECTURE.md) 10장에 모았습니다.
 - macOS(애플 실리콘) 데스크탑과 크롬은 이 저장소의 로컬 기계에서 돌려 확인했습니다. 윈도우와 리눅스(X11, 웨이랜드)는 판을 내기 전에 GitHub Actions 실행(workflow_dispatch)으로 확인합니다.
 - GitHub Actions 의 플랫폼 확인(`.github/workflows/platforms.yml`)이 윈도우 서버 2025, 우분투 26.04(X11 은 Xvfb, 웨이랜드는 weston headless)에서 시험을 돌리고 예제를 찍습니다. 손으로만 돌립니다(workflow_dispatch). 맥은 로컬 기계로 확인하므로 맥 러너는 쓰지 않습니다. GPU 가 없는 기계라 윈도우와 리눅스는 메사 llvmpipe 소프트웨어 GL 로 그리고, 소리는 가상 장치(PulseAudio, VB-CABLE, Background Music)로 냅니다. 견주는 것은 모두 같은 기계의 크롬입니다.
