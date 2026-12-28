@@ -15,8 +15,15 @@ pub mod joint2d;
 pub(crate) mod narrowphase2d;
 pub mod physicsdebugdraw2d;
 pub mod physicsid2d;
-pub mod physicsmath2d;
-pub mod physicsuserdata2d;
+pub mod physicsmath2d {
+	//! 2D 물리의 결정론 수학. (3D 물리와 같이 쓴다, 자리는 엔진의 base)
+	pub use crate::base::physicsmath2d::{PhysicsMath2D, Rotation2D};
+}
+pub mod physicsuserdata2d {
+	//! 2D 물리의 사용자 값. (3D 물리와 같은 타입)
+	/// 2D 물리의 사용자 값. (3D 물리의 PhysicsUserData3D 와 같은 타입)
+	pub type PhysicsUserData2D = crate::physics3d::PhysicsUserData3D;
+}
 pub mod physicsvector2;
 pub mod physicsworld2d;
 pub mod rigidbody2d;

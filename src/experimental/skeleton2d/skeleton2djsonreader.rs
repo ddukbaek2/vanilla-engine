@@ -5,7 +5,7 @@
 //! - 공개 API 는 Skeleton2DData::create_from_json 이다. 이 모듈의 함수는 크레이트 안에서만 쓴다.
 //==============================================================================
 use crate::base::color::Color;
-use crate::experimental::jsmath::js_max;
+use crate::base::jsmath::js_max;
 use crate::core::graphic::BlendMode;
 use crate::experimental::skeleton2d::skeleton2danimation::{Skeleton2DAnimation, Skeleton2DCurveType, Skeleton2DEvent, Skeleton2DTimeline, Skeleton2DTimelineType};
 use crate::experimental::skeleton2d::skeleton2ddata::{Skeleton2DAttachment, Skeleton2DBoneData, Skeleton2DData, Skeleton2DIkConstraintData, Skeleton2DMeshAttachment, Skeleton2DRegionAttachment, Skeleton2DSkin, Skeleton2DSlotData};

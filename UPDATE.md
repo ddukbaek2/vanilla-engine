@@ -55,9 +55,10 @@
 - 데스크탑의 환경 변수 VANILLA_CAPTURE_SAMPLE_COUNT=<표본 수>: 화면을 품질 항목 screen_msaa_sample_count 대신 이 표본 수로 짓는다. 1 이면 멀티샘플 없이 그린다. 드라이버가 다른 두 그림을 견줄 때 쓰는 검증용이고, 주지 않으면 전과 같다.
 - 도구 vanilla-engine-shaderbaker(tools/shaderbaker): 엔진과 게임의 셰이더(GLSL ES 3.00)를 Metal, DirectX 12, Vulkan 이 읽는 꼴(MSL 과 metallib, DXIL, SPIR-V)로 미리 옮겨 꾸러미(.shaderpack) 하나로 굽는다. DXIL 은 마이크로소프트의 dxc 로 끝까지 지어 넣어 게임이 실행 중에 셰이더를 컴파일하지 않고, DirectX 12 에 없는 것(16 비트 정수를 실수로 읽는 정점 속성, 한 화소보다 큰 점)은 덧붙인 셰이더로 같은 그림을 낸다. 앞의 것은 그 꼴을 받지 않는 Vulkan 의 GPU 를 위해 SPIR-V 에도 덧붙인다. OpenGL 이 아닌 그래픽 장치를 준비하는 것이고, 지금 나온 플랫폼은 전처럼 글을 그대로 지어 화면과 속도가 같다. 게임을 데스크탑에서 환경 변수 VANILLA_SHADER_RECORD_PATH=<폴더> 로 돌리면 엔진이 짓는 셰이더의 글과 그리는 파이프라인의 꼴이 그 폴더에 적히고(주지 않으면 하는 일이 없다, 적는 동안은 OpenGL 을 opengl-explicit 의 길로 돌리고 그림은 바이트까지 같다), 그 폴더를 구우면 게임의 셰이더가 다른 그래픽 API 에서도 지어지는지 미리 볼 수 있다. 옮기지 못하는 셰이더는 원래 글의 줄 번호와 까닭을 말한다. 쓰는 법은 tools/TOOLS.md 의 shaderbaker 절에 있다.
   - 셰이더를 적는 실행(VANILLA_SHADER_RECORD_PATH)은 그 실행에서 쓰지 않은 상황의 엔진 셰이더도 함께 적는다. 품질 설정의 단계와 항목, 창의 크기와 비, 렌더 배율, 화면의 멀티샘플, 기계의 한도(텍스처 칸 수 같은 것)가 바뀌면 지을 것이다. 그래서 처음 값으로 짧게 적은 꾸러미로도 게임 안에서 품질과 창을 바꿀 수 있고, 어느 품질로 적어도 된다. 렌더러의 것은 그 렌더러를 쓴 게임에서만 적힌다. 재질과 켠 효과와 빛의 꼴처럼 게임이 고르는 것은 그 실행에서 쓴 것만 적히니 게임의 화면을 골고루 지나가며 적는다. 함께 적은 것은 꾸러미에 실리지만 게임이 켜질 때 미리 짓지 않는다. 필요 없으면 VANILLA_SHADER_RECORD_UNBUILT=0 으로 끈다. 적기를 켜지 않은 게임과 웹은 바뀌는 것이 없다.
-- 3D 지형을 더했다. TerrainData 가 높이와 레이어 무게를 들고 높이와 노멀과 광선을 읽으며 붓으로 고친다(올리기, 부드럽게, 평평하게, 노이즈, 레이어 칠하기). Terrain3D 는 조각마다 단계를 골라 틈 없이 그리고 고친 네모만 다시 올린다. TerrainLayerSet 과 TerrainMaterial(PBR), TerrainToonMaterial(툰)은 레이어를 16 개까지 섞고, 높이 기준 섞기와 세 방향 입히기를 켤 수 있다. 충돌과 길 찾기에는 HeightField3D::create_from_terrain(experimental)으로 넘긴다.
+- 3D 지형을 더했다. TerrainData 가 높이와 레이어 무게를 들고 높이와 노멀과 광선을 읽으며 붓으로 고친다(올리기, 부드럽게, 평평하게, 노이즈, 레이어 칠하기). Terrain3D 는 조각마다 단계를 골라 틈 없이 그리고 고친 네모만 다시 올린다. TerrainLayerSet 과 TerrainMaterial(PBR), TerrainToonMaterial(툰)은 레이어를 16 개까지 섞고, 높이 기준 섞기와 세 방향 입히기를 켤 수 있다. 충돌과 길 찾기에는 HeightField3D::create_from_terrain 으로 넘긴다.
 - 나무, 풀, 바위를 많이 뿌려 그리는 기능을 더했다. FoliageData 가 종류와 심은 것을 들고 붓으로 심고 지우고(scatter, erase), 고친 땅에 다시 붙이고(snap_to_surface), 바뀐 것을 돌려줘 되돌리며(revert_change), 이진 파일로 읽고 쓴다. 지형만이 아니라 높이를 돌려주는 함수면 어느 면에나 심는다. Foliage3D 는 칸 단위로 골라 종류와 단계와 부분마다 한 번에 그리고, 단계가 바뀔 때 엇갈린 화소로 섞고, 그림자 거리와 바람을 종류마다 준다. 장면의 점광이 많으면 칸마다 닿는 센 여덟을 받는다. 재질은 LitMaterial, UnlitMaterial, 툰을 받고, 불러온 모형은 Foliage3D::create_model_parts 로 뿌린다. 풀은 create_grass_tuft_arrays 와 create_cross_plane_arrays 가 짓는다. 예제 foliage.
 - 그리기 꼴에 is_shadow_only(ToonDrawOptions) 를 더했다. 몸은 그리지 않고 그림자만 드리운다.
+- 초안이던 3D 물리와 3D 길 찾기가 정식이 되었다(vanilla::physics3d, vanilla::navigation3d). PhysicsWorld3D, CharacterController3D, HeightField3D, NavigationMesh3D, NavigationCrowd3D 들을 크레이트에서 바로 부른다. 지형과 상자와 메시로 된 맵을 걷고, 길 찾기 메시를 굽고 저장하고 일부만 다시 굽는다. 초안 때의 이름과 경로(vanilla::experimental::physics3d, vanilla::experimental::navigation3d)도 그대로 돈다. 2D 물리는 아직 초안이다. 예제는 examples/navigation3d 다.
 
 ## 고친 것
 
@@ -75,6 +76,9 @@
   - 저마다 다른 재질의 메시 500 개를 그리는 장면은 OpenGL 에서 14%, Metal 에서 32% 줄었다. DrawQueue3D 로 그림자까지 그리는 장면은 OpenGL 에서 17%, Metal 에서 45% 줄었다.
 - DrawQueue3D 가 색이나 빛남이 프레임마다 바뀌는 재질마다 정렬 번호를 하나씩 남겨, 오래 돌면 메모리가 조금씩 늘던 것을 고쳤다. (값이 한 번 바뀔 때마다 수십 바이트)
 - 깨진 모형 파일이 게임을 멈추거나 메모리를 다 쓰던 것을 고쳤다. 노드의 끝이 앞을 가리키거나 너무 깊은 FBX, 자식이 고리를 이루는 노드, 자료보다 긴 접근자, 꼭짓점 수와 어긋난 속성과 번호를 읽는 때에 오류로 알린다. (0.4.4 와 그 전 판에도 있던 결함, FBX, GLB, VRM)
+- 3D 물리와 3D 길 찾기가 NaN, 무한, 1e15 보다 큰 값을 받지 않는다. 전에는 몸 하나에 넣은 NaN 이 닿은 몸과 질의까지 번지거나 끝나지 않았다. 설정하는 함수는 옛 값을 지키고, 만드는 함수는 없음이나 0 을 돌려주며, 정의에 적힌 것은 처음 값으로 바꾼다.
+- 도는 발판에 선 캐릭터가 조금씩 바깥으로 밀리고 뒤처지던 것을 고쳤다(CharacterController3D::follow_ground). 도는 발판에서만 자리가 달라진다.
+- 멀리 떨어진 땅이 섞인 맵에서 길 찾기 메시를 구울 때 사이의 빈 타일까지 훑어 끝나지 않던 것을 고쳤다. NavigationMeshSource3D::get_build_bounds 가 덩이마다의 상자를 주고, 한 번에 구울 타일이 1048576 개를 넘으면 굽지 않고 NavigationMeshBuilder3D::is_tile_limit_exceeded 로 알린다. 깨진 저장 자료를 읽는 검사도 늘렸다.
 
 # 0.4.4 (2026-12-25)
 

@@ -10,7 +10,7 @@ use super::skeleton3d::{Skeleton3D, POSE3D_JOINT_VALUE_COUNT};
 use crate::base::quaternion::Quaternion;
 use crate::base::trigonometry;
 use crate::base::vector3::Vector3;
-use crate::experimental::jsmath::{js_max, js_min};
+use crate::base::jsmath::{js_max, js_min};
 use std::f64::consts::PI;
 use std::rc::Rc;
 

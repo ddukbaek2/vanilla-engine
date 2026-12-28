@@ -11,7 +11,7 @@ use crate::base::transformmatrix::TransformMatrix;
 use crate::base::trigonometry;
 use crate::base::vector2::Vector2;
 use crate::core::image::Image;
-use crate::experimental::jsmath::js_max;
+use crate::base::jsmath::js_max;
 use crate::experimental::physics2d::PhysicsVector2;
 use serde_json::{Map, Value};
 use std::collections::HashMap;

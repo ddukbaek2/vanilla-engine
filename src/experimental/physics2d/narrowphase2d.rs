@@ -6,7 +6,7 @@
 //!   떨어진 채 꼭짓점끼리 가장 가까우면 선분 거리로 꼭짓점과 꼭짓점 사이 법선을 쓴다. (Erin Catto, GDC 2007 Contact Manifolds 와 Box2D 3 의 방식)
 //==============================================================================
 // 옮긴 원문: Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
-use crate::experimental::jsmath::js_max;
+use crate::base::jsmath::js_max;
 use super::geometry2d::ShapeType2D;
 use super::shape2d::Shape2D;
 

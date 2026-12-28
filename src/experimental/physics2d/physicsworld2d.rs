@@ -12,7 +12,7 @@
 //! - 아직 없는 것: 연속 충돌(빠른 총알이 얇은 벽을 뚫지 않게 하는 TOI), 한쪽 면 사슬, 프리즘, 모터, 마우스 관절, 몸 종류 바꾸기, 여러 스레드.
 //==============================================================================
 // 옮긴 원문: Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
-use crate::experimental::jsmath::{js_max, js_min};
+use crate::base::jsmath::{js_max, js_min};
 use crate::misc::fixedstepper::FixedStepper;
 use std::collections::HashMap;
 use std::ops::{Index, IndexMut};
@@ -26,7 +26,8 @@ use super::physicsmath2d::PhysicsMath2D;
 use super::physicsuserdata2d::PhysicsUserData2D;
 use super::physicsvector2::PhysicsVector2;
 use super::shape2d::{compute_shape_aabb, compute_shape_extent, compute_shape_mass, set_shape_geometry, should_filters_collide, ChainDefinition2D, QueryFilter2D, Shape2D, ShapeDefinition2D};
-use super::solver2d::{apply_contact_restitution, integrate_rotation, make_softness, prepare_contact, solve_contact, warm_start_contact, Contact, SolverBody, StepContext, STATIC_SOLVER_BODY};
+use crate::physics3d::softness::make_softness;
+use super::solver2d::{apply_contact_restitution, integrate_rotation, prepare_contact, solve_contact, warm_start_contact, Contact, SolverBody, StepContext, STATIC_SOLVER_BODY};
 use crate::experimental::spatial::aabb2d::AABB2D;
 use crate::experimental::spatial::dynamictree::DynamicTree;
 

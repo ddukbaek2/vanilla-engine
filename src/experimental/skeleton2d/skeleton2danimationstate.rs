@@ -34,7 +34,7 @@
 //! assert_eq!(fired_events[0].get_event().get_name(), "step");
 //! ```
 //==============================================================================
-use crate::experimental::jsmath::js_min;
+use crate::base::jsmath::js_min;
 use crate::experimental::skeleton2d::skeleton2d::Skeleton2D;
 use crate::experimental::skeleton2d::skeleton2danimation::{Skeleton2DAnimation, Skeleton2DEvent, Skeleton2DPose};
 use crate::experimental::skeleton2d::skeleton2ddata::Skeleton2DData;

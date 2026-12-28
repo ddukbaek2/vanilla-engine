@@ -4,13 +4,14 @@
 //! - 원본과 다른 점: 정의의 몸 아이디는 Option 이다. (원본은 null) 사용자 값은 PhysicsUserData2D(Rc<dyn Any>, 견줌은 같은 값을 가리키는지)다.
 //==============================================================================
 // 옮긴 원문: Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
-use crate::experimental::jsmath::{js_max, js_min};
+use crate::base::jsmath::{js_max, js_min};
 use super::body2d::{Body2D, NO_INDEX};
 use super::physicsid2d::{BodyId2D, JointId2D};
 use super::physicsmath2d::PhysicsMath2D;
 use super::physicsuserdata2d::PhysicsUserData2D;
 use super::physicsvector2::PhysicsVector2;
-use super::solver2d::{make_softness, read_solver_body, write_solver_velocity, Softness, SolverBody, StepContext};
+use super::solver2d::{read_solver_body, write_solver_velocity, SolverBody, StepContext};
+use crate::physics3d::softness::{make_softness, Softness};
 
 /// 길이 한도의 기본 위쪽. (사실상 끝이 없다)
 const HUGE_LENGTH: f64 = 1e18;
