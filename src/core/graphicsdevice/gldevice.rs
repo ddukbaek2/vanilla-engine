@@ -664,54 +664,44 @@ fn read_opengl_source(source: &str) -> Cow<'_, str> {
 	if cfg!(target_arch = "wasm32") {
 		return Cow::Borrowed(source);
 	}
-	let desktop_source = source.replacen("#version 300 es", "#version 330 core", 1);
-	Cow::Owned(desktop_source.split_inclusive('\n').map(|line| {
-		if is_sampler_precision(line) {
-			return Cow::Borrowed(if line.ends_with('\n') { "\n" } else { "" });
-		}
-		remove_sampler_qualifiers(line)
-	}).collect())
+	Cow::Owned(remove_sampler_precision(&source.replacen("#version 300 es", "#version 330 core", 1)))
 }
 
 //==============================================================================
-/// 샘플러 타입 바로 앞의 정밀도를 뺀 줄. (uniform highp sampler2D colorMap; 은 uniform sampler2D colorMap;)
+/// 샘플러에 붙은 정밀도를 뺀 글. (줄바꿈은 남긴다)
+/// - precision highp sampler2D; 는 문장을 통째로 뺀다. 한 줄에 다른 문장이나 주석이 함께 있어도 된다.
+/// - uniform highp sampler2D colorMap; 은 uniform sampler2D colorMap; 이 된다.
 //==============================================================================
-fn remove_sampler_qualifiers(line: &str) -> Cow<'_, str> {
-	let mut result = Cow::Borrowed(line);
-	for qualifier in ["highp", "mediump", "lowp"] {
-		let mut search_start = 0;
-		while let Some(offset) = result[search_start..].find(qualifier) {
-			let start = search_start + offset;
-			let end = start + qualifier.len();
-			let is_word_start = !result[..start].ends_with(|letter: char| letter.is_alphanumeric() || letter == '_');
-			let rest = &result[end..];
-			let type_name = rest.trim_start();
-			if is_word_start && type_name.len() < rest.len() && type_name.trim_start_matches(['i', 'u']).starts_with("sampler") {
-				let type_start = result.len() - type_name.len();
-				result.to_mut().replace_range(start..type_start, "");
-				search_start = start;
+fn remove_sampler_precision(source: &str) -> String {
+	let is_word_letter = |letter: char| letter.is_alphanumeric() || letter == '_';
+	let mut result = String::with_capacity(source.len());
+	let mut copied_end = 0; // 여기까지 옮겼거나 뺐다.
+	let mut previous_word_list = [(0, 0); 2]; // 바로 앞의 두 낱말의 처음과 끝.
+	let mut position = 0;
+	while let Some(offset) = source[position..].find(is_word_letter) {
+		let start = position + offset;
+		let end = source[start..].find(|letter| !is_word_letter(letter)).map_or(source.len(), |length| start + length);
+		let [statement_word, qualifier_word] = previous_word_list;
+		let is_sampler = source[start..end].trim_start_matches(['i', 'u']).starts_with("sampler");
+		let is_qualified = matches!(&source[qualifier_word.0..qualifier_word.1], "highp" | "mediump" | "lowp") && source[qualifier_word.1..start].trim().is_empty();
+		if is_sampler && is_qualified {
+			let rest = &source[end..];
+			let is_statement = &source[statement_word.0..statement_word.1] == "precision" && source[statement_word.1..qualifier_word.0].trim().is_empty() && rest.trim_start().starts_with(';');
+			let (removed_start, removed_end) = if is_statement {
+				(statement_word.0, source.len() - rest.trim_start().len() + 1)
 			}
 			else {
-				search_start = end;
-			}
+				(qualifier_word.0, start)
+			};
+			result.push_str(&source[copied_end..removed_start]);
+			result.extend(source[removed_start..removed_end].chars().filter(|letter| *letter == '\n'));
+			copied_end = removed_end;
 		}
+		previous_word_list = [qualifier_word, (start, end)];
+		position = end;
 	}
+	result.push_str(&source[copied_end..]);
 	result
-}
-
-//==============================================================================
-/// 샘플러의 기본 정밀도만 적은 줄인지 여부. (precision highp sampler2DShadow;)
-//==============================================================================
-fn is_sampler_precision(line: &str) -> bool {
-	let statement = line.split("//").next().unwrap_or(line).trim();
-	let Some(statement) = statement.strip_suffix(';') else {
-		return false;
-	};
-	let mut word_list = statement.split_whitespace();
-	word_list.next() == Some("precision")
-		&& matches!(word_list.next(), Some("highp" | "mediump" | "lowp"))
-		&& word_list.next().is_some_and(|name| name.trim_start_matches(['i', 'u']).starts_with("sampler"))
-		&& word_list.next().is_none()
 }
 
 //==============================================================================
@@ -3622,6 +3612,16 @@ mod tests {
 	#[test]
 	fn desktop_sources_drop_sampler_precision() {
 		let source = "#version 300 es\nprecision highp float;\nprecision highp sampler2DShadow;\r\n\tprecision mediump usampler2D; // 정수\nprecision highp int;\nuniform highp sampler2D colorMap;\nfloat read(highp  sampler2DShadow map, highp vec2 uv, lowp isampler2D ids);\nprecision highp sampler3D;";
-		assert_eq!(super::read_opengl_source(source), "#version 330 core\nprecision highp float;\n\n\nprecision highp int;\nuniform sampler2D colorMap;\nfloat read(sampler2DShadow map, highp vec2 uv, isampler2D ids);\n");
+		assert_eq!(super::read_opengl_source(source), "#version 330 core\nprecision highp float;\n\r\n\t // 정수\nprecision highp int;\nuniform sampler2D colorMap;\nfloat read(sampler2DShadow map, highp vec2 uv, isampler2D ids);\n");
+		// 한 줄에 문장이나 주석이 함께 있는 것, 문장이 여러 줄인 것, 샘플러가 아닌 것.
+		for (source, expected) in [
+			("precision highp float; precision highp sampler2D; precision highp int;", "precision highp float;  precision highp int;"),
+			("precision highp sampler2D; /* 설명 */", " /* 설명 */"),
+			("precision highp sampler2D;precision highp sampler3D ;x", "x"),
+			("precision\nhighp\nsampler2D;\nx", "\n\n\nx"),
+			("uniform highp vec4 color; uniform sampler2D highp_map;", "uniform highp vec4 color; uniform sampler2D highp_map;"),
+		] {
+			assert_eq!(super::read_opengl_source(source), expected);
+		}
 	}
 }
