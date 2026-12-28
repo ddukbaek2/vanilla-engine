@@ -3,7 +3,7 @@
 //! - 꾸러미에서 짝을 찾고, 파이프라인을 미리 짓고, 같은 것을 한 번만 짓는 차례는 backends/shared 의 ShaderBuilder 다. 여기는 그 차례가 부르는 Vulkan 의 몫(VulkanShaders)이다.
 //! - 시간이 드는 것은 파이프라인이다. (드라이버가 SPIR-V 를 GPU 의 명령으로 옮긴다)
 //! - 지은 파이프라인을 파일에 남겨 두지 않는다. 다음에 켤 때 쓰는 것은 드라이버가 스스로 남긴다. 실행하는 동안의 것은 VkPipelineCache 하나를 모든 스레드가 나눠 쓴다. (안에서 잠근다)
-//! - 일꾼의 등급은 바꾸지 않는다. (리눅스의 스레드 등급은 표준 라이브러리로 정하지 못한다)
+//! - 일꾼의 등급은 윈도우에서만 그리는 스레드보다 한 단계 낮다. (THREAD_PRIORITY_BELOW_NORMAL, 그리는 스레드의 몫을 빼앗지 않는다) 리눅스의 스레드 등급은 표준 라이브러리로 정하지 못해 그대로 둔다.
 //==============================================================================
 use crate::descriptors::{LayoutKey, LayoutObject};
 use crate::format::read_support;
@@ -24,6 +24,17 @@ pub(crate) type ShaderBuilder = vanilla_backendshared::ShaderBuilder<VulkanShade
 pub(crate) type BuiltShader = vanilla_backendshared::BuiltShader<VulkanShaders>;
 pub(crate) type Program = vanilla_backendshared::Program<VulkanShaders>;
 pub(crate) type ProgramRecord = vanilla_backendshared::ProgramRecord<VulkanShaders>;
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+	fn GetCurrentThread() -> *mut std::ffi::c_void;
+	fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+}
+
+/// 보통보다 한 단계 낮은 등급. (SetThreadPriority 의 THREAD_PRIORITY_BELOW_NORMAL)
+#[cfg(target_os = "windows")]
+const BELOW_NORMAL_PRIORITY: i32 = -1;
 
 /// SPIR-V 의 첫 낱말. (리틀 엔디언)
 const SPIRV_MARK: [u8; 4] = 0x0723_0203_u32.to_le_bytes();
@@ -75,6 +86,17 @@ impl BuildPlatform for VulkanShaders {
 	const DEVICE_NAME: &'static str = "Vulkan";
 	const THREAD_NAME: &'static str = "vanilla-engine-vulkan";
 	const BUILD_LOG_VARIABLE: &'static str = "VANILLA_VULKAN_BUILD_LOG";
+
+	//==============================================================================
+	/// 스레드의 등급 정하기.
+	//==============================================================================
+	#[cfg(target_os = "windows")]
+	fn prepare_thread() {
+		// SAFETY: 이 스레드의 등급만 바꾼다. 받지 않으면 보통 등급으로 돈다.
+		unsafe {
+			SetThreadPriority(GetCurrentThread(), BELOW_NORMAL_PRIORITY);
+		}
+	}
 }
 
 impl ShaderBackend for VulkanShaders {
