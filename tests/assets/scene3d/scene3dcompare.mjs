@@ -2,8 +2,8 @@
 // 3D 씬을 두 엔진으로 그려 맞대기. (화면의 다른 화소와, 고친 뒤 저장한 글이 바이트까지 같은지)
 // - 쓰는 법 (러스트 저장소에서, 원본은 읽기만 한다):
 //   NODE_PATH=$(npm root -g) node tests/assets/scene3d/scene3dcompare.mjs <원본 저장소 경로> <폴더>
-//   안에서 SCREEN_DUMP_PATH=<폴더> cargo test --lib screens_for_comparison 으로 러스트 쪽을 그린다. (--skip-rust 를 주면 이미 그린 것을 쓴다)
-// - 장면: 기본 씬 셋(스튜디오, 툰, 실사)에 여우(Survey 1.2 초)와 VRM, 예제 씬(camp)의 카메라 셋과 저녁, 여러 칸을 고친 씬, FBX(스킨 모형 마네킹과, 원본 시험의 도우미로 <폴더>/fbx 에 지은 상자: 센티미터에 +Y 위와 +Z 위, 클립, 재질 셋, 든 그림과 바깥 그림과 없는 그림, 이어받은 툰, 팔의 회전 자리, 블렌드 셰이프의 클립), 물체 144 개를 묶어 그리는 씬과 프리팹 29 개를 놓은 씬, 지형 넷(후처리와 하늘과 안개와 화면 바깥선이 있는 Lit, 툰, 세 방향 입히기와 높이 기준 섞기, 지형 위의 여우와 VRM), VRM 의 MToon 재질. 두 쪽 다 엔진 없이 그린다. (엔진이 있으면 품질 단계가 끼어든다, 크롬은 헤드리스)
+//   안에서 SCREEN_DUMP_PATH=<폴더> cargo test --lib screens_for_comparison 으로 러스트 쪽을 그린다. (--skip-rust 를 주면 이미 그린 것을 쓰고, --only=<글> 을 주면 이름에 그 글이 든 장면만 그린다)
+// - 장면: 기본 씬 셋(스튜디오, 툰, 실사)에 여우(Survey 1.2 초)와 VRM, 예제 씬(camp)의 카메라 셋과 저녁, 여러 칸을 고친 씬, FBX(스킨 모형 마네킹과, 원본 시험의 도우미로 <폴더>/fbx 에 지은 상자: 센티미터에 +Y 위와 +Z 위, 클립, 재질 셋, 든 그림과 바깥 그림과 없는 그림, 이어받은 툰, 팔의 회전 자리, 블렌드 셰이프의 클립), 물체 144 개를 묶어 그리는 씬과 프리팹 29 개를 놓은 씬, 지형 넷(후처리와 하늘과 안개와 화면 바깥선이 있는 Lit, 툰, 세 방향 입히기와 높이 기준 섞기, 지형 위의 여우와 VRM), 지형에 심은 뿌리기 셋(풀 다발과 판과 모형, 단계와 바람과 그림자와 안개와 화면 바깥선, 툰 재질, 점광 그림자와 반사 프로브), VRM 의 MToon 재질. 두 쪽 다 엔진 없이 그린다. (엔진이 있으면 품질 단계가 끼어든다, 크롬은 헤드리스)
 // - 결과: <폴더>/compare.json (장면마다 RGB 의 평균 차이, 가장 큰 차이, 2 와 16 을 넘는 화소의 몫, 저장한 글이 같은지)과 <이름>_vanillajs.png, <이름>_vanillaengine.png, <이름>_diff.png(차이의 4 배)
 //==============================================================================
 import childProcess from "node:child_process";
@@ -111,7 +111,23 @@ const terrainBase = {
 	postProcess: { toneMapping: "aces", bloom: { strength: 0.2 }, ambientOcclusion: { intensity: 0.8, radius: 1 } }, fog: { color: [0.6, 0.7, 0.8], startDistance: 30, endDistance: 90 },
 };
 const actorList = [{ name: "fox", model: "fox.glb", position: [1, 3.1, 8], scale: [0.03, 0.03, 0.03] }, { name: "actor", model: "actor.vrm", position: [3.5, 3.1, 8], scale: [2, 2, 2], isMtoonFollowed: true }];
+const { FoliageData } = await import(pathToFileURL(path.join(originalPath, "src/graphics3d/foliagedata.js")).href);
+const foliageData = FoliageData.create();
+foliageData.addType({ name: "Grass", levels: [{ source: "", endDistance: 22 }, { source: "", endDistance: 70 }], density: 6, maximumSlope: 0.7, windInfluence: 1, minimumScale: 0.8, maximumScale: 1.5, minimumTint: [0.7, 0.85, 0.6], surfaceAlign: 0.4 });
+foliageData.addType({ name: "Bush", levels: [{ source: "", endDistance: 90 }], density: 0.2, minimumSpacing: 1.2, windInfluence: 0.4, shadowDistance: 60 });
+foliageData.addType({ name: "Fox", levels: [{ source: "", endDistance: 90 }], density: 0.02, minimumSpacing: 5, minimumScale: 0.015, maximumScale: 0.025, surfaceAlign: 1, shadowDistance: 60 });
+[[0, 26], [1, 24], [2, 24]].forEach(([typeIndex, radius]) => foliageData.scatter(typeIndex, { x: 34, z: 36, radius: radius, seed: typeIndex + 1 }, terrainData));
+fs.writeFileSync(path.join(fbxPath, "field.foliage"), foliageData.writeBytes());
+const createFieldObject = (material) => ({ name: "field", parent: "ground", foliage: { file: "field.foliage", surface: "ground", wind: { direction: 0.6, strength: 0.35, speed: 1.2 }, types: [
+	{ levels: [{ mesh: { type: "grassTuft", height: 0.6, bladeCount: 14, radius: 0.25 }, ...material }, { mesh: { type: "crossPlane", width: 0.6, height: 0.55, color: "#6d8f3c" }, ...material }] },
+	{ levels: [{ mesh: { type: "crossPlane", width: 1.4, height: 1.5, planeCount: 3, segmentCount: 3, color: "#3f6a2c" }, ...material }] }, { levels: [{ model: "fox.glb", ...material }] },
+] } });
+const toonMaterialList = [{ name: "leaf", type: "toon", isMaterialFollowed: true, shadeColor: [0.5, 0.6, 0.55] }];
 for (const [name, document] of Object.entries({
+	planted: { ...terrainBase, screenOutline: { width: 1 }, objects: [groundObject, createFieldObject({})] },
+	planted_toon: { ...terrainBase, materials: toonMaterialList, objects: [groundObject, createFieldObject({ material: "leaf" })] },
+	planted_night: { ...terrainBase, light: { sunDirection: [0.5, -0.7, -0.4], sunColor: [0.3, 0.35, 0.5], pointLights: [{ position: [3, 6, 12], color: [1, 0.7, 0.4], intensity: 30, range: 16, castsShadow: true }] }, reflectionProbes: [{ position: [2, 6, 8], minimum: [-30, -5, -30], maximum: [30, 30, 30] }],
+		objects: [groundObject, createFieldObject({}), { name: "ball", mesh: { type: "sphere", radius: 1.5 }, material: "mirror", position: [0, 5.5, 10] }], materials: [{ name: "mirror", type: "lit", metallicFactor: 1, roughnessFactor: 0.08 }] },
 	lit: { ...terrainBase, objects: [groundObject, { name: "box", mesh: { type: "box", width: 3, height: 3, depth: 3 }, position: [2, 4, 8] }] },
 	toon: { ...terrainBase, screenOutline: { width: 1.5 }, objects: [{ ...groundObject, terrain: { ...groundObject.terrain, materialType: "toon" } }, { name: "ball", mesh: { type: "sphere", radius: 2 }, position: [2, 4.6, 8] }] },
 	blended: { ...terrainBase, objects: [{ ...groundObject, terrain: { ...groundObject.terrain, isTriplanar: true, isHeightBlended: true, pixelError: 2 } }] },
@@ -119,11 +135,13 @@ for (const [name, document] of Object.entries({
 })) {
 	fs.writeFileSync(path.join(fbxPath, `terrain_${name}.scene3d.json`), JSON.stringify(document));
 	const scene = path.relative(enginePath, path.join(fbxPath, `terrain_${name}.scene3d.json`));
-	sceneList.push({ name: "terrain_" + name, scene: scene, directory: path.dirname(scene) + "/", size: [960, 540] });
+	sceneList.push({ name: "terrain_" + name, scene: scene, directory: path.dirname(scene) + "/", size: [960, 540], ...(name.startsWith("planted") ? { times: [0.75] } : {}) });
 }
 for (const name of ["studio", "toon"]) {
 	sceneList.push({ name: name + "_mtoon", scene: `tests/assets/scene3d/${name}.scene3d.json`, size: [960, 720], model: VRM, edits: [["object:model", { isMtoonFollowed: true, material: null }]] });
 }
+const onlyText = (process.argv.find((argument) => argument.startsWith("--only=")) ?? "--only=").slice(7);
+sceneList.splice(0, sceneList.length, ...sceneList.filter((item) => item.name.includes(onlyText)));
 fs.writeFileSync(path.join(folderText, "scenes.json"), JSON.stringify(sceneList));
 
 if (!process.argv.includes("--skip-rust")) {

@@ -56,6 +56,7 @@ pub mod scene3d;
 pub mod scene3dbounds;
 pub mod scene3ddocument;
 mod scene3dfbx;
+mod scene3dfoliage;
 mod scene3dterrain;
 mod scene3dsettings;
 pub mod screenoutline;

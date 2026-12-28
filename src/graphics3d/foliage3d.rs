@@ -179,7 +179,7 @@ fn create_instance_matrix(values: &[f32]) -> Matrix4 {
 /// # 돌려줌
 /// 굳힌 자리와 노멀.
 //==============================================================================
-fn bake_vertices(description: &MeshDescription, joint_matrix_array: &[f32]) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn bake_vertices(description: &MeshDescription, joint_matrix_array: &[f32]) -> (Vec<f64>, Vec<f64>) {
 	let mut positions = description.positions.clone();
 	let mut normals = description.normals.clone().filter(|normals| normals.len() == positions.len()).unwrap_or_else(|| SkinnedModel::generate_smooth_normals(&description.positions, description.indices.as_ref()));
 	let vertex_count = positions.len() / 3;
@@ -219,6 +219,20 @@ fn bake_vertices(description: &MeshDescription, joint_matrix_array: &[f32]) -> (
 		}
 	}
 	(positions, normals)
+}
+
+//==============================================================================
+/// 메시 서술의 세모 번호. (번호가 없으면 꼭짓점 차례)
+//==============================================================================
+pub(crate) fn read_triangle_indices(description: &MeshDescription) -> Vec<u32> {
+	match &description.indices {
+		Some(indices) => {
+			(0..indices.len()).map(|position| indices.get(position) as u32).collect()
+		}
+		None => {
+			(0..(description.positions.len() / 3) as u32).collect()
+		}
+	}
 }
 
 //==============================================================================
@@ -912,14 +926,7 @@ impl Foliage3D {
 			let description = &drawable.mesh_description;
 			let (positions, normals) = bake_vertices(description, skin_list.get(description.skin_index).map_or(&[], |skin| skin.joint_matrix_array.as_slice()));
 			let vertex_count = positions.len() / 3;
-			let indices: Vec<u32> = match &description.indices {
-				Some(indices) => {
-					(0..indices.len()).map(|position| indices.get(position) as u32).collect()
-				}
-				None => {
-					(0..vertex_count as u32).collect()
-				}
-			};
+			let indices = read_triangle_indices(description);
 			let mut builder = MeshBuilder::new();
 			builder.add_triangles_with_uvs(&positions, &normals, &indices, &Matrix4::create_identity(), [1.0; 3], 0.0, false, None, None, description.texture_coordinates.as_deref(), description.second_texture_coordinates.as_deref());
 			if let Some(vertex_colors) = description.vertex_colors.as_ref().filter(|vertex_colors| vertex_colors.len() == vertex_count * 4) {

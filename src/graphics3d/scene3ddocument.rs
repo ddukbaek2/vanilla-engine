@@ -23,6 +23,7 @@
 //! }
 //! ```
 //==============================================================================
+use crate::graphics3d::foliagedata::{FOLIAGE_MAXIMUM_LEVELS, FOLIAGE_MAXIMUM_TYPES};
 use crate::graphics3d::terraindata::TERRAIN_MAXIMUM_LAYERS;
 use crate::misc::storagetext::{self, read_array_index_key, JsonSurrogateTable};
 use serde_json::{Map, Value};
@@ -326,16 +327,30 @@ const TERRAIN_TABLE: SceneTable = &[
 ];
 /// 지형 레이어의 그림 칸. (파일 경로)
 pub(crate) const TERRAIN_LAYER_TEXTURE_NAME_LIST: [&str; 4] = ["baseColorTexture", "heightTexture", "normalTexture", "occlusionRoughnessTexture"];
+/// 뿌리기. (심은 것과 종류의 심는 값, 단계의 거리는 file 에 있고, 여기는 종류마다 그릴 것과 바람을 적는다)
+const FOLIAGE_MESH_TABLE: SceneTable = &[
+	("type", Choice(&["grassTuft", "crossPlane"])), ("height", Number), ("groundNormal", Number), ("segmentCount", Number),
+	("bladeCount", Number), ("bladeWidth", Number), ("radius", Number), ("bend", Number), ("rootColor", Text), ("tipColor", Text), ("seed", Number),
+	("width", Number), ("planeCount", Number), ("color", Text),
+];
+const FOLIAGE_LEVEL_TABLE: SceneTable = &[
+	("model", File), ("mesh", Table(FOLIAGE_MESH_TABLE)), ("material", Text),
+];
+const FOLIAGE_TABLE: SceneTable = &[
+	("file", File), ("surface", Text), ("wind", Table(&[("direction", Number), ("strength", Number), ("speed", Number)])), ("types", List(&Table(&[("levels", List(&Table(FOLIAGE_LEVEL_TABLE)))]))),
+];
 /// 물체.
 const OBJECT_TABLE: SceneTable = &[
-	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("terrain", Table(TERRAIN_TABLE)), ("model", File), ("isMtoonFollowed", Boolean), ("mesh", Table(MESH_TABLE)),
+	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("terrain", Table(TERRAIN_TABLE)), ("foliage", Table(FOLIAGE_TABLE)), ("model", File), ("isMtoonFollowed", Boolean), ("mesh", Table(MESH_TABLE)),
 	("fit", Table(&[("size", Number), ("axis", Choice(&["largest", "height"]))])), ("material", Text), ("drawableMaterials", List(&Table(&[("drawable", Drawable), ("material", Text), ("isVisible", Boolean)]))),
 	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
 ];
 /// 프리팹을 놓은 물체가 함께 적지 못하는 칸. (안의 물체는 원본 파일이 정한다)
-const PREFAB_EXCLUDED_NAME_LIST: [&str; 11] = ["terrain", "model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "drawOptions", "isSlot"];
+const PREFAB_EXCLUDED_NAME_LIST: [&str; 12] = ["terrain", "foliage", "model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "drawOptions", "isSlot"];
 /// 지형인 물체가 함께 적지 못하는 칸. (모양과 재질은 terrain 이 정한다)
-const TERRAIN_EXCLUDED_NAME_LIST: [&str; 9] = ["model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "isSlot"];
+const TERRAIN_EXCLUDED_NAME_LIST: [&str; 10] = ["foliage", "model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "isSlot"];
+/// 뿌리기인 물체가 함께 적지 못하는 칸. (모양과 재질은 foliage 가 정한다)
+const FOLIAGE_EXCLUDED_NAME_LIST: [&str; 9] = ["model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "isSlot"];
 /// 맨 위. (materials 는 type 마다 표가 달라 따로 살핀다)
 pub(crate) const SCENE_TABLE: SceneTable = &[
 	("kind", Text), ("version", Number), ("name", Text), ("colorSpace", Choice(COLOR_SPACE_LIST)), ("activeCamera", Text), ("cameras", List(&Table(CAMERA_TABLE))), ("light", Table(LIGHT_TABLE)),
@@ -519,8 +534,11 @@ pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), Strin
 			return Err(format!("Scene3D: {} 에 prefab 과 {} 이(가) 같이 있다. 프리팹을 놓은 물체에는 자리와 보임, tag, userData 만 적는다.", path, excluded_name));
 		}
 	}
-	match object.get("terrain").filter(|terrain| terrain.is_object()) {
-		Some(terrain) => check_scene_terrain(object, terrain, path),
+	if let Some(terrain) = object.get("terrain").filter(|terrain| terrain.is_object()) {
+		check_scene_terrain(object, terrain, path)?;
+	}
+	match object.get("foliage").filter(|foliage| foliage.is_object()) {
+		Some(foliage) => check_scene_foliage(object, foliage, path),
 		None => Ok(()),
 	}
 }
@@ -536,17 +554,7 @@ fn check_scene_terrain(object: &Value, terrain: &Value, path: &str) -> Result<()
 	if !terrain.get("file").is_some_and(Value::is_string) {
 		return Err(create_invalid_error(&format!("{}.file", terrain_path), "지형 자료 파일의 경로"));
 	}
-	let is_every_number = |name: &str, count: usize, expected: f64| object.get(name).and_then(Value::as_array).is_none_or(|values| values.iter().take(count).all(|value| value.as_f64() == Some(expected)));
-	if !is_every_number("rotation", 3, 0.0) {
-		return Err(format!("Scene3D: {}.rotation 이 돌아 있다. 지형은 옮기기만 하고 돌리지 못한다.", path));
-	}
-	if !is_every_number("scale", 3, 1.0) {
-		return Err(format!("Scene3D: {}.scale 이 1 이 아니다. 지형은 늘리지 못한다. (크기는 지형 자료의 가로와 세로로 정한다)", path));
-	}
-	let check_range = |record: &Value, name: &str, record_path: &str, is_valid: &dyn Fn(f64) -> bool, expectation: &str| match record.get(name).and_then(Value::as_f64) {
-		Some(value) if !is_valid(value) => Err(create_invalid_error(&format!("{}.{}", record_path, name), expectation)),
-		_ => Ok(()),
-	};
+	check_scene_upright(object, path, "지형은", "크기는 지형 자료의 가로와 세로로 정한다")?;
 	let is_unit = |value: f64| (0.0..=1.0).contains(&value);
 	let layers = read_terrain_layers(terrain);
 	if layers.len() > TERRAIN_MAXIMUM_LAYERS {
@@ -568,6 +576,113 @@ fn check_scene_terrain(object: &Value, terrain: &Value, path: &str) -> Result<()
 		check_range(layer, "metallic", &layer_path, &is_unit, "0 ~ 1 의 수")?;
 	}
 	Ok(())
+}
+
+//==============================================================================
+/// 옮기기만 하는 물체의 돌림과 크기 살피기. (지형, 뿌리기)
+//==============================================================================
+fn check_scene_upright(object: &Value, path: &str, subject: &str, size_text: &str) -> Result<(), String> {
+	let is_every_number = |name: &str, count: usize, expected: f64| object.get(name).and_then(Value::as_array).is_none_or(|values| values.iter().take(count).all(|value| value.as_f64() == Some(expected)));
+	if !is_every_number("rotation", 3, 0.0) {
+		return Err(format!("Scene3D: {}.rotation 이 돌아 있다. {} 옮기기만 하고 돌리지 못한다.", path, subject));
+	}
+	if !is_every_number("scale", 3, 1.0) {
+		return Err(format!("Scene3D: {}.scale 이 1 이 아니다. {} 늘리지 못한다. ({})", path, subject, size_text));
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 적은 칸의 값이 되는 범위인지 살피기.
+//==============================================================================
+fn check_range(record: &Value, name: &str, record_path: &str, is_valid: &dyn Fn(f64) -> bool, expectation: &str) -> Result<(), String> {
+	match record.get(name).and_then(Value::as_f64) {
+		Some(value) if !is_valid(value) => Err(create_invalid_error(&format!("{}.{}", record_path, name), expectation)),
+		_ => Ok(()),
+	}
+}
+
+//==============================================================================
+/// 뿌리기 물체 살피기. (함께 적지 못하는 칸, 옮기기만 하는 자리, 단계마다 모형이나 도형 하나, 값의 범위)
+//==============================================================================
+fn check_scene_foliage(object: &Value, foliage: &Value, path: &str) -> Result<(), String> {
+	let foliage_path = format!("{}.foliage", path);
+	if let Some(excluded_name) = FOLIAGE_EXCLUDED_NAME_LIST.into_iter().find(|name| read_given(object, name).is_some()) {
+		return Err(format!("Scene3D: {} 에 foliage 와 {} 이(가) 같이 있다. 뿌리기의 모양과 재질은 foliage 에만 적는다.", path, excluded_name));
+	}
+	if !foliage.get("file").is_some_and(Value::is_string) {
+		return Err(create_invalid_error(&format!("{}.file", foliage_path), "뿌리기 자료 파일의 경로"));
+	}
+	check_scene_upright(object, path, "뿌리기는", "크기는 심은 것마다 정한다")?;
+	if let Some(wind) = foliage.get("wind") {
+		check_range(wind, "strength", &format!("{}.wind", foliage_path), &|value| (0.0..=1.0).contains(&value), "0 ~ 1 의 수")?;
+	}
+	let types = read_foliage_types(foliage);
+	if types.len() > FOLIAGE_MAXIMUM_TYPES {
+		return Err(create_invalid_error(&format!("{}.types", foliage_path), &format!("종류 {} 개까지의 배열", FOLIAGE_MAXIMUM_TYPES)));
+	}
+	for (type_index, foliage_type) in types.iter().enumerate() {
+		let type_path = format!("{}.types[{}]", foliage_path, type_index);
+		if !foliage_type.is_object() {
+			return Err(create_invalid_error(&type_path, "객체"));
+		}
+		let levels = read_foliage_levels(foliage_type);
+		if levels.len() > FOLIAGE_MAXIMUM_LEVELS {
+			return Err(create_invalid_error(&format!("{}.levels", type_path), &format!("단계 {} 개까지의 배열", FOLIAGE_MAXIMUM_LEVELS)));
+		}
+		for (level_index, level) in levels.iter().enumerate() {
+			let level_path = format!("{}.levels[{}]", type_path, level_index);
+			let mesh = level.get("mesh").filter(|mesh| mesh.is_object());
+			if level.get("model").is_some_and(Value::is_string) == mesh.is_some() {
+				return Err(create_invalid_error(&level_path, "model 이나 mesh 하나를 적은 객체"));
+			}
+			if let Some(mesh) = mesh {
+				check_foliage_mesh(mesh, &format!("{}.mesh", level_path))?;
+			}
+		}
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 뿌리는 풀과 판의 값 살피기.
+//==============================================================================
+fn check_foliage_mesh(mesh: &Value, path: &str) -> Result<(), String> {
+	let Some(mesh_type) = mesh.get("type").and_then(Value::as_str) else {
+		return Err(create_invalid_error(&format!("{}.type", path), "\"grassTuft\" 나 \"crossPlane\""));
+	};
+	for name in ["height", "bladeWidth", "width"] {
+		check_range(mesh, name, path, &|value| value > 0.0, "0 보다 큰 수")?;
+	}
+	for name in ["radius", "bend"] {
+		check_range(mesh, name, path, &|value| value >= 0.0, "0 이상의 수")?;
+	}
+	for (name, maximum) in [("bladeCount", 256.0), ("planeCount", 8.0), ("segmentCount", if mesh_type == "grassTuft" { 8.0 } else { 16.0 })] {
+		check_range(mesh, name, path, &|value| value.fract() == 0.0 && (1.0..=maximum).contains(&value), &format!("1 ~ {} 의 정수", maximum))?;
+	}
+	check_range(mesh, "groundNormal", path, &|value| (0.0..=1.0).contains(&value), "0 ~ 1 의 수")?;
+	check_range(mesh, "seed", path, &|value| value.fract() == 0.0 && (0.0..=f64::from(i32::MAX)).contains(&value), "0 이상의 정수")?;
+	for name in ["rootColor", "tipColor", "color"] {
+		let is_color = |color: &str| color.len() == 7 && color.starts_with('#') && color[1..].bytes().all(|digit| digit.is_ascii_hexdigit());
+		if mesh.get(name).and_then(Value::as_str).is_some_and(|color| !is_color(color)) {
+			return Err(create_invalid_error(&format!("{}.{}", path, name), "\"#rrggbb\" 꼴의 글"));
+		}
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 뿌리기의 종류 목록. (뿌리기 자료의 종류와 같은 차례, 적지 않았으면 빈 목록)
+//==============================================================================
+pub(crate) fn read_foliage_types(foliage: &Value) -> &[Value] {
+	foliage.get("types").and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+//==============================================================================
+/// 종류의 단계 목록. (뿌리기 자료의 단계와 같은 차례, 적지 않았으면 빈 목록)
+//==============================================================================
+pub(crate) fn read_foliage_levels(foliage_type: &Value) -> &[Value] {
+	foliage_type.get("levels").and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
 //==============================================================================
@@ -766,6 +881,15 @@ pub(crate) fn read_scene_prefab(data: &Map<String, Value>, file: &str) -> (Vec<V
 				TERRAIN_LAYER_TEXTURE_NAME_LIST.into_iter().for_each(|name| join_file(layer, name));
 			}
 		}
+		if let Some(foliage) = object.get_mut("foliage").filter(|foliage| foliage.is_object()) {
+			join_file(foliage, "file");
+			for foliage_type in foliage.get_mut("types").and_then(Value::as_array_mut).into_iter().flatten() {
+				for level in foliage_type.get_mut("levels").and_then(Value::as_array_mut).into_iter().flatten() {
+					join_file(level, "model");
+					join_material_name(level, "material");
+				}
+			}
+		}
 		join_material_name(object, "material");
 		for entry in object.get_mut("drawableMaterials").and_then(Value::as_array_mut).into_iter().flatten() {
 			join_material_name(entry, "material");
@@ -781,6 +905,9 @@ pub(crate) fn read_object_material_names(object: &Value) -> Vec<&str> {
 	let mut name_list: Vec<&str> = object.get("material").and_then(Value::as_str).into_iter().collect();
 	if let Some(entries) = object.get("drawableMaterials").and_then(Value::as_array) {
 		name_list.extend(entries.iter().filter_map(|entry| entry.get("material").and_then(Value::as_str)));
+	}
+	if let Some(foliage) = object.get("foliage") {
+		name_list.extend(read_foliage_types(foliage).iter().flat_map(read_foliage_levels).filter_map(|level| level.get("material").and_then(Value::as_str)));
 	}
 	name_list
 }
