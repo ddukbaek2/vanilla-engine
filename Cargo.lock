@@ -3366,6 +3366,7 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "vanilla-engine",
+ "vanilla-engine-nativegraphics",
 ]
 
 [[package]]
