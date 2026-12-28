@@ -247,7 +247,7 @@ Scene3D (scene3d.rs)          문서(serde_json 의 Value)를 쥐고 엔진 객�
 - 엔진이 있으면 파일에 적지 않은 품질 항목은 엔진의 품질 단계를 따른다. 화면 공간 반사는 켜 두어도 품질 항목 ScreenSpaceReflection 이 거짓인 단계(Low, Medium)에서는 그리지 않는다. (원본과 같다)
 - PostProcessStack, ScreenOutline, ToonLightResponse, LightEnvironment, ShadowMap, 재질에 세터를 더하면 표에도 더한다. (scene3ddocumenttests.rs 가 표의 칸마다 거는 자리가 있는지 본다)
 - 시험: scene3ddocumenttests.rs(글과 셈, GL 없음, 원본이 낸 답 tests/assets/scene3d/reference.json 과 견줌), scene3dtests.rs(받는 동안과 컨텍스트 잃음), tests/scene3d.rs(손으로 조립한 같은 장면과 바이트까지 같은지, GL 자원이 남지 않는지). 원본과 맞대기는 tests/assets/scene3d/scene3dcompare.mjs 가 두 엔진으로 같은 씬을 그려 다른 화소와 저장한 글을 견준다.
-- 도구: 원본 저장소의 tools/sceneviewer (씬 뷰어, 두 엔진이 같이 쓴다). 예제: examples/scene3d.rs.
+- 도구: 원본 저장소의 tools/sceneviewer (씬 에디터, 두 엔진이 같이 쓴다). 예제: examples/scene3d.rs.
 
 ## 7. 애셋
 
