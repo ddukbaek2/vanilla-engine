@@ -2352,6 +2352,7 @@ pub(crate) fn insert_lod_fade_dither(fragment_shader: &str) -> String {
 //==============================================================================
 /// 조각 셰이더에 인스턴스마다의 교차 페이드 디더 넣기. (원본 insertInstanceFade, LOD 교차 페이드와 같은 디더, 값만 정점 셰이더가 인스턴스마다 준다, insert_instance_matrix)
 /// - 꼴에 행렬 조각이 없으면 글이 그대로다. LOD 페이드와 이름이 달라 둘을 같이 넣어도 된다.
+/// - 버리기는 main 의 맨 끝에서 한다. (텍스처를 읽기 전에 버리면 옆 화소의 미분이 틀어져 먼 밉이 읽히고, 알파 시험 그림의 화소가 빠진다) 먼저 끝나는 길이 있어도 되게 본문을 함수로 감싼다.
 ///
 /// # Panics
 /// main 이 없으면 패닉한다. (원본은 던진다, 엔진의 조각 셰이더는 늘 있다)
@@ -2365,7 +2366,7 @@ pub(crate) fn insert_instance_fade(fragment_shader: String, instance_layout: Opt
 	};
 	let body_index = main_index + TOON_LOD_FADE_MAIN_TEXT.len();
 	let fade_chunk = TOON_LOD_FADE_GLSL.replacen("uniform highp float lodFade;", "flat in highp float instanceFade;", 1).replace("lodFade", "instanceFade").replacen("applyLodFade", "applyInstanceFade", 1);
-	format!("{}{}{}\tapplyInstanceFade();\n{}", &fragment_shader[..main_index + 1], fade_chunk, &fragment_shader[main_index + 1..body_index], &fragment_shader[body_index..])
+	format!("{}void drawInstancePixel() {{\n{}\n{}void main() {{\n\tdrawInstancePixel();\n\tapplyInstanceFade();\n}}\n", &fragment_shader[..main_index + 1], &fragment_shader[body_index..], fade_chunk)
 }
 
 /// 더하는 갈래의 몸 조각 셰이더 글. (원본 TOON_ADDED_FEATURE_GLSL_TABLE, (이름, 닻 글, 바꿀 글), 켠 갈래만 SOLID_FRAGMENT_BODY 의 닻 글을 바꿔 넣는다, 끈 몸은 글이 그대로라 셈이 늘지 않는다, insert_added_features)

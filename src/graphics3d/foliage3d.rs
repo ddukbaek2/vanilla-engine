@@ -1179,6 +1179,27 @@ mod gltests {
 		}
 		assert_eq!(fade_foliage.get_statistics().draw_count, 0, "끝 거리 밖이면 그리지 않는다");
 
+		// 밉맵이 있는 알파 시험 그림도 빈 화소가 없다. (디더가 텍스처를 읽기 전에 버리면 밉 단계가 틀어져 화소가 빠진다)
+		let stripe_pixels: Vec<u8> = (0..64 * 64).flat_map(|index| [200, 200, 200, if index % 8 < 3 { 255 } else { 0 }]).collect();
+		let stripe_texture = update_renderer.create_texture(gl, 64, 64, &stripe_pixels, ToonTextureOptions::default()).unwrap();
+		let stripe_material = UnlitMaterial::new(UnlitMaterialOptions { base_color_texture: Some(stripe_texture), ..UnlitMaterialOptions::default() });
+		stripe_material.get_material_base().set_alpha_cutoff(0.5);
+		let mut plane_options = CrossPlaneOptions::default();
+		plane_options.width = 1.2;
+		plane_options.height = 1.4;
+		let plane_mesh = Rc::new(update_renderer.create_mesh(gl, &create_cross_plane_arrays(&plane_options)).unwrap());
+		let stripe_part = create_part(&plane_mesh, Some(Rc::new(stripe_material)), ToonDrawOptions::default());
+		fade_foliage.set_type_levels(gl, 0, Some(vec![vec![stripe_part.clone()], vec![stripe_part.clone()]]));
+		full_foliage.set_type_levels(gl, 0, Some(vec![vec![stripe_part]]));
+		for distance in [16.0, 17.5, 19.0] {
+			let camera = create_camera([0.0, 0.7, distance], [0.0, 0.7, 0.0]);
+			fade_foliage.update(gl, &update_renderer, &fade_data, &camera).unwrap();
+			full_foliage.update(gl, &update_renderer, &full_data, &camera).unwrap();
+			let full_count = count_drawn(&draw(&full_foliage, &camera));
+			let fade_count = count_drawn(&draw(&fade_foliage, &camera));
+			assert!(full_count > 30 && fade_count == full_count, "알파 시험 그림의 단계 사이 {distance}: {fade_count} / {full_count}");
+		}
+
 		// 바람.
 		let mut tuft_options = GrassTuftOptions::default();
 		tuft_options.blade_width = 0.08;
