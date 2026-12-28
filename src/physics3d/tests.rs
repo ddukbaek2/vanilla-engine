@@ -1420,6 +1420,54 @@ fn physics3d_events() {
 }
 
 //==============================================================================
+/// 두 상자의 거리는 답의 법선으로 잰 틈과 같다. (그 틈은 참 거리의 아래 한계다)
+//==============================================================================
+#[test]
+fn physics3d_distance() {
+	fn random(state: &mut u32, low: f64, high: f64) -> f64 {
+		low + (high - low) * next_random(state)
+	}
+	fn create_corners(state: &mut u32) -> [f64; 24] {
+		let parts = [0; 4].map(|_| random(state, -1.0, 1.0));
+		let length = parts.iter().map(|value| value * value).sum::<f64>().sqrt();
+		let rotation = Quaternion::create(parts[0] / length, parts[1] / length, parts[2] / length, parts[3] / length);
+		let half = [0; 3].map(|_| random(state, 0.1, 2.0));
+		let mut corners = [0.0; 24];
+		for index in 0..8 {
+			let side = |axis: usize| if index >> axis & 1 != 0 { half[axis] } else { -half[axis] };
+			let corner = PhysicsMath3D::rotate_vector(rotation, vector(side(0), side(1), side(2)));
+			corners[index * 3..index * 3 + 3].copy_from_slice(&to_array(corner));
+		}
+		corners
+	}
+	let mut state = 5u32;
+	let mut work = distance3d::DistanceWork3D::default();
+	let mut apart_count = 0;
+	let mut worst: f64 = 0.0;
+	for _ in 0..100000 {
+		let first = create_corners(&mut state);
+		let second = create_corners(&mut state);
+		let direction = [0; 3].map(|_| random(&mut state, -1.0, 1.0));
+		let scale = random(&mut state, 0.0, 5.0) / direction.iter().map(|value| value * value).sum::<f64>().sqrt();
+		let offset = direction.map(|value| value * scale);
+		distance3d::compute_distance(&first, 8, &second, 8, offset[0], offset[1], offset[2], &mut work);
+		if work.distance == 0.0 {
+			continue;
+		}
+		apart_count += 1;
+		let mut highest = f64::NEG_INFINITY;
+		let mut lowest = f64::INFINITY;
+		for index in (0..24).step_by(3) {
+			highest = highest.max(first[index] * work.normal_x + first[index + 1] * work.normal_y + first[index + 2] * work.normal_z);
+			lowest = lowest.min((second[index] + offset[0]) * work.normal_x + (second[index + 1] + offset[1]) * work.normal_y + (second[index + 2] + offset[2]) * work.normal_z);
+		}
+		worst = worst.max((work.distance - (lowest - highest)).abs());
+	}
+	assert!(apart_count > 40000, "떨어진 짝 {apart_count}");
+	assert!(worst < 0.000001, "틈과 거리의 차이 {worst}");
+}
+
+//==============================================================================
 /// 축 잠금, 중력 배율, 감쇠, 힘과 돌림힘, 운동학 몸, 거르기.
 //==============================================================================
 #[test]

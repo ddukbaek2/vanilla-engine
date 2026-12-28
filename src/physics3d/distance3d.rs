@@ -14,6 +14,8 @@ const MAXIMUM_DISTANCE_ITERATIONS: usize = 48;
 const MAXIMUM_CAST_ITERATIONS: usize = 48;
 /// 쓸기가 맞닿았다고 보는 남은 거리의 비율. (목표 거리에 대한)
 const CAST_TOLERANCE: f64 = 0.0000001;
+/// 사면체가 납작하다고 보는 높이의 제곱. (가장 먼 점까지의 거리의 제곱에 대한 비율, 반올림 오차의 백 배쯤)
+const FLAT_TETRAHEDRON_TOLERANCE: f64 = 1e-28;
 /// 이미 닿은 채 옮길 때, 다가가는 속력이 옮기는 빠르기의 이 비율을 넘어야 막는다.
 pub(crate) const MOVER_APPROACH: f64 = 0.000001;
 /// 사면체의 네 면. (면마다 세 점과 맞은편 점)
@@ -114,8 +116,12 @@ pub(crate) fn compute_triangle_barycentric(a_x: f64, a_y: f64, a_z: f64, b_x: f6
 
 //==============================================================================
 /// 심플렉스에서 원점에 가장 가까운 부분만 남기기. (넷이 원점을 감싸면 넷 그대로)
+/// - 네 점이 한 평면이면(상자의 면끼리 마주 본 때) 안팎을 가를 수 없어 네 면을 모두 견준다. 반올림 오차의 부호를 믿으면 가까운 면을 건너뛴다.
+///
+/// # 인자
+/// - `largest_squared`: 지금까지 본 가장 먼 점까지의 거리의 제곱.
 //==============================================================================
-fn reduce_simplex(work: &mut DistanceWork3D) {
+fn reduce_simplex(work: &mut DistanceWork3D, largest_squared: f64) {
 	if work.count == 1 {
 		work.weights[0] = 1.0;
 		return;
@@ -170,7 +176,8 @@ fn reduce_simplex(work: &mut DistanceWork3D) {
 		let normal_z = (b_x - a_x) * (c_y - a_y) - (b_y - a_y) * (c_x - a_x);
 		let origin_side = -(normal_x * a_x + normal_y * a_y + normal_z * a_z);
 		let opposite_side = normal_x * (work.points[opposite * 3] - a_x) + normal_y * (work.points[opposite * 3 + 1] - a_y) + normal_z * (work.points[opposite * 3 + 2] - a_z);
-		if origin_side * opposite_side > 0.0 {
+		let is_flat = opposite_side * opposite_side <= FLAT_TETRAHEDRON_TOLERANCE * largest_squared * (normal_x * normal_x + normal_y * normal_y + normal_z * normal_z);
+		if !is_flat && origin_side * opposite_side > 0.0 {
 			continue;
 		}
 		compute_triangle_barycentric(a_x, a_y, a_z, b_x, b_y, b_z, c_x, c_y, c_z, &mut work.barycentric);
@@ -260,7 +267,7 @@ pub(crate) fn compute_distance(vertices_a: &[f64], vertex_count_a: usize, vertic
 	let mut closest_z = 0.0;
 	let mut closest_squared = 0.0;
 	let mut is_overlapped = false;
-	for _ in 0..MAXIMUM_DISTANCE_ITERATIONS {
+	for iteration in 0..MAXIMUM_DISTANCE_ITERATIONS {
 		let slot = work.count;
 		let base = slot * 3;
 		work.index_a[slot] = support_a;
@@ -281,7 +288,7 @@ pub(crate) fn compute_distance(vertices_a: &[f64], vertex_count_a: usize, vertic
 		work.count = slot + 1;
 		largest_squared = js_max(largest_squared, new_x * new_x + new_y * new_y + new_z * new_z);
 
-		reduce_simplex(work);
+		reduce_simplex(work, largest_squared);
 		if work.count == 4 {
 			is_overlapped = true;
 			break;
@@ -294,9 +301,14 @@ pub(crate) fn compute_distance(vertices_a: &[f64], vertex_count_a: usize, vertic
 			closest_y += work.weights[index] * work.points[index * 3 + 1];
 			closest_z += work.weights[index] * work.points[index * 3 + 2];
 		}
+		let previous_squared = closest_squared;
 		closest_squared = closest_x * closest_x + closest_y * closest_y + closest_z * closest_z;
 		if closest_squared <= 1e-22 * largest_squared {
 			is_overlapped = true;
+			break;
+		}
+		if iteration > 0 && closest_squared >= previous_squared {
+			// 더 가까워지지 않으면 남은 것은 반올림 오차다.
 			break;
 		}
 
