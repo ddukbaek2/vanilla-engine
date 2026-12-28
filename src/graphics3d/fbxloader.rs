@@ -43,7 +43,7 @@ use crate::core::asset::AssetLoadHandle;
 use crate::core::engine::Engine;
 use crate::graphics3d::fbxblendshape::{attach_fbx_blend_shapes, create_fbx_morph_channels, FbxMorphTable};
 use crate::graphics3d::fbxpivot::apply_fbx_pivots;
-use crate::graphics3d::fbxproperty::{read_fbx_object_name, read_property_vector};
+use crate::graphics3d::fbxproperty::{find_property, read_fbx_object_name, read_property_vector};
 use crate::graphics3d::skinnedmodel::{AnimationPath, MorphTarget};
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, IntoFuture};
@@ -1216,6 +1216,7 @@ struct AnimationCurveNode {
 	target_property: Option<String>,
 	target_morph_channel_id: Option<i64>,
 	curve_by_channel: HashMap<String, i64>,
+	default_by_channel: [Option<f64>; 3],
 }
 
 //==============================================================================
@@ -1830,7 +1831,7 @@ impl FbxLoader {
 		let (node_list, node_id_to_index, root_node_indices) = self.interpret_models(objects_node, &object_connection_list, &geometry_by_id, &mut skin_deformer_by_id, &material_by_id);
 		let object_link_list: Vec<(i64, i64)> = object_connection_list.iter().map(|connection| (connection.source_id, connection.destination_id)).collect();
 		let morph_table = attach_fbx_blend_shapes(objects_node, &object_link_list, &mut geometry_by_id, &node_list);
-		let animation_list = self.interpret_animations(objects_node, &object_connection_list, &property_connection_list, &node_id_to_index, &morph_table);
+		let animation_list = self.interpret_animations(objects_node, &object_connection_list, &property_connection_list, &node_id_to_index, &morph_table, &node_list);
 
 		let mut scene_data = FbxSceneData {
 			node_list,
@@ -2421,7 +2422,7 @@ impl FbxLoader {
 	//==============================================================================
 	/// 애니메이션 해석. (스택 → 레이어 → 커브노드(T/R/S, DeformPercent) → 커브(X/Y/Z))
 	//==============================================================================
-	fn interpret_animations(&self, objects_node: &FbxNodeRecord, object_connection_list: &[ObjectConnection], property_connection_list: &[PropertyConnection], node_id_to_index: &HashMap<i64, usize>, morph_table: &FbxMorphTable) -> Vec<FbxAnimation> {
+	fn interpret_animations(&self, objects_node: &FbxNodeRecord, object_connection_list: &[ObjectConnection], property_connection_list: &[PropertyConnection], node_id_to_index: &HashMap<i64, usize>, morph_table: &FbxMorphTable, node_list: &[FbxNode]) -> Vec<FbxAnimation> {
 		// 커브 / 커브노드 / 레이어 / 스택 수집.
 		let mut curve_by_id: FbxObjectMap<AnimationCurve> = FbxObjectMap::new();
 		let mut curve_node_by_id: FbxObjectMap<AnimationCurveNode> = FbxObjectMap::new();
@@ -2442,7 +2443,7 @@ impl FbxLoader {
 				curve_by_id.insert(object_id, AnimationCurve { key_times, key_values });
 			}
 			else if object_node.name == "AnimationCurveNode" {
-				curve_node_by_id.insert(object_id, AnimationCurveNode { target_node_id: None, target_property: None, target_morph_channel_id: None, curve_by_channel: HashMap::new() });
+				curve_node_by_id.insert(object_id, AnimationCurveNode { target_node_id: None, target_property: None, target_morph_channel_id: None, curve_by_channel: HashMap::new(), default_by_channel: FbxLoader::read_curve_node_defaults(object_node) });
 			}
 			else if object_node.name == "AnimationLayer" {
 				layer_id_set.insert(object_id);
@@ -2519,14 +2520,14 @@ impl FbxLoader {
 				if !is_in_stack {
 					continue;
 				}
-				if let Some((channel, channel_duration)) = self.build_animation_channel(curve_node, target_node_id, &curve_by_id, node_id_to_index) {
+				if let Some((channel, channel_duration)) = self.build_animation_channel(curve_node, target_node_id, &curve_by_id, node_id_to_index, node_list) {
 					channel_list.push(channel);
 					duration = duration.max(channel_duration);
 				}
 			}
 			if !curve_id_by_morph_channel_id.is_empty() {
 				let read_key_times = |curve_id: i64| curve_by_id.get(curve_id).map_or(&[][..], |curve| curve.key_times.as_slice());
-				let sample_curve = |curve_id: i64, key_time: i64| FbxLoader::sample_curve_at_time(curve_by_id.get(curve_id), key_time);
+				let sample_curve = |curve_id: i64, key_time: i64| FbxLoader::sample_curve_at_time(curve_by_id.get(curve_id), key_time, 0.0);
 				for channel in create_fbx_morph_channels(morph_table, &curve_id_by_morph_channel_id, read_key_times, sample_curve, FBX_TIME_UNIT) {
 					duration = duration.max(channel.times[channel.times.len() - 1]);
 					channel_list.push(channel);
@@ -2544,7 +2545,7 @@ impl FbxLoader {
 	//==============================================================================
 	/// 애니메이션 채널 구성. (커브노드 → 노드 인덱스 + 경로 + 키타임/값, 채널과 길이를 돌려준다)
 	//==============================================================================
-	fn build_animation_channel(&self, curve_node: &AnimationCurveNode, target_node_id: i64, curve_by_id: &FbxObjectMap<AnimationCurve>, node_id_to_index: &HashMap<i64, usize>) -> Option<(FbxAnimationChannel, f64)> {
+	fn build_animation_channel(&self, curve_node: &AnimationCurveNode, target_node_id: i64, curve_by_id: &FbxObjectMap<AnimationCurve>, node_id_to_index: &HashMap<i64, usize>, node_list: &[FbxNode]) -> Option<(FbxAnimationChannel, f64)> {
 		let path = match curve_node.target_property.as_deref() {
 			Some("Lcl Translation") => {
 				AnimationPath::Translation
@@ -2577,6 +2578,22 @@ impl FbxLoader {
 			return None;
 		}
 
+		// 커브가 없는 축은 움직이지 않는다. (커브노드가 적은 d|X 의 값, 없으면 노드의 멈춘 값)
+		let node_index = *node_id_to_index.get(&target_node_id)?;
+		let rest_vector = match (node_list.get(node_index), path) {
+			(Some(node), AnimationPath::Translation) => {
+				node.translation
+			}
+			(Some(node), AnimationPath::Rotation) => {
+				node.rotation_euler_degrees
+			}
+			(Some(node), AnimationPath::Scale) => {
+				node.scale
+			}
+			_ => {
+				[0.0; 3]
+			}
+		};
 		let component_count = 3;
 		let mut times = vec![0.0f64; sorted_times.len()];
 		let mut values = vec![0.0f64; sorted_times.len() * component_count];
@@ -2584,12 +2601,11 @@ impl FbxLoader {
 			times[time_index] = *sorted_time as f64 / FBX_TIME_UNIT;
 			for (channel_index, channel_name) in channel_names.iter().enumerate() {
 				let curve = curve_node.curve_by_channel.get(*channel_name).and_then(|curve_id| curve_by_id.get(*curve_id));
-				let sampled_value = FbxLoader::sample_curve_at_time(curve, *sorted_time);
+				let sampled_value = FbxLoader::sample_curve_at_time(curve, *sorted_time, curve_node.default_by_channel[channel_index].unwrap_or(rest_vector[channel_index]));
 				values[time_index * component_count + channel_index] = sampled_value;
 			}
 		}
 
-		let node_index = *node_id_to_index.get(&target_node_id)?;
 		let duration = *times.last().unwrap_or(&0.0);
 		let channel = FbxAnimationChannel {
 			node_index,
@@ -2601,21 +2617,28 @@ impl FbxLoader {
 	}
 
 	//==============================================================================
-	/// 커브 시간 샘플링. (선형 보간, 키 사이, 커브가 없으면 0)
+	/// 커브노드가 적은 축마다의 값 읽기. (Properties70 의 d|X, d|Y, d|Z, 커브가 없는 축이 이 값에 멈춘다)
 	//==============================================================================
-	fn sample_curve_at_time(curve: Option<&AnimationCurve>, key_time: i64) -> f64 {
+	fn read_curve_node_defaults(curve_node_record: &FbxNodeRecord) -> [Option<f64>; 3] {
+		["d|X", "d|Y", "d|Z"].map(|property_name| find_property(Some(curve_node_record), property_name)?.get_property(4)?.as_number())
+	}
+
+	//==============================================================================
+	/// 커브 시간 샘플링. (선형 보간, 키 사이, 커브나 키가 없으면 처음 값)
+	//==============================================================================
+	fn sample_curve_at_time(curve: Option<&AnimationCurve>, key_time: i64, default_value: f64) -> f64 {
 		let curve = match curve {
 			Some(curve) => {
 				curve
 			}
 			None => {
-				return 0.0;
+				return default_value;
 			}
 		};
 		let key_times = &curve.key_times;
 		let key_values = &curve.key_values;
 		if key_times.is_empty() || key_values.is_empty() {
-			return 0.0;
+			return default_value;
 		}
 		if key_time <= key_times[0] {
 			return key_values[0];
@@ -2990,7 +3013,22 @@ pub(crate) mod tests {
 		assert_eq!(channel.node_index, 0);
 		assert_eq!(channel.path, AnimationPath::Translation);
 		assert_eq!(channel.times, vec![0.0, 1.0]);
-		assert_eq!(channel.values, vec![0.0, 1.0, 0.0, 0.0, 3.0, 0.0]);
+		// 커브가 없는 X 와 Z 는 노드의 멈춘 값 (1, 3) 에 머문다.
+		assert_eq!(channel.values, vec![1.0, 1.0, 3.0, 1.0, 3.0, 3.0]);
+	}
+
+	//==============================================================================
+	/// 커브노드가 적은 축마다의 값. (d|X 만 적혔으면 그 축만, 커브가 없는 축이 노드의 멈춘 값보다 먼저 따른다)
+	//==============================================================================
+	#[test]
+	fn curve_node_defaults() {
+		let create_record = |name: &str, properties: Vec<FbxPropertyValue>, children: Vec<FbxNodeRecord>| FbxNodeRecord { name: String::from(name), properties, children };
+		let text = |value: &str| FbxPropertyValue::String(String::from(value));
+		let default_record = create_record("P", vec![text("d|X"), text("Number"), text(""), text("A"), FbxPropertyValue::Float64(7.5)], Vec::new());
+		let properties70_record = create_record("Properties70", Vec::new(), vec![default_record]);
+		assert_eq!(FbxLoader::read_curve_node_defaults(&create_record("AnimationCurveNode", Vec::new(), vec![properties70_record])), [Some(7.5), None, None]);
+		assert_eq!(FbxLoader::read_curve_node_defaults(&create_record("AnimationCurveNode", Vec::new(), Vec::new())), [None, None, None]);
+		assert_eq!(FbxLoader::sample_curve_at_time(None, 0, 7.5), 7.5);
 	}
 
 	//==============================================================================
@@ -3009,12 +3047,12 @@ pub(crate) mod tests {
 		assert_eq!(mesh_description.node_index, Some(1));
 		assert_eq!(mesh_description.material_index, None);
 
-		// 0.5초: 본 이동 (0, 2, 0) → 조인트 행렬 = 이동(0, 2, 0) x 이동(-1, -2, -3) = 이동(-1, 0, -3).
+		// 0.5초: 본 이동 (1, 2, 3) → 조인트 행렬 = 이동(1, 2, 3) x 이동(-1, -2, -3) = 이동(0, 0, 0). (커브는 Y 뿐, X 와 Z 는 멈춘 값)
 		skinned_model.update(0.5);
 		let joint_matrix_array = &skinned_model.get_skin_list()[0].joint_matrix_array;
-		assert_near((joint_matrix_array[12]) as f64, -1.0);
+		assert_near((joint_matrix_array[12]) as f64, 0.0);
 		assert_near((joint_matrix_array[13]) as f64, 0.0);
-		assert_near((joint_matrix_array[14]) as f64, -3.0);
+		assert_near((joint_matrix_array[14]) as f64, 0.0);
 
 		// 같은 장면을 이름으로 붙이면 클립이 하나 더, 이동을 버리면 채널이 없다.
 		skinned_model.add_animations_from_fbx_scene_data(&scene_data, "Moved", false);
