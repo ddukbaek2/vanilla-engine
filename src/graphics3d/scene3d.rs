@@ -16,7 +16,7 @@
 //!   그 파일의 카메라와 빛과 환경 같은 구역은 읽지 않는다. 모형과 텍스처의 경로는 프리팹 파일의 폴더에서 푼다.
 //! - 지형(terrain): 높이와 레이어 무게는 지형 파일(TerrainData::write_bytes)에 있고, 레이어의 값과 그림과 재질의 갈래는 씬 파일에 적는다. 물체의 자리는 지형의 첫 점(모서리)이 놓이는 곳이다.
 //!   지형은 옮기기만 한다. rotation 이나 scale 을 적으면 알리고 막는다. 부모가 돌거나 커도 지형은 부모가 옮긴 자리에 곧게 제 크기로 놓이고, 지형에 딸린 물체도 그 자리에서 셈한다. (유니티의 Terrain 과 같다)
-//!   땅의 높이는 SceneObject3D::read_terrain_height, 붓으로 고친 것은 update_terrain_heights 와 update_terrain_weights 로 올린다.
+//!   땅의 높이는 SceneObject3D::read_terrain_height, 붓으로 고친 것은 update_terrain_heights 와 update_terrain_weights 와 update_terrain_holes 로 올린다.
 //! - 뿌리기(foliage): 심은 풀과 나무다. 심은 자리와 종류의 심는 값과 단계의 거리는 뿌리기 파일(FoliageData::write_bytes)에 있고, 종류마다 그릴 것(모형 파일이나 풀 다발과 엇갈린 판, 재질)과 바람과 심는 면은 씬 파일에 적는다.
 //!   types 와 levels 는 뿌리기 자료의 종류와 단계와 같은 차례다. 지형처럼 옮기기만 한다. 지형에 딸린 물체로 두면 지형과 같은 좌표로 심고 지형을 옮길 때 따라간다.
 //!   게임이 심고 지운 것은 update_foliage, 땅을 고친 뒤에는 snap_foliage 로 올린다.
@@ -495,8 +495,18 @@ struct SceneFieldData<T> {
 	count: usize,
 	/// 읽은 뒤에 고쳤는지. (파일에 없는 것이라 물체를 빼도 남긴다)
 	is_edited: bool,
-	/// 지형의 높이를 고친 차례 번호. (충돌이 다시 지을지 안다)
+	/// 지형의 높이나 구멍을 고친 차례 번호. (충돌이 다시 지을지 안다)
 	height_revision: u64,
+}
+
+//==============================================================================
+/// 지형 자료에서 바뀐 것. (update_object_terrain 이 무엇을 올릴지)
+//==============================================================================
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SceneTerrainChange {
+	Heights,
+	Weights,
+	Holes,
 }
 
 //==============================================================================
@@ -3145,9 +3155,9 @@ impl SceneState {
 	/// # 인자
 	/// - `record_id`: 지형인 물체의 번호. (지형이 아니면 하지 않는다)
 	/// - `region`: 바뀐 네모. (None 이면 전체)
-	/// - `is_height`: 높이면 true, 레이어 무게면 false.
+	/// - `change`: 무엇이 바뀌었는지.
 	//==============================================================================
-	fn update_object_terrain(&mut self, gl: &GlContext, record_id: u64, region: Option<TerrainRegion>, is_height: bool) -> Result<(), String> {
+	fn update_object_terrain(&mut self, gl: &GlContext, record_id: u64, region: Option<TerrainRegion>, change: SceneTerrainChange) -> Result<(), String> {
 		let Some(key) = self.find_record(record_id).and_then(|record| record.source.terrain.as_ref()).map(|terrain| String::from(terrain.get_data_key())) else {
 			return Ok(());
 		};
@@ -3155,28 +3165,34 @@ impl SceneState {
 			return Ok(());
 		};
 		data_entry.is_edited = true;
-		data_entry.height_revision += u64::from(is_height);
+		data_entry.height_revision += u64::from(change != SceneTerrainChange::Weights);
 		let data = data_entry.data.borrow();
 		self.is_probe_dirty = true;
 		for record in &mut self.record_list {
 			let Some(terrain) = record.source.terrain.as_mut().filter(|terrain| terrain.get_data_key() == key).and_then(SceneTerrain::get_terrain_mut) else {
 				continue;
 			};
-			match (is_height, region) {
-				(true, Some(region)) => {
+			match (change, region) {
+				(SceneTerrainChange::Heights, Some(region)) => {
 					terrain.update_heights_in(gl, &data, region);
 				}
-				(true, None) => {
+				(SceneTerrainChange::Heights, None) => {
 					terrain.update_heights(gl, &data);
 				}
-				(false, Some(region)) => {
+				(SceneTerrainChange::Weights, Some(region)) => {
 					terrain.update_weights_in(gl, &data, region)?;
 				}
-				(false, None) => {
+				(SceneTerrainChange::Weights, None) => {
 					terrain.update_weights(gl, &data)?;
 				}
+				(SceneTerrainChange::Holes, Some(region)) => {
+					terrain.update_holes_in(gl, &data, region)?;
+				}
+				(SceneTerrainChange::Holes, None) => {
+					terrain.update_holes(gl, &data)?;
+				}
 			}
-			if is_height {
+			if change == SceneTerrainChange::Heights {
 				record.source.rest_bounds = Some(terrain.get_bounds());
 				record.is_layout_dirty = true;
 				self.is_layout_dirty = true;
@@ -4913,7 +4929,7 @@ impl SceneObject3D {
 
 	//==============================================================================
 	/// 지형 자료 반환. (높이와 레이어 무게, 같은 파일을 쓰는 물체는 하나를 나눠 쓴다)
-	/// - 고친 뒤에는 바뀐 네모를 update_terrain_heights_in 이나 update_terrain_weights_in 에 준다. 고친 것은 씬의 글이 아니라 write_bytes 로 낸 지형 파일에 담긴다.
+	/// - 고친 뒤에는 바뀐 네모를 update_terrain_heights_in 이나 update_terrain_weights_in 이나 update_terrain_holes_in 에 준다. 고친 것은 씬의 글이 아니라 write_bytes 로 낸 지형 파일에 담긴다.
 	///
 	/// # 돌려줌
 	/// 지형 자료. (지형이 아니거나 아직 읽는 중이면 None, 고치려고 빌린 것은 씬의 함수를 부르기 전에 놓는다)
@@ -4973,7 +4989,7 @@ impl SceneObject3D {
 	//==============================================================================
 	pub fn update_terrain_heights(&self, gl: &GlContext) {
 		// 높이는 짓는 자원이 없어 실패하지 않는다.
-		let _ = self.state.borrow_mut().update_object_terrain(gl, self.record_id, None, true);
+		let _ = self.state.borrow_mut().update_object_terrain(gl, self.record_id, None, SceneTerrainChange::Heights);
 	}
 
 	//==============================================================================
@@ -5002,7 +5018,7 @@ impl SceneObject3D {
 	/// ```
 	//==============================================================================
 	pub fn update_terrain_heights_in(&self, gl: &GlContext, region: TerrainRegion) {
-		let _ = self.state.borrow_mut().update_object_terrain(gl, self.record_id, Some(region), true);
+		let _ = self.state.borrow_mut().update_object_terrain(gl, self.record_id, Some(region), SceneTerrainChange::Heights);
 	}
 
 	//==============================================================================
@@ -5015,7 +5031,7 @@ impl SceneObject3D {
 	/// 텍스처를 짓지 못하면 Err(까닭).
 	//==============================================================================
 	pub fn update_terrain_weights(&self, gl: &GlContext) -> Result<(), String> {
-		self.state.borrow_mut().update_object_terrain(gl, self.record_id, None, false)
+		self.state.borrow_mut().update_object_terrain(gl, self.record_id, None, SceneTerrainChange::Weights)
 	}
 
 	//==============================================================================
@@ -5029,7 +5045,49 @@ impl SceneObject3D {
 	/// 텍스처를 짓지 못하면 Err(까닭).
 	//==============================================================================
 	pub fn update_terrain_weights_in(&self, gl: &GlContext, region: TerrainRegion) -> Result<(), String> {
-		self.state.borrow_mut().update_object_terrain(gl, self.record_id, Some(region), false)
+		self.state.borrow_mut().update_object_terrain(gl, self.record_id, Some(region), SceneTerrainChange::Weights)
+	}
+
+	//==============================================================================
+	/// 고친 지형 구멍을 모두 올리기. (같은 지형 자료를 쓰는 물체 모두, 충돌과 길 찾기는 ScenePhysics3D 와 SceneNavigation3D 가 다음에 맞출 때 따라온다)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	///
+	/// # 돌려줌
+	/// 버퍼를 짓지 못하면 Err(까닭).
+	//==============================================================================
+	pub fn update_terrain_holes(&self, gl: &GlContext) -> Result<(), String> {
+		self.state.borrow_mut().update_object_terrain(gl, self.record_id, None, SceneTerrainChange::Holes)
+	}
+
+	//==============================================================================
+	/// 고친 지형 구멍의 네모 올리기. (같은 지형 자료를 쓰는 물체 모두)
+	///
+	/// # 인자
+	/// - `gl`: 씬을 지은 GL 컨텍스트.
+	/// - `region`: 바뀐 칸의 네모. (TerrainData 의 paint_holes, set_hole, write_holes 가 돌려준 것)
+	///
+	/// # 돌려줌
+	/// 버퍼를 짓지 못하면 Err(까닭).
+	///
+	/// # 예제
+	/// 땅에 동굴의 입구 뚫기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, SceneObject3D, TerrainBrush};
+	///
+	/// fn open_cave(gl: &GlContext, ground: &SceneObject3D) -> Result<(), String> {
+	/// 	let terrain_data = ground.get_terrain_data().ok_or("not a terrain")?;
+	/// 	let region = terrain_data.borrow_mut().paint_holes(&TerrainBrush::new(20.0, 20.0, 2.0), true);
+	/// 	if let Some(region) = region {
+	/// 		ground.update_terrain_holes_in(gl, region)?;
+	/// 	}
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn update_terrain_holes_in(&self, gl: &GlContext, region: TerrainRegion) -> Result<(), String> {
+		self.state.borrow_mut().update_object_terrain(gl, self.record_id, Some(region), SceneTerrainChange::Holes)
 	}
 
 	//==============================================================================

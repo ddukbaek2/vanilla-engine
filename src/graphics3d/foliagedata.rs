@@ -611,10 +611,10 @@ pub trait FoliageSurface {
 
 impl FoliageSurface for TerrainData {
 	//==============================================================================
-	/// 지형의 한 자리. (지형 밖이면 None)
+	/// 지형의 한 자리. (지형 밖이거나 뚫린 칸이면 None)
 	//==============================================================================
 	fn read_surface(&self, x: f64, z: f64, layer_index: Option<usize>) -> Option<FoliageSurfacePoint> {
-		if !self.contains(x, z) {
+		if !self.contains(x, z) || self.is_hole_at(x, z) {
 			return None;
 		}
 		let layer_weight = layer_index.map_or(1.0, |layer_index| self.read_layer_weight(layer_index, x, z));
@@ -2220,6 +2220,13 @@ pub(crate) mod tests {
 		}
 		assert!(foliage_data.snap_to_surface(&terrain_data, None, None).is_none());
 		assert!(foliage_data.revert_change(&change) && foliage_data.write_bytes() == before);
+		// 구멍에는 심지 않는다.
+		terrain_data.paint_holes(&create_brush(64.0, 64.0, 10.0, 1.0, 0.5), true);
+		let mut holed_foliage = FoliageData::create(16.0).unwrap();
+		holed_foliage.add_type(&FoliageType { density: 1.0, ..FoliageType::default() });
+		holed_foliage.scatter(0, &FoliageBrush::new(64.0, 64.0, 20.0), &terrain_data);
+		let ids = holed_foliage.find_instances(64.0, 64.0, 100.0, None);
+		assert!(ids.len() > 100 && ids.iter().all(|id| holed_foliage.get_instance(*id).is_some_and(|instance| !terrain_data.is_hole_at(instance.position.x, instance.position.z))));
 	}
 
 	#[test]

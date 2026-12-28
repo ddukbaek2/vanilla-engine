@@ -233,6 +233,9 @@ fn append_shape_lines(shape_data: &Shape3D, matrix: &[f64; 9], color: Color, tri
 		(None, None) => 0,
 	};
 	for index in 0..triangle_count {
+		if shape_data.height_field.as_ref().is_some_and(|height_field| height_field.is_hole(index / 2)) {
+			continue;
+		}
 		load_shape_triangle(shape_data, index, triangle);
 		for side in 0..3 {
 			let mut is_owner = triangle.edge_kinds[side] == TRIANGLE_EDGE_BOUNDARY;

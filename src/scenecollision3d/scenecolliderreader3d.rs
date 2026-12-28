@@ -114,6 +114,9 @@ impl ColliderRecipe {
 				hash.add_number(data.get_cell_width());
 				hash.add_number(data.get_cell_depth());
 				hash.add_floats(data.get_heights());
+				for hole in data.get_holes().unwrap_or_default() {
+					hash.add_integer(u32::from(*hole));
+				}
 			}
 		}
 	}

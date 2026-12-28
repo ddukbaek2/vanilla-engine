@@ -166,6 +166,12 @@ fn write_dump() -> Vec<String> {
 	woods.update_foliage();
 	synchronize(&mut line_list, "sculpted", &scene, &mut world, &mut scene_physics, &mut navigation);
 
+	// 지형에 구멍 뚫기. (충돌과 길 찾기와 지문이 따라온다)
+	let region = ground.get_terrain_data().expect("지형 자료").borrow_mut().paint_holes(&TerrainBrush::new(22.0, 14.0, 4.0), true);
+	ground.update_terrain_holes_in(&gl, region.expect("바뀐 칸")).expect("구멍");
+	synchronize(&mut line_list, "holed", &scene, &mut world, &mut scene_physics, &mut navigation);
+	write_navigation(&mut line_list, "holed", &mut navigation);
+
 	// 프리팹의 원본 바꾸기.
 	let hut_text = String::from_utf8(read_fixture_file("hut.scene3d.json").expect("프리팹")).expect("글").replacen("\"width\": 3,", "\"width\": 4,", 1);
 	scene.reload_prefab(&gl, "hut.scene3d.json", Some(hut_text.as_bytes())).expect("프리팹");

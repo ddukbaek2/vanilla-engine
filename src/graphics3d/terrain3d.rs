@@ -8,10 +8,12 @@
 //! - 재질: set_material 에 TerrainMaterial(PBR)이나 TerrainToonMaterial(툰)을 준다. 무게 그림과 노멀 그림은 지형이 쥐고 재질이 읽는다. 다른 재질은 그리기 꼴로 주면 되지만 텍스처 좌표는 없다.
 //!   노멀 그림은 가장 고운 단계의 노멀이라 단계가 바뀌어도 음영이 튀지 않는다.
 //! - 편집: TerrainData 의 편집 함수가 돌려준 네모를 update_heights_in 이나 update_weights_in 에 넘기면 닿는 조각의 닿는 줄만 다시 올린다.
+//! - 구멍: 뚫린 칸의 삼각형을 번호에서 뺀다. 구멍이 있는 조각만 제 번호를 따로 쥐고, 구멍의 모양이 멀어져도 그대로이게 그 조각과 맞닿은 네 조각은 늘 가장 고운 단계로 그린다.
+//!   번호에 없으니 그림자, 깊이, 바깥선에서도 뚫려 있다. 고친 구멍은 update_holes_in 에 넘긴다.
 //! - 자리: 지형은 옮길 수만 있고 돌리거나 늘리지 않는다. (유니티 Terrain 과 같다) set_position 은 격자의 첫 점(모서리)이 놓일 월드 자리다.
 //! - TerrainData 는 쥐지 않는다. 읽는 함수와 고치는 함수에 지은 때와 같은 자료를 준다. (격자의 점 수와 크기가 같아야 한다)
 //! - 원본과 다른 것: GL 컨텍스트를 함수마다 받는다. 원본의 setDrawOption 은 add_to_draw_queue 의 꼴(ToonDrawOptions) 인자다.
-//!   원본의 updateHeights(자료, 네모)와 updateWeights(자료, 네모)는 update_heights_in 과 update_weights_in 이고, 네모를 주지 않는 것이 update_heights 와 update_weights 다.
+//!   원본의 updateHeights(자료, 네모)와 updateWeights(자료, 네모)와 updateHoles(자료, 네모)는 update_heights_in 과 update_weights_in 과 update_holes_in 이고, 네모를 주지 않는 것이 update_heights 와 update_weights 와 update_holes 다.
 //!   노멀 그림은 RG16F 대신 RGBA16F 다. (그래픽 장치 층에 두 칸 실수 형식이 없다)
 //==============================================================================
 use crate::base::matrix4::Matrix4;
@@ -120,6 +122,20 @@ fn create_terrain_indices(patch_size: usize) -> TerrainIndices {
 		}
 	}
 	TerrainIndices { indices, starts, counts, level_count }
+}
+
+//==============================================================================
+/// 구멍이 있는 조각의 번호 짓기. (가장 고운 단계의 칸에서 뚫린 것을 뺀 것, holes 는 조각의 칸마다 하나로 줄 차례이고 뚫렸으면 1)
+//==============================================================================
+fn create_terrain_hole_indices(patch_size: usize, holes: &[u8]) -> Vec<u16> {
+	let point_count = patch_size + 1;
+	let mut indices = Vec::new();
+	for (cell, _) in holes.iter().enumerate().filter(|(_, hole)| **hole == 0) {
+		let first = cell / patch_size * point_count + cell % patch_size;
+		let last = first + point_count + 1;
+		indices.extend([first, first + point_count, last, first, last, first + 1].map(|point| point as u16));
+	}
+	indices
 }
 
 //==============================================================================
@@ -292,7 +308,7 @@ type TerrainBeforeDraw = Box<dyn Fn(&ShaderProgram, &GlContext, ToonProgramKind)
 /// 조각 하나.
 //==============================================================================
 struct TerrainPatch {
-	/// 몸만 있는 메시. (번호는 모든 조각이 나눠 쓴다)
+	/// 몸만 있는 메시. (번호는 구멍이 없는 모든 조각이 나눠 쓴다)
 	mesh: ToonMesh,
 	/// 꼭짓점 버퍼.
 	vertex_buffer: GlBuffer,
@@ -308,6 +324,10 @@ struct TerrainPatch {
 	level: Cell<usize>,
 	/// 이웃이 거친 가장자리의 비트.
 	edge_mask: Cell<usize>,
+	/// 구멍이 있는 조각의 제 번호와 그 수. (없으면 None, 모두 뚫려 번호가 없으면 수가 0)
+	hole_indices: Option<(GlBuffer, usize)>,
+	/// 늘 가장 고운 단계로 그릴지. (이 조각이나 맞닿은 조각에 구멍이 있다)
+	is_finest: bool,
 }
 
 //==============================================================================
@@ -355,6 +375,8 @@ pub struct Terrain3D {
 	position: Vector3,
 	index_starts: Vec<u32>,
 	index_counts: Vec<u32>,
+	/// 나눠 쓰는 번호의 수. (모든 단계)
+	index_count: usize,
 	index_buffer: GlBuffer,
 	constant_attribute_buffer: GlBuffer,
 	patch_list: Vec<TerrainPatch>,
@@ -433,6 +455,7 @@ impl Terrain3D {
 			position: Vector3::zero(),
 			index_starts: index_ranges.starts,
 			index_counts: index_ranges.counts,
+			index_count: index_ranges.indices.len(),
 			index_buffer,
 			constant_attribute_buffer,
 			patch_list: Vec::with_capacity(patch_count * patch_count),
@@ -449,11 +472,12 @@ impl Terrain3D {
 		terrain.set_pixel_error(options.pixel_error);
 		for row in 0..patch_count {
 			for column in 0..patch_count {
-				let patch = terrain.create_patch(gl, terrain_data, column, row, index_ranges.indices.len())?;
+				let patch = terrain.create_patch(gl, terrain_data, column, row)?;
 				terrain.patch_list.push(patch);
 				terrain.update_patch_bounds(terrain_data, row * patch_count + column);
 			}
 		}
+		terrain.update_holes(gl, terrain_data)?;
 		terrain.upload_normals(gl, terrain_data, 0, 0, cell_count, cell_count);
 		Ok(terrain)
 	}
@@ -461,16 +485,24 @@ impl Terrain3D {
 	//==============================================================================
 	/// 조각 하나 짓기. (경계와 어긋남은 뒤에 잰다)
 	//==============================================================================
-	fn create_patch(&mut self, gl: &GlContext, terrain_data: &TerrainData, column: usize, row: usize, index_count: usize) -> Result<TerrainPatch, String> {
+	fn create_patch(&mut self, gl: &GlContext, terrain_data: &TerrainData, column: usize, row: usize) -> Result<TerrainPatch, String> {
 		self.write_patch_vertices(terrain_data, column, row, 0, self.patch_size);
 		let vertex_buffer = gl.create_device_buffer(&BufferDescriptor::new_filled("TerrainPatch", BufferKind::Vertex, BufferUpdate::Rarely, float_slice_to_bytes(&self.vertex_data)))?;
+		let mesh = self.create_patch_mesh(gl, vertex_buffer, self.index_buffer, self.index_count)?;
+		Ok(TerrainPatch { mesh, vertex_buffer, column, row, minimum_height: 0.0, maximum_height: 0.0, level: Cell::new(0), edge_mask: Cell::new(0), hole_indices: None, is_finest: false })
+	}
+
+	//==============================================================================
+	/// 조각의 꼭짓점과 번호를 이은 메시 짓기. (번호는 나눠 쓰는 것이나 구멍이 있는 조각의 것)
+	//==============================================================================
+	fn create_patch_mesh(&self, gl: &GlContext, vertex_buffer: GlBuffer, index_buffer: GlBuffer, index_count: usize) -> Result<ToonMesh, String> {
 		let mut vertex_input = VertexInputBuilder::new();
 		// 자리는 0, 노멀은 1 번 어트리뷰트다. 나머지는 값 하나짜리 버퍼에서 읽는다.
 		vertex_input.add_buffer(vertex_buffer, VERTEX_FLOAT_COUNT * 4, false, [(0, VertexFormat::Float3, 0), (1, VertexFormat::Float3, 12)]);
 		add_constant_attributes(&mut vertex_input, self.constant_attribute_buffer, None, false);
-		vertex_input.set_index(self.index_buffer, IndexFormat::Uint16);
+		vertex_input.set_index(index_buffer, IndexFormat::Uint16);
 		let body_vertex_array = gl.create_device_vertex_input(&vertex_input.get_descriptor())?;
-		let mesh = ToonMesh {
+		Ok(ToonMesh {
 			mesh_id: NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed),
 			body_vertex_array,
 			// 모든 단계의 번호. (그릴 범위는 담을 때의 index_start 와 index_count)
@@ -488,7 +520,7 @@ impl Terrain3D {
 			vertex_data_copy: RefCell::new(None),
 			skin_buffer: None,
 			uv_buffer: None,
-			body_index_buffer: self.index_buffer,
+			body_index_buffer: index_buffer,
 			outline_buffer: None,
 			outline_skin_buffer: None,
 			outline_color_buffer: Cell::new(None),
@@ -509,8 +541,7 @@ impl Terrain3D {
 			drawable_input: None,
 			has_vertex_color: false,
 			is_pose_mirrored: false,
-		};
-		Ok(TerrainPatch { mesh, vertex_buffer, column, row, minimum_height: 0.0, maximum_height: 0.0, level: Cell::new(0), edge_mask: Cell::new(0) })
+		})
 	}
 
 	//==============================================================================
@@ -611,6 +642,110 @@ impl Terrain3D {
 		}
 		self.upload_normals(gl, terrain_data, first_column, first_row, last_column, last_row);
 		updated_count
+	}
+
+	//==============================================================================
+	/// 구멍 전체를 다시 올리기. (원본 updateHoles 에 네모를 주지 않은 것)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `terrain_data`: 지은 때와 같은 지형 자료.
+	///
+	/// # 돌려줌
+	/// 번호를 다시 지은 조각 수. 버퍼를 짓지 못하면 Err(까닭).
+	//==============================================================================
+	pub fn update_holes(&mut self, gl: &GlContext, terrain_data: &TerrainData) -> Result<usize, String> {
+		self.update_holes_in(gl, terrain_data, TerrainRegion { column: 0, row: 0, column_count: self.resolution - 1, row_count: self.resolution - 1 })
+	}
+
+	//==============================================================================
+	/// 바뀐 구멍 올리기. (네모에 닿는 조각의 번호를 다시 짓는다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `terrain_data`: 지은 때와 같은 지형 자료. (격자의 점 수가 다르면 하지 않는다)
+	/// - `region`: 바뀐 칸의 네모. (paint_holes, set_hole, write_holes 가 돌려준 것)
+	///
+	/// # 돌려줌
+	/// 번호를 다시 지은 조각 수. 버퍼를 짓지 못하면 Err(까닭). (그 조각은 앞의 모습 그대로다)
+	///
+	/// # 예제
+	/// 지하로 들어가는 구멍 뚫기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, Terrain3D, TerrainBrush, TerrainData};
+	///
+	/// fn open_cave(gl: &GlContext, terrain: &mut Terrain3D, terrain_data: &mut TerrainData) -> Result<(), String> {
+	/// 	if let Some(region) = terrain_data.paint_holes(&TerrainBrush::new(32.0, 32.0, 3.0), true) {
+	/// 		terrain.update_holes_in(gl, terrain_data, region)?;
+	/// 	}
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn update_holes_in(&mut self, gl: &GlContext, terrain_data: &TerrainData, region: TerrainRegion) -> Result<usize, String> {
+		if terrain_data.get_resolution() != self.resolution {
+			return Ok(0);
+		}
+		let patch_size = self.patch_size;
+		let mut updated_count = 0;
+		for patch_index in 0..self.patch_list.len() {
+			let patch = &self.patch_list[patch_index];
+			let cells = TerrainRegion { column: patch.column * patch_size, row: patch.row * patch_size, column_count: patch_size, row_count: patch_size };
+			if region.column + region.column_count <= cells.column || region.column >= cells.column + patch_size || region.row + region.row_count <= cells.row || region.row >= cells.row + patch_size {
+				continue;
+			}
+			let holes = if terrain_data.has_holes() { Some(terrain_data.read_holes(cells)).filter(|holes| holes.contains(&1)) } else { None };
+			if holes.is_some() || patch.hole_indices.is_some() {
+				self.update_patch_holes(gl, patch_index, holes.as_deref())?;
+				updated_count += 1;
+			}
+		}
+		let patch_count = self.patch_count;
+		let has_hole: Vec<bool> = self.patch_list.iter().map(|patch| patch.hole_indices.is_some()).collect();
+		for (index, patch) in self.patch_list.iter_mut().enumerate() {
+			patch.is_finest = has_hole[index]
+				|| (patch.column > 0 && has_hole[index - 1])
+				|| (patch.column + 1 < patch_count && has_hole[index + 1])
+				|| (patch.row > 0 && has_hole[index - patch_count])
+				|| (patch.row + 1 < patch_count && has_hole[index + patch_count]);
+		}
+		Ok(updated_count)
+	}
+
+	//==============================================================================
+	/// 조각 하나의 구멍 올리기. (구멍이 있으면 제 번호로, 없어졌으면 나눠 쓰는 번호로)
+	//==============================================================================
+	fn update_patch_holes(&mut self, gl: &GlContext, patch_index: usize, holes: Option<&[u8]>) -> Result<(), String> {
+		let vertex_buffer = self.patch_list[patch_index].vertex_buffer;
+		let (hole_indices, mut mesh) = match holes {
+			Some(holes) => {
+				let indices = create_terrain_hole_indices(self.patch_size, holes);
+				// 모두 뚫린 조각은 그리지 않지만 빈 버퍼는 지을 수 없어 하나를 채운다.
+				let index_bytes: Vec<u8> = if indices.is_empty() { vec![0; 2] } else { indices.iter().flat_map(|index| index.to_ne_bytes()).collect() };
+				let index_buffer = gl.create_device_buffer(&BufferDescriptor::new_filled("TerrainHoleIndices", BufferKind::Index, BufferUpdate::Rarely, &index_bytes))?;
+				match self.create_patch_mesh(gl, vertex_buffer, index_buffer, indices.len()) {
+					Ok(mesh) => (Some((index_buffer, indices.len())), mesh),
+					Err(error) => {
+						gl.delete_device_buffer(index_buffer);
+						return Err(error);
+					}
+				}
+			}
+			None => (None, self.create_patch_mesh(gl, vertex_buffer, self.index_buffer, self.index_count)?),
+		};
+		let patch = &mut self.patch_list[patch_index];
+		mesh.bounding_center = patch.mesh.bounding_center;
+		mesh.bounding_radius = patch.mesh.bounding_radius;
+		gl.delete_device_vertex_input(patch.mesh.body_vertex_array);
+		if let Some((index_buffer, _)) = patch.hole_indices {
+			gl.delete_device_buffer(index_buffer);
+		}
+		patch.mesh = mesh;
+		patch.hole_indices = hole_indices;
+		// 맞닿은 조각도 가장 고운 단계라 이웃에 맞출 가장자리가 없다. (구멍이 없어지면 다음 select_levels 가 다시 고른다)
+		patch.level.set(0);
+		patch.edge_mask.set(0);
+		Ok(())
 	}
 
 	//==============================================================================
@@ -832,7 +967,18 @@ impl Terrain3D {
 	/// 삼각형 수.
 	//==============================================================================
 	pub fn get_triangle_count(&self) -> usize {
-		self.patch_list.iter().map(|patch| self.index_counts[patch.level.get() * EDGE_COMBINATION_COUNT + patch.edge_mask.get()] as usize).sum::<usize>() / 3
+		self.patch_list.iter().map(|patch| self.read_patch_range(patch).1).sum::<usize>() / 3
+	}
+
+	//==============================================================================
+	/// 조각이 지금 그릴 번호의 시작과 수. (구멍이 있으면 제 번호 모두)
+	//==============================================================================
+	fn read_patch_range(&self, patch: &TerrainPatch) -> (usize, usize) {
+		if let Some((_, index_count)) = patch.hole_indices {
+			return (0, index_count);
+		}
+		let range = patch.level.get() * EDGE_COMBINATION_COUNT + patch.edge_mask.get();
+		(self.index_starts[range] as usize, self.index_counts[range] as usize)
 	}
 
 	//==============================================================================
@@ -888,7 +1034,7 @@ impl Terrain3D {
 			let distance_y = read_axis_distance(eye_y, patch.minimum_height, patch.maximum_height);
 			let distance_z = read_axis_distance(eye_z, patch.row as f64 * patch_depth, (patch.row + 1) as f64 * patch_depth);
 			let distance = if is_orthographic { 1.0 } else { (distance_x * distance_x + distance_y * distance_y + distance_z * distance_z).sqrt() };
-			let mut level = self.level_count - 1;
+			let mut level = if patch.is_finest { 0 } else { self.level_count - 1 };
 			while level > 0 && errors[level] * projection_scale > self.pixel_error * distance {
 				level -= 1;
 			}
@@ -934,12 +1080,15 @@ impl Terrain3D {
 		}
 		let model_matrix = Matrix4::create_translation(self.position.x, self.position.y, self.position.z);
 		for patch in &self.patch_list {
-			let level = patch.level.get();
-			let range = level * EDGE_COMBINATION_COUNT + patch.edge_mask.get();
-			patch_options.index_start = self.index_starts[range] as _;
-			patch_options.index_count = self.index_counts[range] as _;
+			let (index_start, index_count) = self.read_patch_range(patch);
+			if index_count == 0 {
+				// 모두 뚫린 조각은 그릴 것이 없다.
+				continue;
+			}
+			patch_options.index_start = index_start as _;
+			patch_options.index_count = index_count as _;
 			if self.is_level_colored {
-				patch_options.tint_color = LEVEL_COLORS[level.min(LEVEL_COLORS.len() - 1)];
+				patch_options.tint_color = LEVEL_COLORS[patch.level.get().min(LEVEL_COLORS.len() - 1)];
 			}
 			draw_queue.add_mesh(&patch.mesh, &model_matrix, patch_options);
 		}
@@ -1025,6 +1174,9 @@ impl Terrain3D {
 		for patch in &self.patch_list {
 			gl.delete_device_vertex_input(patch.mesh.body_vertex_array);
 			gl.delete_device_buffer(patch.vertex_buffer);
+			if let Some((index_buffer, _)) = patch.hole_indices {
+				gl.delete_device_buffer(index_buffer);
+			}
 		}
 		gl.delete_device_buffer(self.index_buffer);
 		gl.delete_device_buffer(self.constant_attribute_buffer);
@@ -1088,6 +1240,19 @@ mod tests {
 			}
 		}
 		(points.into_iter().collect(), length)
+	}
+
+	#[test]
+	fn hole_indices_leave_out_the_open_cells() {
+		let ranges = create_terrain_indices(PATCH_SIZE);
+		let finest = &ranges.indices[..ranges.counts[0] as usize];
+		let mut holes = vec![0u8; PATCH_SIZE * PATCH_SIZE];
+		assert_eq!(create_terrain_hole_indices(PATCH_SIZE, &holes), finest);
+		holes[3 * PATCH_SIZE + 5] = 1;
+		let start = (3 * PATCH_SIZE + 5) * 6;
+		assert_eq!(create_terrain_hole_indices(PATCH_SIZE, &holes), [&finest[..start], &finest[start + 6..]].concat());
+		holes.fill(1);
+		assert!(create_terrain_hole_indices(PATCH_SIZE, &holes).is_empty());
 	}
 
 	#[test]
@@ -1259,6 +1424,13 @@ pub(crate) mod gltests {
 	}
 
 	//==============================================================================
+	/// 바탕 색(자홍) 화소 수.
+	//==============================================================================
+	fn count_background(pixels: &[u8]) -> usize {
+		pixels.chunks_exact(4).filter(|texel| texel[..3] == [255, 0, 255]).count()
+	}
+
+	//==============================================================================
 	/// 모든 조각의 단계.
 	//==============================================================================
 	fn read_levels(terrain: &Terrain3D) -> Vec<usize> {
@@ -1281,7 +1453,7 @@ pub(crate) mod gltests {
 		let mut used_levels = std::collections::BTreeSet::new();
 		for (eye, look) in [([128.0, 160.0, 128.0], [128.0, 0.0, 128.0]), ([60.0, 90.0, 90.0], [110.0, 0.0, 110.0]), ([200.0, 45.0, 128.0], [150.0, 0.0, 120.0]), ([30.0, 60.0, 30.0], [70.0, 0.0, 70.0])] {
 			let pixels = screen.draw_terrain(&mut renderer, &create_camera(eye, look, std::f64::consts::FRAC_PI_4), &terrain, None, ToonDrawOptions::default());
-			assert_eq!(pixels.chunks_exact(4).filter(|texel| texel[..3] == [255, 0, 255]).count(), 0, "틈으로 바탕이 보인다 {eye:?}");
+			assert_eq!(count_background(&pixels), 0, "틈으로 바탕이 보인다 {eye:?}");
 			let levels: std::collections::BTreeSet<usize> = read_levels(&terrain).into_iter().collect();
 			assert!(levels.len() >= 2, "단계가 섞이지 않았다 {eye:?}");
 			used_levels.extend(levels);
@@ -1370,6 +1542,44 @@ pub(crate) mod gltests {
 		assert_eq!(hit.position.y, world_height);
 		draw(&mut renderer, &create_camera([64.0, 70.0, 500.0], [64.0, 70.0, 900.0], std::f64::consts::FRAC_PI_3), &fresh_terrain, false);
 		assert_eq!(renderer.get_frame_statistics().drawn_object_count, 0, "등진 지형은 그리지 않는다");
+		terrain.destroy(gl);
+		fresh_terrain.destroy(gl);
+	}
+
+	//==============================================================================
+	/// 구멍: 뚫린 넓이, 단계, 새로 지은 지형과의 견주기, 모두 뚫린 조각, 메우기, 그림자. (원본 terrain3dchrome.test.mjs 의 5 번과 같은 값)
+	//==============================================================================
+	#[test]
+	fn holes_open_the_drawn_ground() {
+		let context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트");
+		crate::core::glstatecache::attach(&context);
+		let gl: &GlContext = &context;
+		let screen = Screen::new(gl, 320, 240);
+		let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+		renderer.set_light([-0.8, -0.5, -0.3], [1.0; 3], [0.3; 3], [0.3; 3]);
+		let mut hole_data = TerrainData::create(&TerrainDataOptions::default()).unwrap();
+		let terrain_options = Terrain3DOptions { patch_size: 32, pixel_error: 8.0, ..Terrain3DOptions::default() };
+		let mut terrain = Terrain3D::new(gl, &hole_data, &terrain_options).unwrap();
+		let camera = create_camera([64.0, 60.0, 64.0], [64.0, 0.0, 64.0], std::f64::consts::FRAC_PI_3);
+		let draw = |renderer: &mut ToonRenderer, terrain: &Terrain3D| screen.draw_terrain(renderer, &camera, terrain, None, ToonDrawOptions::default());
+		let solid_pixels = draw(&mut renderer, &terrain);
+		assert_eq!(count_background(&solid_pixels), 0);
+		let region = hole_data.paint_holes(&create_brush(64.0, 64.0, 6.0, 1.0, 0.5), true).unwrap();
+		assert_eq!(terrain.update_holes_in(gl, &hole_data, region), Ok(4), "네 조각이 만나는 곳의 구멍");
+		let hole_pixels = draw(&mut renderer, &terrain);
+		assert_eq!(count_background(&hole_pixels), 1344, "뚫린 넓이");
+		terrain.select_levels(&create_camera([64.0, 3000.0, 64.0], [64.0, 0.0, 64.0], std::f64::consts::FRAC_PI_3), 240.0);
+		assert_eq!([(1, 1), (0, 1), (0, 0)].map(|(column, row)| terrain.get_patch_level(column, row)), [Some(0), Some(0), Some(1)]);
+		let mut fresh_terrain = Terrain3D::new(gl, &hole_data, &terrain_options).unwrap();
+		assert_eq!(count_different(&hole_pixels, &draw(&mut renderer, &fresh_terrain)), 0, "뚫은 지형은 새로 지은 지형과 같은 화면");
+		// 조각 하나를 모두 뚫은 것.
+		hole_data.write_holes(TerrainRegion { column: 32, row: 32, column_count: 32, row_count: 32 }, &[1; 1024]);
+		fresh_terrain.update_holes(gl, &hole_data).unwrap();
+		draw(&mut renderer, &fresh_terrain);
+		assert_eq!(renderer.get_frame_statistics().drawn_object_count, 15, "모두 뚫린 조각은 그리지 않는다");
+		hole_data.write_holes(TerrainRegion { column: 0, row: 0, column_count: 128, row_count: 128 }, &[0; 128 * 128]);
+		assert_eq!(terrain.update_holes(gl, &hole_data), Ok(4), "메운 조각");
+		assert_eq!(count_different(&solid_pixels, &draw(&mut renderer, &terrain)), 0, "메우면 처음 화면");
 		terrain.destroy(gl);
 		fresh_terrain.destroy(gl);
 	}
