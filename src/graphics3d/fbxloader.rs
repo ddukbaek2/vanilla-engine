@@ -2553,7 +2553,7 @@ fn read_fbx_object_name(fbx_name: &str) -> String {
 //==============================================================================
 /// Properties70 레코드의 벡터 값 읽기. (P: 이름, 타입, 레이블, 플래그, x, y, z, 모자라면 None)
 //==============================================================================
-fn read_property_vector(property_record: &FbxNodeRecord) -> Option<[f64; 3]> {
+pub(super) fn read_property_vector(property_record: &FbxNodeRecord) -> Option<[f64; 3]> {
 	let x = property_record.get_property(4)?.as_number()?;
 	let y = property_record.get_property(5)?.as_number()?;
 	let z = property_record.get_property(6)?.as_number()?;
@@ -2632,7 +2632,7 @@ fn read_float64(file_bytes: &[u8], offset: usize) -> Result<f64, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use crate::graphics3d::skinnedmodel::SkinnedModel;
 	use std::io::Write;
@@ -2647,7 +2647,7 @@ mod tests {
 	//==============================================================================
 	/// 시험용 노드 레코드. (이름 + 인코딩된 프로퍼티 + 자식)
 	//==============================================================================
-	struct TestNode {
+	pub(crate) struct TestNode {
 		name: String,
 		property_bytes_list: Vec<Vec<u8>>,
 		children: Vec<TestNode>,
@@ -2656,7 +2656,7 @@ mod tests {
 	//==============================================================================
 	/// 시험용 노드 만들기.
 	//==============================================================================
-	fn test_node(name: &str, property_bytes_list: Vec<Vec<u8>>, children: Vec<TestNode>) -> TestNode {
+	pub(crate) fn test_node(name: &str, property_bytes_list: Vec<Vec<u8>>, children: Vec<TestNode>) -> TestNode {
 		TestNode {
 			name: name.to_string(),
 			property_bytes_list,
@@ -2667,7 +2667,7 @@ mod tests {
 	//==============================================================================
 	/// 노드 레코드 인코딩. (7.4 형식 32비트 오프셋, start_offset 은 파일 안 절대 위치)
 	//==============================================================================
-	fn encode_node(node: &TestNode, start_offset: usize) -> Vec<u8> {
+	pub(crate) fn encode_node(node: &TestNode, start_offset: usize) -> Vec<u8> {
 		let property_bytes: Vec<u8> = node.property_bytes_list.concat();
 		let header_length = 13 + node.name.len();
 		let mut child_bytes = Vec::new();
@@ -2695,7 +2695,7 @@ mod tests {
 	//==============================================================================
 	/// 프로퍼티 인코딩: 64비트 정수.
 	//==============================================================================
-	fn property_long(value: i64) -> Vec<u8> {
+	pub(crate) fn property_long(value: i64) -> Vec<u8> {
 		let mut bytes = vec![b'L'];
 		bytes.extend_from_slice(&value.to_le_bytes());
 		bytes
@@ -2704,7 +2704,7 @@ mod tests {
 	//==============================================================================
 	/// 프로퍼티 인코딩: 문자열.
 	//==============================================================================
-	fn property_string(value: &str) -> Vec<u8> {
+	pub(crate) fn property_string(value: &str) -> Vec<u8> {
 		let mut bytes = vec![b'S'];
 		bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
 		bytes.extend_from_slice(value.as_bytes());
@@ -2714,7 +2714,7 @@ mod tests {
 	//==============================================================================
 	/// 프로퍼티 인코딩: 64비트 실수.
 	//==============================================================================
-	fn property_double(value: f64) -> Vec<u8> {
+	pub(crate) fn property_double(value: f64) -> Vec<u8> {
 		let mut bytes = vec![b'D'];
 		bytes.extend_from_slice(&value.to_le_bytes());
 		bytes
@@ -2723,7 +2723,7 @@ mod tests {
 	//==============================================================================
 	/// 프로퍼티 인코딩: 배열. (원소 바이트, 압축이면 zlib deflate)
 	//==============================================================================
-	fn property_array(type_code: u8, element_bytes: Vec<u8>, element_count: usize, is_compressed: bool) -> Vec<u8> {
+	pub(crate) fn property_array(type_code: u8, element_bytes: Vec<u8>, element_count: usize, is_compressed: bool) -> Vec<u8> {
 		let mut bytes = vec![type_code];
 		bytes.extend_from_slice(&(element_count as u32).to_le_bytes());
 		if is_compressed {
@@ -2745,28 +2745,28 @@ mod tests {
 	//==============================================================================
 	/// 프로퍼티 인코딩: 64비트 실수 배열.
 	//==============================================================================
-	fn property_double_array(values: &[f64], is_compressed: bool) -> Vec<u8> {
+	pub(crate) fn property_double_array(values: &[f64], is_compressed: bool) -> Vec<u8> {
 		property_array(b'd', values.iter().flat_map(|value| value.to_le_bytes()).collect(), values.len(), is_compressed)
 	}
 
 	//==============================================================================
 	/// 프로퍼티 인코딩: 32비트 정수 배열.
 	//==============================================================================
-	fn property_integer_array(values: &[i32]) -> Vec<u8> {
+	pub(crate) fn property_integer_array(values: &[i32]) -> Vec<u8> {
 		property_array(b'i', values.iter().flat_map(|value| value.to_le_bytes()).collect(), values.len(), false)
 	}
 
 	//==============================================================================
 	/// 문자열 하나를 가진 자식 노드.
 	//==============================================================================
-	fn string_node(name: &str, value: &str) -> TestNode {
+	pub(crate) fn string_node(name: &str, value: &str) -> TestNode {
 		test_node(name, vec![property_string(value)], Vec::new())
 	}
 
 	//==============================================================================
 	/// 커넥션 노드. (OP 면 프로퍼티 이름까지)
 	//==============================================================================
-	fn connection_node(connection_type: &str, source_id: i64, destination_id: i64, property_name: Option<&str>) -> TestNode {
+	pub(crate) fn connection_node(connection_type: &str, source_id: i64, destination_id: i64, property_name: Option<&str>) -> TestNode {
 		let mut property_bytes_list = vec![property_string(connection_type), property_long(source_id), property_long(destination_id)];
 		if let Some(property_name) = property_name {
 			property_bytes_list.push(property_string(property_name));
