@@ -22488,5 +22488,12 @@
 	"몸의 수. (뿌리기는 심은 칸마다 하나)": "The number of bodies. (foliage has one for each foliage cell)",
 	"넣은 모양의 수 반환.": "Returns the number of shapes put in.",
 	"모양의 수. (심은 것은 하나마다 하나)": "The number of shapes. (foliage has one for each instance)",
-	"넣은 몸을 모두 빼기. (씬과 세계는 그대로다)": "Removes all the bodies that were put in. (the scene and the world stay as they are)"
+	"넣은 몸을 모두 빼기. (씬과 세계는 그대로다)": "Removes all the bodies that were put in. (the scene and the world stay as they are)",
+	"코너별 노멀. (코너마다 3개, 노멀 레이어가 없으면 면의 노멀)": "The normal of each corner. (3 per corner, the face normal if there is no normal layer)",
+	"지은 텍스처와 이 묶음의 재질로 지은 프로그램 지우기. (그리기 꼴은 더 쓰지 않는다, 프로그램은 렌더러가 다음 프레임을 시작할 때 지운다)": "Deletes the created textures and the programs built for the materials of this set. (do not use the draw options any more, the renderer deletes the programs when it starts the next frame)",
+	"바뀐 네모. (밖이거나 f32 로 담을 수 있는 유한한 수가 아니면 None)": "The changed rectangle. (None if it is outside or the height is not a finite number that fits in f32)",
+	"바뀐 네모. (격자를 벗어나거나 수가 모자라거나 유한한 수가 아닌 높이가 있으면 쓰지 않고 None)": "The changed rectangle. (None without writing anything if it goes outside the grid, there are too few numbers, or a height is not finite)",
+	"자리와 돌림을 바로 옮기기. (순간 이동, 몸과 닿아 있던 몸을 깨운다)": "Moves the position and rotation at once. (a teleport, it wakes the body and the bodies that were touching it)",
+	"지난 걸음의 닿기 끝 사건 목록. (걸음 사이에 모양을 없애 끝난 것은 그다음 걸음의 목록에 든다)": "The list of contact end events of the last step. (when a shape is removed between steps, its end event is in the list of the following step)",
+	"지난 걸음의 센서 나감 사건 목록. (걸음 사이에 센서나 모양을 없애 나간 것은 그다음 걸음의 목록에 든다)": "The list of sensor end events of the last step. (when a sensor or shape is removed between steps, its end event is in the list of the following step)"
 }
