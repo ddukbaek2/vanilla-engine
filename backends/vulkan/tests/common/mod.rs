@@ -198,8 +198,8 @@ pub fn create_device() -> VulkanDevice {
 }
 
 //==============================================================================
-/// 꾸러미 없이 짓는 장치.
+/// 꾸러미 없이 짓는 장치. (Vulkan 의 드라이버가 없는 기계면 건너뛴다고 적고 None)
 //==============================================================================
-pub fn create_bare_device() -> VulkanDevice {
-	VulkanDevice::new_with_library(ShaderPackLibrary::new_with_baker(ShaderTarget::Spirv, None, std::env::temp_dir())).expect("Vulkan 장치")
+pub fn open_bare_device() -> Option<VulkanDevice> {
+	VulkanDevice::new_with_library(ShaderPackLibrary::new_with_baker(ShaderTarget::Spirv, None, std::env::temp_dir())).map_err(|error| skip(&error)).ok()
 }

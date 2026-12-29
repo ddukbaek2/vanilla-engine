@@ -514,6 +514,8 @@ mod checks {
 	//==============================================================================
 	pub fn run() {
 		let _turn = common::take_turn();
+		// 끼운 장치를 보는 시험이라 OpenGL 로 그리라는 환경 변수를 듣지 않는다.
+		std::env::remove_var("VANILLA_GRAPHICS_DEVICE");
 		let is_visible = is_enabled("VANILLA_WINDOW_TEST_VISIBLE");
 		if std::env::args().any(|argument| argument == "lose") {
 			return run_losing_engine(is_visible);

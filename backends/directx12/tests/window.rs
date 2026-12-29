@@ -424,6 +424,8 @@ mod checks {
 	/// 시작. (엔진이 창을 지으면 받은 창으로 확인하고, 할 수 있으면 그 창에 장치를 끼워 엔진을 돌린다)
 	//==============================================================================
 	pub fn run() {
+		// 끼운 장치를 보는 시험이라 OpenGL 로 그리라는 환경 변수를 듣지 않는다.
+		std::env::remove_var("VANILLA_GRAPHICS_DEVICE");
 		let is_visible = is_enabled("VANILLA_WINDOW_TEST_VISIBLE");
 		if std::env::args().any(|argument| argument == "lose") {
 			return run_losing_engine(is_visible);

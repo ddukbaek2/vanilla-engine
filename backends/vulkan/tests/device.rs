@@ -207,7 +207,9 @@ fn packed_pipelines_are_ready_before_the_first_draw() {
 #[test]
 fn errors_name_the_reason() {
 	let _turn = take_turn();
-	let bare = create_bare_device();
+	let Some(bare) = open_bare_device() else {
+		return;
+	};
 	let describe = |is_deferred| ProgramDescriptor { label: "없는 프로그램", vertex_source: VERTEX_SOURCE, fragment_source: COLOR_SOURCE, attribute_locations: &[], uniform_blocks: &[], is_deferred };
 	let error = bare.create_program(&describe(false)).expect_err("꾸러미가 없다");
 	println!("꾸러미가 없을 때: {}", error);
@@ -655,7 +657,9 @@ fn partial_writes_keep_the_rest() {
 #[test]
 fn limits_and_format_supports_cover_the_engine() {
 	let _turn = take_turn();
-	let device = create_bare_device();
+	let Some(device) = open_bare_device() else {
+		return;
+	};
 	let limits = device.get_limits();
 	println!("{} {:?}", device.get_adapter_name(), limits);
 	assert!(limits.maximum_texture_size >= 16384 && limits.maximum_fragment_samplers >= 16 && limits.maximum_color_attachments >= 8 && limits.maximum_uniform_block_bytes >= 65536 && limits.maximum_sample_count >= 4 && limits.uniform_offset_alignment <= 256);

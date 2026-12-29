@@ -47,10 +47,13 @@
 //! vanilla-engine-directx12 = { path = "../vanilla-engine/backends/directx12" }
 //! ```
 //! ```rust,no_run
+//! # #[cfg(target_os = "windows")]
+//! # {
 //! // Call this before Engine::new, on the main thread.
 //! #[cfg(target_os = "windows")]
 //! vanilla_directx12::install();
 //! let engine = vanilla::Engine::new(vanilla::EngineConfiguration::new());
+//! # }
 //! ```
 //! 셰이더는 실행 중에 컴파일하지 않고 구운 꾸러미에서 찾는다.
 //! - 출시하는 게임: 게임을 OpenGL 로 돌리며 `VANILLA_SHADER_RECORD_PATH=<폴더>` 로 셰이더와 파이프라인을 적고, tools/shaderbaker 로 `shaders.shaderpack` 을 구워(`--target dxil`) 실행 파일 옆에 둔다. (찾는 차례는 `ShaderPackLibrary::find_installed`)

@@ -304,6 +304,8 @@ fn check_lost_device(request: &GraphicsDeviceRequest) {
 //==============================================================================
 #[cfg(target_os = "macos")]
 fn main() {
+	// 끼운 장치를 보는 시험이라 OpenGL 로 그리라는 환경 변수를 듣지 않는다.
+	std::env::remove_var("VANILLA_GRAPHICS_DEVICE");
 	// 찍기 모드는 창을 숨기고 독 아이콘과 포커스를 가져가지 않는다. (찍지는 않는다)
 	std::env::set_var("VANILLA_CAPTURE_PATH", std::env::temp_dir().join("vanilla-metal-window.png"));
 	let is_checked = std::rc::Rc::new(std::cell::Cell::new(false));
