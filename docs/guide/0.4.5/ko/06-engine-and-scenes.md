@@ -647,6 +647,35 @@ assert_eq!(engine.get_window_mode(), WindowMode::Windowed);
 assert!(!*is_fullscreen.borrow());
 ```
 
+## 배타 전체 화면
+
+`engine.set_exclusive_fullscreen(해상도)` 는 창이 있는 모니터의 해상도와 주사율을 바꾸고 화면을 혼자 씁니다. 고를 수 있는 것은 `engine.read_monitor_mode_list()` 가 `MonitorMode`(너비, 높이, 주사율)의 목록으로 줍니다. `None` 을 주거나 `set_window_mode(WindowMode::ExclusiveFullscreen)` 을 부르면 모니터의 지금 해상도를 씁니다.
+
+- 나올 때는 `set_window_mode` 에 `Windowed` 나 `Fullscreen` 을 줍니다. 모니터는 원래 해상도로 돌아오고, 게임이 끝날 때도 엔진이 돌려놓습니다.
+- 윈도우에서 다른 창으로 넘어가면(Alt+Tab) 모니터를 원래대로 돌리고 창을 접었다가, 돌아오면 고른 해상도로 다시 들어갑니다. 그동안에도 `get_window_mode()` 는 `ExclusiveFullscreen` 입니다.
+- 맥은 배타 전체 화면인 동안 다른 앱으로 넘어갈 수 없습니다. 운영체제의 제약이라, 맥에서는 경계 없는 전체 화면을 권합니다.
+- 리눅스는 X11 에서 됩니다. 다른 창으로 넘어가도 해상도는 그대로입니다. 웨이랜드와 웹에는 배타 전체 화면이 없어 경계 없는 전체 화면이 되고 `false` 를 돌려주며, 해상도 목록도 비어 있습니다. 비어 있으면 설정 화면에서 그 항목을 빼면 됩니다.
+- 모니터가 받지 않는 해상도를 주면 아무것도 바꾸지 않고 `false` 입니다.
+
+```rust
+use vanilla::{Engine, EngineConfiguration, WindowMode};
+
+let engine = Engine::new(EngineConfiguration::new());
+// The modes go from the largest resolution and the highest refresh rate down.
+for monitor_mode in engine.read_monitor_mode_list() {
+	println!("{} x {} at {:.2} Hz", monitor_mode.width, monitor_mode.height, monitor_mode.refresh_rate);
+}
+
+// Call this from a settings screen or a key handler.
+fn use_full_hd(engine: &Engine) {
+	let monitor_mode = engine.read_monitor_mode_list().into_iter().find(|monitor_mode| (monitor_mode.width, monitor_mode.height) == (1920, 1080));
+	if monitor_mode.is_none() || !engine.set_exclusive_fullscreen(monitor_mode) {
+		// The monitor or the platform has no such mode. Borderless fullscreen works everywhere.
+		engine.set_window_mode(WindowMode::Fullscreen);
+	}
+}
+```
+
 ## 창 크기와 모니터 크기
 
 - `set_window_size(너비, 높이)`: 창 안쪽 크기를 물리 화소로 바꿉니다. 받아들이면 `true` 입니다. 전체 화면 중, 너비나 높이가 0, 창이 없을 때, 그리고 웹(페이지가 브라우저 창 크기를 바꿀 수 없음)에서는 바꾸지 않고 `false` 입니다. 바뀐 크기는 창 크기 바뀜(씬의 `resize`)으로 들어옵니다.

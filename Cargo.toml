@@ -320,6 +320,11 @@ harness = false
 name = "externalplatform"
 harness = false
 
+# 창 방식 시험. (모니터의 해상도를 정말로 바꾸므로 VANILLA_DISPLAY_TEST=1 을 줄 때만 돈다)
+[[test]]
+name = "exclusivefullscreen"
+harness = false
+
 [dependencies]
 # 반사 매크로. (#[reflect], 원본 vanilla.js 의 실행 중 반사를 컴파일 때 지은 코드로 한다)
 vanilla-engine-macros = { version = "0.4.5", path = "macros" }

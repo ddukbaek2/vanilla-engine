@@ -647,6 +647,35 @@ assert_eq!(engine.get_window_mode(), WindowMode::Windowed);
 assert!(!*is_fullscreen.borrow());
 ```
 
+## Exclusive fullscreen
+
+`engine.set_exclusive_fullscreen(mode)` changes the resolution and refresh rate of the monitor the window is on and takes the whole screen. The modes to choose from come from `engine.read_monitor_mode_list()` as a list of `MonitorMode` (width, height, refresh rate). With `None`, or with `set_window_mode(WindowMode::ExclusiveFullscreen)`, the present resolution of the monitor is used.
+
+- To leave, give `Windowed` or `Fullscreen` to `set_window_mode`. The monitor returns to its original resolution, and the engine also puts it back when the game ends.
+- On Windows, switching to another window (Alt+Tab) puts the monitor back and minimizes the window, and coming back enters the chosen resolution again. `get_window_mode()` stays `ExclusiveFullscreen` in the meantime.
+- On the Mac you cannot switch to another app during exclusive fullscreen. It is a limit of the operating system, so borderless fullscreen is recommended there.
+- On Linux it works on X11, and the resolution stays when you switch to another window. Wayland and the web have no exclusive fullscreen, so the call becomes borderless fullscreen and returns `false`, and the list of modes is empty. Leave that item out of the settings screen when the list is empty.
+- With a resolution the monitor does not accept, nothing changes and it is `false`.
+
+```rust
+use vanilla::{Engine, EngineConfiguration, WindowMode};
+
+let engine = Engine::new(EngineConfiguration::new());
+// The modes go from the largest resolution and the highest refresh rate down.
+for monitor_mode in engine.read_monitor_mode_list() {
+	println!("{} x {} at {:.2} Hz", monitor_mode.width, monitor_mode.height, monitor_mode.refresh_rate);
+}
+
+// Call this from a settings screen or a key handler.
+fn use_full_hd(engine: &Engine) {
+	let monitor_mode = engine.read_monitor_mode_list().into_iter().find(|monitor_mode| (monitor_mode.width, monitor_mode.height) == (1920, 1080));
+	if monitor_mode.is_none() || !engine.set_exclusive_fullscreen(monitor_mode) {
+		// The monitor or the platform has no such mode. Borderless fullscreen works everywhere.
+		engine.set_window_mode(WindowMode::Fullscreen);
+	}
+}
+```
+
 ## Window size and monitor size
 
 - `set_window_size(width, height)`: changes the inner size of the window in physical pixels. It is `true` if accepted. While fullscreen, with a width or height of 0, without a window, and on the web (the page cannot change the browser window size) nothing changes and it is `false`. The changed size arrives as a window resize (`resize` of the scene).

@@ -34562,6 +34562,80 @@
 					"members": []
 				},
 				{
+					"name": "MonitorMode",
+					"kind": "struct",
+					"summary": {
+						"ko": "모니터가 받는 해상도와 주사율. (Engine::read_monitor_mode_list, Engine::set_exclusive_fullscreen, 유니티 Resolution)",
+						"en": "A resolution and refresh rate the monitor accepts. (Engine::read_monitor_mode_list, Engine::set_exclusive_fullscreen, Unity Resolution)"
+					},
+					"traits": [
+						"Clone",
+						"Copy",
+						"Debug",
+						"PartialEq"
+					],
+					"source": "src/core/engine.rs",
+					"members": [
+						{
+							"kind": "field",
+							"name": "width",
+							"signature": "pub width: u32",
+							"params": [],
+							"returns": {
+								"type": "u32",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "너비. (물리 픽셀)",
+								"en": "Width. (Physical pixels)"
+							},
+							"since": "0.4.5",
+							"source": "src/core/engine.rs"
+						},
+						{
+							"kind": "field",
+							"name": "height",
+							"signature": "pub height: u32",
+							"params": [],
+							"returns": {
+								"type": "u32",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "높이. (물리 픽셀)",
+								"en": "Height. (Physical pixels)"
+							},
+							"since": "0.4.5",
+							"source": "src/core/engine.rs"
+						},
+						{
+							"kind": "field",
+							"name": "refresh_rate",
+							"signature": "pub refresh_rate: f64",
+							"params": [],
+							"returns": {
+								"type": "f64",
+								"description": {
+									"ko": "",
+									"en": ""
+								}
+							},
+							"description": {
+								"ko": "주사율. (Hz, 모르면 0)",
+								"en": "Refresh rate. (Hz, 0 when unknown)"
+							},
+							"since": "0.4.5",
+							"source": "src/core/engine.rs"
+						}
+					]
+				},
+				{
 					"name": "GraphicContextEventListener",
 					"kind": "type",
 					"summary": {
@@ -36239,8 +36313,8 @@
 								}
 							],
 							"description": {
-								"ko": "창 방식 설정. (원본 setWindowMode, 창과 경계 없는 전체 화면, 유니티 Screen.fullScreenMode 의 Windowed 와 FullScreenWindow)\n- 데스크탑은 창을 그 창이 있는 모니터의 경계 없는 전체 화면(winit Fullscreen::Borderless)으로 한다. 모니터 해상도는 바꾸지 않는다.\n- 웹은 원본처럼 Fullscreen API 로 문서 전체(document.documentElement)를 전체 화면으로 한다. 브라우저는 사용자 동작(누름, 키) 처리기 안에서 부른 것만 받고,\n  그 밖에서 부르면 거절되어 아무것도 바뀌지 않는다. (다시 걸지 않는다)\n- 전체 화면에서 나오는 것(Windowed)은 사용자 동작이 없어도 된다. 사용자는 Esc(웹)나 운영체제 단추(맥 초록 단추)로도 들어가고 나온다.\n- 실제로 바뀌면 페이지 이벤트 FullscreenEntered, FullscreenExited 로 알린다. (add_page_event_listener, 데스크탑은 부른 때와 창 크기가 바뀐 때 실제 상태를 읽어 알린다)\n- 플랫폼이 붙기 전(창이 없을 때)과 검증용 숨긴 창(VANILLA_CAPTURE_PATH)에서는 전체 화면으로 하지 않는다.",
-								"en": "Sets the window mode. (setWindowMode of the original, a window and borderless fullscreen, Windowed and FullScreenWindow of Unity Screen.fullScreenMode)\n- On the desktop it makes the window borderless fullscreen (winit Fullscreen::Borderless) on the monitor the window is on. The monitor resolution is not changed.\n- On the web, like the original, it makes the whole document (document.documentElement) fullscreen with the Fullscreen API. The browser accepts it only when called inside a user action (click, key) handler,\n  and called anywhere else it is rejected and nothing changes. (it is not retried)\n- Leaving fullscreen (Windowed) does not need a user action. The user can also enter and leave with Esc (web) or an operating system button (the Mac green button).\n- When it really changes, it is reported with the page events FullscreenEntered and FullscreenExited. (add_page_event_listener; on the desktop the real state is read and reported when called and when the window size changes)\n- Before the platform is attached (no window) and in the hidden verification window (VANILLA_CAPTURE_PATH), it does not go fullscreen."
+								"ko": "창 방식 설정. (원본 setWindowMode, 창과 경계 없는 전체 화면과 배타 전체 화면, 유니티 Screen.fullScreenMode 의 Windowed, FullScreenWindow, ExclusiveFullScreen)\n- 데스크탑은 창을 그 창이 있는 모니터의 경계 없는 전체 화면(winit Fullscreen::Borderless)으로 한다. 모니터 해상도는 바꾸지 않는다.\n- ExclusiveFullscreen 은 모니터의 지금 해상도로 배타 전체 화면을 한다. 해상도를 고르려면 set_exclusive_fullscreen 을 부른다.\n- 웹은 원본처럼 Fullscreen API 로 문서 전체(document.documentElement)를 전체 화면으로 한다. 브라우저는 사용자 동작(누름, 키) 처리기 안에서 부른 것만 받고,\n  그 밖에서 부르면 거절되어 아무것도 바뀌지 않는다. (다시 걸지 않는다)\n- 전체 화면에서 나오는 것(Windowed)은 사용자 동작이 없어도 된다. 사용자는 Esc(웹)나 운영체제 단추(맥 초록 단추)로도 들어가고 나온다.\n- 실제로 바뀌면 페이지 이벤트 FullscreenEntered, FullscreenExited 로 알린다. (add_page_event_listener, 데스크탑은 부른 때와 창 크기가 바뀐 때 실제 상태를 읽어 알린다)\n- 플랫폼이 붙기 전(창이 없을 때)과 검증용 숨긴 창(VANILLA_CAPTURE_PATH)에서는 전체 화면으로 하지 않는다.",
+								"en": "Sets the window mode. (setWindowMode of the original; windowed, borderless fullscreen and exclusive fullscreen: Windowed, FullScreenWindow and ExclusiveFullScreen of Unity Screen.fullScreenMode)\n- On the desktop it makes the window borderless fullscreen (winit Fullscreen::Borderless) on the monitor the window is on. The monitor resolution is not changed.\n- ExclusiveFullscreen enters exclusive fullscreen at the present resolution of the monitor. To choose a resolution, call set_exclusive_fullscreen.\n- On the web, like the original, it makes the whole document (document.documentElement) fullscreen with the Fullscreen API. The browser accepts it only when called inside a user action (click, key) handler,\n  and called anywhere else it is rejected and nothing changes. (it is not retried)\n- Leaving fullscreen (Windowed) does not need a user action. The user can also enter and leave with Esc (web) or an operating system button (the Mac green button).\n- When it really changes, it is reported with the page events FullscreenEntered and FullscreenExited. (add_page_event_listener; on the desktop the real state is read and reported when called and when the window size changes)\n- Before the platform is attached (no window) and in the hidden verification window (VANILLA_CAPTURE_PATH), it does not go fullscreen."
 							},
 							"since": "0.4.5",
 							"source": "src/core/engine.rs",
@@ -36269,8 +36343,8 @@
 							"returns": {
 								"type": "WindowMode",
 								"description": {
-									"ko": "WindowMode::Windowed 나 WindowMode::Fullscreen.",
-									"en": "WindowMode::Windowed or WindowMode::Fullscreen."
+									"ko": "WindowMode::Windowed, WindowMode::Fullscreen, WindowMode::ExclusiveFullscreen 가운데 하나.",
+									"en": "One of WindowMode::Windowed, WindowMode::Fullscreen and WindowMode::ExclusiveFullscreen."
 								}
 							},
 							"description": {
@@ -36284,6 +36358,75 @@
 								"module": "core/engine",
 								"class": "Engine",
 								"name": "getWindowMode"
+							}
+						},
+						{
+							"kind": "method",
+							"name": "set_exclusive_fullscreen",
+							"signature": "pub fn set_exclusive_fullscreen(&self, monitor_mode: Option<MonitorMode>) -> bool",
+							"params": [
+								{
+									"name": "monitor_mode",
+									"type": "Option<MonitorMode>",
+									"description": {
+										"ko": "바꿀 해상도와 주사율. (None 이면 모니터의 지금 것)",
+										"en": "The resolution and refresh rate to switch to. (None for the present one of the monitor)"
+									}
+								}
+							],
+							"returns": {
+								"type": "bool",
+								"description": {
+									"ko": "배타 전체 화면이 되었으면 true.",
+									"en": "true if the game entered exclusive fullscreen."
+								}
+							},
+							"description": {
+								"ko": "배타 전체 화면 설정. (원본 setExclusiveFullscreen, 모니터의 해상도와 주사율을 바꾸고 혼자 쓴다, 유니티 Screen.SetResolution 에 ExclusiveFullScreen 을 준 것)\n- 창이 있는 모니터를 read_monitor_mode_list 가 준 것 가운데 하나로 바꾼다. 너비와 높이가 같은 것이 여럿이면 주사율이 가장 가까운 것이고, 주사율이 0 이면 가장 높은 것이다.\n- 나올 때는 set_window_mode 에 Windowed 나 Fullscreen 을 준다. 모니터는 원래 해상도로 돌아온다. 엔진이 끝날 때도 돌려놓는다.\n- 윈도우에서 다른 창으로 넘어가면(Alt+Tab) 모니터를 원래대로 돌리고 창을 접어 두고, 돌아오면 고른 해상도로 다시 들어간다. 그동안에도 get_window_mode 는 ExclusiveFullscreen 이다.\n- 맥은 배타 전체 화면인 동안 다른 앱으로 넘어갈 수 없다. (운영체제의 제약)\n- 배타 전체 화면이 없는 곳(웹, 웨이랜드)에서는 경계 없는 전체 화면으로 하고 false 다. 모니터가 받지 않는 해상도, 창이 없을 때, 검증용 숨긴 창에서는 아무것도 바꾸지 않고 false 다.",
+								"en": "Sets exclusive fullscreen. (setExclusiveFullscreen of the original; changes the resolution and refresh rate of the monitor and takes the whole screen, like Unity Screen.SetResolution with ExclusiveFullScreen)\n- Switches the monitor the window is on to one of the modes given by read_monitor_mode_list. When several have the same width and height, the one with the closest refresh rate is used, or the highest one when the refresh rate is 0.\n- To leave, give Windowed or Fullscreen to set_window_mode. The monitor returns to its original resolution. The engine also puts it back when it ends.\n- On Windows, switching to another window (Alt+Tab) puts the monitor back and minimizes the window, and coming back enters the chosen resolution again. get_window_mode stays ExclusiveFullscreen in the meantime.\n- On the Mac you cannot switch to another app during exclusive fullscreen. (a limit of the operating system)\n- Where there is no exclusive fullscreen (the web, Wayland) it becomes borderless fullscreen and returns false. With a resolution the monitor does not accept, without a window, or with the hidden window used for checking, nothing changes and it returns false."
+							},
+							"since": "0.4.5",
+							"source": "src/core/engine.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "core/engine",
+								"class": "Engine",
+								"name": "setExclusiveFullscreen"
+							},
+							"examples": [
+								{
+									"title": {
+										"ko": "모니터가 받는 해상도 가운데 1920x1080 을 골라 들어가기",
+										"en": "Choosing 1920x1080 from the modes the monitor accepts and entering it"
+									},
+									"code": "use vanilla::{Engine, EngineConfiguration, WindowMode};\n\nlet engine = Engine::new(EngineConfiguration::new());\nlet monitor_mode_list = engine.read_monitor_mode_list();\nfor monitor_mode in &monitor_mode_list {\n\tprintln!(\"{} x {} at {:.2} Hz\", monitor_mode.width, monitor_mode.height, monitor_mode.refresh_rate);\n}\n\n// Call this from a settings screen or a key handler.\nfn use_full_hd(engine: &Engine) {\n\tlet monitor_mode = engine.read_monitor_mode_list().into_iter().find(|monitor_mode| (monitor_mode.width, monitor_mode.height) == (1920, 1080));\n\tif monitor_mode.is_none() || !engine.set_exclusive_fullscreen(monitor_mode) {\n\t\t// The monitor or the platform has no such mode. Borderless fullscreen works everywhere.\n\t\tengine.set_window_mode(WindowMode::Fullscreen);\n\t}\n}",
+									"language": "rust"
+								}
+							]
+						},
+						{
+							"kind": "method",
+							"name": "read_monitor_mode_list",
+							"signature": "pub fn read_monitor_mode_list(&self) -> Vec<MonitorMode>",
+							"params": [],
+							"returns": {
+								"type": "Vec<MonitorMode>",
+								"description": {
+									"ko": "해상도와 주사율의 목록.",
+									"en": "A list of resolutions and refresh rates."
+								}
+							},
+							"description": {
+								"ko": "모니터가 받는 해상도와 주사율 읽기. (원본 readMonitorModeList, 지금 창이 있는 모니터, 유니티 Screen.resolutions)\n- 큰 해상도부터, 같은 해상도는 높은 주사율부터다. 색 깊이만 다른 것은 하나로 합친다.\n- 배타 전체 화면이 없는 곳(웹, 웨이랜드)과 창이 없을 때는 비어 있다. (비어 있으면 설정 화면에서 배타 전체 화면을 빼면 된다)",
+								"en": "Reads the resolutions and refresh rates the monitor accepts. (readMonitorModeList of the original; the monitor the window is on now, Unity Screen.resolutions)\n- They go from the largest resolution down, and from the highest refresh rate down within a resolution. Modes that differ only in color depth are merged into one.\n- The list is empty where there is no exclusive fullscreen (the web, Wayland) and when there is no window. (when it is empty, leave exclusive fullscreen out of the settings screen)"
+							},
+							"since": "0.4.5",
+							"source": "src/core/engine.rs",
+							"counterpart": {
+								"engine": "vanilla.js",
+								"module": "core/engine",
+								"class": "Engine",
+								"name": "readMonitorModeList"
 							}
 						},
 						{
@@ -38319,8 +38462,8 @@
 				{
 					"name": "WindowMode",
 					"summary": {
-						"ko": "창 방식. (원본 WindowMode, Engine::set_window_mode, Engine::get_window_mode)\n- Windowed: 창. (웹은 브라우저 창 안의 페이지)\n- Fullscreen: 경계 없는 전체 화면. (창이 모니터를 덮는다, 모니터 해상도는 바꾸지 않는다. 해상도를 바꾸는 배타 전체 화면은 없다)",
-						"en": "Window mode. (WindowMode of the original, Engine::set_window_mode, Engine::get_window_mode)\n- Windowed: a window. (on the web, the page inside the browser window)\n- Fullscreen: borderless fullscreen. (the window covers the monitor and the monitor resolution is not changed. There is no exclusive fullscreen that changes the resolution)"
+						"ko": "창 방식. (원본 WindowMode, Engine::set_window_mode, Engine::get_window_mode)\n- Windowed: 창. (웹은 브라우저 창 안의 페이지)\n- Fullscreen: 경계 없는 전체 화면. (창이 모니터를 덮는다, 모니터 해상도는 바꾸지 않는다)\n- ExclusiveFullscreen: 배타 전체 화면. (모니터의 해상도와 주사율을 바꾸고 혼자 쓴다, 유니티 FullScreenMode.ExclusiveFullScreen. 데스크탑만, 웹은 경계 없는 전체 화면이 된다)",
+						"en": "Window mode. (WindowMode of the original, Engine::set_window_mode, Engine::get_window_mode)\n- Windowed: a window. (on the web, the page inside the browser window)\n- Fullscreen: borderless fullscreen. (the window covers the monitor and the monitor resolution is not changed)\n- ExclusiveFullscreen: exclusive fullscreen. (changes the resolution and refresh rate of the monitor and takes the whole screen, Unity FullScreenMode.ExclusiveFullScreen. Desktop only, the web uses borderless fullscreen instead)"
 					},
 					"traits": [
 						"Clone",
@@ -38348,6 +38491,13 @@
 							"description": {
 								"ko": "경계 없는 전체 화면.",
 								"en": "Borderless fullscreen."
+							}
+						},
+						{
+							"name": "ExclusiveFullscreen",
+							"description": {
+								"ko": "배타 전체 화면. (모니터의 해상도와 주사율을 바꾼다)",
+								"en": "Exclusive fullscreen. (changes the resolution and refresh rate of the monitor)"
 							}
 						}
 					]
@@ -273480,8 +273630,8 @@
 		{
 			"name": "platform",
 			"summary": {
-				"ko": "플랫폼 층.\n- 창(또는 캔버스), GL 컨텍스트, 입력 이벤트, 프레임 루프, 화면 넘기기를 맡는다.\n- 엔진 본체(core::engine::EngineRunner)는 플랫폼을 모른다. 플랫폼마다 아래 것들을 같은 이름으로 낸다.\n  run(엔진 실행자), set_cursor_visible, set_cursor(커서 모양), set_pointer_locked(포인터 잠금, 실제 상태를 돌려줌), is_coarse_pointer(주된 손이 손가락인지), set_title, request_asset_bytes(애셋 바이트 읽기), PlatformWindow(엔진이 들고 있는 창 손잡이),\n  write_clipboard_text / read_clipboard_text(시스템 클립보드)\n  set_window_mode / get_window_mode(창 방식, 실제 상태를 돌려줌), set_window_size(창 안쪽 크기), read_monitor_size(모니터 크기)\n  read_page_query_value(페이지 주소의 쿼리 값), read_safe_area_insets(CSS env 세이프 에어리어 인셋)\n  read_canvas_client_position(화면 좌표에서 캔버스의 왼쪽 위), read_client_native_size(페이지 전체 크기, 데스크탑은 None)\n  save_capture_file(검증용 화면 저장, 데스크탑은 파일, 웹은 내려받기)\n- 웹만 is_gl_binding_present(GL 의 묶인 것이 있는지, glow 웹이 null 을 읽으면 패닉해서)를 낸다. (core::graphic 의 read_*_binding 이 쓴다)\n  is_gl_indexed_binding_present(번호 붙은 묶인 것이 있는지, glow 웹은 버퍼 객체를 수로 읽지 못해서)도 낸다. (graphics3d::jointblock 이 쓴다)\n- 경로로 애셋 파일을 보거나 읽는 것은 모두 assetfile 을 지난다. (데스크탑과 웹은 표준 라이브러리의 파일, 바깥은 끼운 플랫폼의 애셋 소스)\n- 게임패드 읽개(gamepadreader)는 갈래마다 하나이고 core::gamepadmanager 가 쓴다. (데스크탑 gilrs, 웹 navigator.getGamepads(), 바깥은 끼운 플랫폼)\n- 데스크탑의 맥만 vibrate_gamepads / release_disconnected_gamepad_haptics(게임패드 진동, desktop/gamepadhaptics.rs)를 낸다.\n- 데스크탑만 read_heap_usage(시스템 할당자의 힙 사용량, 개발자 도구의 메모리 칸)를 낸다. (웹은 원본처럼 performance.memory 를 읽고, 바깥 갈래는 늘 None 이다)\n- 갈래는 셋이고 cfg 로 고른다: 데스크탑(desktop.rs, 기본), 웹(web.rs, wasm32), 바깥(external.rs, rustflags 에 --cfg vanilla_external_platform 을 준 빌드).\n  바깥 갈래는 이 저장소 밖의 크레이트가 구현한 ExternalPlatform 하나에 묻는다. 창에만 있는 함수는 같은 이름으로 두되 아무것도 하지 않는다. (external/runner.rs)\n  운영체제로 가른 코드(target_os)가 데스크탑의 것이면 not(vanilla_external_platform) 을 함께 건다. 데스크탑과 같은 운영체제의 표적으로 짓는 기기가 있어서다.\n- 데스크탑과 바깥이 같이 쓰는 프레임 코드(크기 맞추기, 화면 남기기와 늘이기, 최대 FPS 차례, 입력 넣기)는 nativeframe.rs 에 있다.\n- 바깥 갈래에는 시스템 글꼴이 없다. 글자는 리눅스와 같은 길(skrifa 윤곽)로 그리고, 올리지 않은 이름은 엔진 기본 글꼴로 그린다. (external/systemfont.rs)\n- 안드로이드, iOS 는 여기에 모듈을 더한다. (아직 없음)",
-				"en": "Platform layer.\n- It handles the window (or canvas), the GL context, input events, the frame loop and presenting the screen.\n- The engine core (core::engine::EngineRunner) does not know the platform. Each platform provides the following under the same names.\n  run (engine runner), set_cursor_visible, set_cursor (cursor shape), set_pointer_locked (pointer lock, returns the actual state), is_coarse_pointer (whether the main hand is a finger), set_title, request_asset_bytes (reading asset bytes), PlatformWindow (the window handle the engine holds),\n  write_clipboard_text / read_clipboard_text (system clipboard)\n  set_window_mode / get_window_mode (window mode, returns the actual state), set_window_size (inner size of the window), read_monitor_size (monitor size)\n  read_page_query_value (query value of the page address), read_safe_area_insets (CSS env safe area insets)\n  read_canvas_client_position (top left of the canvas from screen coordinates), read_client_native_size (size of the whole page, None on desktop)\n  save_capture_file (saving the screen for verification, a file on desktop and a download on the web)\n- Only the web provides is_gl_binding_present (whether a GL binding exists, because glow web panics when it reads null). (Used by read_*_binding of core::graphic)\n  It also provides is_gl_indexed_binding_present (whether a numbered binding exists, because glow web cannot read buffer objects as numbers). (Used by graphics3d::jointblock)\n- Everything that looks at or reads asset files by path goes through assetfile. (Desktop and web use files of the standard library, external uses the asset source of the attached platform)\n- The gamepad reader (gamepadreader) is one per branch and core::gamepadmanager uses it. (Desktop gilrs, web navigator.getGamepads(), external is the attached platform)\n- Only the Mac on desktop provides vibrate_gamepads / release_disconnected_gamepad_haptics (gamepad vibration, desktop/gamepadhaptics.rs).\n- Only desktop provides read_heap_usage (heap usage of the system allocator, the memory field of the developer tools). (The web reads performance.memory like the original, and external branches always give None)\n- There are three branches, chosen with cfg: desktop (desktop.rs, default), web (web.rs, wasm32), and external (external.rs, a build that gives --cfg vanilla_external_platform in rustflags).\n  The external branch hangs on one ExternalPlatform implemented by a crate outside this repository. Functions that exist only for windows are kept under the same names but do nothing. (external/runner.rs)\n  If code split by operating system (target_os) is desktop code, not(vanilla_external_platform) is attached with it. Because some devices are built with a target of the same operating system as desktop.\n- The frame code shared by desktop and external (size fitting, keeping and stretching the screen, the maximum FPS order, input feeding) is in nativeframe.rs.\n- The external branch has no system fonts. Text is drawn by the same path as Linux (skrifa outlines), and names that were not uploaded are drawn with the engine default font. (external/systemfont.rs)\n- Android and iOS add modules here. (Not yet)"
+				"ko": "플랫폼 층.\n- 창(또는 캔버스), GL 컨텍스트, 입력 이벤트, 프레임 루프, 화면 넘기기를 맡는다.\n- 엔진 본체(core::engine::EngineRunner)는 플랫폼을 모른다. 플랫폼마다 아래 것들을 같은 이름으로 낸다.\n  run(엔진 실행자), set_cursor_visible, set_cursor(커서 모양), set_pointer_locked(포인터 잠금, 실제 상태를 돌려줌), is_coarse_pointer(주된 손이 손가락인지), set_title, request_asset_bytes(애셋 바이트 읽기), PlatformWindow(엔진이 들고 있는 창 손잡이),\n  write_clipboard_text / read_clipboard_text(시스템 클립보드)\n  set_window_mode / get_window_mode(창 방식, 실제 상태를 돌려줌), set_window_size(창 안쪽 크기), read_monitor_size(모니터 크기),\n  set_exclusive_fullscreen(배타 전체 화면), read_monitor_mode_list(모니터가 받는 해상도와 주사율)\n  read_page_query_value(페이지 주소의 쿼리 값), read_safe_area_insets(CSS env 세이프 에어리어 인셋)\n  read_canvas_client_position(화면 좌표에서 캔버스의 왼쪽 위), read_client_native_size(페이지 전체 크기, 데스크탑은 None)\n  save_capture_file(검증용 화면 저장, 데스크탑은 파일, 웹은 내려받기)\n- 웹만 is_gl_binding_present(GL 의 묶인 것이 있는지, glow 웹이 null 을 읽으면 패닉해서)를 낸다. (core::graphic 의 read_*_binding 이 쓴다)\n  is_gl_indexed_binding_present(번호 붙은 묶인 것이 있는지, glow 웹은 버퍼 객체를 수로 읽지 못해서)도 낸다. (graphics3d::jointblock 이 쓴다)\n- 경로로 애셋 파일을 보거나 읽는 것은 모두 assetfile 을 지난다. (데스크탑과 웹은 표준 라이브러리의 파일, 바깥은 끼운 플랫폼의 애셋 소스)\n- 게임패드 읽개(gamepadreader)는 갈래마다 하나이고 core::gamepadmanager 가 쓴다. (데스크탑 gilrs, 웹 navigator.getGamepads(), 바깥은 끼운 플랫폼)\n- 데스크탑의 맥만 vibrate_gamepads / release_disconnected_gamepad_haptics(게임패드 진동, desktop/gamepadhaptics.rs)를 낸다.\n- 데스크탑만 read_heap_usage(시스템 할당자의 힙 사용량, 개발자 도구의 메모리 칸)를 낸다. (웹은 원본처럼 performance.memory 를 읽고, 바깥 갈래는 늘 None 이다)\n- 갈래는 셋이고 cfg 로 고른다: 데스크탑(desktop.rs, 기본), 웹(web.rs, wasm32), 바깥(external.rs, rustflags 에 --cfg vanilla_external_platform 을 준 빌드).\n  바깥 갈래는 이 저장소 밖의 크레이트가 구현한 ExternalPlatform 하나에 묻는다. 창에만 있는 함수는 같은 이름으로 두되 아무것도 하지 않는다. (external/runner.rs)\n  운영체제로 가른 코드(target_os)가 데스크탑의 것이면 not(vanilla_external_platform) 을 함께 건다. 데스크탑과 같은 운영체제의 표적으로 짓는 기기가 있어서다.\n- 데스크탑과 바깥이 같이 쓰는 프레임 코드(크기 맞추기, 화면 남기기와 늘이기, 최대 FPS 차례, 입력 넣기)는 nativeframe.rs 에 있다.\n- 바깥 갈래에는 시스템 글꼴이 없다. 글자는 리눅스와 같은 길(skrifa 윤곽)로 그리고, 올리지 않은 이름은 엔진 기본 글꼴로 그린다. (external/systemfont.rs)\n- 안드로이드, iOS 는 여기에 모듈을 더한다. (아직 없음)",
+				"en": "Platform layer.\n- It handles the window (or canvas), the GL context, input events, the frame loop and presenting the screen.\n- The engine core (core::engine::EngineRunner) does not know the platform. Each platform provides the following under the same names.\n  run (engine runner), set_cursor_visible, set_cursor (cursor shape), set_pointer_locked (pointer lock, returns the actual state), is_coarse_pointer (whether the main hand is a finger), set_title, request_asset_bytes (reading asset bytes), PlatformWindow (the window handle the engine holds),\n  write_clipboard_text / read_clipboard_text (system clipboard)\n  set_window_mode / get_window_mode (window mode, returns the real state), set_window_size (inner size of the window), read_monitor_size (monitor size),\n  set_exclusive_fullscreen (exclusive fullscreen), read_monitor_mode_list (resolutions and refresh rates the monitor accepts)\n  read_page_query_value (query value of the page address), read_safe_area_insets (CSS env safe area insets)\n  read_canvas_client_position (top left of the canvas from screen coordinates), read_client_native_size (size of the whole page, None on desktop)\n  save_capture_file (saving the screen for verification, a file on desktop and a download on the web)\n- Only the web provides is_gl_binding_present (whether a GL binding exists, because glow web panics when it reads null). (Used by read_*_binding of core::graphic)\n  It also provides is_gl_indexed_binding_present (whether a numbered binding exists, because glow web cannot read buffer objects as numbers). (Used by graphics3d::jointblock)\n- Everything that looks at or reads asset files by path goes through assetfile. (Desktop and web use files of the standard library, external uses the asset source of the attached platform)\n- The gamepad reader (gamepadreader) is one per branch and core::gamepadmanager uses it. (Desktop gilrs, web navigator.getGamepads(), external is the attached platform)\n- Only the Mac on desktop provides vibrate_gamepads / release_disconnected_gamepad_haptics (gamepad vibration, desktop/gamepadhaptics.rs).\n- Only desktop provides read_heap_usage (heap usage of the system allocator, the memory field of the developer tools). (The web reads performance.memory like the original, and external branches always give None)\n- There are three branches, chosen with cfg: desktop (desktop.rs, default), web (web.rs, wasm32), and external (external.rs, a build that gives --cfg vanilla_external_platform in rustflags).\n  The external branch hangs on one ExternalPlatform implemented by a crate outside this repository. Functions that exist only for windows are kept under the same names but do nothing. (external/runner.rs)\n  If code split by operating system (target_os) is desktop code, not(vanilla_external_platform) is attached with it. Because some devices are built with a target of the same operating system as desktop.\n- The frame code shared by desktop and external (size fitting, keeping and stretching the screen, the maximum FPS order, input feeding) is in nativeframe.rs.\n- The external branch has no system fonts. Text is drawn by the same path as Linux (skrifa outlines), and names that were not uploaded are drawn with the engine default font. (external/systemfont.rs)\n- Android and iOS add modules here. (Not yet)"
 			},
 			"classes": [
 				{
@@ -276287,6 +276437,70 @@
 				},
 				{
 					"kind": "method",
+					"name": "set_exclusive_fullscreen",
+					"signature": "pub fn set_exclusive_fullscreen(_platform_window: Option<&PlatformWindow>, _monitor_mode: Option<MonitorMode>) -> Option<WindowMode>",
+					"params": [
+						{
+							"name": "_platform_window",
+							"type": "Option<&PlatformWindow>",
+							"description": {
+								"ko": "창 손잡이 자리. (이 갈래에서는 늘 None)",
+								"en": "The window handle slot. (Always None on this branch)"
+							}
+						},
+						{
+							"name": "_monitor_mode",
+							"type": "Option<MonitorMode>",
+							"description": {
+								"ko": "바꿀 해상도와 주사율.",
+								"en": "The resolution and refresh rate to switch to."
+							}
+						}
+					],
+					"returns": {
+						"type": "Option<WindowMode>",
+						"description": {
+							"ko": "부른 뒤의 실제 창 방식. (늘 전체 화면)",
+							"en": "The actual window mode after the call. (Always full screen)"
+						}
+					},
+					"description": {
+						"ko": "배타 전체 화면 설정. (창이 없어 바꾸지 않는다, 늘 전체 화면이다)",
+						"en": "Sets exclusive fullscreen. (there is no window, so nothing changes; it is always full screen)"
+					},
+					"since": "0.4.5",
+					"source": "src/platform/external/runner.rs"
+				},
+				{
+					"kind": "method",
+					"name": "read_monitor_mode_list",
+					"signature": "pub fn read_monitor_mode_list(_platform_window: Option<&PlatformWindow>) -> Vec<MonitorMode>",
+					"params": [
+						{
+							"name": "_platform_window",
+							"type": "Option<&PlatformWindow>",
+							"description": {
+								"ko": "창 손잡이 자리. (이 갈래에서는 늘 None)",
+								"en": "The window handle slot. (Always None on this branch)"
+							}
+						}
+					],
+					"returns": {
+						"type": "Vec<MonitorMode>",
+						"description": {
+							"ko": "늘 빈 목록.",
+							"en": "Always an empty list."
+						}
+					},
+					"description": {
+						"ko": "모니터가 받는 해상도와 주사율. (배타 전체 화면이 없어 늘 빈 목록)",
+						"en": "Resolutions and refresh rates the monitor accepts. (there is no exclusive fullscreen, so the list is always empty)"
+					},
+					"since": "0.4.5",
+					"source": "src/platform/external/runner.rs"
+				},
+				{
+					"kind": "method",
 					"name": "set_window_size",
 					"signature": "pub fn set_window_size(_platform_window: Option<&PlatformWindow>, _width: u32, _height: u32) -> bool",
 					"params": [
@@ -276785,8 +276999,8 @@
 		{
 			"name": "platform/desktop",
 			"summary": {
-				"ko": "데스크탑 플랫폼. (윈도우, 맥, 리눅스)\n- 창(winit)과 GL 3.3 코어 컨텍스트(glutin)를 만들고, 창의 다시 그리기 요청마다 엔진 프레임을 하나 돈다.\n- 창 이벤트를 입력 관리자 꼴로 바꿔 넣는다. (키는 W3C KeyboardEvent.code 와 같은 이름, 마우스 단추는 원본처럼 어느 것이든 터치, 왼쪽만으로 바꿀 수 있다)\n- 엔진 본체(EngineRunner)는 창을 모른다. 여기서 프레임을 부르고, 그린 뒤 화면을 넘긴다.\n- 창을 모르는 프레임 코드(크기 맞추기, 화면 남기기와 늘이기, 최대 FPS 차례, 입력 넣기)는 바깥 갈래와 같이 쓴다. (platform/nativeframe.rs)\n- 글 입력(키 글자, 편집 키, IME 조합)과 클립보드는 desktop/textinput.rs 가 맡는다. 오른쪽 단추는 입력 필드 문맥 메뉴 요청이다.\n- 맥의 게임패드 진동은 desktop/gamepadhaptics.rs 가 맡는다. (GameController 와 CoreHaptics, 다른 OS 는 gilrs 가 떤다)\n- 마지막으로 쓴 장치를 키, 마우스, 손가락 이벤트마다 적는다. 막을 키(set_prevented_keys)와 오른쪽 클릭 메뉴 막기는 창에 막을 브라우저 기본 동작이 없어 쓰지 않는다.\n  (크롬에서 막은 것과 같은 결과다. winit 은 윈도우에서 메뉴가 없는 창의 WM_SYSKEYUP 을 DefWindowProc 에 넘기지 않아 Alt, F10 도 시스템 메뉴로 들어가지 않는다)\n- 페이지 이벤트: 창이 가려짐(Occluded, 맥과 X11 이 알린다), 최소화(크기 0 이나 is_minimized, 윈도우가 이것으로 알린다), 앱 멈춤(suspended, 모바일),\n  웨이랜드 프레임 콜백이 3 초 넘게 오지 않음(크롬 리눅스 웨이랜드의 가려짐, desktop/waylandframecallback.rs)\n  가운데 하나라도 맞으면 Hidden, 모두 풀리면 Visible 과 on_page_visibility_restored. 포커스는 Focused / Blurred, 마우스 단추와 손가락 누름은 PointerDown.\n  웨이랜드의 xdg_toplevel suspended 상태는 winit 이 쥐고 알리지 않아 받지 못한다.\n- 웨이랜드 수직 동기: EGL 스왑 간격을 0 으로 두고 넘기기 전에 지난 프레임 콜백을 1/20 초까지 기다린다. (메사는 간격 1 이면 가려진 창에서 스왑 안에 멈춘다)\n- 캔버스 크기(auto_resize_on_window_resize): 창은 캔버스가 창을 가득 채운 페이지와 같다. 켜면 원본처럼 visualViewport(창에서 화면 키보드가 가린 아래를 뺀 것)에\n  맞추고 ignore_virtual_keyboard_resize 와 캔버스 비 상한을 건다. 끄면 창 크기 그대로다.\n- 화면 키보드: 윈도우는 크롬처럼 손가락으로 플랫폼 입력 필드에 포커스하면 터치 키보드(InputPane)를 띄우고 가린 영역을 visualViewport 에서 뺀다. (desktop/windowsinputpane.rs)\n  맥과 리눅스는 크롬처럼 뷰포트를 줄이지 않는다.\n- 드로잉 버퍼 남기기(preserve_drawing_buffer): 다 그린 프레임을 떠 두고 다음 프레임 첫머리에 되그린다. (nativeframe/preserveddrawingbuffer.rs)\n- 페이지 프로세스 복원(on_page_process_restored, 원본 Chromium freeze 뒤 resume 과 bfcache): suspended 뒤 resumed, 그리고 시스템 잠자기에서 깬 것.\n  윈도우는 창을 서브클래싱해 WM_POWERBROADCAST 의 PBT_APMRESUMEAUTOMATIC 을 받는다. (desktop/windowsplatform.rs, 윈도우의 단조 시계는 잠든 동안에도 흘러 시계로는 못 가린다)\n  맥과 리눅스는 두 프레임 사이에 벽시계(SystemTime)가 단조 시계(Instant)보다 SYSTEM_SLEEP_GAP_SECONDS 넘게 더 흘렀으면 깬 것으로 본다.\n  (러스트 Instant 는 맥에서 CLOCK_UPTIME_RAW, 리눅스에서 CLOCK_MONOTONIC 이라 잠든 동안 멈춘다. 러스트는 이것을 보장하지 않는다고 적어 두었다)\n- 주된 손이 손가락인지(is_coarse_pointer): 윈도우는 크로미엄의 (pointer: coarse) 판정을 옮겨 태블릿 모드나 마우스 없는 터치 기기면 참이다.\n  맥은 크로미엄도 늘 마우스로 보아 거짓이다. 리눅스와 그 밖의 유닉스는 크로미엄처럼 화면 서버(웨이랜드 wl_seat 능력, X11 XInput 장치 목록)에서 터치스크린과\n  마우스, 터치패드를 읽어 터치스크린만 있으면 참이다. (desktop/linuxplatform.rs, 읽은 값은 2 초 동안 쓴다)\n- 키 이름: winit 의 SuperLeft, SuperRight 는 W3C 의 MetaLeft, MetaRight, winit 의 Meta 는 W3C 의 Super 로 바꿔 넣는다.\n- 그림 커서(PointerCursor.register_image_cursor): 그림 파일을 읽어 winit 의 CustomCursor 로 만든다. 맥은 그림 크기가 그대로 포인트 크기라 1 배 그림을,\n  윈도우와 리눅스는 물리 픽셀이라 창 배율에 맞춰(2 배 그림이 있으면 그것을) 늘인 그림과 핫스팟을 쓴다. 만드는 동안과 못 만들면 함께 준 CSS 커서다.\n- 렌더 배율 상한(ViewManager.set_max_render_pixel_ratio): 그 배율로 줄인 크기로 그리고 프레임 끝에 창 크기로 늘인다. (nativeframe/renderscaler.rs)\n  입력 좌표는 창의 배율로 논리 좌표로 바꾸므로 렌더 크기와 상관없다.\n- 캔버스 비 상한(EngineConfiguration.max_canvas_aspect_ratio): 창이 그보다 길쭉하면 캔버스(그리는 영역)를 원본처럼 줄여 창 가운데에 두고 나머지는 검다.\n  하한(min_canvas_aspect_ratio)도 같은 길로, 창이 그보다 세로로 길면 세로를 줄인다. (platform::fit_canvas_aspect_ratio)\n- 창 방식(Engine::set_window_mode): 전체 화면은 경계 없는 전체 화면(winit Fullscreen::Borderless), 운영체제가 바꾼 것은 창 크기가 바뀔 때 읽어 알린다.\n  입력 좌표에서 캔버스의 왼쪽 위를 빼고, read_canvas_client_position 이 그 자리를 돌려준다.\n- 페이지 주소의 쿼리 값(read_page_query_value)은 환경 변수 VANILLA_ 뒤에 이름을 대문자 뱀꼴로 붙인 것으로 읽는다. (safeArea → VANILLA_SAFE_AREA)\n- 찍기 모드(VANILLA_CAPTURE_PATH)는 창을 숨기고 돈다. 숨긴 창은 다시 그리기 요청과 수직 동기가 없어 about_to_wait 에서 프레임을 바로 돌고 주사율로 빠르기를 맞춘다.\n  가려짐 알림은 받지 않는다. 맥은 독 아이콘과 포커스도 가져가지 않는다. 창을 보려면 VANILLA_CAPTURE_SHOW_WINDOW=1.\n- 그래픽 장치(VANILLA_GRAPHICS_DEVICE): 없거나 opengl 이면 OpenGL 을 바로 부른다. opengl-explicit 이면 같은 GL 컨텍스트의 OpenGL 장치를 끼운 장치로 넣어, OpenGL 이 아닌 백엔드와 같은 길(앞단이 패스와 파이프라인으로 바꿔 넘기는 길)로 돈다.\n  null 이면 GL 컨텍스트를 짓지 않고 아무것도 그리지 않는 빈 장치를 끼운다. (GPU 가 없는 기계에서 게임의 흐름을 끝까지 돌릴 때, 창과 입력과 소리는 그대로다)\n  값이 없고 install_graphics_device 로 맡긴 함수가 있으면 그 장치를 끼운다. (desktop/graphicsdevicerequest.rs) 짓지 못하면 까닭을 적고 창을 새로 열어 OpenGL 로 그린다.\n  창에 화면을 내는 길은 WindowOutput 이 가른다. OpenGL 이 아닌 장치는 창 손잡이로 제 화면 판을 짓고 프레임을 닫을 때 스스로 넘긴다. 이때 엔진은 화면을 넘기지도 수직 동기를 기다리지도 않는다.\n  셰이더 적기(VANILLA_SHADER_RECORD_PATH)를 켜면 OpenGL 을 고른 때도 opengl-explicit 으로 돈다. 그 길만 파이프라인을 알아 같이 적고, 그림은 바이트까지 같다. GL 식으로 자원을 짓는 게임 코드는 이 길에서 멈추는데, 그런 게임은 꾸러미를 쓰는 장치로도 돌지 못한다.\n  끼운 장치를 도중에 잃으면(DeviceError::DeviceLost) 웹에서 컨텍스트를 잃었을 때와 같다. 게임에 GraphicContextEvent::Lost 를 알리고, 프레임 사이에 같은 창으로 장치를 다시 짓고, 엔진의 자원을 다시 지은 뒤 Restored 를 알린다. 지어지지 않으면 1 초마다 다시 해 보고, 2 분 남짓 되지 않으면 까닭을 담아 게임을 끝낸다. (platform/nativeframe.rs 의 recover_device)\n  OpenGL 로 도는 창은 잃음을 알 길이 없어 그대로다. 일부러 잃어 보는 것은 VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=<프레임> 이다. (core/graphicsdevice/replaceabledevice.rs, 끼운 장치에만 걸린다)\n- 끼운 장치의 약속 검사(VANILLA_GRAPHICS_DEVICE_CHECK=1): 끼운 장치를 검사 장치로 감싸, 앞단이 부르는 차례와 넘기는 값이 약속에 맞는지 보고 어긋난 것을 표준 오류에 적는다.\n  검증용이다. 그림은 같고 조금 느리며, GL 식으로 자원을 짓는 게임 코드는 멈춘다. 다른 값이면 받는 값을 담은 오류를 낸다.",
-				"en": "Desktop platform. (Windows, macOS, Linux)\n- Creates a window (winit) and a GL 3.3 core context (glutin), and runs one engine frame for every redraw request of the window.\n- Turns window events into the input manager's form and feeds them. (keys have the same names as W3C KeyboardEvent.code, any mouse button is a touch as in the original, and it can be changed to left only)\n- The engine core (EngineRunner) does not know the window. The frame is called here and the screen is presented after drawing.\n- Frame code that does not know the window (size fitting, preserving and stretching the screen, max FPS turn, input feeding) is shared with the external branch. (platform/nativeframe.rs)\n- Text input (key characters, editing keys, IME composition) and clipboard are handled by desktop/textinput.rs. The right button requests the context menu of an input field.\n- Gamepad vibration on macOS is handled by desktop/gamepadhaptics.rs. (GameController and CoreHaptics; on other OSes gilrs vibrates)\n- The last used device is recorded at every key, mouse and finger event. Keys to block (set_prevented_keys) and blocking the right-click menu are not used, since a window has no browser default action to block.\n  (the result is the same as blocking in Chrome. winit does not pass WM_SYSKEYUP of a window without a menu to DefWindowProc on Windows, so Alt and F10 do not enter the system menu either)\n- Page events: window covered (Occluded, reported by macOS and X11), minimized (size 0 or is_minimized, Windows reports it this way), app suspended (suspended, mobile),\n  Wayland frame callback not arriving for over 3 seconds (the occlusion of Chrome on Linux Wayland, desktop/waylandframecallback.rs)\n  If any one applies it is Hidden, and when all clear, Visible and on_page_visibility_restored. Focus is Focused / Blurred, mouse button and finger press are PointerDown.\n  The Wayland xdg_toplevel suspended state is held by winit and not reported, so it is not received.\n- Wayland vertical sync: the EGL swap interval is set to 0 and the previous frame callback is waited for up to 1/20 second before presenting. (with interval 1, Mesa stops inside swap on a covered window)\n- Canvas size (auto_resize_on_window_resize): a window is the same as a page whose canvas fills the window. If on, as in the original it fits visualViewport (the window minus the bottom covered by the on-screen keyboard)\n  and applies ignore_virtual_keyboard_resize and the canvas aspect upper limit. If off, it is the window size as is.\n- On-screen keyboard: on Windows, as in Chrome, focusing a platform input field with a finger shows the touch keyboard (InputPane) and subtracts the covered area from visualViewport. (desktop/windowsinputpane.rs)\n  macOS and Linux do not shrink the viewport, as in Chrome.\n- Preserving the drawing buffer (preserve_drawing_buffer): the finished frame is copied and redrawn at the start of the next frame. (nativeframe/preserveddrawingbuffer.rs)\n- Page process restore (on_page_process_restored, the original Chromium resume after freeze and bfcache): resumed after suspended, and waking from system sleep.\n  On Windows the window is subclassed to receive PBT_APMRESUMEAUTOMATIC of WM_POWERBROADCAST. (desktop/windowsplatform.rs; the Windows monotonic clock runs while asleep, so clocks cannot tell)\n  On macOS and Linux it is taken as woken if the wall clock (SystemTime) advanced more than SYSTEM_SLEEP_GAP_SECONDS over the monotonic clock (Instant) between two frames.\n  (Rust's Instant is CLOCK_UPTIME_RAW on macOS and CLOCK_MONOTONIC on Linux, so it stops while asleep. Rust documents that it does not guarantee this)\n- Whether the main pointer is a finger (is_coarse_pointer): on Windows Chromium's (pointer: coarse) test is ported, true in tablet mode or on a touch device without a mouse.\n  On macOS Chromium too always sees a mouse, so it is false. On Linux and other Unix, as in Chromium, touchscreens and mice and touchpads are read from the display server (Wayland wl_seat capabilities, X11 XInput device list),\n  and it is true if there is only a touchscreen. (desktop/linuxplatform.rs; the value read is used for 2 seconds)\n- Key names: winit's SuperLeft and SuperRight are fed as W3C MetaLeft and MetaRight, and winit's Meta as W3C Super.\n- Image cursor (PointerCursor.register_image_cursor): an image file is read and made into winit's CustomCursor. On macOS the image size is the point size as is, so the 1x image is used;\n  on Windows and Linux it is physical pixels, so an image and hotspot stretched to the window scale (using the 2x image if there is one) are used. While it is being made and if it cannot be made, the CSS cursor given with it is used.\n- Render scale limit (ViewManager.set_max_render_pixel_ratio): draws at a size reduced to that scale and stretches to the window size at the end of the frame. (nativeframe/renderscaler.rs)\n  Input coordinates are converted to logical coordinates by the window scale, so they are independent of the render size.\n- Canvas aspect upper limit (EngineConfiguration.max_canvas_aspect_ratio): if the window is longer than that, the canvas (drawing area) is shrunk as in the original and placed in the center of the window, with the rest black.\n  The lower limit (min_canvas_aspect_ratio) goes the same way, shrinking the height if the window is taller than that. (platform::fit_canvas_aspect_ratio)\n- Window mode (Engine::set_window_mode): full screen is borderless full screen (winit Fullscreen::Borderless); changes made by the operating system are read and reported when the window size changes.\n  The top left of the canvas is subtracted from input coordinates, and read_canvas_client_position returns that position.\n- Query values of the page address (read_page_query_value) are read from the environment variable VANILLA_ followed by the name in upper snake case. (safeArea -> VANILLA_SAFE_AREA)\n- Capture mode (VANILLA_CAPTURE_PATH) runs with the window hidden. A hidden window has no redraw requests or vertical sync, so frames run directly in about_to_wait and speed is matched to the refresh rate.\n  Occlusion notifications are not taken. On macOS it takes neither a Dock icon nor focus. To see the window, VANILLA_CAPTURE_SHOW_WINDOW=1.\n- Graphics device (VANILLA_GRAPHICS_DEVICE): if absent or opengl, OpenGL is called directly. With opengl-explicit, the OpenGL device of the same GL context is installed as an installed device, so it runs the same path as non-OpenGL backends (the path where the front end converts to passes and pipelines).\n  With null, no GL context is created and the null device that draws nothing is installed. (to run a game's flow to the end on a machine without a GPU; window, input and sound are as usual)\n  If there is no value and there is a function registered with install_graphics_device, that device is installed. (desktop/graphicsdevicerequest.rs) If it cannot be built, the reason is written and the window is reopened to draw with OpenGL.\n  The path for presenting to the window is divided by WindowOutput. A non-OpenGL device builds its own screen target from the window handle and presents itself when closing a frame. Then the engine neither presents the screen nor waits for vertical sync.\n  With shader recording (VANILLA_SHADER_RECORD_PATH) on, it runs as opengl-explicit even when OpenGL is chosen. Only that path knows pipelines and records them along, and pictures are identical to the byte. Game code that builds resources the GL way stops on this path, but such a game cannot run on a device that uses packs either.\n  Losing an installed device midway (DeviceError::DeviceLost) is the same as losing the context on the web. The game is told GraphicContextEvent::Lost, the device is rebuilt on the same window between frames, engine resources are rebuilt and then Restored is told. If it cannot be built, it retries every second, and if it does not work for about 2 minutes the game ends with the reason. (recover_device of platform/nativeframe.rs)\n  A window running on OpenGL has no way to know of a loss, so it stays as is. To lose deliberately, use VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=<frame>. (core/graphicsdevice/replaceabledevice.rs; applies only to installed devices)\n- Contract check of an installed device (VANILLA_GRAPHICS_DEVICE_CHECK=1): wraps the installed device in a check device to see whether the order the front end calls and the values it passes meet the contract, and writes violations to standard error.\n  It is for verification. Pictures are the same, it is a little slower, and game code that builds resources the GL way stops. Any other value gives an error listing the accepted values."
+				"ko": "데스크탑 플랫폼. (윈도우, 맥, 리눅스)\n- 창(winit)과 GL 3.3 코어 컨텍스트(glutin)를 만들고, 창의 다시 그리기 요청마다 엔진 프레임을 하나 돈다.\n- 창 이벤트를 입력 관리자 꼴로 바꿔 넣는다. (키는 W3C KeyboardEvent.code 와 같은 이름, 마우스 단추는 원본처럼 어느 것이든 터치, 왼쪽만으로 바꿀 수 있다)\n- 엔진 본체(EngineRunner)는 창을 모른다. 여기서 프레임을 부르고, 그린 뒤 화면을 넘긴다.\n- 창을 모르는 프레임 코드(크기 맞추기, 화면 남기기와 늘이기, 최대 FPS 차례, 입력 넣기)는 바깥 갈래와 같이 쓴다. (platform/nativeframe.rs)\n- 글 입력(키 글자, 편집 키, IME 조합)과 클립보드는 desktop/textinput.rs 가 맡는다. 오른쪽 단추는 입력 필드 문맥 메뉴 요청이다.\n- 맥의 게임패드 진동은 desktop/gamepadhaptics.rs 가 맡는다. (GameController 와 CoreHaptics, 다른 OS 는 gilrs 가 떤다)\n- 마지막으로 쓴 장치를 키, 마우스, 손가락 이벤트마다 적는다. 막을 키(set_prevented_keys)와 오른쪽 클릭 메뉴 막기는 창에 막을 브라우저 기본 동작이 없어 쓰지 않는다.\n  (크롬에서 막은 것과 같은 결과다. winit 은 윈도우에서 메뉴가 없는 창의 WM_SYSKEYUP 을 DefWindowProc 에 넘기지 않아 Alt, F10 도 시스템 메뉴로 들어가지 않는다)\n- 페이지 이벤트: 창이 가려짐(Occluded, 맥과 X11 이 알린다), 최소화(크기 0 이나 is_minimized, 윈도우가 이것으로 알린다), 앱 멈춤(suspended, 모바일),\n  웨이랜드 프레임 콜백이 3 초 넘게 오지 않음(크롬 리눅스 웨이랜드의 가려짐, desktop/waylandframecallback.rs)\n  가운데 하나라도 맞으면 Hidden, 모두 풀리면 Visible 과 on_page_visibility_restored. 포커스는 Focused / Blurred, 마우스 단추와 손가락 누름은 PointerDown.\n  웨이랜드의 xdg_toplevel suspended 상태는 winit 이 쥐고 알리지 않아 받지 못한다.\n- 웨이랜드 수직 동기: EGL 스왑 간격을 0 으로 두고 넘기기 전에 지난 프레임 콜백을 1/20 초까지 기다린다. (메사는 간격 1 이면 가려진 창에서 스왑 안에 멈춘다)\n- 캔버스 크기(auto_resize_on_window_resize): 창은 캔버스가 창을 가득 채운 페이지와 같다. 켜면 원본처럼 visualViewport(창에서 화면 키보드가 가린 아래를 뺀 것)에\n  맞추고 ignore_virtual_keyboard_resize 와 캔버스 비 상한을 건다. 끄면 창 크기 그대로다.\n- 화면 키보드: 윈도우는 크롬처럼 손가락으로 플랫폼 입력 필드에 포커스하면 터치 키보드(InputPane)를 띄우고 가린 영역을 visualViewport 에서 뺀다. (desktop/windowsinputpane.rs)\n  맥과 리눅스는 크롬처럼 뷰포트를 줄이지 않는다.\n- 드로잉 버퍼 남기기(preserve_drawing_buffer): 다 그린 프레임을 떠 두고 다음 프레임 첫머리에 되그린다. (nativeframe/preserveddrawingbuffer.rs)\n- 페이지 프로세스 복원(on_page_process_restored, 원본 Chromium freeze 뒤 resume 과 bfcache): suspended 뒤 resumed, 그리고 시스템 잠자기에서 깬 것.\n  윈도우는 창을 서브클래싱해 WM_POWERBROADCAST 의 PBT_APMRESUMEAUTOMATIC 을 받는다. (desktop/windowsplatform.rs, 윈도우의 단조 시계는 잠든 동안에도 흘러 시계로는 못 가린다)\n  맥과 리눅스는 두 프레임 사이에 벽시계(SystemTime)가 단조 시계(Instant)보다 SYSTEM_SLEEP_GAP_SECONDS 넘게 더 흘렀으면 깬 것으로 본다.\n  (러스트 Instant 는 맥에서 CLOCK_UPTIME_RAW, 리눅스에서 CLOCK_MONOTONIC 이라 잠든 동안 멈춘다. 러스트는 이것을 보장하지 않는다고 적어 두었다)\n- 주된 손이 손가락인지(is_coarse_pointer): 윈도우는 크로미엄의 (pointer: coarse) 판정을 옮겨 태블릿 모드나 마우스 없는 터치 기기면 참이다.\n  맥은 크로미엄도 늘 마우스로 보아 거짓이다. 리눅스와 그 밖의 유닉스는 크로미엄처럼 화면 서버(웨이랜드 wl_seat 능력, X11 XInput 장치 목록)에서 터치스크린과\n  마우스, 터치패드를 읽어 터치스크린만 있으면 참이다. (desktop/linuxplatform.rs, 읽은 값은 2 초 동안 쓴다)\n- 키 이름: winit 의 SuperLeft, SuperRight 는 W3C 의 MetaLeft, MetaRight, winit 의 Meta 는 W3C 의 Super 로 바꿔 넣는다.\n- 그림 커서(PointerCursor.register_image_cursor): 그림 파일을 읽어 winit 의 CustomCursor 로 만든다. 맥은 그림 크기가 그대로 포인트 크기라 1 배 그림을,\n  윈도우와 리눅스는 물리 픽셀이라 창 배율에 맞춰(2 배 그림이 있으면 그것을) 늘인 그림과 핫스팟을 쓴다. 만드는 동안과 못 만들면 함께 준 CSS 커서다.\n- 렌더 배율 상한(ViewManager.set_max_render_pixel_ratio): 그 배율로 줄인 크기로 그리고 프레임 끝에 창 크기로 늘인다. (nativeframe/renderscaler.rs)\n  입력 좌표는 창의 배율로 논리 좌표로 바꾸므로 렌더 크기와 상관없다.\n- 캔버스 비 상한(EngineConfiguration.max_canvas_aspect_ratio): 창이 그보다 길쭉하면 캔버스(그리는 영역)를 원본처럼 줄여 창 가운데에 두고 나머지는 검다.\n  하한(min_canvas_aspect_ratio)도 같은 길로, 창이 그보다 세로로 길면 세로를 줄인다. (platform::fit_canvas_aspect_ratio)\n- 창 방식(Engine::set_window_mode): 전체 화면은 경계 없는 전체 화면(winit Fullscreen::Borderless), 운영체제가 바꾼 것은 창 크기가 바뀔 때 읽어 알린다. 배타 전체 화면(Engine::set_exclusive_fullscreen)은 winit Fullscreen::Exclusive 이고, 윈도우에서 다른 창으로 넘어가면 모니터를 돌려놓고 접어 둔다.\n  입력 좌표에서 캔버스의 왼쪽 위를 빼고, read_canvas_client_position 이 그 자리를 돌려준다.\n- 페이지 주소의 쿼리 값(read_page_query_value)은 환경 변수 VANILLA_ 뒤에 이름을 대문자 뱀꼴로 붙인 것으로 읽는다. (safeArea → VANILLA_SAFE_AREA)\n- 찍기 모드(VANILLA_CAPTURE_PATH)는 창을 숨기고 돈다. 숨긴 창은 다시 그리기 요청과 수직 동기가 없어 about_to_wait 에서 프레임을 바로 돌고 주사율로 빠르기를 맞춘다.\n  가려짐 알림은 받지 않는다. 맥은 독 아이콘과 포커스도 가져가지 않는다. 창을 보려면 VANILLA_CAPTURE_SHOW_WINDOW=1.\n- 그래픽 장치(VANILLA_GRAPHICS_DEVICE): 없거나 opengl 이면 OpenGL 을 바로 부른다. opengl-explicit 이면 같은 GL 컨텍스트의 OpenGL 장치를 끼운 장치로 넣어, OpenGL 이 아닌 백엔드와 같은 길(앞단이 패스와 파이프라인으로 바꿔 넘기는 길)로 돈다.\n  null 이면 GL 컨텍스트를 짓지 않고 아무것도 그리지 않는 빈 장치를 끼운다. (GPU 가 없는 기계에서 게임의 흐름을 끝까지 돌릴 때, 창과 입력과 소리는 그대로다)\n  값이 없고 install_graphics_device 로 맡긴 함수가 있으면 그 장치를 끼운다. (desktop/graphicsdevicerequest.rs) 짓지 못하면 까닭을 적고 창을 새로 열어 OpenGL 로 그린다.\n  창에 화면을 내는 길은 WindowOutput 이 가른다. OpenGL 이 아닌 장치는 창 손잡이로 제 화면 판을 짓고 프레임을 닫을 때 스스로 넘긴다. 이때 엔진은 화면을 넘기지도 수직 동기를 기다리지도 않는다.\n  셰이더 적기(VANILLA_SHADER_RECORD_PATH)를 켜면 OpenGL 을 고른 때도 opengl-explicit 으로 돈다. 그 길만 파이프라인을 알아 같이 적고, 그림은 바이트까지 같다. GL 식으로 자원을 짓는 게임 코드는 이 길에서 멈추는데, 그런 게임은 꾸러미를 쓰는 장치로도 돌지 못한다.\n  끼운 장치를 도중에 잃으면(DeviceError::DeviceLost) 웹에서 컨텍스트를 잃었을 때와 같다. 게임에 GraphicContextEvent::Lost 를 알리고, 프레임 사이에 같은 창으로 장치를 다시 짓고, 엔진의 자원을 다시 지은 뒤 Restored 를 알린다. 지어지지 않으면 1 초마다 다시 해 보고, 2 분 남짓 되지 않으면 까닭을 담아 게임을 끝낸다. (platform/nativeframe.rs 의 recover_device)\n  OpenGL 로 도는 창은 잃음을 알 길이 없어 그대로다. 일부러 잃어 보는 것은 VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=<프레임> 이다. (core/graphicsdevice/replaceabledevice.rs, 끼운 장치에만 걸린다)\n- 끼운 장치의 약속 검사(VANILLA_GRAPHICS_DEVICE_CHECK=1): 끼운 장치를 검사 장치로 감싸, 앞단이 부르는 차례와 넘기는 값이 약속에 맞는지 보고 어긋난 것을 표준 오류에 적는다.\n  검증용이다. 그림은 같고 조금 느리며, GL 식으로 자원을 짓는 게임 코드는 멈춘다. 다른 값이면 받는 값을 담은 오류를 낸다.",
+				"en": "Desktop platform. (Windows, macOS, Linux)\n- Creates a window (winit) and a GL 3.3 core context (glutin), and runs one engine frame for every redraw request of the window.\n- Turns window events into the input manager's form and feeds them. (keys have the same names as W3C KeyboardEvent.code, any mouse button is a touch as in the original, and it can be changed to left only)\n- The engine core (EngineRunner) does not know the window. The frame is called here and the screen is presented after drawing.\n- Frame code that does not know the window (size fitting, preserving and stretching the screen, max FPS turn, input feeding) is shared with the external branch. (platform/nativeframe.rs)\n- Text input (key characters, editing keys, IME composition) and clipboard are handled by desktop/textinput.rs. The right button requests the context menu of an input field.\n- Gamepad vibration on macOS is handled by desktop/gamepadhaptics.rs. (GameController and CoreHaptics; on other OSes gilrs vibrates)\n- The last used device is recorded at every key, mouse and finger event. Keys to block (set_prevented_keys) and blocking the right-click menu are not used, since a window has no browser default action to block.\n  (the result is the same as blocking in Chrome. winit does not pass WM_SYSKEYUP of a window without a menu to DefWindowProc on Windows, so Alt and F10 do not enter the system menu either)\n- Page events: window covered (Occluded, reported by macOS and X11), minimized (size 0 or is_minimized, Windows reports it this way), app suspended (suspended, mobile),\n  Wayland frame callback not arriving for over 3 seconds (the occlusion of Chrome on Linux Wayland, desktop/waylandframecallback.rs)\n  If any one applies it is Hidden, and when all clear, Visible and on_page_visibility_restored. Focus is Focused / Blurred, mouse button and finger press are PointerDown.\n  The Wayland xdg_toplevel suspended state is held by winit and not reported, so it is not received.\n- Wayland vertical sync: the EGL swap interval is set to 0 and the previous frame callback is waited for up to 1/20 second before presenting. (with interval 1, Mesa stops inside swap on a covered window)\n- Canvas size (auto_resize_on_window_resize): a window is the same as a page whose canvas fills the window. If on, as in the original it fits visualViewport (the window minus the bottom covered by the on-screen keyboard)\n  and applies ignore_virtual_keyboard_resize and the canvas aspect upper limit. If off, it is the window size as is.\n- On-screen keyboard: on Windows, as in Chrome, focusing a platform input field with a finger shows the touch keyboard (InputPane) and subtracts the covered area from visualViewport. (desktop/windowsinputpane.rs)\n  macOS and Linux do not shrink the viewport, as in Chrome.\n- Preserving the drawing buffer (preserve_drawing_buffer): the finished frame is copied and redrawn at the start of the next frame. (nativeframe/preserveddrawingbuffer.rs)\n- Page process restore (on_page_process_restored, the original Chromium resume after freeze and bfcache): resumed after suspended, and waking from system sleep.\n  On Windows the window is subclassed to receive PBT_APMRESUMEAUTOMATIC of WM_POWERBROADCAST. (desktop/windowsplatform.rs; the Windows monotonic clock runs while asleep, so clocks cannot tell)\n  On macOS and Linux it is taken as woken if the wall clock (SystemTime) advanced more than SYSTEM_SLEEP_GAP_SECONDS over the monotonic clock (Instant) between two frames.\n  (Rust's Instant is CLOCK_UPTIME_RAW on macOS and CLOCK_MONOTONIC on Linux, so it stops while asleep. Rust documents that it does not guarantee this)\n- Whether the main pointer is a finger (is_coarse_pointer): on Windows Chromium's (pointer: coarse) test is ported, true in tablet mode or on a touch device without a mouse.\n  On macOS Chromium too always sees a mouse, so it is false. On Linux and other Unix, as in Chromium, touchscreens and mice and touchpads are read from the display server (Wayland wl_seat capabilities, X11 XInput device list),\n  and it is true if there is only a touchscreen. (desktop/linuxplatform.rs; the value read is used for 2 seconds)\n- Key names: winit's SuperLeft and SuperRight are fed as W3C MetaLeft and MetaRight, and winit's Meta as W3C Super.\n- Image cursor (PointerCursor.register_image_cursor): an image file is read and made into winit's CustomCursor. On macOS the image size is the point size as is, so the 1x image is used;\n  on Windows and Linux it is physical pixels, so an image and hotspot stretched to the window scale (using the 2x image if there is one) are used. While it is being made and if it cannot be made, the CSS cursor given with it is used.\n- Render scale limit (ViewManager.set_max_render_pixel_ratio): draws at a size reduced to that scale and stretches to the window size at the end of the frame. (nativeframe/renderscaler.rs)\n  Input coordinates are converted to logical coordinates by the window scale, so they are independent of the render size.\n- Canvas aspect upper limit (EngineConfiguration.max_canvas_aspect_ratio): if the window is longer than that, the canvas (drawing area) is shrunk as in the original and placed in the center of the window, with the rest black.\n  The lower limit (min_canvas_aspect_ratio) goes the same way, shrinking the height if the window is taller than that. (platform::fit_canvas_aspect_ratio)\n- Window mode (Engine::set_window_mode): fullscreen is borderless fullscreen (winit Fullscreen::Borderless), and what the operating system changed is read and reported when the window size changes. Exclusive fullscreen (Engine::set_exclusive_fullscreen) is winit Fullscreen::Exclusive, and on Windows, switching to another window puts the monitor back and minimizes the game.\n  The top left of the canvas is subtracted from input coordinates, and read_canvas_client_position returns that position.\n- Query values of the page address (read_page_query_value) are read from the environment variable VANILLA_ followed by the name in upper snake case. (safeArea -> VANILLA_SAFE_AREA)\n- Capture mode (VANILLA_CAPTURE_PATH) runs with the window hidden. A hidden window has no redraw requests or vertical sync, so frames run directly in about_to_wait and speed is matched to the refresh rate.\n  Occlusion notifications are not taken. On macOS it takes neither a Dock icon nor focus. To see the window, VANILLA_CAPTURE_SHOW_WINDOW=1.\n- Graphics device (VANILLA_GRAPHICS_DEVICE): if absent or opengl, OpenGL is called directly. With opengl-explicit, the OpenGL device of the same GL context is installed as an installed device, so it runs the same path as non-OpenGL backends (the path where the front end converts to passes and pipelines).\n  With null, no GL context is created and the null device that draws nothing is installed. (to run a game's flow to the end on a machine without a GPU; window, input and sound are as usual)\n  If there is no value and there is a function registered with install_graphics_device, that device is installed. (desktop/graphicsdevicerequest.rs) If it cannot be built, the reason is written and the window is reopened to draw with OpenGL.\n  The path for presenting to the window is divided by WindowOutput. A non-OpenGL device builds its own screen target from the window handle and presents itself when closing a frame. Then the engine neither presents the screen nor waits for vertical sync.\n  With shader recording (VANILLA_SHADER_RECORD_PATH) on, it runs as opengl-explicit even when OpenGL is chosen. Only that path knows pipelines and records them along, and pictures are identical to the byte. Game code that builds resources the GL way stops on this path, but such a game cannot run on a device that uses packs either.\n  Losing an installed device midway (DeviceError::DeviceLost) is the same as losing the context on the web. The game is told GraphicContextEvent::Lost, the device is rebuilt on the same window between frames, engine resources are rebuilt and then Restored is told. If it cannot be built, it retries every second, and if it does not work for about 2 minutes the game ends with the reason. (recover_device of platform/nativeframe.rs)\n  A window running on OpenGL has no way to know of a loss, so it stays as is. To lose deliberately, use VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=<frame>. (core/graphicsdevice/replaceabledevice.rs; applies only to installed devices)\n- Contract check of an installed device (VANILLA_GRAPHICS_DEVICE_CHECK=1): wraps the installed device in a check device to see whether the order the front end calls and the values it passes meet the contract, and writes violations to standard error.\n  It is for verification. Pictures are the same, it is a little slower, and game code that builds resources the GL way stops. Any other value gives an error listing the accepted values."
 			},
 			"examples": [
 				{
@@ -277278,8 +277492,8 @@
 						}
 					},
 					"description": {
-						"ko": "창 방식 설정. (원본 Engine.setWindowMode, 전체 화면은 그 창이 있는 모니터의 경계 없는 전체 화면 winit Fullscreen::Borderless(None))\n- 이미 그 방식이면 아무것도 하지 않는다. 검증용 숨긴 창(VANILLA_CAPTURE_PATH)은 화면에 나오지 않게 전체 화면으로 하지 않는다.",
-						"en": "Sets the window mode. (Engine.setWindowMode of the original; fullscreen is borderless fullscreen winit Fullscreen::Borderless(None) on the monitor the window is on)\n- If it is already that mode, nothing is done. The hidden verification window (VANILLA_CAPTURE_PATH) does not go fullscreen so that it does not appear on the screen."
+						"ko": "창 방식 설정. (원본 Engine.setWindowMode, 전체 화면은 그 창이 있는 모니터의 경계 없는 전체 화면 winit Fullscreen::Borderless(None))\n- 이미 그 방식이면 아무것도 하지 않는다. 검증용 숨긴 창(VANILLA_CAPTURE_PATH)은 화면에 나오지 않게 전체 화면으로 하지 않는다.\n- 배타 전체 화면은 모니터의 지금 해상도로 한다. (set_exclusive_fullscreen)",
+						"en": "Sets the window mode. (Engine.setWindowMode of the original; fullscreen is borderless fullscreen on the monitor the window is on, winit Fullscreen::Borderless(None))\n- Does nothing when the window is already in that mode. The hidden window used for checking (VANILLA_CAPTURE_PATH) is not made fullscreen, so that it does not appear on the screen.\n- Exclusive fullscreen uses the present resolution of the monitor. (set_exclusive_fullscreen)"
 					},
 					"since": "0.4.5",
 					"source": "src/platform/desktop.rs"
@@ -277306,8 +277520,72 @@
 						}
 					},
 					"description": {
-						"ko": "창 방식. (창의 지금 상태, 맥 초록 단추처럼 운영체제가 바꾼 것도 winit 이 적어 맞다)",
-						"en": "The window mode. (the current state of the window; what the operating system changed, like the Mac green button, is correct too because winit records it)"
+						"ko": "창 방식. (창의 지금 상태, 맥 초록 단추처럼 운영체제가 바꾼 것도 winit 이 적어 맞다)\n- 배타 전체 화면에서 다른 창으로 넘어가 접어 둔 동안도 배타 전체 화면이다.",
+						"en": "Window mode. (the present state of the window; winit also records what the operating system changed, such as the Mac green button, so it is correct)\n- While the game is minimized after switching from exclusive fullscreen to another window, it is still exclusive fullscreen."
+					},
+					"since": "0.4.5",
+					"source": "src/platform/desktop.rs"
+				},
+				{
+					"kind": "method",
+					"name": "set_exclusive_fullscreen",
+					"signature": "pub fn set_exclusive_fullscreen(platform_window: Option<&PlatformWindow>, monitor_mode: Option<MonitorMode>) -> Option<WindowMode>",
+					"params": [
+						{
+							"name": "platform_window",
+							"type": "Option<&PlatformWindow>",
+							"description": {
+								"ko": "창 손잡이. (None 이면 아무것도 하지 않는다)",
+								"en": "Window handle. (does nothing if None)"
+							}
+						},
+						{
+							"name": "monitor_mode",
+							"type": "Option<MonitorMode>",
+							"description": {
+								"ko": "바꿀 해상도와 주사율. (None 이면 모니터의 지금 것)",
+								"en": "The resolution and refresh rate to switch to. (None for the present one of the monitor)"
+							}
+						}
+					],
+					"returns": {
+						"type": "Option<WindowMode>",
+						"description": {
+							"ko": "부른 뒤의 실제 창 방식. (창이 없으면 None)",
+							"en": "The real window mode after the call. (None without a window)"
+						}
+					},
+					"description": {
+						"ko": "배타 전체 화면 설정. (원본 Engine.setExclusiveFullscreen, 창이 있는 모니터의 해상도를 바꾼다, winit Fullscreen::Exclusive)\n- 배타 전체 화면이 없는 창(웨이랜드)은 경계 없는 전체 화면으로 한다. 맞는 해상도가 없거나 검증용 숨긴 창이면 아무것도 하지 않는다.",
+						"en": "Sets exclusive fullscreen. (Engine.setExclusiveFullscreen of the original; changes the resolution of the monitor the window is on, winit Fullscreen::Exclusive)\n- A window without exclusive fullscreen (Wayland) becomes borderless fullscreen. When no mode matches, or with the hidden window used for checking, it does nothing."
+					},
+					"since": "0.4.5",
+					"source": "src/platform/desktop.rs"
+				},
+				{
+					"kind": "method",
+					"name": "read_monitor_mode_list",
+					"signature": "pub fn read_monitor_mode_list(platform_window: Option<&PlatformWindow>) -> Vec<MonitorMode>",
+					"params": [
+						{
+							"name": "platform_window",
+							"type": "Option<&PlatformWindow>",
+							"description": {
+								"ko": "창 손잡이.",
+								"en": "The window handle."
+							}
+						}
+					],
+					"returns": {
+						"type": "Vec<MonitorMode>",
+						"description": {
+							"ko": "큰 해상도부터, 같은 해상도는 높은 주사율부터. 창이 없거나 배타 전체 화면이 없는 창(웨이랜드)이면 빈 목록.",
+							"en": "From the largest resolution down, and from the highest refresh rate down within a resolution. An empty list without a window or with a window that has no exclusive fullscreen (Wayland)."
+						}
+					},
+					"description": {
+						"ko": "모니터가 받는 해상도와 주사율. (원본 Engine.readMonitorModeList, 창이 있는 모니터, winit video_modes)",
+						"en": "Resolutions and refresh rates the monitor accepts. (Engine.readMonitorModeList of the original; the monitor the window is on, winit video_modes)"
 					},
 					"since": "0.4.5",
 					"source": "src/platform/desktop.rs"
@@ -279255,6 +279533,70 @@
 					"description": {
 						"ko": "창 방식. (캔버스를 품은 요소가 전체 화면이면 전체 화면, 브라우저 자체의 전체 화면(F11)은 페이지가 알 수 없어 창)",
 						"en": "The window mode. (fullscreen if the element holding the canvas is fullscreen; the browser's own fullscreen (F11) cannot be known by the page, so it is a window)"
+					},
+					"since": "0.4.5",
+					"source": "src/platform/web.rs"
+				},
+				{
+					"kind": "method",
+					"name": "set_exclusive_fullscreen",
+					"signature": "pub fn set_exclusive_fullscreen(platform_window: Option<&PlatformWindow>, _monitor_mode: Option<MonitorMode>) -> Option<WindowMode>",
+					"params": [
+						{
+							"name": "platform_window",
+							"type": "Option<&PlatformWindow>",
+							"description": {
+								"ko": "캔버스. (None 이면 아무것도 하지 않는다)",
+								"en": "The canvas. (if None, nothing is done)"
+							}
+						},
+						{
+							"name": "_monitor_mode",
+							"type": "Option<MonitorMode>",
+							"description": {
+								"ko": "바꿀 해상도와 주사율. (보지 않는다)",
+								"en": "The resolution and refresh rate to switch to. (not used)"
+							}
+						}
+					],
+					"returns": {
+						"type": "Option<WindowMode>",
+						"description": {
+							"ko": "부른 때의 실제 창 방식. (캔버스가 없으면 None)",
+							"en": "The real window mode at the time of the call. (None if there is no canvas)"
+						}
+					},
+					"description": {
+						"ko": "배타 전체 화면 설정. (원본 Engine.setExclusiveFullscreen, 브라우저에는 없어 경계 없는 전체 화면으로 한다)",
+						"en": "Sets exclusive fullscreen. (Engine.setExclusiveFullscreen of the original; browsers have no such mode, so it becomes borderless fullscreen)"
+					},
+					"since": "0.4.5",
+					"source": "src/platform/web.rs"
+				},
+				{
+					"kind": "method",
+					"name": "read_monitor_mode_list",
+					"signature": "pub fn read_monitor_mode_list(_platform_window: Option<&PlatformWindow>) -> Vec<MonitorMode>",
+					"params": [
+						{
+							"name": "_platform_window",
+							"type": "Option<&PlatformWindow>",
+							"description": {
+								"ko": "캔버스. (보지 않는다)",
+								"en": "The canvas. (not looked at)"
+							}
+						}
+					],
+					"returns": {
+						"type": "Vec<MonitorMode>",
+						"description": {
+							"ko": "늘 빈 목록.",
+							"en": "Always an empty list."
+						}
+					},
+					"description": {
+						"ko": "모니터가 받는 해상도와 주사율. (원본 Engine.readMonitorModeList, 페이지는 알 수 없어 늘 빈 목록)",
+						"en": "Resolutions and refresh rates the monitor accepts. (Engine.readMonitorModeList of the original; a page cannot know them, so the list is always empty)"
 					},
 					"since": "0.4.5",
 					"source": "src/platform/web.rs"

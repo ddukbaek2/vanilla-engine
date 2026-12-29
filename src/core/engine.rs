@@ -324,7 +324,8 @@ pub type PageEventListener = Rc<RefCell<dyn FnMut(PageEvent)>>;
 //==============================================================================
 /// 창 방식. (원본 WindowMode, Engine::set_window_mode, Engine::get_window_mode)
 /// - Windowed: 창. (웹은 브라우저 창 안의 페이지)
-/// - Fullscreen: 경계 없는 전체 화면. (창이 모니터를 덮는다, 모니터 해상도는 바꾸지 않는다. 해상도를 바꾸는 배타 전체 화면은 없다)
+/// - Fullscreen: 경계 없는 전체 화면. (창이 모니터를 덮는다, 모니터 해상도는 바꾸지 않는다)
+/// - ExclusiveFullscreen: 배타 전체 화면. (모니터의 해상도와 주사율을 바꾸고 혼자 쓴다, 유니티 FullScreenMode.ExclusiveFullScreen. 데스크탑만, 웹은 경계 없는 전체 화면이 된다)
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowMode {
@@ -332,6 +333,21 @@ pub enum WindowMode {
 	Windowed,
 	/// 경계 없는 전체 화면.
 	Fullscreen,
+	/// 배타 전체 화면. (모니터의 해상도와 주사율을 바꾼다)
+	ExclusiveFullscreen,
+}
+
+//==============================================================================
+/// 모니터가 받는 해상도와 주사율. (Engine::read_monitor_mode_list, Engine::set_exclusive_fullscreen, 유니티 Resolution)
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonitorMode {
+	/// 너비. (물리 픽셀)
+	pub width: u32,
+	/// 높이. (물리 픽셀)
+	pub height: u32,
+	/// 주사율. (Hz, 모르면 0)
+	pub refresh_rate: f64,
 }
 
 //==============================================================================
@@ -1724,8 +1740,9 @@ impl Engine {
 	}
 
 	//==============================================================================
-	/// 창 방식 설정. (원본 setWindowMode, 창과 경계 없는 전체 화면, 유니티 Screen.fullScreenMode 의 Windowed 와 FullScreenWindow)
+	/// 창 방식 설정. (원본 setWindowMode, 창과 경계 없는 전체 화면과 배타 전체 화면, 유니티 Screen.fullScreenMode 의 Windowed, FullScreenWindow, ExclusiveFullScreen)
 	/// - 데스크탑은 창을 그 창이 있는 모니터의 경계 없는 전체 화면(winit Fullscreen::Borderless)으로 한다. 모니터 해상도는 바꾸지 않는다.
+	/// - ExclusiveFullscreen 은 모니터의 지금 해상도로 배타 전체 화면을 한다. 해상도를 고르려면 set_exclusive_fullscreen 을 부른다.
 	/// - 웹은 원본처럼 Fullscreen API 로 문서 전체(document.documentElement)를 전체 화면으로 한다. 브라우저는 사용자 동작(누름, 키) 처리기 안에서 부른 것만 받고,
 	///   그 밖에서 부르면 거절되어 아무것도 바뀌지 않는다. (다시 걸지 않는다)
 	/// - 전체 화면에서 나오는 것(Windowed)은 사용자 동작이 없어도 된다. 사용자는 Esc(웹)나 운영체제 단추(맥 초록 단추)로도 들어가고 나온다.
@@ -1787,7 +1804,7 @@ impl Engine {
 	/// - 창이 있으면 그 창의 지금 상태를 읽는다. (운영체제가 바꾼 것도 맞다) 창이 없으면 마지막으로 알린 상태다.
 	///
 	/// # 돌려줌
-	/// WindowMode::Windowed 나 WindowMode::Fullscreen.
+	/// WindowMode::Windowed, WindowMode::Fullscreen, WindowMode::ExclusiveFullscreen 가운데 하나.
 	//==============================================================================
 	pub fn get_window_mode(&self) -> WindowMode {
 		let window_mode = platform::get_window_mode(self.platform_window.borrow().as_ref());
@@ -1813,7 +1830,7 @@ impl Engine {
 	/// - `window_mode`: 지금 실제 창 방식.
 	//==============================================================================
 	pub(crate) fn update_window_mode(&self, window_mode: WindowMode) {
-		let is_fullscreen = window_mode == WindowMode::Fullscreen;
+		let is_fullscreen = window_mode != WindowMode::Windowed;
 		if self.is_fullscreen.get() == is_fullscreen {
 			return;
 		}
@@ -1824,6 +1841,61 @@ impl Engine {
 			PageEvent::FullscreenExited
 		};
 		self.dispatch_page_event(page_event);
+	}
+
+	//==============================================================================
+	/// 배타 전체 화면 설정. (원본 setExclusiveFullscreen, 모니터의 해상도와 주사율을 바꾸고 혼자 쓴다, 유니티 Screen.SetResolution 에 ExclusiveFullScreen 을 준 것)
+	/// - 창이 있는 모니터를 read_monitor_mode_list 가 준 것 가운데 하나로 바꾼다. 너비와 높이가 같은 것이 여럿이면 주사율이 가장 가까운 것이고, 주사율이 0 이면 가장 높은 것이다.
+	/// - 나올 때는 set_window_mode 에 Windowed 나 Fullscreen 을 준다. 모니터는 원래 해상도로 돌아온다. 엔진이 끝날 때도 돌려놓는다.
+	/// - 윈도우에서 다른 창으로 넘어가면(Alt+Tab) 모니터를 원래대로 돌리고 창을 접어 두고, 돌아오면 고른 해상도로 다시 들어간다. 그동안에도 get_window_mode 는 ExclusiveFullscreen 이다.
+	/// - 맥은 배타 전체 화면인 동안 다른 앱으로 넘어갈 수 없다. (운영체제의 제약)
+	/// - 배타 전체 화면이 없는 곳(웹, 웨이랜드)에서는 경계 없는 전체 화면으로 하고 false 다. 모니터가 받지 않는 해상도, 창이 없을 때, 검증용 숨긴 창에서는 아무것도 바꾸지 않고 false 다.
+	///
+	/// # 인자
+	/// - `monitor_mode`: 바꿀 해상도와 주사율. (None 이면 모니터의 지금 것)
+	///
+	/// # 돌려줌
+	/// 배타 전체 화면이 되었으면 true.
+	///
+	/// # 예제
+	/// 모니터가 받는 해상도 가운데 1920x1080 을 골라 들어가기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration, WindowMode};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// let monitor_mode_list = engine.read_monitor_mode_list();
+	/// for monitor_mode in &monitor_mode_list {
+	/// 	println!("{} x {} at {:.2} Hz", monitor_mode.width, monitor_mode.height, monitor_mode.refresh_rate);
+	/// }
+	///
+	/// // Call this from a settings screen or a key handler.
+	/// fn use_full_hd(engine: &Engine) {
+	/// 	let monitor_mode = engine.read_monitor_mode_list().into_iter().find(|monitor_mode| (monitor_mode.width, monitor_mode.height) == (1920, 1080));
+	/// 	if monitor_mode.is_none() || !engine.set_exclusive_fullscreen(monitor_mode) {
+	/// 		// The monitor or the platform has no such mode. Borderless fullscreen works everywhere.
+	/// 		engine.set_window_mode(WindowMode::Fullscreen);
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_exclusive_fullscreen(&self, monitor_mode: Option<MonitorMode>) -> bool {
+		let window_mode = platform::set_exclusive_fullscreen(self.platform_window.borrow().as_ref(), monitor_mode);
+		if let Some(window_mode) = window_mode {
+			self.update_window_mode(window_mode);
+		}
+		window_mode == Some(WindowMode::ExclusiveFullscreen)
+	}
+
+	//==============================================================================
+	/// 모니터가 받는 해상도와 주사율 읽기. (원본 readMonitorModeList, 지금 창이 있는 모니터, 유니티 Screen.resolutions)
+	/// - 큰 해상도부터, 같은 해상도는 높은 주사율부터다. 색 깊이만 다른 것은 하나로 합친다.
+	/// - 배타 전체 화면이 없는 곳(웹, 웨이랜드)과 창이 없을 때는 비어 있다. (비어 있으면 설정 화면에서 배타 전체 화면을 빼면 된다)
+	///
+	/// # 돌려줌
+	/// 해상도와 주사율의 목록.
+	//==============================================================================
+	pub fn read_monitor_mode_list(&self) -> Vec<MonitorMode> {
+		platform::read_monitor_mode_list(self.platform_window.borrow().as_ref())
 	}
 
 	//==============================================================================

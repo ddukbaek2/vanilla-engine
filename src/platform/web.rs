@@ -26,7 +26,7 @@
 //! ```
 //==============================================================================
 use crate::core::asset::AssetLoadHandle;
-use crate::core::engine::{EngineRunner, PageEvent, WindowMode};
+use crate::core::engine::{EngineRunner, MonitorMode, PageEvent, WindowMode};
 use crate::platform::eventqueue::EventQueue;
 use crate::platform::framelimiter::FrameLimiter;
 use crate::core::graphic::Graphic;
@@ -349,7 +349,8 @@ pub fn set_window_mode(platform_window: Option<&PlatformWindow>, window_mode: Wi
 		return get_window_mode(Some(canvas));
 	}
 	match window_mode {
-		WindowMode::Fullscreen => {
+		// 브라우저에는 배타 전체 화면이 없어 경계 없는 전체 화면으로 한다.
+		WindowMode::Fullscreen | WindowMode::ExclusiveFullscreen => {
 			if !is_fullscreen {
 				if let Some(document_element) = document.document_element() {
 					call_fullscreen_function(canvas, document_element.as_ref(), "requestFullscreen");
@@ -383,6 +384,33 @@ pub fn get_window_mode(platform_window: Option<&PlatformWindow>) -> Option<Windo
 			WindowMode::Windowed
 		}
 	})
+}
+
+//==============================================================================
+/// 배타 전체 화면 설정. (원본 Engine.setExclusiveFullscreen, 브라우저에는 없어 경계 없는 전체 화면으로 한다)
+///
+/// # 인자
+/// - `platform_window`: 캔버스. (None 이면 아무것도 하지 않는다)
+/// - `_monitor_mode`: 바꿀 해상도와 주사율. (보지 않는다)
+///
+/// # 돌려줌
+/// 부른 때의 실제 창 방식. (캔버스가 없으면 None)
+//==============================================================================
+pub fn set_exclusive_fullscreen(platform_window: Option<&PlatformWindow>, _monitor_mode: Option<MonitorMode>) -> Option<WindowMode> {
+	set_window_mode(platform_window, WindowMode::Fullscreen)
+}
+
+//==============================================================================
+/// 모니터가 받는 해상도와 주사율. (원본 Engine.readMonitorModeList, 페이지는 알 수 없어 늘 빈 목록)
+///
+/// # 인자
+/// - `_platform_window`: 캔버스. (보지 않는다)
+///
+/// # 돌려줌
+/// 늘 빈 목록.
+//==============================================================================
+pub fn read_monitor_mode_list(_platform_window: Option<&PlatformWindow>) -> Vec<MonitorMode> {
+	Vec::new()
 }
 
 //==============================================================================

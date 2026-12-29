@@ -4,7 +4,8 @@
 //! - 엔진 본체(core::engine::EngineRunner)는 플랫폼을 모른다. 플랫폼마다 아래 것들을 같은 이름으로 낸다.
 //!   run(엔진 실행자), set_cursor_visible, set_cursor(커서 모양), set_pointer_locked(포인터 잠금, 실제 상태를 돌려줌), is_coarse_pointer(주된 손이 손가락인지), set_title, request_asset_bytes(애셋 바이트 읽기), PlatformWindow(엔진이 들고 있는 창 손잡이),
 //!   write_clipboard_text / read_clipboard_text(시스템 클립보드)
-//!   set_window_mode / get_window_mode(창 방식, 실제 상태를 돌려줌), set_window_size(창 안쪽 크기), read_monitor_size(모니터 크기)
+//!   set_window_mode / get_window_mode(창 방식, 실제 상태를 돌려줌), set_window_size(창 안쪽 크기), read_monitor_size(모니터 크기),
+//!   set_exclusive_fullscreen(배타 전체 화면), read_monitor_mode_list(모니터가 받는 해상도와 주사율)
 //!   read_page_query_value(페이지 주소의 쿼리 값), read_safe_area_insets(CSS env 세이프 에어리어 인셋)
 //!   read_canvas_client_position(화면 좌표에서 캔버스의 왼쪽 위), read_client_native_size(페이지 전체 크기, 데스크탑은 None)
 //!   save_capture_file(검증용 화면 저장, 데스크탑은 파일, 웹은 내려받기)
@@ -42,7 +43,7 @@ compile_error!("vanilla_external_platform 은 웹(wasm32) 빌드에 줄 수 없�
 
 // 바깥 갈래. (데스크탑 갈래와 같은 이름)
 #[cfg(vanilla_external_platform)]
-pub use external::runner::{exit_application, get_window_mode, is_coarse_pointer, is_text_field_focused, open_url, read_canvas_client_position, read_client_native_size, read_clipboard_text, read_clipboard_text_with_callback, read_local_time, read_monitor_size, read_page_query_value, read_safe_area_insets, request_asset_bytes, run, save_capture_file, set_cursor, set_cursor_visible, set_pointer_locked, set_title, set_window_mode, set_window_size, write_clipboard_text, PlatformWindow};
+pub use external::runner::{exit_application, get_window_mode, is_coarse_pointer, is_text_field_focused, open_url, read_canvas_client_position, read_client_native_size, read_clipboard_text, read_clipboard_text_with_callback, read_local_time, read_monitor_mode_list, read_monitor_size, read_page_query_value, read_safe_area_insets, request_asset_bytes, run, save_capture_file, set_cursor, set_cursor_visible, set_exclusive_fullscreen, set_pointer_locked, set_title, set_window_mode, set_window_size, write_clipboard_text, PlatformWindow};
 #[cfg(vanilla_external_platform)]
 pub(crate) use external::runner::{prepare_graphic, read_heap_size_limit, read_heap_usage, read_language_tag_list, read_optional_clipboard_text_with_callback, read_storage_directory};
 #[cfg(vanilla_external_platform)]
@@ -69,11 +70,11 @@ pub mod web;
 pub use web::{is_coarse_pointer, read_clipboard_text, request_asset_bytes, run, set_cursor, set_cursor_visible, set_pointer_locked, set_title, write_clipboard_text, PlatformWindow};
 #[cfg(target_arch = "wasm32")]
 pub use web::{read_canvas_client_position, read_client_native_size, read_page_query_value, read_safe_area_insets, save_capture_file};
-// 창 방식, 창 안쪽 크기, 모니터 크기. (Engine::set_window_mode, get_window_mode, set_window_size, read_monitor_size)
+// 창 방식, 창 안쪽 크기, 모니터 크기. (Engine::set_window_mode, get_window_mode, set_window_size, read_monitor_size, set_exclusive_fullscreen, read_monitor_mode_list)
 #[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
-pub use desktop::{get_window_mode, read_monitor_size, set_window_mode, set_window_size};
+pub use desktop::{get_window_mode, read_monitor_mode_list, read_monitor_size, set_exclusive_fullscreen, set_window_mode, set_window_size};
 #[cfg(target_arch = "wasm32")]
-pub use web::{get_window_mode, read_monitor_size, set_window_mode, set_window_size};
+pub use web::{get_window_mode, read_monitor_mode_list, read_monitor_size, set_exclusive_fullscreen, set_window_mode, set_window_size};
 #[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
 pub use desktop::is_text_field_focused;
 #[cfg(target_arch = "wasm32")]

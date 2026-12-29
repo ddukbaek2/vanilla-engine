@@ -411,11 +411,11 @@ struct SavedState {
 pub struct ScreenOutline {
 	line_program: ShaderProgram,
 	/// 모프, 디졸브, 양면, 알파 시험을 넣은 선의 판 프로그램. (원본 #lineVariants, 자리는 LINE_VARIANT_ 비트의 합, 0 은 쓰지 않는다, 처음 그런 그리기 때 짓는다, 짓지 못하면 Err 를 기억해 그 갈래 없이 그린다)
-	line_variants: [Option<Result<LineVariant, String>>; LINE_VARIANT_COUNT],
+	line_variants: Box<[Option<Result<LineVariant, String>>]>,
 	/// 행렬 조각이 있는 인스턴스 꼴의 선의 판 프로그램. (원본 #layoutLineVariants, 열쇠는 꼴 번호와 변형 번호, 처음 그런 그리기 때 짓는다)
 	layout_line_variants: std::collections::HashMap<(u32, usize), Result<LineVariant, String>>,
 	/// 미리 짓기가 컴파일을 맡겨 둔 선의 판 프로그램. (원본 #pendingLinePrograms, 같은 자리, ToonRenderer::prewarm_draw_queue, 처음 그런 그리기나 prepare_morph_program, prepare_dissolve_program 이 끝내 쓴다)
-	pending_line_programs: [Option<ShaderProgram>; LINE_VARIANT_COUNT],
+	pending_line_programs: Box<[Option<ShaderProgram>]>,
 	/// 디졸브 마스크나 알파 시험의 텍스처를 주지 않은 그리기의 흰 텍스처. (처음 그런 그리기 때 짓는다)
 	white_texture: Option<GlTexture>,
 	/// 이번 프레임의 보기와 투영. (모프, 디졸브 선의 판에 올린다)
@@ -803,9 +803,9 @@ impl ScreenOutline {
 		let empty_vertex_array = gl.create_device_vertex_input(&VertexInputDescriptor::default())?;
 		Ok(ScreenOutline {
 			line_program,
-			line_variants: std::array::from_fn(|_| None),
+			line_variants: (0..LINE_VARIANT_COUNT).map(|_| None).collect(), // 표를 값으로 품으면 이것을 품는 후처리와 씬까지 커져, 스택이 1 MB 인 윈도우의 디버그 빌드에서 넘친다.
 			layout_line_variants: std::collections::HashMap::new(),
-			pending_line_programs: std::array::from_fn(|_| None),
+			pending_line_programs: (0..LINE_VARIANT_COUNT).map(|_| None).collect(),
 			white_texture: None,
 			line_view_projection_matrix: Matrix4::create_identity(),
 			seed_program,
@@ -2928,6 +2928,15 @@ impl ScreenOutline {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	//==============================================================================
+	/// 값으로 옮기는 큰 구조체가 다시 커지지 않는지. (디버그 빌드는 옮길 때마다 스택에 하나씩 두고, 윈도우의 주 스레드 스택은 1 MB 다)
+	//==============================================================================
+	#[test]
+	fn moved_structures_stay_small() {
+		assert!(std::mem::size_of::<ScreenOutline>() < 4096, "ScreenOutline {}", std::mem::size_of::<ScreenOutline>());
+		assert!(std::mem::size_of::<crate::graphics3d::postprocessstack::PostProcessStack>() < 16384, "PostProcessStack {}", std::mem::size_of::<crate::graphics3d::postprocessstack::PostProcessStack>());
+	}
 
 	//==============================================================================
 	/// 점프 플러딩 걸음이 바라는 거리를 덮는지.

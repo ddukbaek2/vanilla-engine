@@ -116,7 +116,7 @@ pub use crate::core::engine::{Engine, EngineConfiguration, GpuThroughput};
 pub use crate::core::colorspace::ColorSpace;
 pub use crate::core::qualitysettings::{AmbientOcclusionMethod, FrontHairShadowPath, QualityChangeListener, QualityDeviceLimits, QualityItem, QualityLevel, QualityListenerId, QualitySettings, QualityValue, QualityValues, ScreenMsaaPath, ScreenMsaaResolvePath, ShadowFilter};
 pub use crate::core::globalengine::EngineAccessError;
-pub use crate::core::engine::{PageEvent, PageEventListener, WindowMode, GraphicContextEvent, GraphicContextEventListener, GraphicError, GraphicErrorKind, GraphicErrorListener};
+pub use crate::core::engine::{PageEvent, PageEventListener, MonitorMode, WindowMode, GraphicContextEvent, GraphicContextEventListener, GraphicError, GraphicErrorKind, GraphicErrorListener};
 pub use crate::core::modaldialog::{ModalDialogHandle, ModalDialogKind, ModalDialogResult};
 pub use crate::core::frame::Frame;
 pub use crate::core::shaderprogram::ShaderProgram;

@@ -18,7 +18,7 @@
 //==============================================================================
 use crate::base::vector2::Vector2;
 use crate::core::asset::AssetLoadHandle;
-use crate::core::engine::{Engine, EngineRunner, PageEvent, WindowMode};
+use crate::core::engine::{Engine, EngineRunner, MonitorMode, PageEvent, WindowMode};
 use crate::core::graphic::Graphic;
 use crate::core::graphicsdevice::GraphicsDevice;
 use crate::core::inputmanager::InputDevice;
@@ -458,6 +458,33 @@ pub fn set_window_mode(_platform_window: Option<&PlatformWindow>, _window_mode: 
 //==============================================================================
 pub fn get_window_mode(_platform_window: Option<&PlatformWindow>) -> Option<WindowMode> {
 	Some(WindowMode::Fullscreen)
+}
+
+//==============================================================================
+/// 배타 전체 화면 설정. (창이 없어 바꾸지 않는다, 늘 전체 화면이다)
+///
+/// # 인자
+/// - `_platform_window`: 창 손잡이 자리. (이 갈래에서는 늘 None)
+/// - `_monitor_mode`: 바꿀 해상도와 주사율.
+///
+/// # 돌려줌
+/// 부른 뒤의 실제 창 방식. (늘 전체 화면)
+//==============================================================================
+pub fn set_exclusive_fullscreen(_platform_window: Option<&PlatformWindow>, _monitor_mode: Option<MonitorMode>) -> Option<WindowMode> {
+	Some(WindowMode::Fullscreen)
+}
+
+//==============================================================================
+/// 모니터가 받는 해상도와 주사율. (배타 전체 화면이 없어 늘 빈 목록)
+///
+/// # 인자
+/// - `_platform_window`: 창 손잡이 자리. (이 갈래에서는 늘 None)
+///
+/// # 돌려줌
+/// 늘 빈 목록.
+//==============================================================================
+pub fn read_monitor_mode_list(_platform_window: Option<&PlatformWindow>) -> Vec<MonitorMode> {
+	Vec::new()
 }
 
 //==============================================================================
