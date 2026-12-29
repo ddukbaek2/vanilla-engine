@@ -1483,13 +1483,13 @@ pub fn set_window_mode(platform_window: Option<&PlatformWindow>, window_mode: Wi
 		WindowMode::Fullscreen => {
 			if present_window_mode != Some(WindowMode::Fullscreen) && !is_capture_window_hidden() {
 				leave_exclusive_fullscreen(window);
-				window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+				set_window_fullscreen(window, Some(winit::window::Fullscreen::Borderless(None)));
 			}
 		}
 		WindowMode::Windowed => {
 			if present_window_mode != Some(WindowMode::Windowed) {
 				leave_exclusive_fullscreen(window);
-				window.set_fullscreen(None);
+				set_window_fullscreen(window, None);
 			}
 		}
 	}
@@ -1547,6 +1547,19 @@ fn read_current_monitor_mode(window: &Window) -> Option<(u32, u32, u32)> {
 }
 
 //==============================================================================
+/// 창에 전체 화면 걸기와 풀기. (winit set_fullscreen)
+/// - winit 의 윈도우 갈래는 접힌 창이 WM_SYSCOMMAND 로 펴질 때만 접힘 표시를 지운다. 다른 프로그램이나 ShowWindow 가 펴면 표시가 남아, 전체 화면을 걸어도 창의 테두리를 지우지 않는다.
+///   set_minimized 는 표시를 실제 상태로 맞춘 뒤 바꾸므로, 펴진 창에 false 를 주면 표시만 맞는다.
+//==============================================================================
+fn set_window_fullscreen(window: &Window, fullscreen: Option<winit::window::Fullscreen>) {
+	#[cfg(target_os = "windows")]
+	if window.is_minimized() == Some(false) {
+		window.set_minimized(false);
+	}
+	window.set_fullscreen(fullscreen);
+}
+
+//==============================================================================
 /// 배타 전체 화면을 잠시 돌려놓은 동안인지.
 //==============================================================================
 fn is_exclusive_fullscreen_suspended() -> bool {
@@ -1567,7 +1580,7 @@ fn is_exclusive_fullscreen_supported(window: &Window) -> bool {
 fn leave_exclusive_fullscreen(window: &Window) {
 	SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| suspended.borrow_mut().take());
 	if matches!(window.fullscreen(), Some(winit::window::Fullscreen::Exclusive(_))) {
-		window.set_fullscreen(None);
+		set_window_fullscreen(window, None);
 	}
 }
 
@@ -1652,9 +1665,9 @@ pub fn set_exclusive_fullscreen(platform_window: Option<&PlatformWindow>, monito
 		SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| suspended.borrow_mut().take());
 		// 경계 없는 전체 화면에서 바로 건너가면 돌아올 창 자리를 잃는다. (leave_exclusive_fullscreen 과 같은 까닭)
 		if matches!(window.fullscreen(), Some(winit::window::Fullscreen::Borderless(_))) && cfg!(target_os = "windows") {
-			window.set_fullscreen(None);
+			set_window_fullscreen(window, None);
 		}
-		window.set_fullscreen(Some(winit::window::Fullscreen::Exclusive(video_mode.clone())));
+		set_window_fullscreen(window, Some(winit::window::Fullscreen::Exclusive(video_mode.clone())));
 	}
 	get_window_mode(Some(window))
 }
@@ -1699,7 +1712,7 @@ fn sort_monitor_modes(mode_list: Vec<(u32, u32, u32, u16)>) -> Vec<MonitorMode> 
 fn suspend_exclusive_fullscreen(window: &Window) {
 	if let Some(winit::window::Fullscreen::Exclusive(video_mode)) = window.fullscreen() {
 		SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| *suspended.borrow_mut() = Some(video_mode));
-		window.set_fullscreen(None);
+		set_window_fullscreen(window, None);
 		window.set_minimized(true);
 	}
 }
@@ -1714,7 +1727,7 @@ fn resume_exclusive_fullscreen(window: &Window) {
 	}
 	let video_mode = SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| suspended.borrow_mut().take());
 	if let Some(video_mode) = video_mode.filter(is_video_mode_accepted) {
-		window.set_fullscreen(Some(winit::window::Fullscreen::Exclusive(video_mode)));
+		set_window_fullscreen(window, Some(winit::window::Fullscreen::Exclusive(video_mode)));
 	}
 }
 
