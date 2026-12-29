@@ -10,7 +10,8 @@ pub(crate) mod scenehash3d;
 pub mod scenenavigation3d;
 pub mod scenephysics3d;
 
-#[cfg(test)]
+// 창 없는 GL 컨텍스트(CGL)로 씬을 읽는 시험이라 맥에서만 짓는다. (glstatecache 의 tests::create_surfaceless_context)
+#[cfg(all(test, target_os = "macos"))]
 mod tests;
 
 pub use scenenavigation3d::SceneNavigation3D;
