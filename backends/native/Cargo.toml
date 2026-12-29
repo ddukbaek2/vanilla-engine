@@ -1,6 +1,6 @@
 [package]
 name = "vanilla-engine-nativegraphics"
-version = "0.4.4"
+version = "0.4.5"
 description = "vanilla-engine 의 게임을 그 운영체제의 그래픽 API 로 그리게 하는 한 줄. 맥은 Metal, 윈도우는 DirectX 12, 리눅스는 Vulkan 이고, 다른 표적은 OpenGL 과 WebGL2 그대로다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다)

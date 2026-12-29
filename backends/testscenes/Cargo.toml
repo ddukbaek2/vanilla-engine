@@ -1,6 +1,6 @@
 [package]
 name = "vanilla-engine-testscenes"
-version = "0.4.4"
+version = "0.4.5"
 description = "vanilla-engine 의 그래픽 백엔드들이 같이 쓰는 시험의 장면. 같은 부름을 장치에 넣고 그림을 모아, 맥의 OpenGL 로 뜬 기준과 견준다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다)

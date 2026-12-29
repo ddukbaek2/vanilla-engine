@@ -207,7 +207,7 @@ impl Toolchain {
 	/// 꾸러미에 적을 도구의 판. (spirv-cross 는 제 판을 말하지 않고 지은 시각만 말해 적지 않는다)
 	///
 	/// # 돌려줌
-	/// "shaderbaker 0.4.4, glslang 16.7.0, dxc 1.10.0.5607, metal 32023.922" 같은 글. (dxc 와 metal 은 find_dxc 와 find_metal 을 거쳤을 때만)
+	/// "shaderbaker 0.4.5, glslang 16.7.0, dxc 1.10.0.5607, metal 32023.922" 같은 글. (dxc 와 metal 은 find_dxc 와 find_metal 을 거쳤을 때만)
 	//==============================================================================
 	pub fn write_version_text(&self) -> String {
 		let dxc_text = self.dxc.as_ref().map_or(String::new(), |(_, version)| format!("{}{}", DXC_VERSION_PREFIX, version));

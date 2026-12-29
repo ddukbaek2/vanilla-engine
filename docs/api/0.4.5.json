@@ -1,7 +1,7 @@
 {
 	"engine": "vanilla-engine",
 	"version": "0.4.5",
-	"date": "다음 판",
+	"date": "2026-12-29",
 	"modules": [
 		{
 			"name": "animation",
@@ -77022,8 +77022,8 @@
 								}
 							},
 							"description": {
-								"ko": "구운 도구의 판. (\"shaderbaker 0.4.4, glslang 16.7.0\" 같은 것)",
-								"en": "Version of the tool that baked it. (such as \"shaderbaker 0.4.4, glslang 16.7.0\")"
+								"ko": "구운 도구의 판. (\"shaderbaker 0.4.5, glslang 16.7.0\" 같은 것)",
+								"en": "Version of the tool that baked it. (such as \"shaderbaker 0.4.5, glslang 16.7.0\")"
 							},
 							"since": "0.4.5",
 							"source": "src/core/graphicsdevice/shaderpack.rs"
@@ -138423,8 +138423,8 @@
 		{
 			"name": "graphics3d/material",
 			"summary": {
-				"ko": "PBR 재질의 옛 이름. (원본 graphics3d/material.js, litmaterial.rs 의 LitMaterial 을 옛 이름으로 낸다)\n- Material 은 LitMaterial 과 같은 타입이다. (Material::new, create_from_description 이 모두 그대로 돈다)\n- 이 모듈 길로 부르던 코드가 그대로 돌게 남겨 둔다. 새 코드는 LitMaterial 을 쓴다. 다음 판부터 Material 은 모든 재질의 바탕의 이름이 된다.",
-				"en": "Old name of the PBR material. (the original graphics3d/material.js, it exports LitMaterial of litmaterial.rs under the old name)\n- Material is the same type as LitMaterial. (Material::new and create_from_description all work as they are)\n- It is kept so that code that called through this module path keeps working. New code uses LitMaterial. From the next version, Material becomes the name of the base of all materials."
+				"ko": "PBR 재질의 옛 이름. (원본 graphics3d/material.js, litmaterial.rs 의 LitMaterial 을 옛 이름으로 낸다)\n- Material 은 LitMaterial 과 같은 타입이다. (Material::new, create_from_description 이 모두 그대로 돈다)\n- 이 모듈 길로 부르던 코드가 그대로 돌게 남겨 둔다. 새 코드는 LitMaterial 을 쓴다. 뒤의 판에서 Material 은 모든 재질의 바탕의 이름이 된다.",
+				"en": "Old name of the PBR material. (the original graphics3d/material.js, it exports LitMaterial of litmaterial.rs under the old name)\n- Material is the same type as LitMaterial. (Material::new and create_from_description all work as they are)\n- It is kept so that code that called through this module path keeps working. New code uses LitMaterial. In a later version, Material becomes the name of the base of all materials."
 			},
 			"examples": [
 				{
