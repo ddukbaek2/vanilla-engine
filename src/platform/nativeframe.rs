@@ -369,7 +369,7 @@ impl NativeFrame {
 	}
 
 	//==============================================================================
-	/// 끼운 그래픽 장치의 프레임 닫기. (present_render_scaled 뒤, 화면을 넘기기 앞에, OpenGL 이면 하는 일이 없다)
+	/// 끼운 그래픽 장치의 프레임 닫기. (present_render_scaled 뒤, 화면을 넘기기 앞에, OpenGL 이면 창의 기본 프레임 버퍼를 묶어 둔다)
 	//==============================================================================
 	pub(crate) fn end_device_frame(&self, engine_runner: &EngineRunner) {
 		if let Some(graphic) = engine_runner.get_graphic() {

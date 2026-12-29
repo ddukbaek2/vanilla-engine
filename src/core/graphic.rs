@@ -2570,10 +2570,17 @@ impl Graphic {
 	}
 
 	//==============================================================================
-	/// 끼운 그래픽 장치의 프레임 닫기. (플랫폼의 프레임 고리가 화면을 넘기기 앞에 부른다, OpenGL 은 하는 일이 없다)
+	/// 끼운 그래픽 장치의 프레임 닫기. (플랫폼의 프레임 고리가 화면을 넘기기 앞에 부른다)
+	/// - OpenGL 은 창의 기본 프레임 버퍼를 묶어 둔다. 맥의 OpenGL 은 다른 판이 묶인 채로 넘기면 창에 아무것도 내지 않는다.
+	///   (엔진 화면 판은 다음 프레임의 begin_screen_frame 이 다시 묶는다)
 	//==============================================================================
 	#[cfg(not(target_arch = "wasm32"))]
 	pub(crate) fn end_device_frame(&self) {
+		if self.gl.is_opengl() && !self.is_context_lost() {
+			unsafe {
+				crate::core::glstatecache::bind_exact_framebuffer(&self.gl, glow::FRAMEBUFFER, None);
+			}
+		}
 		self.gl.end_device_frame();
 	}
 
