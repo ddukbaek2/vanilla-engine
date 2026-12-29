@@ -273,6 +273,7 @@ impl Scene for ToonShowcaseScene {
 }
 
 fn main() {
+	vanilla_nativegraphics::install();
 	let mut engine_configuration = EngineConfiguration::new();
 	engine_configuration.title = String::from("툰 3D (바닐라엔진)");
 	engine_configuration.auto_resize_on_window_resize = true;

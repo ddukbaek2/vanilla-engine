@@ -114,6 +114,7 @@ impl Scene for BackdropBlurScene {
 // 시작.
 //==============================================================================
 fn main() {
+	vanilla_nativegraphics::install();
 	let blur_radius = std::env::var("UIBACKDROPBLUR_RADIUS").ok().and_then(|value| value.parse::<f64>().ok()).unwrap_or(6.0);
 	let corner_radius = std::env::var("UIBACKDROPBLUR_CORNER").ok().and_then(|value| value.parse::<f64>().ok()).unwrap_or(0.0);
 	let mut engine_configuration = EngineConfiguration::new();

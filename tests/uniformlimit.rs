@@ -17,7 +17,7 @@
 //!   사람 피부의 메시 꼴("vanilla/skinMesh")은 부위마다 읽는 텍스처를 다 준 몸을 그림자 거르기 셋, 모프, 인스턴스 꼴, 모서리 어둠, 프로브마다, 피부는 표면 아래 흐림 패스까지, 스킨 모형 꼴은 부위마다 짓는다. 표면 아래 흐림의 패스(set_subsurface_scattering)도 짓는다.
 //!   뼈 행렬 배열은 유니폼 블록(JointBlock)으로 넘겨 기본 블록에 들지 않는다.
 //! - 원본처럼 GL 의 glCreateShader, glShaderSource, glAttachShader, glLinkProgram 을 가로채 링크마다 센다.
-//!   (원본은 컨텍스트 함수를 바꿔 끼우고, 여기는 같은 GL 컨텍스트에 가로채는 함수를 끼운 glow 컨텍스트를 하나 더 지어 엔진 객체에 넘긴다)
+//!   (원본은 컨텍스트 함수를 바꿔 끼우고, 여기는 같은 GL 컨텍스트에 가로채는 함수를 끼운 glow 컨텍스트로 Graphic 을 하나 더 지어 그 GlContext 를 엔진 객체에 넘긴다)
 //!   유니폼 이름이 그 단계 셰이더 소스에 낱말로 나오면 그 단계의 것으로 본다. (원본과 같다)
 //! - Engine::new 가 지은 숨긴 창의 GL 컨텍스트(창을 띄우지 않는다)에서 돌린다. GL 컨텍스트를 짓지 못하면 실패한다.
 //! - 실행: cargo test --test uniformlimit
@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use vanilla::{IndirectMode, read_toon_solid_sampler_count_with_enabled_features, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, HumanSkinRenderer, LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModel, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, ShaderLibrary, ShaderPass, ShaderProgramRequest, ShadowFilter, ToonPointLight, compose_toon_program_sources_with_enabled_features, compose_toon_program_sources_with_depth_features, compose_toon_program_sources_with_outline_features, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
+use vanilla::{IndirectMode, read_toon_solid_sampler_count_with_enabled_features, TOON_MAXIMUM_MATERIAL_TEXTURES, TOON_MAXIMUM_SOLID_SAMPLERS, create_sphere_geometry, AmbientOcclusionEffect, ToonGlare, ToonPostProcess, ToonToneMapping, BloomEffect, ColorSpace, Engine, EngineConfiguration, GlContext, Graphic, HumanSkinRenderer, LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, MorphTarget, MultiLevelBloomEffect, ShaderProgram, ShadowAtlas, ShadowMap, SkinnedModel, SkinnedModelRenderer, SubsurfaceScatteringEffect, ToonInstanceLayout, ToonLineDrawOptions, ToonMaterial, ToonMaterialChunks, ToonRenderer, ToonScreenOutline, ToonVfx, ShaderLibrary, ShaderPass, ShaderProgramRequest, ShadowFilter, ToonPointLight, compose_toon_program_sources_with_enabled_features, compose_toon_program_sources_with_depth_features, compose_toon_program_sources_with_outline_features, TOON_VFX_DEFAULT_PARTICLE_CAPACITY};
 
 /// 센 결과 하나. (이름, 링크됨, 정점, 조각 칸, 조각 샘플러 수, 정점 샘플러 수)
 struct Count {
@@ -335,14 +335,16 @@ fn main() {
 	let graphic = graphic.unwrap();
 	let count_gl = graphic.get_gl();
 	COUNT_GL.with(|gl| gl.set(count_gl as *const GlContext));
-	// 같은 GL 컨텍스트(현재)에 가로채는 함수를 끼운 glow 컨텍스트. (GlContext 는 glow::Context 를 repr(transparent) 로 감싼 것)
+	// 같은 GL 컨텍스트(현재)에 가로채는 함수를 끼운 glow 컨텍스트로 Graphic 을 하나 더 짓고 그 GlContext 를 쓴다. (Graphic 의 2D 프로그램은 세지 않는다)
 	let recording_context = unsafe { glow::Context::from_loader_function_cstr(load_recording_function) };
-	let gl: &GlContext = unsafe { &*(&recording_context as *const glow::Context as *const GlContext) };
+	let recording_graphic = Graphic::new(recording_context, false, ColorSpace::Gamma).expect("가로채는 Graphic");
+	COUNT_LIST.with(|count_list| count_list.borrow_mut().clear());
+	let gl: &GlContext = recording_graphic.get_gl();
 
 	// 툰 몸 기능 비트: 전부 켠 것(두 낱말 모두), 하나씩 뺀 것, 전부 뺀 것. 재질과 인스턴스 꼴, 모서리 어둠, 모프 타깃(morph 비트, 켜면 세 정점 셰이더에 TOON_MORPH_GLSL)의 조합.
 	// 몸 기능 갈래 이름. (그리기 낱말 다음 빛 낱말, 엔진의 TOON_DRAW_FEATURE_LIST 와 TOON_LIGHT_FEATURE_LIST 차례, 원본과 같다)
 	let draw_feature_name_list = ["baseTexture", "emissiveTexture", "decalTexture", "matcap", "angelRing", "shadow", "normalMap", "boxProjection", "maskTexture", "shadeColorTexture", "faceShadowTexture", "hairHighlight", "hairShiftTexture", "alphaTest", "shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation", "dissolve", "characterShadow", "shadowExtinction", "surfaceCoverage"];
-	let light_feature_name_list = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular", "softShadow", "shadowCompare", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse"];
+	let light_feature_name_list = ["rampTexture", "shadeStops", "rim", "shadeRim", "intensityLimit", "pointSpot", "pointDecay", "pointRange", "pointLights", "specular", "softShadow", "shadowCompare", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse", "rimLift"];
 	let feature_name_list: Vec<&str> = draw_feature_name_list.iter().chain(light_feature_name_list.iter()).copied().collect();
 	let mut feature_set_list: Vec<Vec<&str>> = vec![Vec::new(), feature_name_list.to_vec()];
 	for name in feature_name_list.iter() {
@@ -363,7 +365,7 @@ fn main() {
 	let mut sampler_skipped_count = 0;
 	let mut sampler_mismatch_list: Vec<String> = Vec::new();
 	// 더하는 갈래(켤 때만 몸 글에 들어가는 것)는 지울 갈래에 없으면 켠다. (다른 갈래와 같은 뜻: 목록에 없는 갈래는 켠 것, rampRows 와 rampRowControl, 두 매트캡 갈래, 캐릭터 그림자 칸과 그림자 꿰뚫음은 기대는 갈래가 지워지면 엔진이 넣지 않는다, 원본 addedFeatureNameList)
-	let added_feature_name_list = ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation", "dissolve", "characterShadow", "shadowExtinction", "surfaceCoverage", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse", "ambientOcclusionColor"];
+	let added_feature_name_list = ["shadeGrade", "maximumBrightness", "vertexShade", "sunOverride", "rampRowControl", "matcapTransform", "matcapNormalTexture", "hatching", "parallax", "emissionAnimation", "dissolve", "characterShadow", "shadowExtinction", "surfaceCoverage", "rampRows", "specularRamp", "rimShade", "backlight", "environmentDiffuse", "lightProbeDiffuse", "ambientOcclusionColor", "rimLift"];
 	let mut build_sources = |source_material: Option<&ToonMaterial>, source_layout: Option<&ToonInstanceLayout>, is_ambient_occlusion: bool, disabled_features: &[&str], is_morphed: bool| {
 		let enabled_features: Vec<&str> = added_feature_name_list.iter().copied().filter(|name| !disabled_features.contains(name)).collect();
 		let sources = compose_toon_program_sources_with_enabled_features(source_material, source_layout, is_ambient_occlusion, ColorSpace::Gamma, disabled_features, is_morphed, false, &enabled_features);
@@ -409,6 +411,21 @@ fn main() {
 			for disabled_features in &sampler_feature_set_list {
 				build_sources(source_material, None, is_ambient_occlusion, disabled_features, false);
 			}
+		}
+	}
+	// 텍스처 좌표의 움직임: 마스크가 샘플러 하나라 다른 더하는 갈래를 모두 켠 몸(열여섯)에는 들지 않는다. 기본 갈래를 모두 켠 몸에 혼자 켠 것을 모서리 어둠, 인스턴스 꼴, 모프 타깃과 짓는다.
+	for (source_layout, is_every) in [(None, false), (Some(&layout), true)] {
+		let sources = compose_toon_program_sources_with_enabled_features(Some(&material), source_layout, is_every, ColorSpace::Gamma, &[], is_every, false, &["uvMotion"]);
+		let attributes: Vec<(&str, u32)> = sources.attribute_locations.iter().map(|(name, location)| (name.as_str(), *location)).collect();
+		EXPECTED_SOLID_SAMPLERS.with(|expected| expected.set(read_toon_solid_sampler_count_with_enabled_features(Some(&material), is_every, &[], &["uvMotion"]) as i32));
+		with_label(&format!("툰 움직임 몸 {}", is_every), || ShaderProgram::create_with_attribute_locations(gl, &sources.solid_vertex_shader, &sources.solid_fragment_shader, &attributes).expect("툰 움직임 몸 링크"));
+		EXPECTED_SOLID_SAMPLERS.with(|expected| expected.set(-1));
+		sampler_built_count += 1;
+		let depth_sources = compose_toon_program_sources_with_depth_features(None, source_layout, false, ColorSpace::Gamma, &[], is_every, false, &[], &[], &["dissolve", "uvMotion"]);
+		with_label(&format!("툰 움직임 그림자 깊이 {}", is_every), || ShaderProgram::create_with_attribute_locations(gl, &depth_sources.depth_alpha_test_vertex_shader, &depth_sources.depth_alpha_test_fragment_shader, &attributes).expect("툰 움직임 그림자 깊이 링크"));
+		for outline_features in [&["outlineWidthTexture", "uvMotion"][..], &["outlineColorTexture", "uvMotion"], &["outlineBaseColor", "uvMotion"], &["outlineWidthTexture", "outlineColorTexture", "outlineBaseColor", "dissolve", "outlineVertexDepth", "uvMotion"]] {
+			let outline_sources = compose_toon_program_sources_with_outline_features(None, source_layout, false, ColorSpace::Gamma, &[], is_every, false, &[], outline_features);
+			with_label(&format!("툰 움직임 바깥선 {:?} {}", outline_features, is_every), || ShaderProgram::create_with_attribute_locations(gl, &outline_sources.outline_vertex_shader, &outline_sources.outline_fragment_shader, &attributes).expect("툰 움직임 바깥선 링크"));
 		}
 	}
 	// 바깥선 갈래: 하나씩 켠 것과, 모두 켠 것의 인스턴스 꼴과 모프 타깃 조합. (굵기 텍스처는 바깥선 정점 셰이더의 샘플러, 색 텍스처와 바탕색은 조각 셰이더의 샘플러)

@@ -1,7 +1,9 @@
 //==============================================================================
 //! FBX 로더. (원본 graphics3d/fbxloader.js)
 //! - 바이너리 FBX → GL 무관 중간 표현(FbxSceneData). 저수준 노드/프로퍼티 파싱 후 오브젝트/커넥션 그래프를 해석해
-//!   노드 계층 / 스키닝 메시 / 머티리얼 / 임베디드 텍스처 / 골격 애니메이션을 뽑는다. 결과는 SkinnedModel 이 GL 리소스로 소비한다.
+//!   노드 계층 / 스키닝 메시 / 블렌드 셰이프 / 머티리얼 / 임베디드 텍스처 / 골격과 가중치 애니메이션을 뽑는다. 결과는 SkinnedModel 이 GL 리소스로 소비한다.
+//! - 블렌드 셰이프는 지오메트리 표의 get_morph_targets 와 get_morph_weights 이고, DeformPercent 의 클립은 path 가 AnimationPath::Weights 인 채널이다.
+//! - 노드의 회전 자리(RotationOrder, PostRotation, RotationPivot 같은 것)는 이동, 회전, 크기로 풀어 담는다. 한 노드로 담기지 않는 것만 보조 노드 "$FbxPivot" 을 부모와 노드 사이에 끼운다.
 //! - 원본처럼 순수 파서다. GL 이나 셰이딩을 모르고, wasm32 에서도 돈다. 압축 배열(deflate, zlib 머리)은 flate2(순수 러스트)로 푼다.
 //! - 원본과 다른 것:
 //!   - 원본은 async 다. (압축 배열을 브라우저 DecompressionStream 으로 풀어서다) 러스트 판은 flate2 로 그 자리에서 끝난다.
@@ -39,7 +41,10 @@
 //==============================================================================
 use crate::core::asset::AssetLoadHandle;
 use crate::core::engine::Engine;
-use crate::graphics3d::skinnedmodel::AnimationPath;
+use crate::graphics3d::fbxblendshape::{attach_fbx_blend_shapes, create_fbx_morph_channels, FbxMorphTable};
+use crate::graphics3d::fbxpivot::apply_fbx_pivots;
+use crate::graphics3d::fbxproperty::{find_property, read_fbx_object_name, read_property_vector};
+use crate::graphics3d::skinnedmodel::{AnimationPath, MorphTarget};
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, IntoFuture};
 use std::io::Read;
@@ -55,6 +60,8 @@ pub const FBX_TIME_UNIT: f64 = 46186158000.0;
 
 /// 파일 끝 꼬리 크기. (최상위 노드 파싱을 멈추는 여유, 원본 byteLength - 160)
 const FBX_FOOTER_MARGIN: i64 = 160;
+/// 노드가 겹치는 깊이의 한도. (보통 파일은 열을 넘지 않는다, 깨진 파일이 스택을 넘기지 않게)
+const FBX_MAXIMUM_DEPTH: usize = 64;
 
 //==============================================================================
 /// 프로퍼티 값. (원본 { type, value }, 타입 코드 Y C I F D L f d l i b S R)
@@ -455,6 +462,8 @@ pub struct FbxObjectMap<T> {
 	id_list: Vec<i64>,
 	value_list: Vec<T>,
 	index_by_id: HashMap<i64, usize>,
+	/// 지오메트리 id → 모프 타깃과 처음 가중치. (FbxObjectMap<FbxGeometry> 만 쓴다, 낸 구조체 FbxGeometry 에 칸을 더하지 않으려고 여기 담는다)
+	morphs_by_id: HashMap<i64, (Vec<MorphTarget>, Vec<f64>)>,
 }
 
 impl<T> Default for FbxObjectMap<T> {
@@ -478,6 +487,7 @@ impl<T> FbxObjectMap<T> {
 			id_list: Vec::new(),
 			value_list: Vec::new(),
 			index_by_id: HashMap::new(),
+			morphs_by_id: HashMap::new(),
 		}
 	}
 
@@ -621,6 +631,85 @@ impl<T> FbxObjectMap<T> {
 	}
 }
 
+impl FbxObjectMap<FbxGeometry> {
+	//==============================================================================
+	/// 지오메트리의 블렌드 셰이프 반환. (원본 geometry.morphTargets, 이름은 채널의 이름, 델타는 positions 와 같은 코너 차례)
+	///
+	/// # 인자
+	/// - `id`: 지오메트리의 오브젝트 id.
+	///
+	/// # 돌려줌
+	/// 모프 타깃 목록. 블렌드 셰이프가 없으면 빈 목록.
+	///
+	/// # 예제
+	/// 제어점 하나를 위로 미는 셰이프 읽기
+	/// ```rust
+	/// use vanilla::graphics3d::fbxloader::{FbxLoader, FbxNodeRecord, FbxPropertyValue};
+	///
+	/// fn record(name: &str, properties: Vec<FbxPropertyValue>, children: Vec<FbxNodeRecord>) -> FbxNodeRecord {
+	/// 	FbxNodeRecord {
+	/// 		name: String::from(name),
+	/// 		properties,
+	/// 		children,
+	/// 	}
+	/// }
+	///
+	/// fn object(name: &str, id: i64, label: &str, kind: &str, children: Vec<FbxNodeRecord>) -> FbxNodeRecord {
+	/// 	record(name, vec![FbxPropertyValue::Int64(id), FbxPropertyValue::String(String::from(label)), FbxPropertyValue::String(String::from(kind))], children)
+	/// }
+	///
+	/// fn connect(source_id: i64, destination_id: i64) -> FbxNodeRecord {
+	/// 	record("C", vec![FbxPropertyValue::String(String::from("OO")), FbxPropertyValue::Int64(source_id), FbxPropertyValue::Int64(destination_id)], Vec::new())
+	/// }
+	///
+	/// let objects = record("Objects", Vec::new(), vec![
+	/// 	object("Geometry", 100, "Face", "Mesh", vec![
+	/// 		record("Vertices", vec![FbxPropertyValue::Float64array(vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])], Vec::new()),
+	/// 		record("PolygonVertexIndex", vec![FbxPropertyValue::Int32array(vec![0, 1, -3])], Vec::new()),
+	/// 	]),
+	/// 	object("Geometry", 101, "SmileShape", "Shape", vec![
+	/// 		record("Indexes", vec![FbxPropertyValue::Int32array(vec![2])], Vec::new()),
+	/// 		record("Vertices", vec![FbxPropertyValue::Float64array(vec![0.0, 0.5, 0.0])], Vec::new()),
+	/// 	]),
+	/// 	object("Deformer", 102, "Face", "BlendShape", Vec::new()),
+	/// 	object("Deformer", 103, "Smile", "BlendShapeChannel", vec![record("DeformPercent", vec![FbxPropertyValue::Float64(25.0)], Vec::new())]),
+	/// ]);
+	/// let connections = record("Connections", Vec::new(), vec![connect(102, 100), connect(103, 102), connect(101, 103)]);
+	/// let scene_data = FbxLoader::new().interpret(&[objects, connections]).unwrap();
+	/// let morph_targets = scene_data.geometry_by_id.get_morph_targets(100);
+	/// assert_eq!(morph_targets[0].name, "Smile");
+	/// assert_eq!(morph_targets[0].position_deltas, vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0]);
+	/// assert_eq!(scene_data.geometry_by_id.get_morph_weights(100), &[0.25]);
+	/// assert!(scene_data.geometry_by_id.get_morph_targets(101).is_empty());
+	/// ```
+	//==============================================================================
+	pub fn get_morph_targets(&self, id: i64) -> &[MorphTarget] {
+		self.morphs_by_id.get(&id).map_or(&[], |(morph_targets, _)| morph_targets)
+	}
+
+	//==============================================================================
+	/// 모프 타깃마다 처음 가중치 반환. (원본 geometry.morphTargets 의 weight, DeformPercent / FullWeights)
+	///
+	/// # 인자
+	/// - `id`: 지오메트리의 오브젝트 id.
+	///
+	/// # 돌려줌
+	/// 가중치 목록. (get_morph_targets 와 같은 자리, 1 이면 델타 그대로)
+	//==============================================================================
+	pub fn get_morph_weights(&self, id: i64) -> &[f64] {
+		self.morphs_by_id.get(&id).map_or(&[], |(_, weights)| weights)
+	}
+
+	//==============================================================================
+	/// 모프 타깃과 처음 가중치 담기. (빈 목록이면 담지 않는다)
+	//==============================================================================
+	pub(super) fn set_morph_targets(&mut self, id: i64, morph_targets: Vec<MorphTarget>, weights: Vec<f64>) {
+		if !morph_targets.is_empty() {
+			self.morphs_by_id.insert(id, (morph_targets, weights));
+		}
+	}
+}
+
 //==============================================================================
 /// 지오메트리. (삼각화 + 노멀/UV 레이어를 코너 단위로 펼친 것 + 원본 정점 매핑)
 ///
@@ -649,14 +738,14 @@ impl<T> FbxObjectMap<T> {
 /// assert_eq!(geometry.original_vertex_count, 4);
 /// assert_eq!(geometry.original_vertex_indices, vec![0, 1, 2, 0, 2, 3]);
 /// assert_eq!(&geometry.positions[3..6], &[1.0, 0.0, 0.0]);
-/// assert_eq!(geometry.normals, vec![0.0; 18]);
+/// assert_eq!(geometry.normals, [0.0, 0.0, 1.0].repeat(6));
 /// ```
 //==============================================================================
 #[derive(Clone, Debug, Default)]
 pub struct FbxGeometry {
 	/// 코너별 위치. (코너마다 x, y, z, 삼각형 코너 차례)
 	pub positions: Vec<f64>,
-	/// 코너별 노멀. (코너마다 3개, 노멀 레이어가 없으면 0)
+	/// 코너별 노멀. (코너마다 3개, 노멀 레이어가 없으면 면의 노멀)
 	pub normals: Vec<f64>,
 	/// 코너별 UV. (코너마다 2개, UV 레이어가 없으면 0)
 	pub texture_coordinates: Vec<f64>,
@@ -985,11 +1074,11 @@ pub struct FbxNode {
 pub struct FbxAnimationChannel {
 	/// 대상 노드 인덱스. (node_list 안의 자리)
 	pub node_index: usize,
-	/// 채널 경로. (Translation, Rotation, Scale 가운데 하나)
+	/// 채널 경로. (Translation, Rotation, Scale, 블렌드 셰이프면 Weights)
 	pub path: AnimationPath,
 	/// 키 시간 목록. (초, 오름차순, X, Y, Z 커브 키 시간의 합집합)
 	pub times: Vec<f64>,
-	/// 키마다 X, Y, Z 값 3개. (회전은 오일러 각 도, 커브가 없는 축은 0, 그 축의 키가 없는 시간은 선형 보간한 값)
+	/// 키마다 X, Y, Z 값 3개. (회전은 오일러 각 도, 커브가 없는 축은 0, 그 축의 키가 없는 시간은 선형 보간한 값, Weights 는 키마다 모프 타깃 수만큼의 가중치)
 	pub values: Vec<f64>,
 }
 
@@ -1127,7 +1216,9 @@ struct AnimationCurve {
 struct AnimationCurveNode {
 	target_node_id: Option<i64>,
 	target_property: Option<String>,
+	target_morph_channel_id: Option<i64>,
 	curve_by_channel: HashMap<String, i64>,
+	default_by_channel: [Option<f64>; 3],
 }
 
 //==============================================================================
@@ -1136,6 +1227,23 @@ struct AnimationCurveNode {
 struct AnimationStack {
 	name: String,
 	layer_ids: Vec<i64>,
+}
+
+//==============================================================================
+/// 노멀이 없는 지오메트리에 면의 노멀 채우기. (삼각형마다 하나, 넓이가 없는 삼각형은 0)
+//==============================================================================
+fn write_flat_normals(positions: &[f64], normals: &mut [f64]) {
+	for (corners, triangle_normals) in positions.chunks_exact(9).zip(normals.chunks_exact_mut(9)) {
+		let first = [corners[3] - corners[0], corners[4] - corners[1], corners[5] - corners[2]];
+		let second = [corners[6] - corners[0], corners[7] - corners[1], corners[8] - corners[2]];
+		let cross = [first[1] * second[2] - first[2] * second[1], first[2] * second[0] - first[0] * second[2], first[0] * second[1] - first[1] * second[0]];
+		let length = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+		if length > 0.0 {
+			for normal in triangle_normals.chunks_exact_mut(3) {
+				normal.copy_from_slice(&cross.map(|component| component / length));
+			}
+		}
+	}
 }
 
 //==============================================================================
@@ -1153,7 +1261,7 @@ impl LayerReader<'_> {
 	//==============================================================================
 	/// 코너 하나의 값 읽기. (레이어가 없으면 0)
 	//==============================================================================
-	fn read(&self, original_vertex_index: usize, polygon_vertex_position: usize, component_values: &mut [f64]) {
+	fn read(&self, original_vertex_index: usize, polygon_vertex_position: usize, polygon_index: usize, component_values: &mut [f64]) {
 		let data_array = match self.data_array {
 			Some(data_array) => {
 				data_array
@@ -1169,6 +1277,9 @@ impl LayerReader<'_> {
 		}
 		else if self.mapping_type == "ByPolygonVertex" {
 			mapped_index = polygon_vertex_position;
+		}
+		else if self.mapping_type == "ByPolygon" {
+			mapped_index = polygon_index;
 		}
 		else if self.mapping_type == "AllSame" {
 			mapped_index = 0;
@@ -1479,7 +1590,7 @@ impl FbxLoader {
 
 		let mut top_node_list = Vec::new();
 		while (self.read_cursor as i64) < file_bytes.len() as i64 - FBX_FOOTER_MARGIN {
-			match self.read_node_record(file_bytes)? {
+			match self.read_node_record(file_bytes, file_bytes.len(), 0)? {
 				Some(top_node) => {
 					top_node_list.push(top_node);
 				}
@@ -1520,8 +1631,9 @@ impl FbxLoader {
 
 	//==============================================================================
 	/// 노드 레코드 읽기. (재귀, 프로퍼티 + 자식, 끝 표시 레코드면 None)
+	/// - 노드의 끝은 프로퍼티의 뒤이고 부모의 끝 안이다. 깨진 파일의 끝이 앞을 가리키면 같은 자리를 끝없이 읽으므로 Err 로 멈춘다.
 	//==============================================================================
-	fn read_node_record(&mut self, file_bytes: &[u8]) -> Result<Option<FbxNodeRecord>, String> {
+	fn read_node_record(&mut self, file_bytes: &[u8], limit_offset: usize, depth: usize) -> Result<Option<FbxNodeRecord>, String> {
 		let end_offset = self.read_offset_value(file_bytes)?;
 		let property_count = self.read_offset_value(file_bytes)?;
 		self.read_offset_value(file_bytes)?;
@@ -1538,10 +1650,16 @@ impl FbxLoader {
 			let property = self.read_property(file_bytes)?;
 			property_list.push(property);
 		}
+		if end_offset < self.read_cursor || end_offset > limit_offset {
+			return Err(format!("FbxLoader: node end is out of range: {}", node_name));
+		}
+		if depth >= FBX_MAXIMUM_DEPTH {
+			return Err(String::from("FbxLoader: nodes are nested too deeply."));
+		}
 
 		let mut child_node_list = Vec::new();
 		while self.read_cursor < end_offset {
-			match self.read_node_record(file_bytes)? {
+			match self.read_node_record(file_bytes, end_offset, depth + 1)? {
 				Some(child_node) => {
 					child_node_list.push(child_node);
 				}
@@ -1567,7 +1685,7 @@ impl FbxLoader {
 		let compressed_length = read_uint32(file_bytes, self.read_cursor + 8)? as usize;
 		self.read_cursor += 12;
 
-		let raw_byte_length = array_length * element_byte_size;
+		let raw_byte_length = array_length.checked_mul(element_byte_size).ok_or_else(|| String::from("FbxLoader: array property is too long."))?;
 		let source_bytes = if encoding == 1 {
 			let compressed_bytes = read_slice(file_bytes, self.read_cursor, compressed_length)?;
 			let inflated_bytes = FbxLoader::inflate(compressed_bytes, raw_byte_length)?;
@@ -1610,7 +1728,8 @@ impl FbxLoader {
 	/// ```
 	//==============================================================================
 	pub fn inflate(compressed_bytes: &[u8], expected_byte_length: usize) -> Result<Vec<u8>, String> {
-		let mut decompressed_bytes = Vec::with_capacity(expected_byte_length);
+		// deflate 는 1032 배보다 크게 풀리지 않는다. (깨진 파일의 길이만큼 메모리를 잡지 않게)
+		let mut decompressed_bytes = Vec::with_capacity(expected_byte_length.min(compressed_bytes.len().saturating_mul(1032)));
 		let mut zlib_decoder = flate2::read::ZlibDecoder::new(compressed_bytes);
 		zlib_decoder.read_to_end(&mut decompressed_bytes).map_err(|error| format!("FbxLoader: inflate failed: {}", error))?;
 		Ok(decompressed_bytes)
@@ -1734,15 +1853,17 @@ impl FbxLoader {
 			}
 		}
 
-		let geometry_by_id = self.interpret_geometries(objects_node);
+		let mut geometry_by_id = self.interpret_geometries(objects_node);
 		let (mut skin_deformer_by_id, cluster_by_id) = self.interpret_skins(objects_node, &object_connection_list);
 		let video_by_id = self.interpret_videos(objects_node);
 		let texture_by_id = self.interpret_textures(objects_node, &object_connection_list);
 		let material_by_id = self.interpret_materials(objects_node, &property_connection_list, &texture_by_id);
 		let (node_list, node_id_to_index, root_node_indices) = self.interpret_models(objects_node, &object_connection_list, &geometry_by_id, &mut skin_deformer_by_id, &material_by_id);
-		let animation_list = self.interpret_animations(objects_node, &object_connection_list, &property_connection_list, &node_id_to_index);
+		let object_link_list: Vec<(i64, i64)> = object_connection_list.iter().map(|connection| (connection.source_id, connection.destination_id)).collect();
+		let morph_table = attach_fbx_blend_shapes(objects_node, &object_link_list, &mut geometry_by_id, &node_list);
+		let animation_list = self.interpret_animations(objects_node, &object_connection_list, &property_connection_list, &node_id_to_index, &morph_table, &node_list);
 
-		Ok(FbxSceneData {
+		let mut scene_data = FbxSceneData {
 			node_list,
 			node_id_to_index,
 			root_node_indices,
@@ -1753,7 +1874,9 @@ impl FbxLoader {
 			texture_by_id,
 			video_by_id,
 			animation_list,
-		})
+		};
+		apply_fbx_pivots(&mut scene_data, objects_node);
+		Ok(scene_data)
 	}
 
 	//==============================================================================
@@ -1854,17 +1977,18 @@ impl FbxLoader {
 				output_positions[corner_index * 3 + component_index] = positions.get_number_at(position_offset + component_index).unwrap_or(0.0);
 			}
 
-			normal_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, &mut normal);
+			let polygon_order = triangle_polygon_indices[corner_index / 3];
+			normal_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, polygon_order, &mut normal);
 			output_normals[corner_index * 3] = normal[0];
 			output_normals[corner_index * 3 + 1] = normal[1];
 			output_normals[corner_index * 3 + 2] = normal[2];
 
-			uv_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, &mut texture_coordinate);
+			uv_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, polygon_order, &mut texture_coordinate);
 			output_texture_coordinates[corner_index * 2] = texture_coordinate[0];
 			output_texture_coordinates[corner_index * 2 + 1] = texture_coordinate[1];
 
 			if let (Some(second_uv_reader), Some(output_second_texture_coordinates)) = (second_uv_reader.as_ref(), output_second_texture_coordinates.as_mut()) {
-				second_uv_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, &mut texture_coordinate);
+				second_uv_reader.read(original_vertex_index.max(0) as usize, polygon_vertex_position, polygon_order, &mut texture_coordinate);
 				output_second_texture_coordinates[corner_index * 2] = texture_coordinate[0];
 				output_second_texture_coordinates[corner_index * 2 + 1] = texture_coordinate[1];
 			}
@@ -1872,6 +1996,9 @@ impl FbxLoader {
 
 		for (triangle_index, material_index) in material_index_per_triangle.iter_mut().enumerate() {
 			*material_index = material_layer(triangle_polygon_indices[triangle_index]);
+		}
+		if normal_reader.data_array.is_none() {
+			write_flat_normals(&output_positions, &mut output_normals);
 		}
 
 		Some(FbxGeometry {
@@ -2327,9 +2454,9 @@ impl FbxLoader {
 	}
 
 	//==============================================================================
-	/// 애니메이션 해석. (스택 → 레이어 → 커브노드(T/R/S) → 커브(X/Y/Z))
+	/// 애니메이션 해석. (스택 → 레이어 → 커브노드(T/R/S, DeformPercent) → 커브(X/Y/Z))
 	//==============================================================================
-	fn interpret_animations(&self, objects_node: &FbxNodeRecord, object_connection_list: &[ObjectConnection], property_connection_list: &[PropertyConnection], node_id_to_index: &HashMap<i64, usize>) -> Vec<FbxAnimation> {
+	fn interpret_animations(&self, objects_node: &FbxNodeRecord, object_connection_list: &[ObjectConnection], property_connection_list: &[PropertyConnection], node_id_to_index: &HashMap<i64, usize>, morph_table: &FbxMorphTable, node_list: &[FbxNode]) -> Vec<FbxAnimation> {
 		// 커브 / 커브노드 / 레이어 / 스택 수집.
 		let mut curve_by_id: FbxObjectMap<AnimationCurve> = FbxObjectMap::new();
 		let mut curve_node_by_id: FbxObjectMap<AnimationCurveNode> = FbxObjectMap::new();
@@ -2350,7 +2477,7 @@ impl FbxLoader {
 				curve_by_id.insert(object_id, AnimationCurve { key_times, key_values });
 			}
 			else if object_node.name == "AnimationCurveNode" {
-				curve_node_by_id.insert(object_id, AnimationCurveNode { target_node_id: None, target_property: None, curve_by_channel: HashMap::new() });
+				curve_node_by_id.insert(object_id, AnimationCurveNode { target_node_id: None, target_property: None, target_morph_channel_id: None, curve_by_channel: HashMap::new(), default_by_channel: FbxLoader::read_curve_node_defaults(object_node) });
 			}
 			else if object_node.name == "AnimationLayer" {
 				layer_id_set.insert(object_id);
@@ -2374,6 +2501,11 @@ impl FbxLoader {
 					curve_node.target_property = Some(connection.property_name.clone());
 				}
 			}
+			else if morph_table.contains(connection.destination_id) {
+				if let Some(curve_node) = curve_node_by_id.get_mut(connection.source_id) {
+					curve_node.target_morph_channel_id = Some(connection.destination_id);
+				}
+			}
 		}
 
 		// 레이어 → 스택 소속 + 커브노드 → 레이어 소속.
@@ -2393,8 +2525,15 @@ impl FbxLoader {
 		let mut animation_list = Vec::new();
 		for (_stack_id, stack) in stack_by_id.iter() {
 			let mut channel_list = Vec::new();
+			let mut curve_id_by_morph_channel_id: HashMap<i64, i64> = HashMap::new();
 			let mut duration = 0.0f64;
 			for (curve_node_id, curve_node) in curve_node_by_id.iter() {
+				let morph_curve_id = curve_node.curve_by_channel.get("DeformPercent").filter(|curve_id| curve_by_id.contains(**curve_id));
+				if let (Some(channel_id), Some(curve_id)) = (curve_node.target_morph_channel_id, morph_curve_id) {
+					if layer_id_by_curve_node_id.get(&curve_node_id).is_some_and(|layer_id| stack.layer_ids.contains(layer_id)) {
+						curve_id_by_morph_channel_id.insert(channel_id, *curve_id);
+					}
+				}
 				let target_node_id = match curve_node.target_node_id {
 					Some(target_node_id) if node_id_to_index.contains_key(&target_node_id) => {
 						target_node_id
@@ -2415,9 +2554,17 @@ impl FbxLoader {
 				if !is_in_stack {
 					continue;
 				}
-				if let Some((channel, channel_duration)) = self.build_animation_channel(curve_node, target_node_id, &curve_by_id, node_id_to_index) {
+				if let Some((channel, channel_duration)) = self.build_animation_channel(curve_node, target_node_id, &curve_by_id, node_id_to_index, node_list) {
 					channel_list.push(channel);
 					duration = duration.max(channel_duration);
+				}
+			}
+			if !curve_id_by_morph_channel_id.is_empty() {
+				let read_key_times = |curve_id: i64| curve_by_id.get(curve_id).map_or(&[][..], |curve| curve.key_times.as_slice());
+				let sample_curve = |curve_id: i64, key_time: i64| FbxLoader::sample_curve_at_time(curve_by_id.get(curve_id), key_time, 0.0);
+				for channel in create_fbx_morph_channels(morph_table, &curve_id_by_morph_channel_id, read_key_times, sample_curve, FBX_TIME_UNIT) {
+					duration = duration.max(channel.times[channel.times.len() - 1]);
+					channel_list.push(channel);
 				}
 			}
 			animation_list.push(FbxAnimation {
@@ -2432,7 +2579,7 @@ impl FbxLoader {
 	//==============================================================================
 	/// 애니메이션 채널 구성. (커브노드 → 노드 인덱스 + 경로 + 키타임/값, 채널과 길이를 돌려준다)
 	//==============================================================================
-	fn build_animation_channel(&self, curve_node: &AnimationCurveNode, target_node_id: i64, curve_by_id: &FbxObjectMap<AnimationCurve>, node_id_to_index: &HashMap<i64, usize>) -> Option<(FbxAnimationChannel, f64)> {
+	fn build_animation_channel(&self, curve_node: &AnimationCurveNode, target_node_id: i64, curve_by_id: &FbxObjectMap<AnimationCurve>, node_id_to_index: &HashMap<i64, usize>, node_list: &[FbxNode]) -> Option<(FbxAnimationChannel, f64)> {
 		let path = match curve_node.target_property.as_deref() {
 			Some("Lcl Translation") => {
 				AnimationPath::Translation
@@ -2465,6 +2612,22 @@ impl FbxLoader {
 			return None;
 		}
 
+		// 커브가 없는 축은 움직이지 않는다. (커브노드가 적은 d|X 의 값, 없으면 노드의 멈춘 값)
+		let node_index = *node_id_to_index.get(&target_node_id)?;
+		let rest_vector = match (node_list.get(node_index), path) {
+			(Some(node), AnimationPath::Translation) => {
+				node.translation
+			}
+			(Some(node), AnimationPath::Rotation) => {
+				node.rotation_euler_degrees
+			}
+			(Some(node), AnimationPath::Scale) => {
+				node.scale
+			}
+			_ => {
+				[0.0; 3]
+			}
+		};
 		let component_count = 3;
 		let mut times = vec![0.0f64; sorted_times.len()];
 		let mut values = vec![0.0f64; sorted_times.len() * component_count];
@@ -2472,12 +2635,11 @@ impl FbxLoader {
 			times[time_index] = *sorted_time as f64 / FBX_TIME_UNIT;
 			for (channel_index, channel_name) in channel_names.iter().enumerate() {
 				let curve = curve_node.curve_by_channel.get(*channel_name).and_then(|curve_id| curve_by_id.get(*curve_id));
-				let sampled_value = FbxLoader::sample_curve_at_time(curve, *sorted_time);
+				let sampled_value = FbxLoader::sample_curve_at_time(curve, *sorted_time, curve_node.default_by_channel[channel_index].unwrap_or(rest_vector[channel_index]));
 				values[time_index * component_count + channel_index] = sampled_value;
 			}
 		}
 
-		let node_index = *node_id_to_index.get(&target_node_id)?;
 		let duration = *times.last().unwrap_or(&0.0);
 		let channel = FbxAnimationChannel {
 			node_index,
@@ -2489,21 +2651,28 @@ impl FbxLoader {
 	}
 
 	//==============================================================================
-	/// 커브 시간 샘플링. (선형 보간, 키 사이, 커브가 없으면 0)
+	/// 커브노드가 적은 축마다의 값 읽기. (Properties70 의 d|X, d|Y, d|Z, 커브가 없는 축이 이 값에 멈춘다)
 	//==============================================================================
-	fn sample_curve_at_time(curve: Option<&AnimationCurve>, key_time: i64) -> f64 {
+	fn read_curve_node_defaults(curve_node_record: &FbxNodeRecord) -> [Option<f64>; 3] {
+		["d|X", "d|Y", "d|Z"].map(|property_name| find_property(Some(curve_node_record), property_name)?.get_property(4)?.as_number())
+	}
+
+	//==============================================================================
+	/// 커브 시간 샘플링. (선형 보간, 키 사이, 커브나 키가 없으면 처음 값)
+	//==============================================================================
+	fn sample_curve_at_time(curve: Option<&AnimationCurve>, key_time: i64, default_value: f64) -> f64 {
 		let curve = match curve {
 			Some(curve) => {
 				curve
 			}
 			None => {
-				return 0.0;
+				return default_value;
 			}
 		};
 		let key_times = &curve.key_times;
 		let key_values = &curve.key_values;
 		if key_times.is_empty() || key_values.is_empty() {
-			return 0.0;
+			return default_value;
 		}
 		if key_time <= key_times[0] {
 			return key_values[0];
@@ -2515,9 +2684,9 @@ impl FbxLoader {
 		while key_index < key_times.len() - 1 && key_times[key_index + 1] < key_time {
 			key_index += 1;
 		}
-		let span_duration = (key_times[key_index + 1] - key_times[key_index]) as f64;
+		let span_duration = key_times[key_index + 1].saturating_sub(key_times[key_index]) as f64;
 		let factor = if span_duration > 0.0 {
-			(key_time - key_times[key_index]) as f64 / span_duration
+			key_time.saturating_sub(key_times[key_index]) as f64 / span_duration
 		}
 		else {
 			0.0
@@ -2526,38 +2695,6 @@ impl FbxLoader {
 		let to_value = key_values.get(key_index + 1).copied().unwrap_or(from_value);
 		from_value + (to_value - from_value) * factor
 	}
-}
-
-//==============================================================================
-/// 오브젝트 이름 읽기. (바이너리 FBX 의 "이름\u{0}\u{1}종류" 꼴에서 종류 꼬리를 뗀다, "Take 001\u{0}\u{1}AnimStack" 은 "Take 001", 원본 readFbxObjectName)
-/// - three.js FBXLoader(BinaryReader.getString 이 첫 널 바이트에서 자른다)와 Assimp(FBXDocument 가 "종류::이름" 으로 바꾸고
-///   FBXConverter 가 "Model::", "AnimStack::" 를 뗀다)도 같은 이름을 낸다.
-///
-/// # 인자
-/// - `fbx_name`: FBX 오브젝트의 두 번째 프로퍼티 글.
-///
-/// # 돌려줌
-/// 종류 꼬리를 뗀 이름. (꼬리가 없으면 그대로)
-//==============================================================================
-fn read_fbx_object_name(fbx_name: &str) -> String {
-	match fbx_name.find('\u{0}') {
-		Some(separator_index) => {
-			fbx_name[..separator_index].to_string()
-		}
-		None => {
-			fbx_name.to_string()
-		}
-	}
-}
-
-//==============================================================================
-/// Properties70 레코드의 벡터 값 읽기. (P: 이름, 타입, 레이블, 플래그, x, y, z, 모자라면 None)
-//==============================================================================
-fn read_property_vector(property_record: &FbxNodeRecord) -> Option<[f64; 3]> {
-	let x = property_record.get_property(4)?.as_number()?;
-	let y = property_record.get_property(5)?.as_number()?;
-	let z = property_record.get_property(6)?.as_number()?;
-	Some([x, y, z])
 }
 
 //==============================================================================
@@ -2632,10 +2769,33 @@ fn read_float64(file_bytes: &[u8], offset: usize) -> Result<f64, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use crate::graphics3d::skinnedmodel::SkinnedModel;
 	use std::io::Write;
+
+	//==============================================================================
+	/// 노드의 끝이 앞이나 부모 밖을 가리키는 깨진 파일은 끝없이 읽지 않고 Err 다. (원본 tests/graphics3d/modelfilecheck.test.mjs 와 같은 파일)
+	//==============================================================================
+	#[test]
+	fn broken_node_ends_are_errors() {
+		let create_file = |child_end: u32, depth: usize| {
+			let mut file_bytes = b"Kaydara FBX Binary  \x00\x1a\x00".to_vec();
+			file_bytes.extend_from_slice(&7400u32.to_le_bytes());
+			let end_offset = 27 + 14 * depth as u32;
+			for level in 0..depth {
+				let node_end = if level + 1 == depth && child_end != 0 { child_end } else { end_offset };
+				file_bytes.extend_from_slice(&node_end.to_le_bytes());
+				file_bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1, b'N']);
+			}
+			file_bytes.extend_from_slice(&[0u8; 200]);
+			file_bytes
+		};
+		assert!(FbxLoader::new().parse_node_records(&create_file(0, 3)).is_ok());
+		assert!(FbxLoader::new().parse_node_records(&create_file(27, 3)).is_err());
+		assert!(FbxLoader::new().parse_node_records(&create_file(200, 3)).is_err());
+		assert!(FbxLoader::new().parse_node_records(&create_file(0, 5000)).is_err());
+	}
 
 	//==============================================================================
 	/// 예제 애셋 폴더. (이 저장소의 examples/assets/ancientmountain, 읽기만 한다. 없으면 그 시험은 건너뛴다)
@@ -2647,7 +2807,7 @@ mod tests {
 	//==============================================================================
 	/// 시험용 노드 레코드. (이름 + 인코딩된 프로퍼티 + 자식)
 	//==============================================================================
-	struct TestNode {
+	pub(crate) struct TestNode {
 		name: String,
 		property_bytes_list: Vec<Vec<u8>>,
 		children: Vec<TestNode>,
@@ -2656,7 +2816,7 @@ mod tests {
 	//==============================================================================
 	/// 시험용 노드 만들기.
 	//==============================================================================
-	fn test_node(name: &str, property_bytes_list: Vec<Vec<u8>>, children: Vec<TestNode>) -> TestNode {
+	pub(crate) fn test_node(name: &str, property_bytes_list: Vec<Vec<u8>>, children: Vec<TestNode>) -> TestNode {
 		TestNode {
 			name: name.to_string(),
 			property_bytes_list,
@@ -2667,7 +2827,7 @@ mod tests {
 	//==============================================================================
 	/// 노드 레코드 인코딩. (7.4 형식 32비트 오프셋, start_offset 은 파일 안 절대 위치)
 	//==============================================================================
-	fn encode_node(node: &TestNode, start_offset: usize) -> Vec<u8> {
+	pub(crate) fn encode_node(node: &TestNode, start_offset: usize) -> Vec<u8> {
 		let property_bytes: Vec<u8> = node.property_bytes_list.concat();
 		let header_length = 13 + node.name.len();
 		let mut child_bytes = Vec::new();
@@ -2695,7 +2855,7 @@ mod tests {
 	//==============================================================================
 	/// 프로퍼티 인코딩: 64비트 정수.
 	//==============================================================================
-	fn property_long(value: i64) -> Vec<u8> {
+	pub(crate) fn property_long(value: i64) -> Vec<u8> {
 		let mut bytes = vec![b'L'];
 		bytes.extend_from_slice(&value.to_le_bytes());
 		bytes
@@ -2704,7 +2864,7 @@ mod tests {
 	//==============================================================================
 	/// 프로퍼티 인코딩: 문자열.
 	//==============================================================================
-	fn property_string(value: &str) -> Vec<u8> {
+	pub(crate) fn property_string(value: &str) -> Vec<u8> {
 		let mut bytes = vec![b'S'];
 		bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
 		bytes.extend_from_slice(value.as_bytes());
@@ -2714,7 +2874,7 @@ mod tests {
 	//==============================================================================
 	/// 프로퍼티 인코딩: 64비트 실수.
 	//==============================================================================
-	fn property_double(value: f64) -> Vec<u8> {
+	pub(crate) fn property_double(value: f64) -> Vec<u8> {
 		let mut bytes = vec![b'D'];
 		bytes.extend_from_slice(&value.to_le_bytes());
 		bytes
@@ -2723,7 +2883,7 @@ mod tests {
 	//==============================================================================
 	/// 프로퍼티 인코딩: 배열. (원소 바이트, 압축이면 zlib deflate)
 	//==============================================================================
-	fn property_array(type_code: u8, element_bytes: Vec<u8>, element_count: usize, is_compressed: bool) -> Vec<u8> {
+	pub(crate) fn property_array(type_code: u8, element_bytes: Vec<u8>, element_count: usize, is_compressed: bool) -> Vec<u8> {
 		let mut bytes = vec![type_code];
 		bytes.extend_from_slice(&(element_count as u32).to_le_bytes());
 		if is_compressed {
@@ -2745,28 +2905,28 @@ mod tests {
 	//==============================================================================
 	/// 프로퍼티 인코딩: 64비트 실수 배열.
 	//==============================================================================
-	fn property_double_array(values: &[f64], is_compressed: bool) -> Vec<u8> {
+	pub(crate) fn property_double_array(values: &[f64], is_compressed: bool) -> Vec<u8> {
 		property_array(b'd', values.iter().flat_map(|value| value.to_le_bytes()).collect(), values.len(), is_compressed)
 	}
 
 	//==============================================================================
 	/// 프로퍼티 인코딩: 32비트 정수 배열.
 	//==============================================================================
-	fn property_integer_array(values: &[i32]) -> Vec<u8> {
+	pub(crate) fn property_integer_array(values: &[i32]) -> Vec<u8> {
 		property_array(b'i', values.iter().flat_map(|value| value.to_le_bytes()).collect(), values.len(), false)
 	}
 
 	//==============================================================================
 	/// 문자열 하나를 가진 자식 노드.
 	//==============================================================================
-	fn string_node(name: &str, value: &str) -> TestNode {
+	pub(crate) fn string_node(name: &str, value: &str) -> TestNode {
 		test_node(name, vec![property_string(value)], Vec::new())
 	}
 
 	//==============================================================================
 	/// 커넥션 노드. (OP 면 프로퍼티 이름까지)
 	//==============================================================================
-	fn connection_node(connection_type: &str, source_id: i64, destination_id: i64, property_name: Option<&str>) -> TestNode {
+	pub(crate) fn connection_node(connection_type: &str, source_id: i64, destination_id: i64, property_name: Option<&str>) -> TestNode {
 		let mut property_bytes_list = vec![property_string(connection_type), property_long(source_id), property_long(destination_id)];
 		if let Some(property_name) = property_name {
 			property_bytes_list.push(property_string(property_name));
@@ -2910,7 +3070,54 @@ mod tests {
 		assert_eq!(channel.node_index, 0);
 		assert_eq!(channel.path, AnimationPath::Translation);
 		assert_eq!(channel.times, vec![0.0, 1.0]);
-		assert_eq!(channel.values, vec![0.0, 1.0, 0.0, 0.0, 3.0, 0.0]);
+		// 커브가 없는 X 와 Z 는 노드의 멈춘 값 (1, 3) 에 머문다.
+		assert_eq!(channel.values, vec![1.0, 1.0, 3.0, 1.0, 3.0, 3.0]);
+	}
+
+	//==============================================================================
+	/// 노멀과 UV 의 폴리곤마다 하나(ByPolygon)를 폴리곤의 순번으로 읽고, 노멀이 없는 파일은 면의 노멀을 채운다.
+	//==============================================================================
+	#[test]
+	fn polygon_mapping_and_missing_normals() {
+		let create_layer = |name: &str, data_name: &str, values: &[f64]| {
+			test_node(name, vec![], vec![string_node("MappingInformationType", "ByPolygon"), string_node("ReferenceInformationType", "Direct"), test_node(data_name, vec![property_double_array(values, false)], Vec::new())])
+		};
+		let read_geometry = |layer_list: Vec<TestNode>| {
+			let mut children = vec![
+				test_node("Vertices", vec![property_double_array(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0], false)], Vec::new()),
+				test_node("PolygonVertexIndex", vec![property_integer_array(&[0, 1, 2, -4, 1, 4, -3])], Vec::new()),
+			];
+			children.extend(layer_list);
+			let geometry_node = test_node("Geometry", vec![property_long(100), property_string("Fold"), property_string("Mesh")], children);
+			let mut file_bytes = b"Kaydara FBX Binary  \x00\x1a\x00".to_vec();
+			file_bytes.extend_from_slice(&7400u32.to_le_bytes());
+			for top_node in [test_node("Objects", vec![], vec![geometry_node]), test_node("Connections", vec![], vec![connection_node("OO", 100, 0, None)])] {
+				let encoded_top_node = encode_node(&top_node, file_bytes.len());
+				file_bytes.extend_from_slice(&encoded_top_node);
+			}
+			file_bytes.extend_from_slice(&[0u8; 189]);
+			FbxLoader::new().parse(&file_bytes).expect("FBX").geometry_by_id.get(100).cloned().expect("지오메트리")
+		};
+		let repeat = |first: &[f64], second: &[f64]| [first.repeat(6), second.repeat(3)].concat();
+		let flat_normals = repeat(&[0.0, 0.0, 1.0], &[1.0, 0.0, 0.0]);
+		let mapped = read_geometry(vec![create_layer("LayerElementNormal", "Normals", &[0.0, 0.0, 1.0, 1.0, 0.0, 0.0]), create_layer("LayerElementUV", "UV", &[0.25, 0.5, 0.75, 1.0])]);
+		assert_eq!(mapped.normals, flat_normals);
+		assert_eq!(mapped.texture_coordinates, repeat(&[0.25, 0.5], &[0.75, 1.0]));
+		assert_eq!(read_geometry(Vec::new()).normals, flat_normals);
+	}
+
+	//==============================================================================
+	/// 커브노드가 적은 축마다의 값. (d|X 만 적혔으면 그 축만, 커브가 없는 축이 노드의 멈춘 값보다 먼저 따른다)
+	//==============================================================================
+	#[test]
+	fn curve_node_defaults() {
+		let create_record = |name: &str, properties: Vec<FbxPropertyValue>, children: Vec<FbxNodeRecord>| FbxNodeRecord { name: String::from(name), properties, children };
+		let text = |value: &str| FbxPropertyValue::String(String::from(value));
+		let default_record = create_record("P", vec![text("d|X"), text("Number"), text(""), text("A"), FbxPropertyValue::Float64(7.5)], Vec::new());
+		let properties70_record = create_record("Properties70", Vec::new(), vec![default_record]);
+		assert_eq!(FbxLoader::read_curve_node_defaults(&create_record("AnimationCurveNode", Vec::new(), vec![properties70_record])), [Some(7.5), None, None]);
+		assert_eq!(FbxLoader::read_curve_node_defaults(&create_record("AnimationCurveNode", Vec::new(), Vec::new())), [None, None, None]);
+		assert_eq!(FbxLoader::sample_curve_at_time(None, 0, 7.5), 7.5);
 	}
 
 	//==============================================================================
@@ -2929,12 +3136,12 @@ mod tests {
 		assert_eq!(mesh_description.node_index, Some(1));
 		assert_eq!(mesh_description.material_index, None);
 
-		// 0.5초: 본 이동 (0, 2, 0) → 조인트 행렬 = 이동(0, 2, 0) x 이동(-1, -2, -3) = 이동(-1, 0, -3).
+		// 0.5초: 본 이동 (1, 2, 3) → 조인트 행렬 = 이동(1, 2, 3) x 이동(-1, -2, -3) = 이동(0, 0, 0). (커브는 Y 뿐, X 와 Z 는 멈춘 값)
 		skinned_model.update(0.5);
 		let joint_matrix_array = &skinned_model.get_skin_list()[0].joint_matrix_array;
-		assert_near((joint_matrix_array[12]) as f64, -1.0);
+		assert_near((joint_matrix_array[12]) as f64, 0.0);
 		assert_near((joint_matrix_array[13]) as f64, 0.0);
-		assert_near((joint_matrix_array[14]) as f64, -3.0);
+		assert_near((joint_matrix_array[14]) as f64, 0.0);
 
 		// 같은 장면을 이름으로 붙이면 클립이 하나 더, 이동을 버리면 채널이 없다.
 		skinned_model.add_animations_from_fbx_scene_data(&scene_data, "Moved", false);

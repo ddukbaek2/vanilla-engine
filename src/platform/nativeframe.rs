@@ -4,19 +4,32 @@
 //! - 프레임 머리: 뷰 매니저가 따르는 품질 항목을 걸고, 크기를 다시 맞출 차례인지 본다. (NativeFrame::take_resize_request)
 //! - 프레임 몸: 지난 프레임 그림 되살리기, 엔진 프레임, 다 그린 프레임 떠 두기(nativeframe/preserveddrawingbuffer.rs), 줄인 화면 늘이기(nativeframe/renderscaler.rs).
 //! - 최대 FPS 의 프레임 차례. (NativeFrame::take_frame_turn)
+//! - 잃은 그래픽 장치 되살리기: 끼운 장치를 잃으면 게임에 Lost 를 알리고, 갈래가 준 함수로 새 장치를 지어 끼우고, Restored 를 알린다. 지어지지 않으면 사이를 두고 다시 해 본다. (NativeFrame::recover_device)
 //! - 입력을 입력 관리자 꼴로 넣기: 위치, 손가락, 마우스 단추, 휠, 키, 포커스 잃음. 갈래마다 자기 사건을 여기 값으로 바꿔 부른다. 좌표는 화면의 물리 픽셀이다.
 //! - 화면을 만들고 넘기는 일, 사건을 받는 일, 커서와 클립보드는 갈래마다 다르다. (platform/desktop.rs, platform/external/runner.rs)
 //==============================================================================
 use crate::base::vector2::Vector2;
 use crate::core::engine::{Engine, EngineRunner};
+use crate::core::glcontext::GlContext;
 use crate::core::graphic::Graphic;
+use crate::core::graphicsdevice::{gldevice, CheckDevice, GraphicsDevice};
 use crate::core::inputmanager::{InputDevice, MouseButton};
 use crate::platform::external::PlatformTouchPhase;
 use std::time::Duration;
 use web_time::Instant;
 
+mod canvascopy;
 mod preserveddrawingbuffer;
 mod renderscaler;
+
+/// 잃은 그래픽 장치를 다시 지어 보는 사이. (드라이버를 까는 동안은 몇 초에서 몇십 초까지 지어지지 않는다, 시험은 기다리지 않는다)
+const DEVICE_RETRY_DURATION: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(1) };
+/// 다시 지어 보는 수의 끝. (2 분 남짓, 시계가 아니라 수로 세어 컴퓨터가 잠든 시간은 들지 않는다)
+pub(crate) const DEVICE_RETRY_LIMIT: u32 = 120;
+/// 되살린 장치가 이만큼 버텨야 되살아난 것으로 친다. (그 안에 다시 잃으면 사이를 두고 앞의 수를 이어 센다)
+const DEVICE_STABLE_DURATION: Duration = Duration::from_secs(5);
+/// 그릴 장치가 없는 동안 한 프레임의 시간. (화면이 걸음을 맞춰 주지 않는다)
+const LOST_FRAME_DURATION: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_micros(16_667) };
 
 thread_local! {
 	/// 화면 안에서 캔버스의 왼쪽 위. (논리 좌표, 캔버스 비 상한으로 가운데에 둘 때만 0 이 아니다)
@@ -53,9 +66,11 @@ fn convert_query_name_to_variable_name(name: &str) -> String {
 
 //==============================================================================
 /// 화면에 묻는 멀티샘플 표본 수. (품질 항목 screen_msaa_sample_count, 2 보다 작으면 0, 화면 MSAA 길과 상관없이 처음 값으로 짓는다)
+/// - 환경 변수 VANILLA_CAPTURE_SAMPLE_COUNT 가 있으면 그 수다. (검증용, 1 이면 멀티샘플을 바라지 않는다) 그림을 견줄 때 쓴다. 표본을 주는지와 표본의 자리가 드라이버마다 달라 모서리의 짙기가 갈린다.
 //==============================================================================
 pub(crate) fn read_screen_sample_count(engine: &Engine) -> u8 {
-	let sample_count = engine.get_quality_settings().read_values().screen_msaa_sample_count;
+	let chosen_sample_count = std::env::var("VANILLA_CAPTURE_SAMPLE_COUNT").ok().and_then(|value| value.trim().parse::<i32>().ok());
+	let sample_count = chosen_sample_count.unwrap_or_else(|| engine.get_quality_settings().read_values().screen_msaa_sample_count);
 	if sample_count < 2 {
 		return 0;
 	}
@@ -64,19 +79,72 @@ pub(crate) fn read_screen_sample_count(engine: &Engine) -> u8 {
 
 //==============================================================================
 /// 지금 컨텍스트로 그래픽 짓기. (GL 3.3 코어가 아니면 실패)
+///
+/// # 인자
+/// - `gl`: 지금 GL 컨텍스트.
+/// - `explicit_screen_size`: 있으면 그 화면 크기로 OpenGL 장치를 끼운다. (다른 그래픽 장치와 같은 길로 도는 검증용, None 이면 GL 을 바로 부른다)
+/// - `preserve_drawing_buffer`: 다 그린 프레임을 다음 프레임에 남길지.
+/// - `color_space`: 3D 색 공간.
 //==============================================================================
-pub(crate) fn create_graphic(gl: glow::Context, preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
-	// 3.3 을 청해도 드라이버가 없는 윈도우는 GDI 의 GL 1.1 을 돌려준다. (WGL_ARB_create_context 가 없으면 glutin 이 판을 묻지 않은 컨텍스트를 만든다) 셰이더 함수가 없어 그리기 전에 알린다.
-	let gl_version = glow::HasContext::version(&gl);
-	if gl_version.is_embedded || (gl_version.major, gl_version.minor) < (3, 3) {
-		return Err(format!("OpenGL 3.3 코어가 없다: {}.{} {} (그래픽 드라이버를 깔거나, GPU 가 없는 기계는 메사 llvmpipe 같은 소프트웨어 GL 을 둔다)", gl_version.major, gl_version.minor, gl_version.vendor_info));
-	}
+pub(crate) fn create_graphic(gl: glow::Context, explicit_screen_size: Option<[u32; 2]>, preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
+	gldevice::check_version(&gl)?;
 	// 찍기 모드는 GL 렌더러를 남긴다. (CI 기계가 하드웨어 GL 인지 소프트웨어 GL 인지 기록에서 가른다)
 	if std::env::var("VANILLA_CAPTURE_PATH").is_ok() {
-		let (renderer, version_text) = unsafe { (glow::HasContext::get_parameter_string(&gl, glow::RENDERER), glow::HasContext::get_parameter_string(&gl, glow::VERSION)) };
+		let (renderer, version_text) = gldevice::read_renderer_text(&gl);
 		eprintln!("Engine: 찍기 GL 렌더러 {}, 판 {}", renderer, version_text);
 	}
-	Graphic::new(gl, preserve_drawing_buffer, color_space)
+	match explicit_screen_size {
+		Some(screen_size) => {
+			create_device_graphic(Box::new(gldevice::GlDevice::new(gl)), screen_size, preserve_drawing_buffer, color_space)
+		}
+		None => {
+			if is_device_check_requested() {
+				eprintln!("Engine: VANILLA_GRAPHICS_DEVICE_CHECK 는 끼운 그래픽 장치에만 걸립니다. VANILLA_GRAPHICS_DEVICE 를 opengl-explicit 이나 null 로 함께 주거나, 끼운 장치로 돌립니다.");
+			}
+			Graphic::new(gl, preserve_drawing_buffer, color_space)
+		}
+	}
+}
+
+//==============================================================================
+/// 끼운 장치를 검사 장치로 감싸라고 했는지. (환경 변수 VANILLA_GRAPHICS_DEVICE_CHECK=1)
+//==============================================================================
+fn is_device_check_requested() -> bool {
+	std::env::var("VANILLA_GRAPHICS_DEVICE_CHECK").is_ok_and(|value| value == "1")
+}
+
+//==============================================================================
+/// 장치를 끼워 그래픽 짓기. (VANILLA_GRAPHICS_DEVICE_CHECK=1 이면 검사 장치로 감싼다)
+///
+/// # 인자
+/// - `device`: 끼울 장치.
+/// - `screen_size`: 화면의 가로와 세로. (물리 픽셀)
+/// - `preserve_drawing_buffer`: 다 그린 프레임을 다음 프레임에 남길지.
+/// - `color_space`: 3D 색 공간.
+//==============================================================================
+pub(crate) fn create_device_graphic(device: Box<dyn GraphicsDevice>, screen_size: [u32; 2], preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
+	Graphic::new_with_context(GlContext::new_installed(wrap_checked_device(device), screen_size), preserve_drawing_buffer, color_space)
+}
+
+//==============================================================================
+/// 검사를 켰으면 검사 장치로 감싸기.
+//==============================================================================
+fn wrap_checked_device(device: Box<dyn GraphicsDevice>) -> Box<dyn GraphicsDevice> {
+	if is_device_check_requested() { Box::new(CheckDevice::new_reporting(device)) } else { device }
+}
+
+//==============================================================================
+/// 잃은 그래픽 장치를 되살리는 동안의 기억.
+//==============================================================================
+struct DeviceRecovery {
+	/// 다시 짓지 못한 수.
+	failure_count: u32,
+	/// 다음에 지어 볼 때.
+	next_attempt_instant: Instant,
+	/// 앞 프레임의 때. (그리지 않는 동안의 걸음을 맞춘다)
+	last_frame_instant: Instant,
+	/// 되살린 때. (되살리는 중이면 없다)
+	restored_instant: Option<Instant>,
 }
 
 //==============================================================================
@@ -95,6 +163,8 @@ pub(crate) struct NativeFrame {
 	applied_client_size: Option<(f64, f64)>,
 	/// 화면 안의 캔버스 자리. (물리 픽셀 [왼쪽, 위, 가로, 세로], 위 왼쪽 원점)
 	canvas_physical_rect: [i32; 4],
+	/// 잃은 그래픽 장치를 되살리는 중이거나 되살린 기억. (한 번도 잃지 않았으면 없다)
+	device_recovery: Option<DeviceRecovery>,
 }
 
 impl NativeFrame {
@@ -102,6 +172,7 @@ impl NativeFrame {
 	/// 생성. (배율 1, 캔버스 자리는 resize 가 정한다)
 	//==============================================================================
 	pub(crate) fn new() -> NativeFrame {
+		crate::core::reachableprogram::note_once("NativeFrame", renderscaler::RenderScaler::note_reachable_programs);
 		NativeFrame {
 			next_frame_instant: Instant::now(),
 			screen_scale_factor: 1.0,
@@ -109,6 +180,7 @@ impl NativeFrame {
 			preserved_drawing_buffer: None,
 			applied_client_size: None,
 			canvas_physical_rect: [0, 0, 0, 0],
+			device_recovery: None,
 		}
 	}
 
@@ -229,6 +301,92 @@ impl NativeFrame {
 	}
 
 	//==============================================================================
+	/// 잃은 그래픽 장치 되살리기. (프레임 머리에서 begin_device_frame 앞에 늘 부른다, 잃지 않았으면 하는 일이 없다)
+	/// - 처음 알았을 때 게임에 GraphicContextEvent::Lost 를 알리고 바로 한 번 지어 본다. 지어지면 엔진의 자원을 다시 짓고 Restored 를 알린다. 지어지지 않으면 DEVICE_RETRY_DURATION 마다 다시 해 본다.
+	/// - 그동안 창과 입력과 소리와 씬의 갱신은 그대로 돌고 그리지만 않는다. (웹에서 컨텍스트를 잃은 동안과 같다)
+	/// - 지어지기는 해도 곧바로 다시 잃는 장치(DEVICE_STABLE_DURATION)는 되살아난 것으로 치지 않는다. 쉬지 않고 짓고 잃기를 되풀이하지 않게 사이를 두고 이어 센다.
+	/// - DEVICE_RETRY_LIMIT 번을 넘게 되지 않으면 까닭을 준다. 부르는 쪽이 게임을 끝낸다. OpenGL 로 물러서지 않는 까닭은 둘이다. 같은 드라이버의 OpenGL 도 그때 되지 않고, 화면 판을 한 번 붙인 창에는 OpenGL 이 다시 그리지 못하는 API 가 있다. (DirectX 12 의 flip 모델)
+	///
+	/// # 인자
+	/// - `engine_runner`: 엔진 실행자.
+	/// - `create_device`: 같은 화면에 새 장치를 짓는 함수. (잃은 장치를 버린 뒤에 부른다)
+	///
+	/// # 돌려줌
+	/// 끝내 짓지 못했으면 까닭. (그 앞의 실패는 Ok 이고 다음 프레임이 이어 한다)
+	//==============================================================================
+	pub(crate) fn recover_device(&mut self, engine_runner: &EngineRunner, create_device: impl FnOnce() -> Result<Box<dyn GraphicsDevice>, String>) -> Result<(), String> {
+		if !engine_runner.get_graphic().is_some_and(|graphic| graphic.is_context_lost()) {
+			return Ok(());
+		}
+		let now = Instant::now();
+		let is_recovering = self.device_recovery.as_ref().is_some_and(|device_recovery| device_recovery.restored_instant.is_none());
+		if !is_recovering {
+			engine_runner.handle_context_lost();
+			// 늘이개와 남기개의 GPU 자원도 사라졌다. 쓸 때 다시 짓는다.
+			self.render_scaler = None;
+			self.preserved_drawing_buffer = None;
+			let unstable_recovery = self.device_recovery.take().filter(|device_recovery| device_recovery.restored_instant.is_some_and(|restored_instant| now.duration_since(restored_instant) < DEVICE_STABLE_DURATION));
+			let failure_count = unstable_recovery.map_or(0, |device_recovery| device_recovery.failure_count + 1);
+			if failure_count >= DEVICE_RETRY_LIMIT {
+				return Err(format!("그래픽 장치를 {} 번 되살려 보았으나 곧바로 다시 잃었습니다.", failure_count));
+			}
+			let next_attempt_instant = if failure_count == 0 { now } else { now + DEVICE_RETRY_DURATION };
+			self.device_recovery = Some(DeviceRecovery { failure_count, next_attempt_instant, last_frame_instant: now, restored_instant: None });
+		}
+		let device_recovery = self.device_recovery.as_mut().expect("위에서 넣은 기억");
+		if now >= device_recovery.next_attempt_instant {
+			engine_runner.discard_lost_device();
+			let Err(error) = create_device().and_then(|device| engine_runner.replace_lost_device(wrap_checked_device(device))) else {
+				device_recovery.restored_instant = Some(Instant::now());
+				return Ok(());
+			};
+			device_recovery.failure_count += 1;
+			device_recovery.next_attempt_instant = Instant::now() + DEVICE_RETRY_DURATION;
+			if device_recovery.failure_count >= DEVICE_RETRY_LIMIT {
+				return Err(format!("잃은 그래픽 장치를 {} 번 다시 지어 보았으나 되지 않았습니다. {}", device_recovery.failure_count, error));
+			}
+			if device_recovery.failure_count == 1 {
+				eprintln!("Engine: 그래픽 장치를 아직 다시 짓지 못했습니다. {} 초마다 다시 해 봅니다. {}", DEVICE_RETRY_DURATION.as_secs(), error);
+			}
+		}
+		std::thread::sleep((device_recovery.last_frame_instant + LOST_FRAME_DURATION).saturating_duration_since(Instant::now()));
+		device_recovery.last_frame_instant = Instant::now();
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 끼운 그래픽 장치의 프레임 열기. (update_engine 앞에, OpenGL 이면 하는 일이 없다)
+	/// - 최소화해 크기가 0 인 창이면 앞의 크기로 연다. (InstalledDevice::begin_frame)
+	///
+	/// # 인자
+	/// - `engine_runner`: 엔진 실행자.
+	/// - `screen_width`, `screen_height`: 지금 화면(창 안쪽) 크기. (물리 픽셀)
+	//==============================================================================
+	pub(crate) fn begin_device_frame(&self, engine_runner: &EngineRunner, screen_width: u32, screen_height: u32) {
+		if let Some(graphic) = engine_runner.get_graphic() {
+			graphic.begin_device_frame(screen_width, screen_height);
+		}
+	}
+
+	//==============================================================================
+	/// 끼운 그래픽 장치의 프레임 닫기. (present_render_scaled 뒤, 화면을 넘기기 앞에, OpenGL 이면 하는 일이 없다)
+	//==============================================================================
+	pub(crate) fn end_device_frame(&self, engine_runner: &EngineRunner) {
+		if let Some(graphic) = engine_runner.get_graphic() {
+			graphic.end_device_frame();
+		}
+	}
+
+	//==============================================================================
+	/// 끼운 그래픽 장치에 프로그램이 끝난다고 알리기. (프레임 고리가 끝날 때, 뒤에서 짓던 셰이더를 멈춘다)
+	//==============================================================================
+	pub(crate) fn prepare_device_exit(&self, engine_runner: &EngineRunner) {
+		if let Some(graphic) = engine_runner.get_graphic() {
+			graphic.prepare_device_exit();
+		}
+	}
+
+	//==============================================================================
 	/// 엔진 프레임 하나 돌기. (preserve_drawing_buffer 면 앞에 지난 프레임 그림을 되그리고 뒤에 떠 둔다)
 	//==============================================================================
 	pub(crate) fn update_engine(&mut self, engine_runner: &mut EngineRunner) {
@@ -249,7 +407,7 @@ impl NativeFrame {
 				return;
 			}
 		};
-		if !graphic.is_drawing_buffer_preserved() {
+		if !graphic.is_drawing_buffer_preserved() || graphic.is_context_lost() {
 			return;
 		}
 		let canvas_pixel_size = engine_runner.engine.get_view_manager().get_canvas_pixel_size();
@@ -283,7 +441,7 @@ impl NativeFrame {
 				return;
 			}
 		};
-		if let Some(preserved_drawing_buffer) = &mut self.preserved_drawing_buffer {
+		if let Some(preserved_drawing_buffer) = self.preserved_drawing_buffer.as_mut().filter(|_| !graphic.is_context_lost()) {
 			preserved_drawing_buffer.save(graphic.get_tracked_gl(), canvas_pixel_size.x as i32, canvas_pixel_size.y as i32);
 		}
 	}
@@ -315,7 +473,14 @@ impl NativeFrame {
 				return;
 			}
 		};
+		if graphic.is_context_lost() {
+			return;
+		}
 		let gl = graphic.get_tracked_gl();
+		// 최소화한 창은 낼 화면이 없다. (끼운 장치에는 앞의 크기로 프레임을 열어 두었다)
+		if (screen_width <= 0 || screen_height <= 0) && !gl.is_opengl() {
+			return;
+		}
 		if self.render_scaler.is_none() {
 			match renderscaler::RenderScaler::new(gl) {
 				Ok(render_scaler) => {
@@ -327,7 +492,7 @@ impl NativeFrame {
 				}
 			}
 		}
-		if let Some(render_scaler) = &self.render_scaler {
+		if let Some(render_scaler) = &mut self.render_scaler {
 			render_scaler.present(gl, render_width, render_height, destination_rect, screen_width, screen_height);
 		}
 	}

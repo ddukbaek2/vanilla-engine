@@ -146,7 +146,7 @@ pub const SHADER_MAXIMUM_SAMPLERS: usize = 16;
 /// 재질 낱말에서 키워드와 남긴 비트가 쓰는 비트 수. (비트 0 ~ 30, 원본 SHADER_MATERIAL_KEYWORD_BIT_COUNT, 원본의 32 비트 정수 연산과 같게 부호 칸 31 은 쓰지 않는다)
 const SHADER_MATERIAL_KEYWORD_BIT_COUNT: u32 = 31;
 /// 장면 낱말에서 키워드가 쓰는 비트 수. (비트 0 ~ 21, 원본 SHADER_SCENE_KEYWORD_BIT_COUNT)
-const SHADER_SCENE_KEYWORD_BIT_COUNT: u32 = 22;
+pub(crate) const SHADER_SCENE_KEYWORD_BIT_COUNT: u32 = 22;
 /// 변형 열쇠에서 재질 낱말에 곱하는 수. (2^22, 원본 SHADER_VARIANT_KEY_SCALE, 재질 낱말 31 비트와 곱해 2^53 안이라 원본의 수로도 정확하다)
 pub(crate) const SHADER_VARIANT_KEY_SCALE: u64 = 4194304;
 /// 변형 열쇠의 가장 큰 값. (2^53 - 1, 원본 Number.MAX_SAFE_INTEGER)
@@ -299,6 +299,8 @@ struct SamplerBits {
 	scene_bit: u32,
 	required_material_bit: u32,
 	required_scene_bit: u32,
+	/// 앞 칸에 같은 이름이 있는지. (수를 셀 때 이름을 다시 견주지 않으려고)
+	is_name_repeated: bool,
 }
 
 //==============================================================================
@@ -385,13 +387,14 @@ impl Shader {
 		for keyword in shader.keyword_order.iter() {
 			assert!(shader.read_material_keyword_bit(keyword) != 0 || shader.read_scene_keyword_bit(keyword) != 0, "Shader {}: unknown keyword {} in keyword order", shader.name, keyword);
 		}
-		shader.sampler_list = description.sampler_list.iter().map(|sampler| SamplerBits {
+		shader.sampler_list = description.sampler_list.iter().enumerate().map(|(index, sampler)| SamplerBits {
 			name: String::from(sampler.name),
 			is_always_enabled: sampler.keyword.is_empty(),
 			material_bit: shader.read_material_keyword_bit(sampler.keyword),
 			scene_bit: shader.read_scene_keyword_bit(sampler.keyword),
 			required_material_bit: sampler.requires.map(|requires| shader.read_material_keyword_bit(requires)).unwrap_or(0),
 			required_scene_bit: sampler.requires.map(|requires| shader.read_scene_keyword_bit(requires)).unwrap_or(0),
+			is_name_repeated: description.sampler_list[..index].iter().any(|previous| previous.name == sampler.name),
 		}).collect();
 		shader
 	}
@@ -673,7 +676,7 @@ impl Shader {
 	pub fn read_sampler_count(&self, material_keyword_mask: u32, scene_keyword_mask: u32) -> usize {
 		// 그리기마다 부르니 목록을 짓지 않고 센다. (앞 칸에 같은 이름이 이미 쓰였으면 세지 않는다)
 		self.sampler_list.iter().enumerate().filter(|(index, sampler)| {
-			Shader::is_sampler_used(sampler, material_keyword_mask, scene_keyword_mask) && !self.sampler_list[..*index].iter().any(|previous| previous.name == sampler.name && Shader::is_sampler_used(previous, material_keyword_mask, scene_keyword_mask))
+			Shader::is_sampler_used(sampler, material_keyword_mask, scene_keyword_mask) && !(sampler.is_name_repeated && self.sampler_list[..*index].iter().any(|previous| previous.name == sampler.name && Shader::is_sampler_used(previous, material_keyword_mask, scene_keyword_mask)))
 		}).count()
 	}
 
@@ -868,14 +871,14 @@ mod keyword_word_tests {
 	//==============================================================================
 	#[test]
 	fn keyword_words() {
-		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 열넷은 남긴 비트 14 를 건너뛴 15 ~ 28. 남긴 비트는 LOD 교차 페이드와 모프.
+		// 1. 툰 셰이더: 앞 그리기 갈래 14 개는 비트 0 ~ 13 그대로, 더하는 갈래 열다섯은 남긴 비트 14 를 건너뛴 15 ~ 29. 남긴 비트는 LOD 교차 페이드와 모프.
 		let toon_shader = ShaderLibrary::find("vanilla/toon").unwrap();
 		let toon_draw_list = toon_shader.get_material_keyword_list().to_vec();
-		assert_eq!(toon_draw_list.len(), 28);
+		assert_eq!(toon_draw_list.len(), 29);
 		for (index, name) in toon_draw_list.iter().take(14).enumerate() {
 			assert_eq!(toon_shader.read_material_keyword_bit(name), 1u32 << index, "{}", name);
 		}
-		assert_eq!(toon_draw_list[14..].join(","), "shadeGrade,maximumBrightness,vertexShade,sunOverride,rampRowControl,matcapTransform,matcapNormalTexture,hatching,parallax,emissionAnimation,dissolve,characterShadow,shadowExtinction,surfaceCoverage");
+		assert_eq!(toon_draw_list[14..].join(","), "shadeGrade,maximumBrightness,vertexShade,sunOverride,rampRowControl,matcapTransform,matcapNormalTexture,hatching,parallax,emissionAnimation,dissolve,characterShadow,shadowExtinction,surfaceCoverage,uvMotion");
 		assert_eq!(toon_shader.read_material_keyword_bit("shadeGrade"), 32768);
 		assert_eq!(toon_shader.read_material_keyword_bit("maximumBrightness"), 65536);
 		assert_eq!(toon_shader.read_material_keyword_bit("vertexShade"), 131072);
@@ -890,9 +893,10 @@ mod keyword_word_tests {
 		assert_eq!(toon_shader.read_material_keyword_bit("characterShadow"), 67108864);
 		assert_eq!(toon_shader.read_material_keyword_bit("shadowExtinction"), 134217728);
 		assert_eq!(toon_shader.read_material_keyword_bit("surfaceCoverage"), 268435456);
-		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144 + 524288 + 1048576 + 2097152 + 4194304 + 8388608 + 16777216 + 33554432 + 67108864 + 134217728 + 268435456);
-		// 툰 빛 갈래 21 개는 비트 0 ~ 20. (더하는 갈래 rampRows 12, specularRamp 13, rimShade 14, backlight 15, environmentDiffuse 16, lightProbeDiffuse 17, lightmapDiffuse 18, lightmapDirection 19, ambientOcclusionColor 20)
-		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp,rimShade,backlight,environmentDiffuse,lightProbeDiffuse,lightmapDiffuse,lightmapDirection,ambientOcclusionColor");
+		assert_eq!(toon_shader.read_material_keyword_bit("uvMotion"), 536870912);
+		assert_eq!(toon_shader.get_full_material_keyword_mask(), 16383 + 32768 + 65536 + 131072 + 262144 + 524288 + 1048576 + 2097152 + 4194304 + 8388608 + 16777216 + 33554432 + 67108864 + 134217728 + 268435456 + 536870912);
+		// 툰 빛 갈래 22 개는 비트 0 ~ 21. (더하는 갈래 rampRows 12, specularRamp 13, rimShade 14, backlight 15, environmentDiffuse 16, lightProbeDiffuse 17, lightmapDiffuse 18, lightmapDirection 19, ambientOcclusionColor 20, rimLift 21)
+		assert_eq!(toon_shader.get_scene_keyword_list()[12..].join(","), "rampRows,specularRamp,rimShade,backlight,environmentDiffuse,lightProbeDiffuse,lightmapDiffuse,lightmapDirection,ambientOcclusionColor,rimLift");
 		assert_eq!(toon_shader.read_scene_keyword_bit("rampRows"), 4096);
 		assert_eq!(toon_shader.read_scene_keyword_bit("specularRamp"), 8192);
 		assert_eq!(toon_shader.read_scene_keyword_bit("rimShade"), 16384);
@@ -902,10 +906,11 @@ mod keyword_word_tests {
 		assert_eq!(toon_shader.read_scene_keyword_bit("lightmapDiffuse"), 262144);
 		assert_eq!(toon_shader.read_scene_keyword_bit("lightmapDirection"), 524288);
 		assert_eq!(toon_shader.read_scene_keyword_bit("ambientOcclusionColor"), 1048576);
-		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 2097151);
+		assert_eq!(toon_shader.read_scene_keyword_bit("rimLift"), 2097152);
+		assert_eq!(toon_shader.get_full_scene_keyword_mask(), 4194303);
 		assert_eq!(toon_shader.get_reserved_material_keyword_mask(), LOD_FADE_BIT + MORPH_BIT);
 		// 같은 이름의 샘플러 칸은 한 번 센다. (컨트롤 텍스처를 머리카락 이동과 램프 줄 고르기가 같이 쓴다)
-		assert_eq!(toon_shader.read_sampler_count(u32::MAX, u32::MAX), 17);
+		assert_eq!(toon_shader.read_sampler_count(u32::MAX, u32::MAX), 18);
 		assert_eq!(toon_shader.read_sampler_name_list(u32::MAX, u32::MAX).iter().filter(|name| **name == "controlTexture").count(), 1);
 		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("rampRowControl"), toon_shader.read_scene_keyword_bit("rampRows")), 1);
 		assert_eq!(toon_shader.read_sampler_count(toon_shader.read_material_keyword_bit("rampRowControl"), 0), 0);

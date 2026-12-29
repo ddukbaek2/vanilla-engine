@@ -327,6 +327,7 @@ impl Scene for ToonMaterialScene {
 }
 
 fn main() {
+	vanilla_nativegraphics::install();
 	let mut engine_configuration = EngineConfiguration::new();
 	engine_configuration.title = String::from("툰 확장 자리와 빛 (바닐라엔진)");
 	engine_configuration.auto_resize_on_window_resize = true;

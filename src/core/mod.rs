@@ -26,6 +26,8 @@ pub mod gamepadmanager;
 pub mod graphic;
 pub mod glcontext;
 pub(crate) mod glstatecache;
+// 그래픽 장치. (백엔드의 트레이트와 타입, 검사 장치와 빈 장치, 게임은 vanilla::graphicsdevice 로 쓴다)
+pub mod graphicsdevice;
 pub mod gpumemorytracker;
 pub mod frameprofiler;
 // GPU 경계의 수 바꾸기. (f64 를 유니폼의 f32 로)
@@ -47,6 +49,10 @@ pub mod pointercursor;
 // 폴리라인 선의 정점 짓기. (Graphic::draw_polyline 이 쓴다)
 pub(crate) mod polylinestroke;
 pub mod qualitysettings;
+// 나중에 지을 수 있는 셰이더 프로그램 적기. (셰이더 적기를 켰을 때만)
+pub(crate) mod reachableprogram;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod reachableprogramtests;
 // 멀티샘플 표본 수 고르기. (RenderTarget, 화면 판, 품질 설정이 쓴다)
 pub(crate) mod samplecount;
 pub(crate) mod screenframebuffer;

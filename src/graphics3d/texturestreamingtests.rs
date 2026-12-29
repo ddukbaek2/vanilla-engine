@@ -12,7 +12,6 @@ use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlTexture, Graphic};
 use crate::graphics3d::texturequality::{TextureQuality, TEST_TEXTURE_QUALITY};
 use crate::{create_box_geometry, create_sphere_geometry, Camera3D, GpuMemoryKind, Matrix4, MeshBuilder, ShadowMap, ToonBufferUsage, ToonDrawOptions, ToonDrawQueue, ToonInstance, ToonMesh, ToonPartOptions, ToonRenderer, ToonRendererOptions, ToonTextureOptions, Vector3};
-use std::rc::Rc;
 
 /// 판 한 변. (픽셀)
 const SIZE: i32 = 256;
@@ -31,8 +30,8 @@ impl TestStage {
 	/// 창 없는 컨텍스트에 256 x 256 판을 묶고 렌더러와 상자를 짓는다.
 	//==============================================================================
 	fn create() -> TestStage {
-		let gl = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트");
-		let graphic = Graphic::new(Rc::try_unwrap(gl).ok().unwrap(), true, ColorSpace::Gamma).expect("Graphic");
+		let gl = crate::core::glstatecache::tests::create_surfaceless_opengl().expect("창 없는 GL 컨텍스트");
+		let graphic = Graphic::new(gl, true, ColorSpace::Gamma).expect("Graphic");
 		unsafe {
 			let gl = graphic.get_gl();
 			let texture = gl.create_texture().unwrap();

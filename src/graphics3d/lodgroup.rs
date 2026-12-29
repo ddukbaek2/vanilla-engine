@@ -473,6 +473,10 @@ impl LodGroup {
 	/// - `fade_mode`: 단계 바꾸기 꼴. (기본 None)
 	//==============================================================================
 	pub fn set_fade_mode(&mut self, fade_mode: LodFadeMode) {
+		if fade_mode == LodFadeMode::CrossFade {
+			// 단계가 바뀌는 거리는 품질 항목 LodBias 를 따른다. 적는 실행에서 바뀌지 않아도 디더를 넣은 변형을 적게 한다.
+			crate::core::reachableprogram::mark_reachable_feature(crate::core::reachableprogram::ReachableFeature::LodFade);
+		}
 		self.fade_mode = fade_mode;
 		if fade_mode == LodFadeMode::None {
 			self.fading_level = None;
@@ -1140,10 +1144,10 @@ mod gltests {
 		unsafe {
 			let color_texture = crate::core::glstatecache::create_texture(gl).unwrap();
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(color_texture));
-			GlContext::from_context(raw).tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, SIZE, SIZE, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-			let depth = GlContext::from_context(raw).create_renderbuffer().unwrap();
+			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, SIZE, SIZE, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+			let depth = gl.create_renderbuffer().unwrap();
 			raw.bind_renderbuffer(glow::RENDERBUFFER, Some(depth));
-			GlContext::from_context(raw).renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, SIZE, SIZE);
+			gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, SIZE, SIZE);
 			let framebuffer = crate::core::glstatecache::create_framebuffer(gl).unwrap();
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
 			raw.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(color_texture), 0);
@@ -1188,9 +1192,10 @@ mod gltests {
 		let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 			panic!("창 없는 GL 컨텍스트를 짓지 못함");
 		};
-		let _ = crate::core::glstatecache::attach(&glow_context);
-		let gl: &GlContext = GlContext::from_context(&glow_context);
-		let framebuffer = create_framebuffer(gl, &glow_context);
+		crate::core::glstatecache::attach(&glow_context);
+		let gl: &GlContext = &glow_context;
+		let raw = gl.read_opengl("raw");
+		let framebuffer = create_framebuffer(gl, raw);
 		let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 		let create_mesh = |renderer: &mut ToonRenderer, geometry: &crate::ToonGeometry| {
 			let mut builder = MeshBuilder::new();
@@ -1211,7 +1216,7 @@ mod gltests {
 		let draw_level = |lod_group: &mut LodGroup, node_tree: &mut NodeTree, renderer: &mut ToonRenderer, camera: &Camera3D| {
 			let level = lod_group.update_in_tree(camera, node_tree);
 			let selected: Vec<&ToonMesh> = mesh_list.get(level).into_iter().collect();
-			let (drawn_object_count, draw_call_count, hash) = draw_meshes(gl, &glow_context, framebuffer, renderer, camera, &selected);
+			let (drawn_object_count, draw_call_count, hash) = draw_meshes(gl, raw, framebuffer, renderer, camera, &selected);
 			let visible_nodes = node_list.iter().map(|node_id| if node_tree[*node_id].is_visible() { '1' } else { '0' }).collect::<String>();
 			Drawn { level, visible_nodes, drawn_object_count, draw_call_count, hash }
 		};
@@ -1254,9 +1259,9 @@ mod gltests {
 		// 3. LodGroup 없이 같은 모형을 그린 화면.
 		move_camera(&mut camera, 1.5);
 		let lod_drawn = draw_level(&mut lod_group, &mut node_tree, &mut renderer, &camera);
-		let (_, _, direct_hash) = draw_meshes(gl, &glow_context, framebuffer, &mut renderer, &camera, &[&mesh_list[0]]);
+		let (_, _, direct_hash) = draw_meshes(gl, raw, framebuffer, &mut renderer, &camera, &[&mesh_list[0]]);
 		assert!(lod_drawn.level == 0 && lod_drawn.hash == direct_hash, "LodGroup 으로 고른 화면은 LodGroup 없이 그린 화면과 바이트까지 같음");
-		assert_eq!(unsafe { glow::HasContext::get_error(&*glow_context) }, 0, "GL 오류");
+		assert_eq!(unsafe { gl.get_error() }, 0, "GL 오류");
 		let [high_mesh, middle_mesh, low_mesh] = mesh_list;
 		renderer.delete_mesh(gl, high_mesh);
 		renderer.delete_mesh(gl, middle_mesh);
@@ -1300,9 +1305,10 @@ mod gltests {
 		let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 			panic!("창 없는 GL 컨텍스트를 짓지 못함");
 		};
-		let _ = crate::core::glstatecache::attach(&glow_context);
-		let gl: &GlContext = GlContext::from_context(&glow_context);
-		let framebuffer = create_framebuffer(gl, &glow_context);
+		crate::core::glstatecache::attach(&glow_context);
+		let gl: &GlContext = &glow_context;
+		let raw = gl.read_opengl("raw");
+		let framebuffer = create_framebuffer(gl, raw);
 		let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 		let create_mesh = |renderer: &mut ToonRenderer, geometry: &crate::ToonGeometry, color: &str| {
 			let mut builder = MeshBuilder::new();
@@ -1319,13 +1325,13 @@ mod gltests {
 			unsafe {
 				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
 				crate::core::glstatecache::viewport(gl, 0, 0, SIZE, SIZE);
-				glow_context.clear_color(0.0, 0.0, 0.0, 1.0);
-				glow_context.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+				raw.clear_color(0.0, 0.0, 0.0, 1.0);
+				raw.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
 			}
 			let mut queue = ToonDrawQueue::new();
 			queue.add_mesh(&wall_mesh, &model_matrix, options);
 			queue.draw(gl, renderer, &camera);
-			read_cover(gl, &glow_context, framebuffer)
+			read_cover(gl, raw, framebuffer)
 		};
 		let (full_cover, full_hash) = draw_cover(&mut renderer, ToonDrawOptions::default());
 		let (_, one_hash) = draw_cover(&mut renderer, ToonDrawOptions { lod_fade: 1.0, ..ToonDrawOptions::default() });
@@ -1359,6 +1365,41 @@ mod gltests {
 		assert_eq!(full_hash, one_hash, "lod_fade 1 은 주지 않은 것과 같은 화면");
 		assert_eq!(zero_cover.iter().map(|&value| value as usize).sum::<usize>(), 0, "lod_fade 0 은 아무것도 남기지 않음");
 
+		// 밉맵이 있는 알파 시험 그림. (디더가 텍스처를 읽기 전에 버리면 먼 밉이 읽혀 화소가 빠진다, 원본 시험의 5)
+		let stripe_pixels: Vec<u8> = (0..128 * 128).flat_map(|index| [200, 200, 200, if index % 8 < 3 { 255 } else { 0 }]).collect();
+		let stripe_texture = renderer.create_texture(gl, 128, 128, &stripe_pixels, crate::ToonTextureOptions::default()).expect("줄무늬");
+		let stripe_material = crate::UnlitMaterial::new(crate::UnlitMaterialOptions { base_color_texture: Some(stripe_texture), ..crate::UnlitMaterialOptions::default() });
+		stripe_material.get_material_base().set_alpha_cutoff(0.5);
+		let mut plane_options = crate::CrossPlaneOptions::default();
+		plane_options.width = 6.0;
+		plane_options.height = 7.0;
+		let stripe_mesh = renderer.create_mesh(gl, &crate::create_cross_plane_arrays(&plane_options)).expect("십자 판");
+		let mut stripe_camera = Camera3D::new();
+		stripe_camera.set_perspective(std::f64::consts::PI / 2.0, 0.1, 100.0);
+		stripe_camera.set_aspect_ratio(1.0);
+		stripe_camera.look_at(Vector3::create(0.0, 0.7, 5.0), Vector3::create(0.0, 0.7, 0.0), Vector3::up());
+		let draw_stripe = |renderer: &mut ToonRenderer, lod_fade: f64| {
+			unsafe {
+				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
+				crate::core::glstatecache::viewport(gl, 0, 0, SIZE, SIZE);
+				raw.clear_color(0.0, 0.0, 0.0, 1.0);
+				raw.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+			}
+			let mut queue = ToonDrawQueue::new();
+			queue.add_mesh(&stripe_mesh, &model_matrix, ToonDrawOptions { mesh_material: Some(&stripe_material), lod_fade, ..ToonDrawOptions::default() });
+			queue.draw(gl, renderer, &stripe_camera);
+			read_cover(gl, raw, framebuffer).0
+		};
+		let stripe_cover = draw_stripe(&mut renderer, 1.0);
+		assert!(stripe_cover.iter().map(|&value| value as usize).sum::<usize>() > 100, "줄무늬가 보임");
+		for fade in [0.3, 0.5, 0.8] {
+			let fade_in = draw_stripe(&mut renderer, fade);
+			let fade_out = draw_stripe(&mut renderer, -fade);
+			let miss_count = (0..size * size).filter(|&index| stripe_cover[index] != fade_in[index] | fade_out[index]).count();
+			assert_eq!(miss_count, 0, "알파 시험 그림의 lod_fade {}: 빠지는 화소 없음", fade);
+		}
+		renderer.delete_mesh(gl, stripe_mesh);
+
 		// 해 그림자. (해가 비스듬히 비추는 바닥 위 상자, 그림자 드리우기를 끈 같은 그리기와 다른 화소 = 그림자)
 		let ground_mesh = create_mesh(&mut renderer, &create_box_geometry(12.0, 0.2, 12.0), "#d0d0d0");
 		let caster_mesh = create_mesh(&mut renderer, &create_box_geometry(1.0, 1.0, 1.0), "#e0a070");
@@ -1381,14 +1422,14 @@ mod gltests {
 			unsafe {
 				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
 				crate::core::glstatecache::viewport(gl, 0, 0, SIZE, SIZE);
-				glow_context.clear_color(0.0, 0.0, 0.0, 1.0);
-				glow_context.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+				raw.clear_color(0.0, 0.0, 0.0, 1.0);
+				raw.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
 			}
 			queue.draw(gl, renderer, &shadow_camera);
 			let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
 			unsafe {
 				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
-				glow_context.read_pixels(0, 0, SIZE, SIZE, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
+				raw.read_pixels(0, 0, SIZE, SIZE, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
 			}
 			pixels
 		};

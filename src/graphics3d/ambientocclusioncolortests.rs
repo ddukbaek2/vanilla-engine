@@ -164,8 +164,8 @@ fn assert_near(name: &str, probe: (usize, usize), actual: [u8; 3], expected: [f6
 #[test]
 fn occlusion_color_matches_hand_calculation() {
 	let glow_context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트를 짓지 못함");
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = FloorScene::new(gl);
 	assert_eq!((scene.post_process.get_ambient_occlusion_color(), scene.post_process.is_ambient_occlusion_multi_bounce()), (DARK, false), "처음 값");
 	let lit_material = LitMaterial::new_with_options(LitMaterialOptions { name: String::from("floor"), ..LitMaterialOptions::default() });
@@ -242,8 +242,8 @@ fn occlusion_color_matches_hand_calculation() {
 #[test]
 fn prewarm_builds_colored_variants() {
 	let glow_context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트를 짓지 못함");
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut scene = FloorScene::new(gl);
 	let lit_material = LitMaterial::new_with_options(LitMaterialOptions { name: String::from("floor"), ..LitMaterialOptions::default() });
 	scene.renderer.set_light([0.0, -1.0, 0.0], [1.0; 3], [0.4; 3], [0.2; 3]);

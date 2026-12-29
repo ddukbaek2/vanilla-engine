@@ -54,6 +54,7 @@
 //! ```
 //! <!-- image: toon-style.webp -->
 //==============================================================================
+use crate::core::reachableprogram::{self, ReachablePrograms};
 use crate::core::glcontext::GlContext;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -62,11 +63,13 @@ use crate::core::gluniform::GlUniformF64;
 
 use crate::base::matrix4::Matrix4;
 use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, VertexInputDescriptor, WrapMode};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::colorspace::{add_color_space_define, read_engine_color_space, ColorSpace};
 use crate::graphics3d::toon::toonmaterial::{TOON_INSTANCE_LINE_ID_LOCATION, TOON_INSTANCE_MATRIX_NAME};
-use crate::graphics3d::renderer3d::{create_shifted_matrix, draw_triangle_range, is_mirrored_mesh};
-use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, is_sphere_in_frustum, read_active_morph_weights, read_instance_buffer_sphere, toon_morph_glsl_source, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
+use crate::graphics3d::renderer3d::{create_shifted_matrix, draw_triangle_range, insert_instance_matrix, is_mirrored_mesh, upload_instance_values, InstanceLayout3D};
+use crate::graphics3d::toon::toonrenderer::{create_mesh_instance_vertex_array, insert_instance_fade, is_sphere_in_frustum, read_active_morph_weights, read_instance_buffer_sphere, toon_morph_glsl_source, ToonInstance, ToonInstanceBuffer, ToonMesh, ToonMorphTexture, TOON_ATTRIBUTE_LOCATIONS, TOON_INSTANCE_FLOAT_COUNT};
+use crate::graphics3d::toon::toonuvmotion::{uv_motion_glsl_source, ToonUvMotion};
 use crate::graphics3d::toon::toondissolve::{dissolve_fragment_glsl_source, dissolve_sampler_glsl_source, dissolve_vertex_body_glsl_source, dissolve_vertex_head_glsl_source, ToonDissolve, DISSOLVE_UNIFORM_NAMES};
 use crate::graphics3d::toon::toonmaterial::ToonDissolveMode;
 use crate::graphics3d::jointblock::{joint_block_glsl_source, JointBlockBuffer, JointBlockBufferPool, JOINT_BLOCK_GLSL, MORPH_WEIGHT_VECTOR_COUNT};
@@ -99,6 +102,8 @@ const LINE_OPACITY_TEXTURE_UNIT: u32 = 20;
 const LINE_METALLIC_ROUGHNESS_TEXTURE_UNIT: u32 = 17;
 const LINE_GLOSSINESS_TEXTURE_UNIT: u32 = 18;
 const LINE_SPECULAR_TEXTURE_UNIT: u32 = 19;
+/// 텍스처 좌표 움직임의 마스크 유닛. (움직임을 준 알파 시험 선의 판만, 몸의 UV_MOTION_MASK_TEXTURE_UNIT 과 같은 유닛)
+const LINE_UV_MOTION_MASK_TEXTURE_UNIT: u32 = 29;
 /// 선의 판 변형 번호의 모프 비트. (ensure_line_variant)
 pub(crate) const LINE_VARIANT_MORPH: usize = 1;
 /// 선의 판 변형 번호의 디졸브 비트.
@@ -111,10 +116,12 @@ pub(crate) const LINE_VARIANT_ALPHA_TEST: usize = 8;
 pub(crate) const LINE_VARIANT_MATERIAL_TARGET: usize = 16;
 /// 선의 판 변형 번호의 재질 텍스처 비트. (정면 반사율과 거칠기를 텍스처에서 읽어 재질 판에 적는다, 재질 판 비트와 같이 쓴다)
 pub(crate) const LINE_VARIANT_MATERIAL: usize = 32;
-/// 변형 번호의 수. (여섯 비트의 합)
-const LINE_VARIANT_COUNT: usize = 64;
+/// 선의 판 변형 번호의 텍스처 좌표 움직임 비트. (알파 시험이 몸과 같은 자리의 바탕 텍스처를 읽는다, 알파 시험 비트와 같이 쓴다)
+pub(crate) const LINE_VARIANT_UV_MOTION: usize = 64;
+/// 변형 번호의 수. (일곱 비트의 합)
+const LINE_VARIANT_COUNT: usize = 128;
 /// 갈래를 넣은 선의 판 프로그램이 읽는 텍스처의 유닛. (샘플러 이름, 유닛)
-const LINE_SAMPLER_UNIT_LIST: [(&str, u32); 7] = [("morphTexture", LINE_MORPH_TEXTURE_UNIT), ("controlTexture", LINE_CONTROL_TEXTURE_UNIT), ("baseColorTexture", LINE_BASE_COLOR_TEXTURE_UNIT), ("opacityTexture", LINE_OPACITY_TEXTURE_UNIT), ("metallicRoughnessTexture", LINE_METALLIC_ROUGHNESS_TEXTURE_UNIT), ("glossinessTexture", LINE_GLOSSINESS_TEXTURE_UNIT), ("specularTexture", LINE_SPECULAR_TEXTURE_UNIT)];
+const LINE_SAMPLER_UNIT_LIST: [(&str, u32); 8] = [("morphTexture", LINE_MORPH_TEXTURE_UNIT), ("controlTexture", LINE_CONTROL_TEXTURE_UNIT), ("baseColorTexture", LINE_BASE_COLOR_TEXTURE_UNIT), ("opacityTexture", LINE_OPACITY_TEXTURE_UNIT), ("metallicRoughnessTexture", LINE_METALLIC_ROUGHNESS_TEXTURE_UNIT), ("glossinessTexture", LINE_GLOSSINESS_TEXTURE_UNIT), ("specularTexture", LINE_SPECULAR_TEXTURE_UNIT), ("uvMotionMaskTexture", LINE_UV_MOTION_MASK_TEXTURE_UNIT)];
 
 /// 판을 덮어쓰기 앞에 비울 값. (정수 판은 u32, 곱한 색 판은 f32)
 const ZERO_CLEAR_VALUE: [u32; 4] = [0; 4];
@@ -404,9 +411,11 @@ struct SavedState {
 pub struct ScreenOutline {
 	line_program: ShaderProgram,
 	/// 모프, 디졸브, 양면, 알파 시험을 넣은 선의 판 프로그램. (원본 #lineVariants, 자리는 LINE_VARIANT_ 비트의 합, 0 은 쓰지 않는다, 처음 그런 그리기 때 짓는다, 짓지 못하면 Err 를 기억해 그 갈래 없이 그린다)
-	line_variants: [Option<Result<LineVariant, String>>; LINE_VARIANT_COUNT],
+	line_variants: Box<[Option<Result<LineVariant, String>>]>,
+	/// 행렬 조각이 있는 인스턴스 꼴의 선의 판 프로그램. (원본 #layoutLineVariants, 열쇠는 꼴 번호와 변형 번호, 처음 그런 그리기 때 짓는다)
+	layout_line_variants: std::collections::HashMap<(u32, usize), Result<LineVariant, String>>,
 	/// 미리 짓기가 컴파일을 맡겨 둔 선의 판 프로그램. (원본 #pendingLinePrograms, 같은 자리, ToonRenderer::prewarm_draw_queue, 처음 그런 그리기나 prepare_morph_program, prepare_dissolve_program 이 끝내 쓴다)
-	pending_line_programs: [Option<ShaderProgram>; LINE_VARIANT_COUNT],
+	pending_line_programs: Box<[Option<ShaderProgram>]>,
 	/// 디졸브 마스크나 알파 시험의 텍스처를 주지 않은 그리기의 흰 텍스처. (처음 그런 그리기 때 짓는다)
 	white_texture: Option<GlTexture>,
 	/// 이번 프레임의 보기와 투영. (모프, 디졸브 선의 판에 올린다)
@@ -452,6 +461,8 @@ pub struct ScreenOutline {
 	is_drawing_line_ids: bool,
 	/// 이번 프레임에 재질 판을 같이 그리는지. (원본 #isMaterialDrawn, begin_line_ids_with_material)
 	is_material_drawn: bool,
+	/// 다음 그리기의 텍스처 좌표 움직임. (set_uv_motion)
+	uv_motion: Option<ToonUvMotion>,
 	instance_data: Vec<f32>,
 	/// 자동 인스턴싱 묶음 자리. (원본 #batchSlots, 그리기 줄이 프레임마다 같은 차례로 주고 값이 같으면 다시 올리지 않는다)
 	batch_slots: Vec<LineBatchSlot>,
@@ -716,6 +727,45 @@ impl ScreenOutline {
 	}
 
 	//==============================================================================
+	/// 지을 수 있는 프로그램을 모두 셰이더 적기에 알리기. (지을 때의 아홉과 선의 판 변형)
+	/// - 품질이 켜는 모서리 어둠과 깊이 림과 화면 공간 반사도 이것을 미리 그리기로 쓴다. 그때 무엇이 담길지는 적는 실행이 모르므로 변형을 모두 적는다. (작은 셰이더다)
+	/// - 재질 텍스처(LINE_VARIANT_MATERIAL)는 재질 판(LINE_VARIANT_MATERIAL_TARGET)과, 텍스처 좌표의 움직임(LINE_VARIANT_UV_MOTION)은 알파 시험(LINE_VARIANT_ALPHA_TEST)과 함께만 쓴다.
+	//==============================================================================
+	pub(crate) fn note_reachable_programs(programs: &ReachablePrograms, color_space: ColorSpace) {
+		for (index, (vertex_shader, fragment_shader)) in ScreenOutline::read_program_sources(color_space, false).iter().enumerate() {
+			programs.add(&format!("ScreenOutline [{}]", index), vertex_shader, fragment_shader);
+		}
+		let is_reachable = |variant_index: &usize| (variant_index & LINE_VARIANT_MATERIAL == 0 || variant_index & LINE_VARIANT_MATERIAL_TARGET != 0) && (variant_index & LINE_VARIANT_UV_MOTION == 0 || variant_index & LINE_VARIANT_ALPHA_TEST != 0);
+		for variant_index in (1..LINE_VARIANT_COUNT).filter(is_reachable) {
+			let (vertex_shader, fragment_shader) = read_line_variant_sources(variant_index);
+			programs.add(&format!("ScreenOutline/line {:b}", variant_index), &vertex_shader, &fragment_shader);
+		}
+	}
+
+	//==============================================================================
+	/// 행렬 조각이 있는 인스턴스 꼴의 그리기 하나가 지을 수 있는 선의 판을 셰이더 적기에 알리기. (품질이 켜는 깊이 먼저 그리기도 선의 판이라 재질 판이 있는 것과 없는 것 둘, 그 꼴이 아니면 아무것도 하지 않는다)
+	///
+	/// # 인자
+	/// - `options`: 선 그리기 꼴.
+	/// - `is_uv_moved`: 텍스처 좌표의 움직임이 있는지.
+	/// - `is_morphed`: 모프 타깃을 넣어 그리는지.
+	/// - `instance_layout`: 인스턴스 버퍼의 꼴.
+	//==============================================================================
+	pub(crate) fn note_reachable_instance_programs(options: &LineDrawOptions, is_uv_moved: bool, is_morphed: bool, instance_layout: &InstanceLayout3D) {
+		if instance_layout.get_matrix_chunk().is_empty() {
+			return;
+		}
+		let is_dissolved = ToonDissolve::from_line_options(options).read_amount() > 0.0;
+		for is_material_drawn in [false, true] {
+			let variant_index = read_line_variant_index(is_morphed, is_dissolved, false, false) | read_line_surface_variant(read_line_cull_mode(options), options.mesh_material, options.alpha_cutoff, is_uv_moved, options.screen_reflection, is_material_drawn);
+			reachableprogram::note_once(("ScreenOutline/instance", instance_layout.get_id(), variant_index), |programs| {
+				let (vertex_shader, fragment_shader) = insert_line_instance_matrix(read_line_variant_sources(variant_index), instance_layout, is_morphed);
+				programs.add(&format!("ScreenOutline/line {:b} instance", variant_index), &vertex_shader, &fragment_shader);
+			});
+		}
+	}
+
+	//==============================================================================
 	/// 생성. (아홉 프로그램과 빈 버텍스 어레이를 짓는다, 선의 판은 첫 begin_line_ids 에서, 색 공간은 엔진의 것)
 	///
 	/// # 인자
@@ -739,6 +789,7 @@ impl ScreenOutline {
 	/// 새 화면 공간 바깥선. 셰이더를 짓지 못하거나 버텍스 어레이를 못 만들면 Err(오류 글).
 	//==============================================================================
 	pub fn new_with_options(gl: &GlContext, options: ScreenOutlineOptions) -> Result<ScreenOutline, String> {
+		reachableprogram::note_once(("ScreenOutline", options.color_space), |programs| ScreenOutline::note_reachable_programs(programs, options.color_space));
 		let joint_block_buffer = JointBlockBuffer::new(gl)?;
 		let line_program = ShaderProgram::create_with_attribute_locations(gl, LINE_VERTEX_SHADER, LINE_FRAGMENT_SHADER, &read_line_attribute_locations())?;
 		let seed_program = ShaderProgram::new(gl, SCREEN_TRIANGLE_VERTEX_SHADER, SEED_FRAGMENT_SHADER)?;
@@ -749,11 +800,12 @@ impl ScreenOutline {
 		let thin_composite_program = ShaderProgram::new(gl, SCREEN_TRIANGLE_VERTEX_SHADER, &add_color_space_define(THIN_COMPOSITE_FRAGMENT_SHADER, options.color_space))?;
 		let thin_coverage_program = ShaderProgram::new(gl, SCREEN_TRIANGLE_VERTEX_SHADER, &add_coverage_pass_define(&add_color_space_define(THIN_COMPOSITE_FRAGMENT_SHADER, options.color_space)))?;
 		let coverage_blit_program = ShaderProgram::new(gl, SCREEN_TRIANGLE_VERTEX_SHADER, COVERAGE_BLIT_FRAGMENT_SHADER)?;
-		let empty_vertex_array = unsafe { crate::core::glstatecache::create_vertex_array(gl)? };
+		let empty_vertex_array = gl.create_device_vertex_input(&VertexInputDescriptor::default())?;
 		Ok(ScreenOutline {
 			line_program,
-			line_variants: std::array::from_fn(|_| None),
-			pending_line_programs: std::array::from_fn(|_| None),
+			line_variants: (0..LINE_VARIANT_COUNT).map(|_| None).collect(), // 표를 값으로 품으면 이것을 품는 후처리와 씬까지 커져, 스택이 1 MB 인 윈도우의 디버그 빌드에서 넘친다.
+			layout_line_variants: std::collections::HashMap::new(),
+			pending_line_programs: (0..LINE_VARIANT_COUNT).map(|_| None).collect(),
 			white_texture: None,
 			line_view_projection_matrix: Matrix4::create_identity(),
 			seed_program,
@@ -786,6 +838,7 @@ impl ScreenOutline {
 			saved_state: None,
 			is_drawing_line_ids: false,
 			is_material_drawn: false,
+			uv_motion: None,
 			instance_data: Vec::new(),
 			batch_slots: Vec::new(),
 			line_uniform_values: Cell::new([f32::NAN; 4]),
@@ -1319,12 +1372,36 @@ impl ScreenOutline {
 			gl.uniform_matrix_4_f32_slice(self.line_program.get_uniform_location(gl, "viewProjectionMatrix").as_ref(), false, &view_projection_matrix.elements);
 		}
 		self.line_uniform_values.set([f32::NAN; 4]);
-		for line_variant in self.line_variants.iter_mut().flatten().flatten() {
+		for line_variant in self.line_variants.iter_mut().flatten().flatten().chain(self.layout_line_variants.values_mut().flatten()) {
 			line_variant.uniform_values = [f32::NAN; 4];
 			line_variant.is_frame_dirty = true;
 		}
 		self.line_view_projection_matrix = view_projection_matrix;
 		true
+	}
+
+	//==============================================================================
+	/// 다음 그리기부터 쓸 텍스처 좌표의 움직임 설정. (원본은 그리기 꼴의 uvMotion, 처음 값 None)
+	/// - 툰 바탕 텍스처의 알파 시험이 몸과 같은 자리를 읽게 한다. 알파 시험이 없는 그리기와 셰이더를 든 재질에는 걸리지 않는다.
+	/// - 그리기 줄(DrawQueue3D)은 그리기 꼴의 ToonMaterial 에서 읽어 스스로 준다. 이 객체로 바로 그릴 때만 부르고, 움직이지 않는 것을 그리기 앞에 None 으로 되돌린다.
+	///
+	/// # 인자
+	/// - `uv_motion`: 움직임. (None 이면 끔, 마스크가 스트리밍 텍스처면 지금 단계의 것을 준다)
+	///
+	/// # 예제
+	/// 움직이는 모형 하나의 번호 그리기
+	/// ```rust,no_run
+	/// use vanilla::{GlContext, LineDrawOptions, Matrix4, ScreenOutline, ToonMaterial, ToonMesh};
+	///
+	/// fn draw_moving_line_id(gl: &GlContext, screen_outline: &mut ScreenOutline, mesh: &ToonMesh, material: &ToonMaterial, options: LineDrawOptions) {
+	/// 	screen_outline.set_uv_motion(material.get_uv_motion());
+	/// 	screen_outline.draw_mesh(gl, mesh, &Matrix4::create_identity(), 1, options);
+	/// 	screen_outline.set_uv_motion(None);
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_uv_motion(&mut self, uv_motion: Option<ToonUvMotion>) {
+		self.uv_motion = uv_motion;
 	}
 
 	//==============================================================================
@@ -1348,7 +1425,7 @@ impl ScreenOutline {
 		self.add_drawn_distance(mesh, model_matrix);
 		let is_mirrored = options.is_mirrored.unwrap_or_else(|| is_mirrored_mesh(mesh, model_matrix));
 		let (body_vertex_array, _) = mesh.get_body();
-		self.draw_with_count(gl, mesh, model_matrix, 0, line_id, 0, is_mirrored, options, body_vertex_array, None);
+		self.draw_with_count(gl, mesh, model_matrix, 0, line_id, 0, is_mirrored, options, body_vertex_array, None, None);
 	}
 
 	//==============================================================================
@@ -1398,7 +1475,7 @@ impl ScreenOutline {
 		let (body_vertex_array, _) = mesh.get_body();
 		if count == 1 {
 			let model_matrix = self.read_shifted_model_matrix(&model_matrices[0], options.world_offset);
-			self.draw_with_count(gl, mesh, &model_matrix, 0, line_ids[0], 0, is_mirrored, options, body_vertex_array, None);
+			self.draw_with_count(gl, mesh, &model_matrix, 0, line_ids[0], 0, is_mirrored, options, body_vertex_array, None, None);
 			return;
 		}
 		let float_count = count * TOON_INSTANCE_FLOAT_COUNT;
@@ -1410,7 +1487,7 @@ impl ScreenOutline {
 			instance_data.extend_from_slice(&[line_id.min(SCREEN_OUTLINE_MAXIMUM_LINE_ID) as f32, 0.0, 0.0, 1.0]);
 		}
 		while self.batch_slots.len() <= slot_index {
-			let Ok(buffer) = (unsafe { crate::core::glstatecache::create_buffer(gl) }) else {
+			let Ok(buffer) = gl.create_device_buffer(&BufferDescriptor::new_empty("ScreenOutlineInstances", BufferKind::Vertex, BufferUpdate::EveryFrame, 0)) else {
 				self.instance_data = instance_data;
 				return;
 			};
@@ -1424,10 +1501,10 @@ impl ScreenOutline {
 			slot.count = count;
 			#[cfg(test)]
 			crate::graphics3d::toon::toonrenderer::count_upload(3);
-			unsafe {
-				crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(slot.buffer));
-				gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(&instance_data), glow::DYNAMIC_DRAW);
-			}
+			gl.write_device_buffer(slot.buffer, 0, float_slice_to_bytes(&instance_data), true);
+		}
+		if let Some(drawable_input) = &mesh.drawable_input {
+			drawable_input.reserve_instances(gl, count);
 		}
 		let mesh_id = mesh.get_mesh_id();
 		let found = slot.vertex_arrays.iter().find(|entry| entry.0 == mesh_id).map(|entry| entry.1);
@@ -1438,9 +1515,7 @@ impl ScreenOutline {
 			None => {
 				if slot.vertex_arrays.len() >= LINE_BATCH_SLOT_MESH_LIMIT {
 					for (_, old_vertex_array) in slot.vertex_arrays.drain(..) {
-						unsafe {
-							crate::core::glstatecache::delete_vertex_array(gl, old_vertex_array);
-						}
+						gl.delete_device_vertex_input(old_vertex_array);
 					}
 				}
 				let Some(vertex_array) = create_mesh_instance_vertex_array(gl, mesh, slot.buffer) else {
@@ -1452,7 +1527,7 @@ impl ScreenOutline {
 			}
 		};
 		self.instance_data = instance_data;
-		self.draw_with_count(gl, mesh, &Matrix4::create_identity(), count as i32, line_ids[0], 1, is_mirrored, options, vertex_array, None);
+		self.draw_with_count(gl, mesh, &Matrix4::create_identity(), count as i32, line_ids[0], 1, is_mirrored, options, vertex_array, None, None);
 	}
 
 	//==============================================================================
@@ -1485,14 +1560,11 @@ impl ScreenOutline {
 		}
 		if instance_count > 0 {
 			debug_assert_eq!(instance_data.len(), instance_count * TOON_INSTANCE_FLOAT_COUNT);
-			unsafe {
-				crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(mesh.get_instance_buffer()));
-				gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(&instance_data), glow::DYNAMIC_DRAW);
-			}
+			gl.write_device_buffer(mesh.get_instance_buffer(), 0, float_slice_to_bytes(&instance_data), true);
 			#[cfg(test)]
 			crate::graphics3d::toon::toonrenderer::count_instance_upload();
 			let (body_vertex_array, _) = mesh.get_body();
-			self.draw_with_count(gl, mesh, &Matrix4::create_identity(), instance_count as i32, line_id, 1, options.is_mirrored == Some(true), options, body_vertex_array, None);
+			self.draw_with_count(gl, mesh, &Matrix4::create_identity(), instance_count as i32, line_id, 1, options.is_mirrored == Some(true), options, body_vertex_array, None, None);
 		}
 		self.instance_data = instance_data;
 	}
@@ -1546,7 +1618,8 @@ impl ScreenOutline {
 			return;
 		}
 		let instance_layout = instance_buffer.get_layout();
-		if !instance_layout.has_matrix() {
+		let is_matrix_composed = !instance_layout.get_matrix_chunk().is_empty();
+		if !instance_layout.has_matrix() && !is_matrix_composed {
 			return;
 		}
 		let count = instance_count.min(instance_buffer.get_instance_count());
@@ -1591,31 +1664,52 @@ impl ScreenOutline {
 		let Some((body_vertex_array, _)) = instance_buffer.read_vertex_arrays(gl, mesh) else {
 			return;
 		};
+		if is_matrix_composed {
+			// 행렬을 조각이 짓는 꼴은 옮김을 모형 행렬로 준다.
+			self.draw_with_count(gl, mesh, &shift_matrix, count as i32, line_id, 0, options.is_mirrored == Some(true), options, body_vertex_array, None, Some(instance_buffer));
+			return;
+		}
 		let instance_origin = if has_shift { Some(shift) } else { None };
-		self.draw_with_count(gl, mesh, &Matrix4::create_identity(), count as i32, line_id, if instance_layout.has_line_id() { 2 } else { 0 }, options.is_mirrored == Some(true), options, body_vertex_array, instance_origin);
+		self.draw_with_count(gl, mesh, &Matrix4::create_identity(), count as i32, line_id, if instance_layout.has_line_id() { 2 } else { 0 }, options.is_mirrored == Some(true), options, body_vertex_array, instance_origin, None);
 	}
 
 	//==============================================================================
-	/// 번호 그리기 본체. (instance_count 가 0 이면 보통 그리기)
+	/// 번호 그리기 본체. (instance_count 가 0 이면 보통 그리기, composed_buffer 는 꼴에 행렬 조각이 있는 인스턴스 버퍼, 그 꼴의 선의 판 프로그램으로 그린다)
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
-	fn draw_with_count(&mut self, gl: &GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, line_id: u32, line_id_source: u32, is_mirrored: bool, options: LineDrawOptions, vertex_array: GlVertexArray, instance_origin: Option<[f64; 3]>) {
+	fn draw_with_count(&mut self, gl: &GlContext, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, line_id: u32, line_id_source: u32, is_mirrored: bool, options: LineDrawOptions, vertex_array: GlVertexArray, instance_origin: Option<[f64; 3]>, composed_buffer: Option<&ToonInstanceBuffer>) {
 		// 모프 가중치, 디졸브, 양면, 알파 시험을 쓰는 그리기는 그 갈래를 넣은 선의 판 프로그램으로 그리고 끝에 기본 선의 판 프로그램으로 돌린다. (몸과 같은 가림, read_active_morph_weights, ToonDissolve::read_amount, read_line_surface_variant)
 		let morph = read_active_morph_weights(mesh, options.morph_weights).and_then(|morph_weights| mesh.get_morph().map(|morph| (morph, morph_weights)));
 		let dissolve = ToonDissolve::from_line_options(&options);
 		let is_dissolved = dissolve.read_amount() > 0.0;
-		let surface_variant = read_line_surface_variant(read_line_cull_mode(&options), options.mesh_material, options.alpha_cutoff, options.screen_reflection, self.is_material_drawn);
+		let surface_variant = read_line_surface_variant(read_line_cull_mode(&options), options.mesh_material, options.alpha_cutoff, self.uv_motion.is_some(), options.screen_reflection, self.is_material_drawn);
 		let is_alpha_tested = surface_variant & LINE_VARIANT_ALPHA_TEST != 0;
 		let is_material_textured = surface_variant & LINE_VARIANT_MATERIAL != 0;
 		let variant_index = (if morph.is_some() { LINE_VARIANT_MORPH } else { 0 }) | (if is_dissolved { LINE_VARIANT_DISSOLVE } else { 0 }) | surface_variant;
-		let is_variant = variant_index != 0 && self.ensure_line_variant(gl, variant_index);
+		let layout_key = composed_buffer.map(|instance_buffer| (instance_buffer.get_layout().get_id(), variant_index));
+		if let Some(instance_buffer) = composed_buffer {
+			if !self.ensure_layout_line_variant(gl, variant_index, instance_buffer.get_layout()) {
+				return;
+			}
+		}
+		let is_variant = layout_key.is_some() || (variant_index != 0 && self.ensure_line_variant(gl, variant_index));
 		if is_variant && (is_alpha_tested || is_material_textured || is_dissolved && dissolve.read_mask_texture().is_none()) {
 			self.ensure_white_texture(gl);
 		}
 		let white_texture = self.white_texture;
 		let color_space = self.color_space;
 		let view_projection_matrix = self.line_view_projection_matrix;
-		let mut line_variant = if is_variant { self.line_variants[variant_index].as_mut().and_then(|line_variant| line_variant.as_mut().ok()) } else { None };
+		let mut line_variant = match layout_key {
+			Some(layout_key) => {
+				self.layout_line_variants.get_mut(&layout_key).and_then(|line_variant| line_variant.as_mut().ok())
+			}
+			None if is_variant => {
+				self.line_variants[variant_index].as_mut().and_then(|line_variant| line_variant.as_mut().ok())
+			}
+			None => {
+				None
+			}
+		};
 		if let Some(line_variant) = line_variant.as_mut() {
 			line_variant.program.use_program(gl);
 			if line_variant.is_frame_dirty {
@@ -1623,6 +1717,9 @@ impl ScreenOutline {
 					gl.uniform_matrix_4_f32_slice(line_variant.program.get_uniform_location(gl, "viewProjectionMatrix").as_ref(), false, &view_projection_matrix.elements);
 				}
 				line_variant.is_frame_dirty = false;
+			}
+			if let Some(instance_buffer) = composed_buffer {
+				upload_instance_values(gl, &line_variant.program, &instance_buffer.uniform_values);
 			}
 			if let Some((morph, morph_weights)) = morph {
 				ScreenOutline::upload_line_morph_uniforms(gl, &line_variant.program, morph, morph_weights);
@@ -1632,6 +1729,9 @@ impl ScreenOutline {
 			}
 			if is_alpha_tested {
 				ScreenOutline::upload_line_alpha_test_uniforms(gl, &line_variant.program, mesh, &options, white_texture);
+			}
+			if let Some(uv_motion) = self.uv_motion.filter(|_| surface_variant & LINE_VARIANT_UV_MOTION != 0) {
+				ScreenOutline::upload_line_uv_motion_uniforms(gl, &line_variant.program, &uv_motion, white_texture);
 			}
 			if is_material_textured {
 				ScreenOutline::upload_line_material_uniforms(gl, &line_variant.program, &options, color_space, white_texture);
@@ -1706,7 +1806,7 @@ impl ScreenOutline {
 				CullMode::Front => crate::core::glstatecache::cull_face(gl, glow::FRONT),
 				CullMode::Back => {}
 			}
-			crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
+			gl.set_device_vertex_input(Some(vertex_array));
 			#[cfg(test)]
 			crate::graphics3d::toon::toonrenderer::count_upload(4);
 			draw_triangle_range(gl, mesh.body_index_component_type, index_start, index_count, instance_count);
@@ -1740,30 +1840,65 @@ impl ScreenOutline {
 				}
 				None => {
 					let (vertex_shader, fragment_shader) = read_line_variant_sources(variant_index);
-					ShaderProgram::create_with_attribute_locations(gl, &vertex_shader, &fragment_shader, &read_line_attribute_locations())
+					ShaderProgram::create_named(gl, &format!("ScreenOutline/line {:b}", variant_index), &vertex_shader, &fragment_shader, &read_line_attribute_locations(), false)
 				}
 			};
 			self.line_variants[variant_index] = Some(match built {
 				Ok(program) => {
-					unsafe {
-						let previous_program = crate::graphics3d::read_program_binding(gl);
-						program.use_program(gl);
-						for (name, unit) in LINE_SAMPLER_UNIT_LIST {
-							if let Some(location) = program.get_uniform_location(gl, name) {
-								gl.uniform_1_i32(Some(&location), unit as i32);
-							}
-						}
-						crate::core::glstatecache::use_program(gl, previous_program);
-					}
-					Ok(LineVariant { program, uniform_values: [f32::NAN; 4], is_frame_dirty: true, instance_origin: [0.0; 3] })
+					Ok(ScreenOutline::create_line_variant(gl, program))
 				}
 				Err(error) => {
-					eprintln!("[ScreenOutline] 선의 판 변형 {} (1 모프, 2 디졸브, 4 양면, 8 알파 시험, 16 재질 판, 32 재질 텍스처의 합) 셰이더를 짓지 못해 그 갈래 없이 그린다. {}", variant_index, error);
+					eprintln!("[ScreenOutline] 선의 판 변형 {} (1 모프, 2 디졸브, 4 양면, 8 알파 시험, 16 재질 판, 32 재질 텍스처, 64 텍스처 좌표 움직임의 합) 셰이더를 짓지 못해 그 갈래 없이 그린다. {}", variant_index, error);
 					Err(error)
 				}
 			});
 		}
 		matches!(self.line_variants[variant_index], Some(Ok(_)))
+	}
+
+	//==============================================================================
+	/// 선의 판 프로그램의 칸 짓기. (원본 createLineVariant, 샘플러 유닛을 걸고 값을 모르는 상태로 둔다)
+	//==============================================================================
+	fn create_line_variant(gl: &GlContext, program: ShaderProgram) -> LineVariant {
+		unsafe {
+			let previous_program = crate::graphics3d::read_program_binding(gl);
+			program.use_program(gl);
+			for (name, unit) in LINE_SAMPLER_UNIT_LIST {
+				if let Some(location) = program.get_uniform_location(gl, name) {
+					gl.uniform_1_i32(Some(&location), unit as i32);
+				}
+			}
+			crate::core::glstatecache::use_program(gl, previous_program);
+		}
+		LineVariant { program, uniform_values: [f32::NAN; 4], is_frame_dirty: true, instance_origin: [0.0; 3] }
+	}
+
+	//==============================================================================
+	/// 행렬 조각이 있는 인스턴스 꼴의 선의 판 프로그램 짓기. (원본 readLayoutLineVariant, 꼴과 변형 번호마다 하나, 없으면 짓는다)
+	/// - 짓지 못하면 한 번 알리고 그 뒤로는 선의 판에 그리지 않는다. (원본은 던진다)
+	///
+	/// # 돌려줌
+	/// 지어 둔 프로그램이 있으면 true.
+	//==============================================================================
+	fn ensure_layout_line_variant(&mut self, gl: &GlContext, variant_index: usize, instance_layout: &InstanceLayout3D) -> bool {
+		let key = (instance_layout.get_id(), variant_index);
+		if !self.layout_line_variants.contains_key(&key) {
+			let (vertex_shader, fragment_shader) = insert_line_instance_matrix(read_line_variant_sources(variant_index), instance_layout, variant_index & LINE_VARIANT_MORPH != 0);
+			let mut attribute_locations = read_line_attribute_locations();
+			attribute_locations.extend(instance_layout.get_attributes().iter().filter_map(|attribute| attribute.location.map(|location| (attribute.name.as_str(), location))));
+			let built = ShaderProgram::create_named(gl, &format!("ScreenOutline/line {:b} instance", variant_index), &vertex_shader, &fragment_shader, &attribute_locations, false);
+			let line_variant = match built {
+				Ok(program) => {
+					Ok(ScreenOutline::create_line_variant(gl, program))
+				}
+				Err(error) => {
+					eprintln!("[ScreenOutline] 인스턴스 꼴의 선의 판 변형 {} 셰이더를 짓지 못해 선의 판에 그리지 않는다. {}", variant_index, error);
+					Err(error)
+				}
+			};
+			self.layout_line_variants.insert(key, line_variant);
+		}
+		matches!(self.layout_line_variants.get(&key), Some(Ok(_)))
 	}
 
 	//==============================================================================
@@ -1880,7 +2015,7 @@ impl ScreenOutline {
 			return false;
 		}
 		let (vertex_shader, fragment_shader) = read_line_variant_sources(variant_index);
-		match ShaderProgram::create_deferred(gl, &vertex_shader, &fragment_shader, &read_line_attribute_locations()) {
+		match ShaderProgram::create_named(gl, &format!("ScreenOutline/line {:b}", variant_index), &vertex_shader, &fragment_shader, &read_line_attribute_locations(), true) {
 			Ok(pending_program) => {
 				self.pending_line_programs[variant_index] = Some(pending_program);
 				true
@@ -1949,6 +2084,18 @@ impl ScreenOutline {
 		}
 		ScreenOutline::bind_line_texture(gl, LINE_BASE_COLOR_TEXTURE_UNIT, base_color_texture.or(white_texture));
 		ScreenOutline::bind_line_texture(gl, LINE_OPACITY_TEXTURE_UNIT, opacity_texture.or(white_texture));
+	}
+
+	//==============================================================================
+	/// 텍스처 좌표 움직임의 유니폼과 마스크. (원본 uploadLineUvMotionUniforms, 움직임을 넣은 선의 판만, 몸과 같은 값)
+	//==============================================================================
+	fn upload_line_uv_motion_uniforms(gl: &GlContext, line_program: &ShaderProgram, uv_motion: &ToonUvMotion, white_texture: Option<GlTexture>) {
+		let values = uv_motion.read_uniform_values();
+		unsafe {
+			gl.uniform_3_f64(line_program.get_uniform_location(gl, "uvMotion").as_ref(), values[0], values[1], values[2]);
+			gl.uniform_4_f64(line_program.get_uniform_location(gl, "uvMotionBasis").as_ref(), values[3], values[4], values[5], values[6]);
+		}
+		ScreenOutline::bind_line_texture(gl, LINE_UV_MOTION_MASK_TEXTURE_UNIT, uv_motion.mask_texture.or(white_texture));
 	}
 
 	//==============================================================================
@@ -2065,7 +2212,7 @@ impl ScreenOutline {
 			return;
 		}
 		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.empty_vertex_array));
+			gl.set_device_vertex_input(Some(self.empty_vertex_array));
 			crate::core::glstatecache::viewport(gl, 0, 0, line_target.width, line_target.height);
 			crate::core::glstatecache::disable(gl, glow::DEPTH_TEST);
 			crate::core::glstatecache::depth_mask(gl, false);
@@ -2221,7 +2368,7 @@ impl ScreenOutline {
 				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 			}
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			crate::core::glstatecache::bind_vertex_array(gl, None);
+			gl.set_device_vertex_input(None);
 		}
 	}
 
@@ -2303,9 +2450,9 @@ impl ScreenOutline {
 			gl.uniform_1_f64(location("creaseOpacity").as_ref(), self.crease_opacity);
 			gl.uniform_4_f64(location("outlineColor").as_ref(), color[0], color[1], color[2], color[3]);
 			gl.uniform_1_f64(location("hdrOutput").as_ref(), if self.is_hdr_output { 1.0 } else { 0.0 });
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.empty_vertex_array));
+			gl.set_device_vertex_input(Some(self.empty_vertex_array));
 			crate::core::glstatecache::draw_arrays(gl, glow::TRIANGLES, 0, 3);
-			crate::core::glstatecache::bind_vertex_array(gl, None);
+			gl.set_device_vertex_input(None);
 			for texture_unit in [LINE_TEXTURE_UNIT, COMPOSITE_LINE_TEXTURE_UNIT, COMPOSITE_DEPTH_TEXTURE_UNIT, LINE_COLOR_TEXTURE_UNIT] {
 				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + texture_unit);
 				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
@@ -2342,9 +2489,9 @@ impl ScreenOutline {
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(coverage_texture));
 			gl.uniform_1_i32(program.get_uniform_location(gl, "coverageTexture").as_ref(), LINE_TEXTURE_UNIT as i32);
 			gl.uniform_4_f64(program.get_uniform_location(gl, "viewportRect").as_ref(), viewport[0] as f64, viewport[1] as f64, viewport[2].max(1) as f64, viewport[3].max(1) as f64);
-			crate::core::glstatecache::bind_vertex_array(gl, Some(self.empty_vertex_array));
+			gl.set_device_vertex_input(Some(self.empty_vertex_array));
 			crate::core::glstatecache::draw_arrays(gl, glow::TRIANGLES, 0, 3);
-			crate::core::glstatecache::bind_vertex_array(gl, None);
+			gl.set_device_vertex_input(None);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		}
@@ -2358,41 +2505,28 @@ impl ScreenOutline {
 	/// 텍스처가 있으면 true.
 	//==============================================================================
 	fn upload_line_color_table(&mut self, gl: &GlContext) -> bool {
-		let texture = match self.line_color_texture {
-			Some(texture) => {
-				texture
-			}
-			None => {
-				match unsafe { crate::core::glstatecache::create_texture(gl) } {
-					Ok(texture) => {
-						self.line_color_texture = Some(texture);
-						self.is_line_color_table_dirty = true;
-						texture
-					}
-					Err(_) => {
-						return false;
-					}
-				}
-			}
-		};
-		if !self.is_line_color_table_dirty {
+		if self.line_color_texture.is_some() && !self.is_line_color_table_dirty {
 			return true;
 		}
+		let size = [LINE_COLOR_TABLE_WIDTH, (SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1) / LINE_COLOR_TABLE_WIDTH];
 		unsafe {
 			let unpack_alignment = crate::core::glstatecache::get_parameter_i32(gl, glow::UNPACK_ALIGNMENT);
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 4);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + LINE_COLOR_TEXTURE_UNIT);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			let height = (SCREEN_OUTLINE_MAXIMUM_LINE_ID + 1) / LINE_COLOR_TABLE_WIDTH;
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, LINE_COLOR_TABLE_WIDTH as i32, height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&self.line_color_table)));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+			match self.line_color_texture {
+				Some(texture) => {
+					gl.write_device_texture(texture, &TextureRegion { level: 0, layer: 0, origin: [0, 0], size }, TextureFormat::Rgba8Unorm, &self.line_color_table, TextureFormat::Rgba8Unorm.compute_row_byte_count(size[0]));
+				}
+				None => {
+					let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
+					let initial_data = Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&self.line_color_table] });
+					self.line_color_texture = gl.create_device_texture(&TextureDescriptor { initial_data, ..TextureDescriptor::new_plane("OutlineLineColor", TextureFormat::Rgba8Unorm, size, sampler) }).ok();
+				}
+			}
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, unpack_alignment);
 		}
-		self.is_line_color_table_dirty = false;
-		true
+		self.is_line_color_table_dirty = self.line_color_texture.is_none();
+		!self.is_line_color_table_dirty
 	}
 
 	//==============================================================================
@@ -2451,34 +2585,20 @@ impl ScreenOutline {
 	}
 
 	//==============================================================================
-	/// 선의 판 텍스처 하나 짓기. (가까운 칸 거르기, 가장자리 늘이기, 묶은 채로 둔다)
+	/// 선의 판 텍스처 하나 짓기. (가장자리 늘이기, is_linear 가 거짓이면 가까운 칸 거르기, 묶은 채로 둔다)
 	//==============================================================================
-	unsafe fn create_target_texture(gl: &GlContext, internal_format: u32, format: u32, data_type: u32, texture_width: i32, texture_height: i32) -> Option<GlTexture> {
-		unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl).ok()?;
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, texture_width, texture_height, 0, format, data_type, glow::PixelUnpackData::Slice(None));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			Some(texture)
-		}
+	fn create_target_texture(gl: &GlContext, label: &str, format: TextureFormat, texture_width: i32, texture_height: i32, is_linear: bool) -> Option<GlTexture> {
+		let sampler = SamplerDescriptor::new(is_linear, MipmapFilter::None, WrapMode::ClampToEdge);
+		gl.create_device_texture(&TextureDescriptor::new_target_plane(label, format, [texture_width as u32, texture_height as u32], sampler)).ok()
 	}
 
 	//==============================================================================
-	/// 선의 판 프레임버퍼 하나 짓기. (색 하나와 깊이, 묶은 채로 둔다, 다 됐는지 함께 돌려준다)
+	/// 선의 판 프레임버퍼 하나 짓기. (색 판과 깊이, 그리기에 묶은 채로 둔다, 다 됐는지 함께 돌려준다)
 	//==============================================================================
-	unsafe fn create_target_framebuffer(gl: &GlContext, color_texture: GlTexture, depth_texture: Option<GlTexture>) -> Option<(GlFramebuffer, bool)> {
-		unsafe {
-			let framebuffer = crate::core::glstatecache::create_framebuffer(gl).ok()?;
-			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
-			gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(color_texture), 0);
-			if depth_texture.is_some() {
-				gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, depth_texture, 0);
-			}
-			Some((framebuffer, gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE))
-		}
+	fn create_target_framebuffer(gl: &GlContext, label: &str, color_textures: &[GlTexture], depth_texture: Option<GlTexture>) -> Option<(GlFramebuffer, bool)> {
+		let colors: Vec<Option<RenderTargetAttachment>> = color_textures.iter().map(|color_texture| Some(RenderTargetAttachment::new_plane(*color_texture))).collect();
+		let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label, colors: &colors, depth_stencil: depth_texture.map(RenderTargetAttachment::new_plane), resolve_source: None }).ok()?;
+		Some((framebuffer, gl.check_device_render_target(framebuffer).is_ok()))
 	}
 
 	//==============================================================================
@@ -2488,12 +2608,12 @@ impl ScreenOutline {
 		unsafe {
 			let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
 			let previous_texture = crate::graphics3d::read_texture_binding(gl);
-			let line_texture = ScreenOutline::create_target_texture(gl, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, width, height)?;
-			let depth_texture = ScreenOutline::create_target_texture(gl, glow::DEPTH_COMPONENT24, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, width, height)?;
-			let edge_mask_texture = ScreenOutline::create_target_texture(gl, glow::R8UI, glow::RED_INTEGER, glow::UNSIGNED_BYTE, width, height)?;
+			let line_texture = ScreenOutline::create_target_texture(gl, "OutlineLine", TextureFormat::Rgba8Unorm, width, height, false)?;
+			let depth_texture = ScreenOutline::create_target_texture(gl, "OutlineDepth", TextureFormat::Depth24, width, height, false)?;
+			let edge_mask_texture = ScreenOutline::create_target_texture(gl, "OutlineEdgeMask", TextureFormat::R8Uint, width, height, false)?;
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
-			let (framebuffer, is_line_complete) = ScreenOutline::create_target_framebuffer(gl, line_texture, Some(depth_texture))?;
-			let (edge_mask_framebuffer, is_edge_mask_complete) = ScreenOutline::create_target_framebuffer(gl, edge_mask_texture, None)?;
+			let (framebuffer, is_line_complete) = ScreenOutline::create_target_framebuffer(gl, "OutlineLine", &[line_texture], Some(depth_texture))?;
+			let (edge_mask_framebuffer, is_edge_mask_complete) = ScreenOutline::create_target_framebuffer(gl, "OutlineEdgeMask", &[edge_mask_texture], None)?;
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 			let line_target = LineTarget {
 				framebuffer,
@@ -2538,22 +2658,19 @@ impl ScreenOutline {
 		unsafe {
 			let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
 			let previous_texture = crate::graphics3d::read_texture_binding(gl);
-			let material_texture = ScreenOutline::create_target_texture(gl, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, line_target.width, line_target.height);
+			let material_texture = ScreenOutline::create_target_texture(gl, "OutlineMaterial", TextureFormat::Rgba8Unorm, line_target.width, line_target.height, false);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
 			let Some(material_texture) = material_texture else {
 				return false;
 			};
-			let Some((framebuffer, _)) = ScreenOutline::create_target_framebuffer(gl, line_target.line_texture, Some(line_target.depth_texture)) else {
-				crate::core::glstatecache::delete_texture(gl, material_texture);
+			let Some((framebuffer, is_complete)) = ScreenOutline::create_target_framebuffer(gl, "OutlineMaterial", &[line_target.line_texture, material_texture], Some(line_target.depth_texture)) else {
+				gl.delete_device_texture(material_texture);
 				return false;
 			};
-			gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT1, glow::TEXTURE_2D, Some(material_texture), 0);
-			gl.draw_buffers(&[glow::COLOR_ATTACHMENT0, glow::COLOR_ATTACHMENT1]);
-			let is_complete = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 			if !is_complete {
-				crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-				crate::core::glstatecache::delete_texture(gl, material_texture);
+				gl.delete_device_render_target(framebuffer);
+				gl.delete_device_texture(material_texture);
 				return false;
 			}
 			line_target.material_framebuffer = Some(framebuffer);
@@ -2580,7 +2697,7 @@ impl ScreenOutline {
 			let mut is_complete = true;
 			let size_list = [(line_target.width, line_target.height), (line_target.jump_flood_width, line_target.jump_flood_height), (line_target.jump_flood_width, line_target.jump_flood_height)];
 			for (texture_width, texture_height) in size_list {
-				match ScreenOutline::create_target_texture(gl, glow::RGBA16UI, glow::RGBA_INTEGER, glow::UNSIGNED_SHORT, texture_width, texture_height) {
+				match ScreenOutline::create_target_texture(gl, "OutlineJumpFlood", TextureFormat::Rgba16Uint, texture_width, texture_height, false) {
 					Some(texture) => {
 						texture_list.push(texture);
 					}
@@ -2592,7 +2709,7 @@ impl ScreenOutline {
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
 			if is_complete {
 				for texture in texture_list.iter() {
-					match ScreenOutline::create_target_framebuffer(gl, *texture, None) {
+					match ScreenOutline::create_target_framebuffer(gl, "OutlineJumpFlood", &[*texture], None) {
 						Some((framebuffer, is_framebuffer_complete)) => {
 							framebuffer_list.push(framebuffer);
 							is_complete = is_complete && is_framebuffer_complete;
@@ -2606,10 +2723,10 @@ impl ScreenOutline {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 			if !is_complete {
 				for framebuffer in framebuffer_list {
-					crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
+					gl.delete_device_render_target(framebuffer);
 				}
 				for texture in texture_list {
-					crate::core::glstatecache::delete_texture(gl, texture);
+					gl.delete_device_texture(texture);
 				}
 				return false;
 			}
@@ -2634,19 +2751,12 @@ impl ScreenOutline {
 		unsafe {
 			let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
 			let previous_texture = crate::graphics3d::read_texture_binding(gl);
-			let texture = match ScreenOutline::create_target_texture(gl, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, line_target.width, line_target.height) {
-				Some(texture) => {
-					texture
-				}
-				None => {
-					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
-					return false;
-				}
-			};
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+			let texture = ScreenOutline::create_target_texture(gl, "OutlineCoverage", TextureFormat::Rgba8Unorm, line_target.width, line_target.height, true);
 			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, previous_texture);
-			let framebuffer = ScreenOutline::create_target_framebuffer(gl, texture, None);
+			let Some(texture) = texture else {
+				return false;
+			};
+			let framebuffer = ScreenOutline::create_target_framebuffer(gl, "OutlineCoverage", &[texture], None);
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
 			match framebuffer {
 				Some((framebuffer, true)) => {
@@ -2655,12 +2765,12 @@ impl ScreenOutline {
 					true
 				}
 				Some((framebuffer, false)) => {
-					crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-					crate::core::glstatecache::delete_texture(gl, texture);
+					gl.delete_device_render_target(framebuffer);
+					gl.delete_device_texture(texture);
 					false
 				}
 				None => {
-					crate::core::glstatecache::delete_texture(gl, texture);
+					gl.delete_device_texture(texture);
 					false
 				}
 			}
@@ -2680,36 +2790,34 @@ impl ScreenOutline {
 	/// 선의 판의 GL 객체 지우기. (굵은 선과 덮는 몫 판은 지었으면)
 	//==============================================================================
 	fn delete_target_objects(gl: &GlContext, line_target: &LineTarget) {
-		unsafe {
-			crate::core::glstatecache::delete_framebuffer(gl, line_target.framebuffer);
-			crate::core::glstatecache::delete_framebuffer(gl, line_target.edge_mask_framebuffer);
-			crate::core::glstatecache::delete_texture(gl, line_target.line_texture);
-			crate::core::glstatecache::delete_texture(gl, line_target.depth_texture);
-			crate::core::glstatecache::delete_texture(gl, line_target.edge_mask_texture);
-			if let Some(seed_framebuffer) = line_target.seed_framebuffer {
-				crate::core::glstatecache::delete_framebuffer(gl, seed_framebuffer);
-			}
-			if let Some(seed_texture) = line_target.seed_texture {
-				crate::core::glstatecache::delete_texture(gl, seed_texture);
-			}
-			for jump_flood_framebuffer in line_target.jump_flood_framebuffers.iter() {
-				crate::core::glstatecache::delete_framebuffer(gl, *jump_flood_framebuffer);
-			}
-			for jump_flood_texture in line_target.jump_flood_textures.iter() {
-				crate::core::glstatecache::delete_texture(gl, *jump_flood_texture);
-			}
-			if let Some(coverage_framebuffer) = line_target.coverage_framebuffer {
-				crate::core::glstatecache::delete_framebuffer(gl, coverage_framebuffer);
-			}
-			if let Some(coverage_texture) = line_target.coverage_texture {
-				crate::core::glstatecache::delete_texture(gl, coverage_texture);
-			}
-			if let Some(material_framebuffer) = line_target.material_framebuffer {
-				crate::core::glstatecache::delete_framebuffer(gl, material_framebuffer);
-			}
-			if let Some(material_texture) = line_target.material_texture {
-				crate::core::glstatecache::delete_texture(gl, material_texture);
-			}
+		gl.delete_device_render_target(line_target.framebuffer);
+		gl.delete_device_render_target(line_target.edge_mask_framebuffer);
+		gl.delete_device_texture(line_target.line_texture);
+		gl.delete_device_texture(line_target.depth_texture);
+		gl.delete_device_texture(line_target.edge_mask_texture);
+		if let Some(seed_framebuffer) = line_target.seed_framebuffer {
+			gl.delete_device_render_target(seed_framebuffer);
+		}
+		if let Some(seed_texture) = line_target.seed_texture {
+			gl.delete_device_texture(seed_texture);
+		}
+		for jump_flood_framebuffer in line_target.jump_flood_framebuffers.iter() {
+			gl.delete_device_render_target(*jump_flood_framebuffer);
+		}
+		for jump_flood_texture in line_target.jump_flood_textures.iter() {
+			gl.delete_device_texture(*jump_flood_texture);
+		}
+		if let Some(coverage_framebuffer) = line_target.coverage_framebuffer {
+			gl.delete_device_render_target(coverage_framebuffer);
+		}
+		if let Some(coverage_texture) = line_target.coverage_texture {
+			gl.delete_device_texture(coverage_texture);
+		}
+		if let Some(material_framebuffer) = line_target.material_framebuffer {
+			gl.delete_device_render_target(material_framebuffer);
+		}
+		if let Some(material_texture) = line_target.material_texture {
+			gl.delete_device_texture(material_texture);
 		}
 	}
 
@@ -2759,7 +2867,7 @@ impl ScreenOutline {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, saved_state.framebuffer);
 			crate::core::glstatecache::viewport(gl, saved_state.viewport[0], saved_state.viewport[1], saved_state.viewport[2], saved_state.viewport[3]);
 			crate::core::glstatecache::clear_color(gl, saved_state.clear_color[0], saved_state.clear_color[1], saved_state.clear_color[2], saved_state.clear_color[3]);
-			crate::core::glstatecache::bind_vertex_array(gl, saved_state.vertex_array);
+			gl.set_device_vertex_input(saved_state.vertex_array);
 			crate::core::glstatecache::use_program(gl, saved_state.program);
 			crate::core::glstatecache::depth_mask(gl, saved_state.depth_mask);
 			crate::core::glstatecache::depth_func(gl, saved_state.depth_function as u32);
@@ -2787,30 +2895,24 @@ impl ScreenOutline {
 		self.delete_line_target(gl);
 		self.joint_block_buffer.destroy(gl);
 		for slot in self.batch_slots.drain(..) {
-			unsafe {
-				for (_, vertex_array) in slot.vertex_arrays {
-					crate::core::glstatecache::delete_vertex_array(gl, vertex_array);
-				}
-				crate::core::glstatecache::delete_buffer(gl, slot.buffer);
+			for (_, vertex_array) in slot.vertex_arrays {
+				gl.delete_device_vertex_input(vertex_array);
 			}
+			gl.delete_device_buffer(slot.buffer);
 		}
-		unsafe {
-			if let Some(line_color_texture) = self.line_color_texture.take() {
-				crate::core::glstatecache::delete_texture(gl, line_color_texture);
-			}
-			crate::core::glstatecache::delete_vertex_array(gl, self.empty_vertex_array);
+		if let Some(line_color_texture) = self.line_color_texture.take() {
+			gl.delete_device_texture(line_color_texture);
 		}
+		gl.delete_device_vertex_input(self.empty_vertex_array);
 		self.line_program.destroy(gl);
-		for line_variant in self.line_variants.iter_mut().filter_map(|line_variant| line_variant.take()).flatten() {
+		for line_variant in self.line_variants.iter_mut().filter_map(|line_variant| line_variant.take()).chain(self.layout_line_variants.drain().map(|(_, line_variant)| line_variant)).flatten() {
 			line_variant.program.destroy(gl);
 		}
 		for pending_program in self.pending_line_programs.iter_mut().filter_map(|pending_program| pending_program.take()) {
 			pending_program.destroy(gl);
 		}
 		if let Some(white_texture) = self.white_texture.take() {
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, white_texture);
-			}
+			gl.delete_device_texture(white_texture);
 		}
 		self.seed_program.destroy(gl);
 		self.seed_gather_program.destroy(gl);
@@ -2826,6 +2928,15 @@ impl ScreenOutline {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	//==============================================================================
+	/// 값으로 옮기는 큰 구조체가 다시 커지지 않는지. (디버그 빌드는 옮길 때마다 스택에 하나씩 두고, 윈도우의 주 스레드 스택은 1 MB 다)
+	//==============================================================================
+	#[test]
+	fn moved_structures_stay_small() {
+		assert!(std::mem::size_of::<ScreenOutline>() < 4096, "ScreenOutline {}", std::mem::size_of::<ScreenOutline>());
+		assert!(std::mem::size_of::<crate::graphics3d::postprocessstack::PostProcessStack>() < 16384, "PostProcessStack {}", std::mem::size_of::<crate::graphics3d::postprocessstack::PostProcessStack>());
+	}
 
 	//==============================================================================
 	/// 점프 플러딩 걸음이 바라는 거리를 덮는지.
@@ -2894,8 +3005,8 @@ mod tests {
 }
 
 // 번호 셰이더의 어트리뷰트 자리. (툰 몸 어트리뷰트 자리에 인스턴스 버퍼의 선 번호 자리를 더한 것)
-fn read_line_attribute_locations() -> Vec<(&'static str, u32)> {
-	let mut locations: Vec<(&'static str, u32)> = TOON_ATTRIBUTE_LOCATIONS.to_vec();
+fn read_line_attribute_locations<'a>() -> Vec<(&'a str, u32)> {
+	let mut locations: Vec<(&'a str, u32)> = TOON_ATTRIBUTE_LOCATIONS.to_vec();
 	locations.push(("instanceLineId", TOON_INSTANCE_LINE_ID_LOCATION));
 	locations
 }
@@ -2924,11 +3035,12 @@ fn read_line_alpha_cutoff(mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff
 //==============================================================================
 /// 그리기 꼴이 고르는 선의 판의 양면과 알파 시험 비트. (원본 readLineSurfaceVariant, 몸이 뒷면을 그리거나 화소를 버리는 것과 같은 조건, 그리기 줄의 묶기와 미리 짓기도 읽는다)
 /// - 양면은 몸의 면 버리기(cull_mode)가 Back 이 아닐 때다.
-/// - 알파 시험은 그리기 꼴의 alpha_cutoff 나, 주지 않았으면 셰이더를 든 재질의 문턱이 0 보다 클 때다.
+/// - 알파 시험은 그리기 꼴의 alpha_cutoff 나, 주지 않았으면 셰이더를 든 재질의 문턱이 0 보다 클 때다. 텍스처 좌표의 움직임(is_uv_moved)도 준 툰 그리기면 그 비트를 더한다.
 /// - 재질 판을 같이 그리는 프레임(is_material_drawn)이면 재질 판 비트를 더하고, 반사에 드는 텍스처가 있는 재질이면(screen_reflection 을 0 으로 끈 그리기는 빼고) 재질 텍스처 비트도 더한다.
 //==============================================================================
-pub(crate) fn read_line_surface_variant(cull_mode: CullMode, mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff: f64, screen_reflection: Option<f64>, is_material_drawn: bool) -> usize {
-	let surface_variant = read_line_variant_index(false, false, cull_mode != CullMode::Back, read_line_alpha_cutoff(mesh_material, alpha_cutoff) > 0.0);
+pub(crate) fn read_line_surface_variant(cull_mode: CullMode, mesh_material: Option<&dyn MeshMaterial>, alpha_cutoff: f64, is_uv_moved: bool, screen_reflection: Option<f64>, is_material_drawn: bool) -> usize {
+	let is_alpha_tested = read_line_alpha_cutoff(mesh_material, alpha_cutoff) > 0.0;
+	let surface_variant = read_line_variant_index(false, false, cull_mode != CullMode::Back, is_alpha_tested) | if is_alpha_tested && is_uv_moved && mesh_material.is_none() { LINE_VARIANT_UV_MOTION } else { 0 };
 	if !is_material_drawn {
 		return surface_variant;
 	}
@@ -2983,7 +3095,7 @@ pub(crate) fn read_reflector_textures(mesh_material: &dyn MeshMaterial) -> Refle
 /// - 모프와 디졸브는 지어 둔 글이고, 양면과 알파 시험과 재질 판은 그 글에 갈래의 글을 끼운다. (켜지 않으면 글이 바이트까지 그대로다)
 /// - 재질 판을 같이 그리는 프레임의 프로그램은 모두 둘째 색 판에도 적는다. 재질의 텍스처를 읽지 않는 것은 거칠기 1 이다. (색 판이 둘인 프레임버퍼에는 모든 프로그램이 둘 다 적어야 한다)
 //==============================================================================
-fn read_line_variant_sources(variant_index: usize) -> (Cow<'static, str>, Cow<'static, str>) {
+pub(crate) fn read_line_variant_sources(variant_index: usize) -> (Cow<'static, str>, Cow<'static, str>) {
 	let is_morphed = variant_index & LINE_VARIANT_MORPH != 0;
 	let is_dissolved = variant_index & LINE_VARIANT_DISSOLVE != 0;
 	let is_alpha_tested = variant_index & LINE_VARIANT_ALPHA_TEST != 0;
@@ -3001,9 +3113,17 @@ fn read_line_variant_sources(variant_index: usize) -> (Cow<'static, str>, Cow<'s
 		let head_text = format!("{}{}{}", uv_line, ALPHA_TEST_VERTEX_HEAD_GLSL, JOINT_BLOCK_GLSL);
 		let main_text = format!("\talphaTestUv = vertexUv.xy;\n\talphaTestPosition = {};\n\talphaTestTint = (instanced < 0.5 ? 1.0 : instanceTint.a) * mix(1.0, vertexColor.a, alphaTestSettings.w);\n\tmat4 skinMatrix = readSkinMatrix();\n", position_name);
 		vertex_shader = Cow::Owned(vertex_shader.replacen(JOINT_BLOCK_GLSL, &head_text, 1).replacen("\tmat4 skinMatrix = readSkinMatrix();\n", &main_text, 1));
+		// 텍스처 좌표의 움직임은 몸과 같은 움직임을 건 좌표로 읽는다. (toonuvmotion.rs)
+		let alpha_test_fragment = if variant_index & LINE_VARIANT_UV_MOTION != 0 {
+			let motion_head = concat!(uv_motion_glsl_source!(), "float readAlphaTestOpacity() {\n");
+			Cow::Owned(ALPHA_TEST_FRAGMENT_GLSL.replacen("float readAlphaTestOpacity() {\n", motion_head, 1).replacen("vec2 uv = alphaTestUv * alphaTestUvTransform.zw + alphaTestUvTransform.xy;", "vec2 uv = applyUvMotion(alphaTestUv * alphaTestUvTransform.zw, alphaTestUvTransform.xy);", 1))
+		}
+		else {
+			Cow::Borrowed(ALPHA_TEST_FRAGMENT_GLSL)
+		};
 		let dissolve_head = if is_dissolved { concat!(dissolve_sampler_glsl_source!(), dissolve_fragment_glsl_source!()) } else { "" };
 		let dissolve_lines = if is_dissolved { "\tapplyDissolve(readDissolveValue());\n" } else { "" };
-		let fragment_text = format!("{}{}void main() {{\n\tfloat alphaTestOpacity = readAlphaTestOpacity();\n{}\tif (alphaTestOpacity < alphaTestSettings.x) {{\n\t\tdiscard;\n\t}}\n", ALPHA_TEST_FRAGMENT_GLSL, dissolve_head, dissolve_lines);
+		let fragment_text = format!("{}{}void main() {{\n\tfloat alphaTestOpacity = readAlphaTestOpacity();\n{}\tif (alphaTestOpacity < alphaTestSettings.x) {{\n\t\tdiscard;\n\t}}\n", alpha_test_fragment, dissolve_head, dissolve_lines);
 		fragment_shader = Cow::Owned(LINE_FRAGMENT_SHADER.replacen("void main() {\n", &fragment_text, 1));
 	}
 	let is_material_textured = variant_index & LINE_VARIANT_MATERIAL != 0;
@@ -3024,12 +3144,23 @@ fn read_line_variant_sources(variant_index: usize) -> (Cow<'static, str>, Cow<'s
 }
 
 //==============================================================================
+/// 선의 판 소스에 인스턴스 행렬 조각과 디더 넣기. (원본 insertLineInstanceMatrix, 몸과 같은 조각이라 바람과 사라짐이 몸과 맞는다)
+//==============================================================================
+fn insert_line_instance_matrix(sources: (Cow<'static, str>, Cow<'static, str>), instance_layout: &InstanceLayout3D, is_morphed: bool) -> (String, String) {
+	let (vertex_shader, fragment_shader) = sources;
+	let position_text = if is_morphed { "morphedPosition" } else { "vertexPosition" };
+	let vertex_shader = insert_instance_matrix(vertex_shader.into_owned(), Some(instance_layout), "mat4 readSkinMatrix() {", LINE_MATRIX_TEXT, position_text);
+	let head_text = format!("{}in vec3 vertexPosition;\n", instance_layout.read_declaration_source());
+	(vertex_shader.replacen("in vec3 vertexPosition;\n", &head_text, 1), insert_instance_fade(fragment_shader.into_owned(), Some(instance_layout)))
+}
+
+//==============================================================================
 /// DepthNormals 패스의 소스 읽기. (원본 readDepthNormalsProgramSources, 선의 판에 노멀, 선 번호, 깊이를 그리는 프로그램, 셰이더가 ShaderPass::DepthNormals 로 낸다)
 /// - 재질의 셰이더가 이 패스를 내면 그리기 줄이 그 그리기를 선의 판에 그린다. (화면 공간 바깥선과 모서리 어둠이 읽는 판, 유니티 URP 의 DepthNormals 패스)
 /// - 엔진 셰이더 셋(vanilla/toon, vanilla/litMesh, vanilla/unlit)이 이 소스를 그 패스로 낸다. ScreenOutline 이 짓는 선의 판 프로그램(모프, 디졸브, 알파 시험을 켠 것도)과 글이 바이트까지 같다.
 //==============================================================================
-pub(crate) fn read_depth_normals_program_sources(is_morphed: bool, is_dissolved: bool, is_alpha_tested: bool) -> ShaderPassSources {
-	let (vertex_shader, fragment_shader) = read_line_variant_sources(read_line_variant_index(is_morphed, is_dissolved, false, is_alpha_tested));
+pub(crate) fn read_depth_normals_program_sources(is_morphed: bool, is_dissolved: bool, is_alpha_tested: bool, is_uv_moved: bool) -> ShaderPassSources {
+	let (vertex_shader, fragment_shader) = read_line_variant_sources(read_line_variant_index(is_morphed, is_dissolved, false, is_alpha_tested) | if is_uv_moved { LINE_VARIANT_UV_MOTION } else { 0 });
 	ShaderPassSources { vertex_shader: vertex_shader.into_owned(), fragment_shader: fragment_shader.into_owned(), attribute_locations: read_line_attribute_locations().into_iter().map(|(name, location)| (String::from(name), location)).collect() }
 }
 
@@ -3135,6 +3266,8 @@ void main() {
 ")
 	};
 }
+/// 위 정점 셰이더가 모형 행렬을 짓는 셈. (인스턴스 행렬 조각이 이것을 바꾼다)
+const LINE_MATRIX_TEXT: &str = "instanced > 0.5 ? mat4(vec4(instanceMatrix0.xyz, 0.0), vec4(instanceMatrix1.xyz, 0.0), vec4(instanceMatrix2.xyz, 0.0), vec4(instanceMatrix3.xyz + instanceOrigin, 1.0)) : modelMatrix";
 const LINE_VERTEX_SHADER: &str = line_vertex_shader_source!("", "", "", "", "vertexNormal", "vertexPosition");
 /// 디졸브가 읽는 모형의 처음 자리와 텍스처 좌표를 넘기는 선의 판 정점 셰이더. (처음 디졸브 그리기 때 짓는다, toondissolve.rs)
 const LINE_DISSOLVE_VERTEX_SHADER: &str = line_vertex_shader_source!(concat!("in vec4 vertexUv;\n", dissolve_vertex_head_glsl_source!()), dissolve_vertex_body_glsl_source!(), "", "", "vertexNormal", "vertexPosition");

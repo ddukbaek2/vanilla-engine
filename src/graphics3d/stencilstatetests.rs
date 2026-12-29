@@ -32,8 +32,7 @@ const HEIGHT: i32 = 240;
 /// 창 없는 컨텍스트에 Graphic 을 짓는다. (엔진 화면 판 길이거나 스텐실이 붙은 프레임버퍼, 못 지으면 None)
 //==============================================================================
 fn create_test_graphic(is_engine_path: bool) -> Option<Graphic> {
-	let gl = glstatecache::tests::create_surfaceless_context()?;
-	let gl = Rc::try_unwrap(gl).ok()?;
+	let gl = glstatecache::tests::create_surfaceless_opengl()?;
 	let mut graphic = Graphic::new(gl, false, ColorSpace::Gamma).ok()?;
 	if is_engine_path {
 		graphic.set_screen_msaa_path(ScreenMsaaPath::Engine);
@@ -152,9 +151,9 @@ fn default_draw_does_not_touch_stencil() {
 	let Some(gl) = glstatecache::tests::create_surfaceless_context() else {
 		return;
 	};
-	let state_cache = glstatecache::attach(&gl);
-	state_cache.reset();
-	let gl = GlContext::from_context(&gl);
+	glstatecache::attach(&gl);
+	glstatecache::reset(&gl);
+	let gl: &GlContext = &gl;
 	let mut scene = Scene::new(gl);
 	let target = RenderTarget::new(gl, WIDTH, HEIGHT, true, None).expect("렌더 타겟");
 	target.bind(gl);
@@ -182,9 +181,9 @@ fn skinned_model_draw_follows_material_render_state() {
 	let Some(gl) = glstatecache::tests::create_surfaceless_context() else {
 		return;
 	};
-	let state_cache = glstatecache::attach(&gl);
-	state_cache.reset();
-	let gl = GlContext::from_context(&gl);
+	glstatecache::attach(&gl);
+	glstatecache::reset(&gl);
+	let gl: &GlContext = &gl;
 	let renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
 	let mut model = SkinnedModel::load_from_bytes(gl, &plateglb::build_plate_glb(&[[-1.0, -1.0, 1.0, 1.0, 0.0]]), &renderer).expect("네모 모형");
 	let material = Rc::new(LitMaterial::new_with_options(LitMaterialOptions::default()));

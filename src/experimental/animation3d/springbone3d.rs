@@ -11,7 +11,7 @@ use super::posemath3d::{calculate_perpendicular_vector, calculate_rotation_betwe
 use super::skeleton3d::{Skeleton3D, POSE3D_JOINT_VALUE_COUNT};
 use crate::base::quaternion::Quaternion;
 use crate::base::vector3::Vector3;
-use crate::experimental::jsmath::{js_max, js_min};
+use crate::base::jsmath::{js_max, js_min};
 use serde_json::Value;
 
 // 고정 걸음. (초, 명세의 값은 초당 60 프레임에서 맞춘 것으로 본다)

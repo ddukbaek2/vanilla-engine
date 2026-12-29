@@ -46,7 +46,7 @@ const SAMPLE_COUNT_STEP_LIST: [i32; 4] = [0, 2, 4, 8];
 const SHADOW_RESOLUTION_MINIMUM: i32 = 16;
 const SHADOW_RESOLUTION_MAXIMUM: i32 = 16384;
 
-/// 툰 점광 수의 상한. (툰 렌더러 TOON_MAXIMUM_POINT_LIGHTS 와 같다)
+/// 물체 하나가 받는 점광 수의 상한. (LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS 와 같다)
 const POINT_LIGHT_LIMIT_MAXIMUM: i32 = 8;
 
 /// 환경 반사 큐브 한 변의 범위.
@@ -193,7 +193,7 @@ pub enum QualityItem {
 	LocalShadowTileResolution,
 	/// 캐릭터 그림자 맵 칸 한 변. (정수 픽셀, 0 이면 끔, 16 ~ 16384, 게임이 켠 칸(ShadowMap::set_character_shadow_enabled)의 크기를 정하고 끄는 것이고 칸을 켜는 것은 게임 몫)
 	CharacterShadowResolution,
-	/// 툰 점광 수. (정수, 0 ~ 8)
+	/// 물체 하나가 받는 점광 수. (정수, 0 ~ 8, 장면이 드는 점광 수는 줄이지 않는다)
 	PointLightLimit,
 	/// 환경맵의 반사를 읽을지. (참, 거짓. 거짓이면 반사 큐브를 짓지 않고 환경의 확산 빛으로 대신한다. 환경맵을 거는 것은 게임 몫)
 	EnvironmentReflection,
@@ -823,7 +823,7 @@ pub enum QualityValue {
 	LocalShadowTileResolution(i32),
 	/// 캐릭터 그림자 맵 칸 한 변. (정수 픽셀, 0 이면 끔, 16 ~ 16384)
 	CharacterShadowResolution(i32),
-	/// 툰 점광 수. (정수, 0 ~ 8)
+	/// 물체 하나가 받는 점광 수. (정수, 0 ~ 8, 장면이 드는 점광 수는 줄이지 않는다)
 	PointLightLimit(i32),
 	/// 환경맵의 반사를 읽을지. (참, 거짓. 거짓이면 반사 큐브를 짓지 않고 환경의 확산 빛으로 대신한다. 환경맵을 거는 것은 게임 몫)
 	EnvironmentReflection(bool),
@@ -1092,7 +1092,7 @@ pub struct QualityValues {
 	pub local_shadow_tile_resolution: i32,
 	/// 캐릭터 그림자 맵 칸 한 변. (정수 픽셀, 0 이면 끔, 16 ~ 16384)
 	pub character_shadow_resolution: i32,
-	/// 툰 점광 수. (정수, 0 ~ 8)
+	/// 물체 하나가 받는 점광 수. (정수, 0 ~ 8, 장면이 드는 점광 수는 줄이지 않는다)
 	pub point_light_limit: i32,
 	/// 환경맵의 반사를 읽을지. (참, 거짓. 거짓이면 반사 큐브를 짓지 않고 환경의 확산 빛으로 대신한다. 환경맵을 거는 것은 게임 몫)
 	pub environment_reflection: bool,
@@ -2662,25 +2662,18 @@ fn read_sample_count_step(value: f64) -> i32 {
 }
 
 //==============================================================================
-/// GL 컨텍스트에서 기기 한도 읽기.
+/// 장치에서 기기 한도 읽기. (컨텍스트를 잃은 동안은 None)
 //==============================================================================
 fn read_device_limits_from_gl(gl: &GlContext) -> Option<QualityDeviceLimits> {
 	if gl.is_context_lost() {
 		return None;
 	}
-	let maximum_sample_count = unsafe { gl.get_parameter_i32(glow::MAX_SAMPLES) };
-	let maximum_texture_size = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
-	let has_anisotropic_extension = gl.supported_extensions().iter().any(|extension_name| extension_name.contains("texture_filter_anisotropic"));
-	let mut maximum_anisotropy = 1.0;
-	if has_anisotropic_extension {
-		maximum_anisotropy = unsafe { gl.get_parameter_f32(glow::MAX_TEXTURE_MAX_ANISOTROPY_EXT) };
-	}
-	let is_float_color_supported = crate::graphics3d::postprocessstack::PostProcessStack::is_float_color_supported(gl);
+	let device_limits = gl.get_limits();
 	Some(QualityDeviceLimits {
-		maximum_sample_count,
-		maximum_anisotropy,
-		maximum_texture_size,
-		is_float_color_supported,
+		maximum_sample_count: device_limits.maximum_sample_count as i32,
+		maximum_anisotropy: device_limits.maximum_anisotropy.unwrap_or(1.0),
+		maximum_texture_size: device_limits.maximum_texture_size as i32,
+		is_float_color_supported: crate::graphics3d::postprocessstack::PostProcessStack::is_float_color_supported(gl),
 	})
 }
 

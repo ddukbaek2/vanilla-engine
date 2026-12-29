@@ -32,11 +32,20 @@
 //!   입력 좌표는 창의 배율로 논리 좌표로 바꾸므로 렌더 크기와 상관없다.
 //! - 캔버스 비 상한(EngineConfiguration.max_canvas_aspect_ratio): 창이 그보다 길쭉하면 캔버스(그리는 영역)를 원본처럼 줄여 창 가운데에 두고 나머지는 검다.
 //!   하한(min_canvas_aspect_ratio)도 같은 길로, 창이 그보다 세로로 길면 세로를 줄인다. (platform::fit_canvas_aspect_ratio)
-//! - 창 방식(Engine::set_window_mode): 전체 화면은 경계 없는 전체 화면(winit Fullscreen::Borderless), 운영체제가 바꾼 것은 창 크기가 바뀔 때 읽어 알린다.
+//! - 창 방식(Engine::set_window_mode): 전체 화면은 경계 없는 전체 화면(winit Fullscreen::Borderless), 운영체제가 바꾼 것은 창 크기가 바뀔 때 읽어 알린다. 배타 전체 화면(Engine::set_exclusive_fullscreen)은 winit Fullscreen::Exclusive 이고, 윈도우에서 다른 창으로 넘어가면 모니터를 돌려놓고 접어 둔다.
 //!   입력 좌표에서 캔버스의 왼쪽 위를 빼고, read_canvas_client_position 이 그 자리를 돌려준다.
 //! - 페이지 주소의 쿼리 값(read_page_query_value)은 환경 변수 VANILLA_ 뒤에 이름을 대문자 뱀꼴로 붙인 것으로 읽는다. (safeArea → VANILLA_SAFE_AREA)
 //! - 찍기 모드(VANILLA_CAPTURE_PATH)는 창을 숨기고 돈다. 숨긴 창은 다시 그리기 요청과 수직 동기가 없어 about_to_wait 에서 프레임을 바로 돌고 주사율로 빠르기를 맞춘다.
 //!   가려짐 알림은 받지 않는다. 맥은 독 아이콘과 포커스도 가져가지 않는다. 창을 보려면 VANILLA_CAPTURE_SHOW_WINDOW=1.
+//! - 그래픽 장치(VANILLA_GRAPHICS_DEVICE): 없거나 opengl 이면 OpenGL 을 바로 부른다. opengl-explicit 이면 같은 GL 컨텍스트의 OpenGL 장치를 끼운 장치로 넣어, OpenGL 이 아닌 백엔드와 같은 길(앞단이 패스와 파이프라인으로 바꿔 넘기는 길)로 돈다.
+//!   null 이면 GL 컨텍스트를 짓지 않고 아무것도 그리지 않는 빈 장치를 끼운다. (GPU 가 없는 기계에서 게임의 흐름을 끝까지 돌릴 때, 창과 입력과 소리는 그대로다)
+//!   값이 없고 install_graphics_device 로 맡긴 함수가 있으면 그 장치를 끼운다. (desktop/graphicsdevicerequest.rs) 짓지 못하면 까닭을 적고 창을 새로 열어 OpenGL 로 그린다.
+//!   창에 화면을 내는 길은 WindowOutput 이 가른다. OpenGL 이 아닌 장치는 창 손잡이로 제 화면 판을 짓고 프레임을 닫을 때 스스로 넘긴다. 이때 엔진은 화면을 넘기지도 수직 동기를 기다리지도 않는다.
+//!   셰이더 적기(VANILLA_SHADER_RECORD_PATH)를 켜면 OpenGL 을 고른 때도 opengl-explicit 으로 돈다. 그 길만 파이프라인을 알아 같이 적고, 그림은 바이트까지 같다. GL 식으로 자원을 짓는 게임 코드는 이 길에서 멈추는데, 그런 게임은 꾸러미를 쓰는 장치로도 돌지 못한다.
+//!   끼운 장치를 도중에 잃으면(DeviceError::DeviceLost) 웹에서 컨텍스트를 잃었을 때와 같다. 게임에 GraphicContextEvent::Lost 를 알리고, 프레임 사이에 같은 창으로 장치를 다시 짓고, 엔진의 자원을 다시 지은 뒤 Restored 를 알린다. 지어지지 않으면 1 초마다 다시 해 보고, 2 분 남짓 되지 않으면 까닭을 담아 게임을 끝낸다. (platform/nativeframe.rs 의 recover_device)
+//!   OpenGL 로 도는 창은 잃음을 알 길이 없어 그대로다. 일부러 잃어 보는 것은 VANILLA_GRAPHICS_DEVICE_LOSE_FRAME=<프레임> 이다. (core/graphicsdevice/replaceabledevice.rs, 끼운 장치에만 걸린다)
+//! - 끼운 장치의 약속 검사(VANILLA_GRAPHICS_DEVICE_CHECK=1): 끼운 장치를 검사 장치로 감싸, 앞단이 부르는 차례와 넘기는 값이 약속에 맞는지 보고 어긋난 것을 표준 오류에 적는다.
+//!   검증용이다. 그림은 같고 조금 느리며, GL 식으로 자원을 짓는 게임 코드는 멈춘다. 다른 값이면 받는 값을 담은 오류를 낸다.
 //!
 //! # 예제
 //! 페이지 쿼리 값, 세이프 에어리어, 주된 손 읽기 (데스크탑은 환경 변수, 0, 페이지 없음)
@@ -54,8 +63,11 @@
 //==============================================================================
 use crate::base::vector2::Vector2;
 use crate::core::asset::AssetLoadHandle;
-use crate::core::engine::{Engine, EngineRunner, PageEvent, WindowMode};
+use crate::core::engine::{Engine, EngineRunner, MonitorMode, PageEvent, WindowMode};
 use crate::core::graphic::Graphic;
+use crate::core::graphicsdevice::gldevice::GlDevice;
+use crate::core::graphicsdevice::shaderpack::record;
+use crate::core::graphicsdevice::{GraphicsDevice, NullDevice};
 use crate::platform::external::PlatformTouchPhase;
 use crate::platform::nativeframe::{self, NativeFrame};
 use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
@@ -81,6 +93,7 @@ use std::collections::HashMap;
 use winit::keyboard::PhysicalKey;
 use winit::window::{Icon, Window, WindowAttributes, WindowId};
 
+mod graphicsdevicerequest;
 mod textinput;
 #[cfg(target_os = "windows")]
 mod windowsinputpane;
@@ -90,6 +103,7 @@ mod windowsplatform;
 mod linuxplatform;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 mod waylandframecallback;
+pub use graphicsdevicerequest::{install_graphics_device, GraphicsDeviceRequest, NativeWindowHandle};
 pub use textinput::{read_clipboard_text, read_clipboard_text_with_callback, read_optional_clipboard_text_with_callback, write_clipboard_text};
 pub(crate) mod gamepadreader;
 #[cfg(target_os = "macos")]
@@ -560,7 +574,7 @@ pub(crate) fn prepare_graphic(engine: &Engine) -> Option<Graphic> {
 		match &prepared_desktop.window_state {
 			// 앞서 버린 엔진이 지은 창이 남았으면 그 컨텍스트에 그래픽만 새로 짓는다.
 			Some(window_state) => {
-				let graphic = create_graphic(&window_state.context.display(), engine.get_engine_configuration().preserve_drawing_buffer, engine.get_color_space()).ok()?;
+				let graphic = create_graphic(&window_state.output, &window_state.window, engine).ok()?;
 				*engine.platform_window.borrow_mut() = Some(window_state.window.clone());
 				Some(graphic)
 			}
@@ -604,9 +618,10 @@ fn create_window_inner_size(window_size: Vector2, is_window_size_physical: bool,
 }
 
 //==============================================================================
-/// 창과 GL 컨텍스트, 그래픽 짓기. (Engine::new 는 숨긴 채, run 은 찍기 모드가 아니면 보이게)
+/// 창과 화면을 내는 길, 그래픽 짓기. (Engine::new 는 숨긴 채, run 은 찍기 모드가 아니면 보이게)
 //==============================================================================
 fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, is_visible: bool) -> Result<(WindowState, Graphic), String> {
+	let device_choice = choose_device()?;
 	let engine_configuration = engine.get_engine_configuration();
 	let window_inner_size = create_window_inner_size(engine_configuration.window_size, engine_configuration.is_window_size_physical, engine_configuration.reference_resolution_size);
 	let mut window_attributes = Window::default_attributes()
@@ -630,6 +645,19 @@ fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, 
 			}
 			Err(error) => {
 				eprintln!("Engine: {}", error);
+			}
+		}
+	}
+
+	if matches!(device_choice, DeviceChoice::Null | DeviceChoice::Installed) {
+		match create_device_window_state(&window_event_loop, window_attributes.clone(), engine, is_visible) {
+			Err(error) if device_choice == DeviceChoice::Installed => {
+				// 그 기계에서도 게임이 돌게 물러선다. (장치 없이 연 창은 버렸고, OpenGL 은 제 설정을 고른 창을 새로 연다)
+				eprintln!("Engine: 끼운 그래픽 장치로 시작하지 못해 OpenGL 로 그립니다. {}", error);
+				graphicsdevicerequest::forget_graphics_device_factory();
+			}
+			result => {
+				return result;
 			}
 		}
 	}
@@ -704,25 +732,166 @@ fn create_window_state(window_event_loop: WindowEventLoop<'_>, engine: &Engine, 
 	if let Err(error) = surface.set_swap_interval(&context, swap_interval) {
 		eprintln!("Engine: 수직 동기 설정 실패: {}", error);
 	}
-	let graphic = create_graphic(&gl_display, engine_configuration.preserve_drawing_buffer, engine_configuration.color_space)?;
+	let output = WindowOutput::OpenGl { surface, context };
+	let graphic = create_graphic(&output, &window, engine)?;
 	let window_state = WindowState {
 		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 		wayland_frame_pacer,
 		window: Rc::new(window),
-		surface,
-		context,
+		output,
 	};
 	Ok((window_state, graphic))
 }
 
 //==============================================================================
-/// 지금 컨텍스트로 그래픽 짓기. (GL 3.3 코어가 아니면 실패)
+/// 끼운 장치가 화면을 내는 창과 그래픽 짓기. (GL 설정을 고르지 않는 창이다)
+/// - 장치를 짓지 못하면 창을 버리므로, 다 지은 뒤에 보인다.
 //==============================================================================
-fn create_graphic(gl_display: &glutin::display::Display, preserve_drawing_buffer: bool, color_space: crate::core::colorspace::ColorSpace) -> Result<Graphic, String> {
-	let gl = unsafe {
-		glow::Context::from_loader_function_cstr(|symbol_name| gl_display.get_proc_address(symbol_name) as *const _)
+fn create_device_window_state(window_event_loop: &WindowEventLoop<'_>, window_attributes: WindowAttributes, engine: &Engine, is_visible: bool) -> Result<(WindowState, Graphic), String> {
+	let window_attributes = window_attributes.with_visible(false);
+	let window = match window_event_loop {
+		#[allow(deprecated)] // 돌기 전의 루프에서 창을 짓는 길은 이것뿐이다. (glutin-winit 도 같은 것을 부른다)
+		WindowEventLoop::EventLoop(event_loop) => {
+			event_loop.create_window(window_attributes)
+		}
+		WindowEventLoop::ActiveEventLoop(event_loop) => {
+			event_loop.create_window(window_attributes)
+		}
+	}.map_err(|error| format!("창 생성 실패: {}", error))?;
+	let output = WindowOutput::Device { sample_count: u32::from(nativeframe::read_screen_sample_count(engine)) };
+	let graphic = create_graphic(&output, &window, engine)?;
+	if is_visible {
+		window.set_visible(true);
+		window.focus_window();
+	}
+	let window_state = WindowState {
+		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+		wayland_frame_pacer: waylandframecallback::WaylandFramePacer::new(&window),
+		window: Rc::new(window),
+		output,
 	};
-	nativeframe::create_graphic(gl, preserve_drawing_buffer, color_space)
+	Ok((window_state, graphic))
+}
+
+//==============================================================================
+/// 고를 수 있는 그래픽 장치.
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceChoice {
+	/// OpenGL 을 바로 부른다.
+	OpenGl,
+	/// OpenGL 장치를 끼운 장치로 넣는다.
+	ExplicitOpenGl,
+	/// 그리지 않는 빈 장치. (GL 컨텍스트를 짓지 않는다)
+	Null,
+	/// install_graphics_device 로 맡긴 함수가 짓는 장치. (GL 컨텍스트를 짓지 않는다)
+	Installed,
+}
+
+//==============================================================================
+/// 이 실행의 그래픽 장치. (환경 변수가 먼저이고, 없으면 맡긴 함수가 있을 때 그 장치, 없으면 OpenGL)
+//==============================================================================
+fn choose_device() -> Result<DeviceChoice, String> {
+	let device_choice = read_device_choice(std::env::var("VANILLA_GRAPHICS_DEVICE").ok().as_deref(), graphicsdevicerequest::has_graphics_device_factory())?;
+	Ok(read_recorded_choice(device_choice, record::is_recording()))
+}
+
+//==============================================================================
+/// 그래픽 장치 고르기. (환경 변수 VANILLA_GRAPHICS_DEVICE 의 값)
+///
+/// # 인자
+/// - `device_name`: 환경 변수의 값. (없으면 None)
+/// - `is_installed`: install_graphics_device 로 맡긴 함수가 있는지. (환경 변수가 이긴다)
+///
+/// # 돌려줌
+/// 장치. 모르는 값이면 받는 값을 담은 까닭.
+//==============================================================================
+fn read_device_choice(device_name: Option<&str>, is_installed: bool) -> Result<DeviceChoice, String> {
+	match device_name {
+		None | Some("") if is_installed => {
+			Ok(DeviceChoice::Installed)
+		}
+		None | Some("" | "opengl") => {
+			Ok(DeviceChoice::OpenGl)
+		}
+		Some("opengl-explicit") => {
+			Ok(DeviceChoice::ExplicitOpenGl)
+		}
+		Some("null") => {
+			Ok(DeviceChoice::Null)
+		}
+		Some(device_name) => {
+			Err(format!("VANILLA_GRAPHICS_DEVICE 의 값 '{}' 을 모릅니다. 받는 값은 opengl, opengl-explicit, null 입니다.", device_name))
+		}
+	}
+}
+
+//==============================================================================
+/// 셰이더를 적으며 돌 때의 그래픽 장치. (OpenGL 을 바로 부르는 길은 파이프라인을 몰라, 같은 GL 의 장치를 끼워 돈다)
+///
+/// # 인자
+/// - `device_choice`: 고른 장치.
+/// - `is_recording`: 적기를 켰는지. (환경 변수 VANILLA_SHADER_RECORD_PATH)
+//==============================================================================
+fn read_recorded_choice(device_choice: DeviceChoice, is_recording: bool) -> DeviceChoice {
+	if is_recording && device_choice == DeviceChoice::OpenGl { DeviceChoice::ExplicitOpenGl } else { device_choice }
+}
+
+//==============================================================================
+/// 창에 그래픽 짓기. (GL 3.3 코어가 아니거나, 끼울 장치를 짓지 못하거나, VANILLA_GRAPHICS_DEVICE 의 값을 모르면 실패)
+///
+/// # 인자
+/// - `output`: 창에 화면을 내는 길. (OpenGL 이면 그 컨텍스트가 지금 컨텍스트여야 한다)
+/// - `window`: 창.
+/// - `engine`: 엔진. (설정을 읽는다)
+//==============================================================================
+fn create_graphic(output: &WindowOutput, window: &Window, engine: &Engine) -> Result<Graphic, String> {
+	let screen_size = window.inner_size();
+	let screen_size = [screen_size.width, screen_size.height];
+	let preserve_drawing_buffer = engine.get_engine_configuration().preserve_drawing_buffer;
+	let color_space = engine.get_color_space();
+	match output {
+		WindowOutput::OpenGl { context, .. } => {
+			let is_explicit = choose_device()? == DeviceChoice::ExplicitOpenGl;
+			nativeframe::create_graphic(load_opengl(context), is_explicit.then_some(screen_size), preserve_drawing_buffer, color_space)
+		}
+		WindowOutput::Device { .. } => {
+			nativeframe::create_device_graphic(create_device(output, window, engine)?, screen_size, preserve_drawing_buffer, color_space)
+		}
+	}
+}
+
+//==============================================================================
+/// 지금 GL 컨텍스트의 함수 싣기.
+//==============================================================================
+fn load_opengl(context: &PossiblyCurrentContext) -> glow::Context {
+	let gl_display = context.display();
+	unsafe {
+		glow::Context::from_loader_function_cstr(|symbol_name| gl_display.get_proc_address(symbol_name) as *const _)
+	}
+}
+
+//==============================================================================
+/// 창에 끼울 장치 짓기. (처음과, 잃은 장치를 되살릴 때)
+///
+/// # 인자
+/// - `output`: 창에 화면을 내는 길. (OpenGL 이면 같은 컨텍스트로 OpenGL 장치를 짓는다)
+/// - `window`: 창.
+/// - `engine`: 엔진. (설정을 읽는다)
+//==============================================================================
+fn create_device(output: &WindowOutput, window: &Window, engine: &Engine) -> Result<Box<dyn GraphicsDevice>, String> {
+	match output {
+		WindowOutput::OpenGl { context, .. } => {
+			Ok(Box::new(GlDevice::new(load_opengl(context))))
+		}
+		WindowOutput::Device { sample_count } => {
+			if choose_device()? == DeviceChoice::Null {
+				return Ok(Box::new(NullDevice::new(*sample_count)));
+			}
+			let use_vertical_sync = engine.get_engine_configuration().use_vertical_sync;
+			graphicsdevicerequest::create_requested_device(window, use_vertical_sync, *sample_count, engine.get_color_space())
+		}
+	}
 }
 
 //==============================================================================
@@ -1286,6 +1455,7 @@ pub fn set_title(platform_window: Option<&PlatformWindow>, title: &str) {
 //==============================================================================
 /// 창 방식 설정. (원본 Engine.setWindowMode, 전체 화면은 그 창이 있는 모니터의 경계 없는 전체 화면 winit Fullscreen::Borderless(None))
 /// - 이미 그 방식이면 아무것도 하지 않는다. 검증용 숨긴 창(VANILLA_CAPTURE_PATH)은 화면에 나오지 않게 전체 화면으로 하지 않는다.
+/// - 배타 전체 화면은 모니터의 지금 해상도로 한다. (set_exclusive_fullscreen)
 ///
 /// # 인자
 /// - `platform_window`: 창 손잡이. (None 이면 아무것도 하지 않는다)
@@ -1303,16 +1473,23 @@ pub fn set_window_mode(platform_window: Option<&PlatformWindow>, window_mode: Wi
 			return None;
 		}
 	};
-	let is_fullscreen = window.fullscreen().is_some();
+	let present_window_mode = get_window_mode(Some(window));
 	match window_mode {
+		WindowMode::ExclusiveFullscreen => {
+			if present_window_mode != Some(WindowMode::ExclusiveFullscreen) {
+				return set_exclusive_fullscreen(Some(window), None);
+			}
+		}
 		WindowMode::Fullscreen => {
-			if !is_fullscreen && !is_capture_window_hidden() {
-				window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+			if present_window_mode != Some(WindowMode::Fullscreen) && !is_capture_window_hidden() {
+				leave_exclusive_fullscreen(window);
+				set_window_fullscreen(window, Some(winit::window::Fullscreen::Borderless(None)));
 			}
 		}
 		WindowMode::Windowed => {
-			if is_fullscreen {
-				window.set_fullscreen(None);
+			if present_window_mode != Some(WindowMode::Windowed) {
+				leave_exclusive_fullscreen(window);
+				set_window_fullscreen(window, None);
 			}
 		}
 	}
@@ -1321,6 +1498,7 @@ pub fn set_window_mode(platform_window: Option<&PlatformWindow>, window_mode: Wi
 
 //==============================================================================
 /// 창 방식. (창의 지금 상태, 맥 초록 단추처럼 운영체제가 바꾼 것도 winit 이 적어 맞다)
+/// - 배타 전체 화면에서 다른 창으로 넘어가 접어 둔 동안도 배타 전체 화면이다.
 ///
 /// # 인자
 /// - `platform_window`: 창 손잡이.
@@ -1330,13 +1508,227 @@ pub fn set_window_mode(platform_window: Option<&PlatformWindow>, window_mode: Wi
 //==============================================================================
 pub fn get_window_mode(platform_window: Option<&PlatformWindow>) -> Option<WindowMode> {
 	platform_window.map(|window| {
-		if window.fullscreen().is_some() {
-			WindowMode::Fullscreen
-		}
-		else {
-			WindowMode::Windowed
+		match window.fullscreen() {
+			Some(winit::window::Fullscreen::Exclusive(_)) => {
+				WindowMode::ExclusiveFullscreen
+			}
+			_ if is_exclusive_fullscreen_suspended() => {
+				WindowMode::ExclusiveFullscreen
+			}
+			Some(winit::window::Fullscreen::Borderless(_)) => {
+				WindowMode::Fullscreen
+			}
+			None => {
+				WindowMode::Windowed
+			}
 		}
 	})
+}
+
+thread_local! {
+	/// 다른 창으로 넘어가 모니터를 돌려놓은 동안 기억하는 배타 전체 화면. (돌아오면 다시 건다, 윈도우)
+	static SUSPENDED_EXCLUSIVE_FULLSCREEN: RefCell<Option<winit::monitor::VideoModeHandle>> = const { RefCell::new(None) };
+}
+
+//==============================================================================
+/// 창이 있는 모니터의 지금 크기와 주사율 읽기. (물리 픽셀, 밀리헤르츠. 주사율을 모르면 0)
+/// - winit 의 X11 갈래는 모니터를 한 번 읽어 두고 해상도가 바뀌어도 그대로 준다. 그래서 배타 전체 화면이면 건 해상도를 읽는다.
+//==============================================================================
+fn read_current_monitor_mode(window: &Window) -> Option<(u32, u32, u32)> {
+	if cfg!(all(unix, not(target_vendor = "apple"))) {
+		if let Some(winit::window::Fullscreen::Exclusive(video_mode)) = window.fullscreen() {
+			let size = video_mode.size();
+			return Some((size.width, size.height, video_mode.refresh_rate_millihertz()));
+		}
+	}
+	let monitor = window.current_monitor()?;
+	let size = monitor.size();
+	Some((size.width, size.height, monitor.refresh_rate_millihertz().unwrap_or(0)))
+}
+
+//==============================================================================
+/// 창에 전체 화면 걸기와 풀기. (winit set_fullscreen)
+/// - winit 의 윈도우 갈래는 접힌 창이 WM_SYSCOMMAND 로 펴질 때만 접힘 표시를 지운다. 다른 프로그램이나 ShowWindow 가 펴면 표시가 남아, 전체 화면을 걸어도 창의 테두리를 지우지 않는다.
+///   set_minimized 는 표시를 실제 상태로 맞춘 뒤 바꾸므로, 펴진 창에 false 를 주면 표시만 맞는다.
+//==============================================================================
+fn set_window_fullscreen(window: &Window, fullscreen: Option<winit::window::Fullscreen>) {
+	#[cfg(target_os = "windows")]
+	if window.is_minimized() == Some(false) {
+		window.set_minimized(false);
+	}
+	window.set_fullscreen(fullscreen);
+}
+
+//==============================================================================
+/// 배타 전체 화면을 잠시 돌려놓은 동안인지.
+//==============================================================================
+fn is_exclusive_fullscreen_suspended() -> bool {
+	SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| suspended.borrow().is_some())
+}
+
+//==============================================================================
+/// 배타 전체 화면을 받는 창인지. (웨이랜드에는 없다, winit 이 아무것도 하지 않는다)
+//==============================================================================
+fn is_exclusive_fullscreen_supported(window: &Window) -> bool {
+	!matches!(window.window_handle().map(|handle| handle.as_raw()), Ok(raw_window_handle::RawWindowHandle::Wayland(_)))
+}
+
+//==============================================================================
+/// 배타 전체 화면에서 나와 모니터를 원래 해상도로 돌리기. (배타 전체 화면이 아니면 아무것도 하지 않는다)
+/// - 경계 없는 전체 화면으로 갈 때도 창을 거친다. 바로 건너가면 winit 의 윈도우 갈래가 돌아올 창 자리를 모니터 크기로 덮어쓴다.
+//==============================================================================
+fn leave_exclusive_fullscreen(window: &Window) {
+	SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| suspended.borrow_mut().take());
+	if matches!(window.fullscreen(), Some(winit::window::Fullscreen::Exclusive(_))) {
+		set_window_fullscreen(window, None);
+	}
+}
+
+//==============================================================================
+/// 모니터가 그 해상도를 지금 받는지. (윈도우는 받지 않는 것을 winit 이 패닉으로 알리므로 걸기 전에 운영체제에 묻는다)
+//==============================================================================
+#[cfg(target_os = "windows")]
+fn is_video_mode_accepted(video_mode: &winit::monitor::VideoModeHandle) -> bool {
+	use windows_sys::Win32::Graphics::Gdi::{ChangeDisplaySettingsExW, CDS_TEST, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH};
+	let device_name: Vec<u16> = video_mode.monitor().name().unwrap_or_default().encode_utf16().chain([0]).collect();
+	let size = video_mode.size();
+	// SAFETY: 0 으로 채운 DEVMODEW 에 크기와 쓰는 칸을 적었고, 이름은 0 으로 끝난다. CDS_TEST 는 화면을 바꾸지 않는다.
+	unsafe {
+		let mut display_mode: DEVMODEW = std::mem::zeroed();
+		display_mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+		display_mode.dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+		display_mode.dmBitsPerPel = u32::from(video_mode.bit_depth());
+		display_mode.dmPelsWidth = size.width;
+		display_mode.dmPelsHeight = size.height;
+		display_mode.dmDisplayFrequency = video_mode.refresh_rate_millihertz() / 1000;
+		ChangeDisplaySettingsExW(device_name.as_ptr(), &display_mode, 0, CDS_TEST, std::ptr::null()) == DISP_CHANGE_SUCCESSFUL
+	}
+}
+
+//==============================================================================
+/// 모니터가 그 해상도를 지금 받는지. (맥과 리눅스는 모니터가 준 목록을 그대로 믿는다)
+//==============================================================================
+#[cfg(not(target_os = "windows"))]
+fn is_video_mode_accepted(_video_mode: &winit::monitor::VideoModeHandle) -> bool {
+	true
+}
+
+//==============================================================================
+/// 고른 해상도에 맞는 것 찾기. (너비와 높이가 같은 것 가운데 주사율이 가장 가까운 것, 같으면 색 깊이가 큰 것)
+///
+/// # 인자
+/// - `mode_list`: (너비, 높이, 주사율 밀리헤르츠, 색 깊이) 의 목록.
+/// - `monitor_mode`: 고른 해상도와 주사율. (주사율이 0 이면 가장 높은 것)
+///
+/// # 돌려줌
+/// 목록에서의 자리. 없으면 None.
+//==============================================================================
+fn find_monitor_mode(mode_list: &[(u32, u32, u32, u16)], monitor_mode: MonitorMode) -> Option<usize> {
+	let wanted_refresh_rate = if monitor_mode.refresh_rate > 0.0 {
+		(monitor_mode.refresh_rate * 1000.0).round() as i64
+	}
+	else {
+		i64::from(u32::MAX)
+	};
+	(0..mode_list.len()).filter(|index| (mode_list[*index].0, mode_list[*index].1) == (monitor_mode.width, monitor_mode.height)).min_by_key(|index| {
+		let (_, _, refresh_rate, bit_depth) = mode_list[*index];
+		((i64::from(refresh_rate) - wanted_refresh_rate).abs(), std::cmp::Reverse(bit_depth))
+	})
+}
+
+//==============================================================================
+/// 배타 전체 화면 설정. (원본 Engine.setExclusiveFullscreen, 창이 있는 모니터의 해상도를 바꾼다, winit Fullscreen::Exclusive)
+/// - 배타 전체 화면이 없는 창(웨이랜드)은 경계 없는 전체 화면으로 한다. 맞는 해상도가 없거나 검증용 숨긴 창이면 아무것도 하지 않는다.
+///
+/// # 인자
+/// - `platform_window`: 창 손잡이. (None 이면 아무것도 하지 않는다)
+/// - `monitor_mode`: 바꿀 해상도와 주사율. (None 이면 모니터의 지금 것)
+///
+/// # 돌려줌
+/// 부른 뒤의 실제 창 방식. (창이 없으면 None)
+//==============================================================================
+pub fn set_exclusive_fullscreen(platform_window: Option<&PlatformWindow>, monitor_mode: Option<MonitorMode>) -> Option<WindowMode> {
+	let window = platform_window?;
+	if is_capture_window_hidden() {
+		return get_window_mode(Some(window));
+	}
+	if !is_exclusive_fullscreen_supported(window) {
+		return set_window_mode(Some(window), WindowMode::Fullscreen);
+	}
+	let monitor = window.current_monitor()?;
+	let (width, height, refresh_rate) = read_current_monitor_mode(window)?;
+	let monitor_mode = monitor_mode.unwrap_or(MonitorMode { width, height, refresh_rate: f64::from(refresh_rate) / 1000.0 });
+	let video_mode_list: Vec<_> = monitor.video_modes().collect();
+	let mode_list: Vec<_> = video_mode_list.iter().map(read_video_mode).collect();
+	let video_mode = find_monitor_mode(&mode_list, monitor_mode).map(|index| &video_mode_list[index]).filter(|video_mode| is_video_mode_accepted(video_mode));
+	if let Some(video_mode) = video_mode {
+		SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| suspended.borrow_mut().take());
+		// 경계 없는 전체 화면에서 바로 건너가면 돌아올 창 자리를 잃는다. (leave_exclusive_fullscreen 과 같은 까닭)
+		if matches!(window.fullscreen(), Some(winit::window::Fullscreen::Borderless(_))) && cfg!(target_os = "windows") {
+			set_window_fullscreen(window, None);
+		}
+		set_window_fullscreen(window, Some(winit::window::Fullscreen::Exclusive(video_mode.clone())));
+	}
+	get_window_mode(Some(window))
+}
+
+//==============================================================================
+/// winit 의 해상도를 (너비, 높이, 주사율 밀리헤르츠, 색 깊이) 로 읽기.
+//==============================================================================
+fn read_video_mode(video_mode: &winit::monitor::VideoModeHandle) -> (u32, u32, u32, u16) {
+	let size = video_mode.size();
+	(size.width, size.height, video_mode.refresh_rate_millihertz(), video_mode.bit_depth())
+}
+
+//==============================================================================
+/// 모니터가 받는 해상도와 주사율. (원본 Engine.readMonitorModeList, 창이 있는 모니터, winit video_modes)
+///
+/// # 인자
+/// - `platform_window`: 창 손잡이.
+///
+/// # 돌려줌
+/// 큰 해상도부터, 같은 해상도는 높은 주사율부터. 창이 없거나 배타 전체 화면이 없는 창(웨이랜드)이면 빈 목록.
+//==============================================================================
+pub fn read_monitor_mode_list(platform_window: Option<&PlatformWindow>) -> Vec<MonitorMode> {
+	let monitor = platform_window.filter(|window| is_exclusive_fullscreen_supported(window)).and_then(|window| window.current_monitor());
+	sort_monitor_modes(monitor.map(|monitor| monitor.video_modes().map(|video_mode| read_video_mode(&video_mode)).collect()).unwrap_or_default())
+}
+
+//==============================================================================
+/// 해상도 목록을 차례대로 세우고 색 깊이만 다른 것을 합치기.
+//==============================================================================
+fn sort_monitor_modes(mode_list: Vec<(u32, u32, u32, u16)>) -> Vec<MonitorMode> {
+	let mut size_list: Vec<(u32, u32, u32)> = mode_list.into_iter().map(|(width, height, refresh_rate, _)| (width, height, refresh_rate)).collect();
+	size_list.sort_unstable_by(|left, right| right.cmp(left));
+	size_list.dedup();
+	size_list.into_iter().map(|(width, height, refresh_rate)| MonitorMode { width, height, refresh_rate: f64::from(refresh_rate) / 1000.0 }).collect()
+}
+
+//==============================================================================
+/// 다른 창으로 넘어가면 배타 전체 화면을 잠시 돌려놓기. (윈도우, 모니터를 원래 해상도로 돌리고 창을 접는다)
+/// - winit 의 배타 전체 화면 창은 늘 맨 위라, 두지 않으면 넘어간 창이 가려지고 바꾼 해상도도 그대로 남는다.
+//==============================================================================
+#[cfg(target_os = "windows")]
+fn suspend_exclusive_fullscreen(window: &Window) {
+	if let Some(winit::window::Fullscreen::Exclusive(video_mode)) = window.fullscreen() {
+		SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| *suspended.borrow_mut() = Some(video_mode));
+		set_window_fullscreen(window, None);
+		window.set_minimized(true);
+	}
+}
+
+//==============================================================================
+/// 돌아오면 배타 전체 화면을 다시 걸기. (윈도우, 창이 펴지고 포커스가 있을 때만. 그사이 모니터가 그 해상도를 받지 않게 됐으면 창으로 둔다)
+//==============================================================================
+#[cfg(target_os = "windows")]
+fn resume_exclusive_fullscreen(window: &Window) {
+	if !is_exclusive_fullscreen_suspended() || !window.has_focus() || window.is_minimized().unwrap_or(false) {
+		return;
+	}
+	let video_mode = SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| suspended.borrow_mut().take());
+	if let Some(video_mode) = video_mode.filter(is_video_mode_accepted) {
+		set_window_fullscreen(window, Some(winit::window::Fullscreen::Exclusive(video_mode)));
+	}
 }
 
 //==============================================================================
@@ -1377,12 +1769,11 @@ pub fn set_window_size(platform_window: Option<&PlatformWindow>, width: u32, hei
 /// (너비, 높이). 창이 없거나 모니터를 모르면 None.
 //==============================================================================
 pub fn read_monitor_size(platform_window: Option<&PlatformWindow>) -> Option<(u32, u32)> {
-	let monitor = platform_window?.current_monitor()?;
-	let monitor_size = monitor.size();
-	if monitor_size.width == 0 || monitor_size.height == 0 {
+	let (width, height, _) = read_current_monitor_mode(platform_window?)?;
+	if width == 0 || height == 0 {
 		return None;
 	}
-	Some((monitor_size.width, monitor_size.height))
+	Some((width, height))
 }
 
 //==============================================================================
@@ -1402,7 +1793,20 @@ pub fn request_asset_bytes(asset_location: String, load_handle: AssetLoadHandle,
 }
 
 //==============================================================================
-/// 창과 GL 상태.
+/// 창에 화면을 내는 길.
+//==============================================================================
+enum WindowOutput {
+	/// OpenGL 의 서피스와 컨텍스트. (엔진이 프레임 끝에 swap_buffers 를 부른다)
+	OpenGl { surface: Surface<WindowSurface>, context: PossiblyCurrentContext },
+	/// 끼운 장치가 스스로 낸다. (지을 때 창에 붙고, begin_frame 이 받은 크기로 화면 판을 맞추고, end_frame 에서 넘긴다)
+	Device {
+		/// 바라는 화면의 표본 수. (창을 연 때의 값, 잃은 장치를 다시 지을 때도 이것이다)
+		sample_count: u32,
+	},
+}
+
+//==============================================================================
+/// 창과 그 창에 화면을 내는 길.
 /// - 필드 차례대로 버린다. 웨이랜드 프레임 콜백 맞추개는 winit 창의 표면과 wl_display 를 빌려 쓰므로 창보다 먼저 버린다.
 //==============================================================================
 struct WindowState {
@@ -1410,8 +1814,16 @@ struct WindowState {
 	#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 	wayland_frame_pacer: Option<waylandframecallback::WaylandFramePacer>,
 	window: Rc<Window>,
-	surface: Surface<WindowSurface>,
-	context: PossiblyCurrentContext,
+	output: WindowOutput,
+}
+
+impl Drop for WindowState {
+	//==============================================================================
+	/// 버리기. (게임이 패닉으로 끝날 때도 배타 전체 화면이 바꾼 해상도를 돌려놓는다. X11 은 프로그램이 끝나도 그대로 둔다)
+	//==============================================================================
+	fn drop(&mut self) {
+		leave_exclusive_fullscreen(&self.window);
+	}
 }
 
 //==============================================================================
@@ -1464,8 +1876,7 @@ impl DesktopApplication {
 					window_state.window.focus_window();
 				}
 				if self.engine_runner.get_graphic().is_none() {
-					let preserve_drawing_buffer = self.engine_runner.engine.get_engine_configuration().preserve_drawing_buffer;
-					let graphic = create_graphic(&window_state.context.display(), preserve_drawing_buffer, self.engine_runner.engine.get_color_space())?;
+					let graphic = create_graphic(&window_state.output, &window_state.window, self.engine_runner.engine)?;
 					self.engine_runner.attach_graphic(graphic);
 				}
 				window_state
@@ -1519,8 +1930,9 @@ impl DesktopApplication {
 		};
 		let physical_size = window_state.window.inner_size();
 		let scale_factor = window_state.window.scale_factor();
-		if let (Some(width), Some(height)) = (NonZeroU32::new(physical_size.width), NonZeroU32::new(physical_size.height)) {
-			window_state.surface.resize(&window_state.context, width, height);
+		// 끼운 장치는 다음 begin_frame 이 받은 크기로 화면 판을 맞춘다.
+		if let (WindowOutput::OpenGl { surface, context }, Some(width), Some(height)) = (&window_state.output, NonZeroU32::new(physical_size.width), NonZeroU32::new(physical_size.height)) {
+			surface.resize(context, width, height);
 		}
 		self.native_frame.resize(&mut self.engine_runner, physical_size.width, physical_size.height, scale_factor, self.virtual_keyboard_inset);
 	}
@@ -1545,13 +1957,14 @@ impl DesktopApplication {
 
 	//==============================================================================
 	/// 웨이랜드 프레임 콜백으로 본 가려짐 알리기. (크롬 리눅스 웨이랜드처럼 보낸 콜백이 3 초 넘게 오지 않으면 가려짐, 찍기 모드는 받지 않는다)
+	/// - 끼운 장치의 창에서는 보지 않는다. 장치가 넘기지 않은 프레임에는 콜백이 실리지 않아, 보이는 창도 가려진 것으로 읽힌다.
 	//==============================================================================
 	#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 	fn update_frame_callback_occlusion(&mut self) {
 		if self.is_window_hidden {
 			return;
 		}
-		let is_frame_callback_occluded = match self.window_state.as_mut().and_then(|window_state| window_state.wayland_frame_pacer.as_mut()) {
+		let is_frame_callback_occluded = match self.window_state.as_mut().filter(|window_state| matches!(window_state.output, WindowOutput::OpenGl { .. })).and_then(|window_state| window_state.wayland_frame_pacer.as_mut()) {
 			Some(wayland_frame_pacer) => {
 				wayland_frame_pacer.is_occluded()
 			}
@@ -1681,6 +2094,21 @@ impl DesktopApplication {
 	}
 
 	//==============================================================================
+	/// 잃은 그래픽 장치를 같은 창으로 되살리기. (잃지 않았으면 하는 일이 없다, 끝내 되지 않으면 까닭을 담아 게임을 끝낸다)
+	//==============================================================================
+	fn recover_graphics_device(&mut self) {
+		let Some(window_state) = &self.window_state else {
+			return;
+		};
+		let engine = self.engine_runner.engine;
+		if let Err(error) = self.native_frame.recover_device(&self.engine_runner, || create_device(&window_state.output, &window_state.window, engine)) {
+			eprintln!("Engine: {}", error);
+			self.fatal_error = Some(error);
+			engine.exit_application();
+		}
+	}
+
+	//==============================================================================
 	/// 한 프레임 돌고 화면 넘기기.
 	//==============================================================================
 	fn update_frame(&mut self) {
@@ -1700,26 +2128,46 @@ impl DesktopApplication {
 		if self.native_frame.take_resize_request(self.engine_runner.engine) {
 			self.resize();
 		}
+		self.recover_graphics_device();
+		if let Some(window_state) = &self.window_state {
+			let window_size = window_state.window.inner_size();
+			self.native_frame.begin_device_frame(&self.engine_runner, window_size.width, window_size.height);
+		}
 		self.native_frame.update_engine(&mut self.engine_runner);
 		if let Some(window_state) = &self.window_state {
 			let window_size = window_state.window.inner_size();
 			self.native_frame.present_render_scaled(&self.engine_runner, window_size.width, window_size.height);
 		}
-		#[cfg(target_os = "windows")]
-		self.update_virtual_keyboard();
 		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 		let use_vertical_sync = self.engine_runner.engine.get_engine_configuration().use_vertical_sync;
+		// 끼운 장치는 프레임을 닫으면서 넘긴다. 프레임 콜백은 그 앞에 부탁해야 넘기는 것에 실리고, 기다리는 것은 넘긴 뒤에 한다.
+		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+		let is_device_window = self.window_state.as_ref().is_some_and(|window_state| matches!(window_state.output, WindowOutput::Device { .. }));
+		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+		if let Some(wayland_frame_pacer) = self.window_state.as_mut().and_then(|window_state| window_state.wayland_frame_pacer.as_mut()).filter(|_| is_device_window) {
+			wayland_frame_pacer.prepare_swap(false);
+		}
+		self.native_frame.end_device_frame(&self.engine_runner);
+		#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+		if let Some(wayland_frame_pacer) = self.window_state.as_mut().and_then(|window_state| window_state.wayland_frame_pacer.as_mut()).filter(|_| is_device_window) {
+			wayland_frame_pacer.finish_swap();
+			wayland_frame_pacer.wait_swap(use_vertical_sync);
+		}
+		#[cfg(target_os = "windows")]
+		self.update_virtual_keyboard();
 		if let Some(window_state) = &mut self.window_state {
 			self.text_input_state.apply_active_field(&window_state.window, self.engine_runner.engine.get_input_manager().get_text_input());
 			#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-			if let Some(wayland_frame_pacer) = &mut window_state.wayland_frame_pacer {
+			if let Some(wayland_frame_pacer) = window_state.wayland_frame_pacer.as_mut().filter(|_| !is_device_window) {
 				wayland_frame_pacer.prepare_swap(use_vertical_sync);
 			}
-			if let Err(error) = window_state.surface.swap_buffers(&window_state.context) {
-				eprintln!("Engine: 화면 넘기기 실패: {}", error);
+			if let WindowOutput::OpenGl { surface, context } = &window_state.output {
+				if let Err(error) = surface.swap_buffers(context) {
+					eprintln!("Engine: 화면 넘기기 실패: {}", error);
+				}
 			}
 			#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-			if let Some(wayland_frame_pacer) = &mut window_state.wayland_frame_pacer {
+			if let Some(wayland_frame_pacer) = window_state.wayland_frame_pacer.as_mut().filter(|_| !is_device_window) {
 				wayland_frame_pacer.finish_swap();
 			}
 		}
@@ -1841,6 +2289,10 @@ impl ApplicationHandler for DesktopApplication {
 				self.is_minimized = physical_size.width == 0 || physical_size.height == 0 || is_window_minimized;
 				self.update_page_visibility();
 				self.resize();
+				#[cfg(target_os = "windows")]
+				if let Some(window_state) = &self.window_state {
+					resume_exclusive_fullscreen(&window_state.window);
+				}
 				// 전체 화면이 바뀌면 창 크기도 바뀌어 여기로 온다. (맥 초록 단추처럼 운영체제가 바꾼 것도) 실제 상태를 읽어 바뀌었으면 알린다.
 				if let Some(window_mode) = get_window_mode(self.window_state.as_ref().map(|window_state| &window_state.window)) {
 					self.engine_runner.engine.update_window_mode(window_mode);
@@ -1855,6 +2307,15 @@ impl ApplicationHandler for DesktopApplication {
 					self.native_frame.release_pressed_input(self.engine_runner.engine);
 					// 브라우저처럼 포인터 잠금도 푼다. (포커스가 돌아와도 저절로 다시 잠그지 않는다)
 					self.release_pointer_lock();
+				}
+				#[cfg(target_os = "windows")]
+				if let Some(window_state) = &self.window_state {
+					if is_focused {
+						resume_exclusive_fullscreen(&window_state.window);
+					}
+					else {
+						suspend_exclusive_fullscreen(&window_state.window);
+					}
 				}
 				let page_event = if is_focused {
 					PageEvent::Focused
@@ -1981,13 +2442,15 @@ impl ApplicationHandler for DesktopApplication {
 	}
 
 	//==============================================================================
-	/// 이벤트 루프가 끝남. (플랫폼 서비스를 끝내고, 잠근 포인터를 풀어 둔다, 맥의 잠금은 화면 전체 커서를 묶는다)
+	/// 이벤트 루프가 끝남. (플랫폼 서비스와 그래픽 장치가 뒤에서 하던 일을 끝내고, 잠근 포인터를 풀어 둔다, 맥의 잠금은 화면 전체 커서를 묶는다)
 	//==============================================================================
 	fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
 		self.engine_runner.engine.remove_platform_service();
+		self.native_frame.prepare_device_exit(&self.engine_runner);
 		if let Some(window_state) = &self.window_state {
 			let window = window_state.window.clone();
 			unlock_pointer(&window);
+			leave_exclusive_fullscreen(&window); // X11 은 프로그램이 끝나도 모니터의 해상도를 돌려놓지 않는다.
 		}
 	}
 
@@ -2016,7 +2479,7 @@ impl ApplicationHandler for DesktopApplication {
 				window_state.window.request_redraw();
 				return;
 			}
-			let refresh_rate_millihertz = window_state.window.current_monitor().and_then(|monitor| monitor.refresh_rate_millihertz()).unwrap_or(60000);
+			let refresh_rate_millihertz = read_current_monitor_mode(&window_state.window).map(|(_, _, refresh_rate)| refresh_rate).filter(|refresh_rate| *refresh_rate > 0).unwrap_or(60000);
 			maximum_frame_per_second = refresh_rate_millihertz as f64 / 1000.0;
 		}
 
@@ -2183,6 +2646,41 @@ pub(crate) fn read_language_tag_list() -> Vec<String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	//==============================================================================
+	/// 모니터의 해상도 목록이 차례대로이고, 고른 것에 맞는 것을 찾는지.
+	//==============================================================================
+	#[test]
+	fn monitor_modes_are_sorted_and_found() {
+		let mode_list = vec![(1280, 720, 60000, 32), (1920, 1080, 59940, 32), (1920, 1080, 144000, 16), (1920, 1080, 144000, 32), (1920, 1080, 60000, 32), (1920, 1200, 60000, 32)];
+		let sorted_list: Vec<_> = sort_monitor_modes(mode_list.clone()).into_iter().map(|monitor_mode| (monitor_mode.width, monitor_mode.height, monitor_mode.refresh_rate)).collect();
+		assert_eq!(sorted_list, [(1920, 1200, 60.0), (1920, 1080, 144.0), (1920, 1080, 60.0), (1920, 1080, 59.94), (1280, 720, 60.0)]);
+		let find = |width, height, refresh_rate| find_monitor_mode(&mode_list, MonitorMode { width, height, refresh_rate });
+		assert_eq!(find(1920, 1080, 60.0), Some(4));
+		assert_eq!(find(1920, 1080, 59.94), Some(1));
+		assert_eq!(find(1920, 1080, 0.0), Some(3));
+		assert_eq!(find(1920, 1080, 120.0), Some(3));
+		assert_eq!(find(1600, 900, 60.0), None);
+	}
+
+	//==============================================================================
+	/// 그래픽 장치의 이름: 없거나 opengl 이면 바로 부르고, 이름이 없고 맡긴 장치가 있으면 그것이고, 모르는 이름이면 받는 값을 말한다.
+	//==============================================================================
+	#[test]
+	fn graphics_device_names_are_checked() {
+		assert_eq!([None, Some(""), Some("opengl")].map(|name| read_device_choice(name, false)), [Ok(DeviceChoice::OpenGl), Ok(DeviceChoice::OpenGl), Ok(DeviceChoice::OpenGl)]);
+		assert_eq!([None, Some(""), Some("opengl")].map(|name| read_device_choice(name, true)), [Ok(DeviceChoice::Installed), Ok(DeviceChoice::Installed), Ok(DeviceChoice::OpenGl)]);
+		for is_installed in [false, true] {
+			assert_eq!(read_device_choice(Some("opengl-explicit"), is_installed), Ok(DeviceChoice::ExplicitOpenGl));
+			assert_eq!(read_device_choice(Some("null"), is_installed), Ok(DeviceChoice::Null));
+		}
+		// 셰이더를 적을 때는 OpenGL 만 끼운 길로 옮긴다.
+		for device_choice in [DeviceChoice::OpenGl, DeviceChoice::ExplicitOpenGl, DeviceChoice::Null, DeviceChoice::Installed] {
+			assert_eq!(read_recorded_choice(device_choice, false), device_choice);
+			assert_eq!(read_recorded_choice(device_choice, true), if device_choice == DeviceChoice::OpenGl { DeviceChoice::ExplicitOpenGl } else { device_choice });
+		}
+		assert_eq!(read_device_choice(Some("metal"), true), Err(String::from("VANILLA_GRAPHICS_DEVICE 의 값 'metal' 을 모릅니다. 받는 값은 opengl, opengl-explicit, null 입니다.")));
+	}
 
 	//==============================================================================
 	/// 포인터 잠금 걸기: 보이는 창이 포커스를 쥐었을 때만 건다. 숨긴 창은 포커스를 쥐어도, 운영체제가 숨었다고 알리면 엔진이 보였어도 걸지 않는다.

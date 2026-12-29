@@ -32,6 +32,7 @@ use crate::core::asset::AssetLoadHandle;
 use crate::core::compressedtexture::{is_two_channel_texture, CompressedTexture};
 use crate::core::engine::Engine;
 use crate::core::graphic::GlTexture;
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureUsage, WrapMode};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::core::gluniform::GlUniformF64;
 use crate::graphics3d::legacylitmaterial::LegacyLitState;
@@ -42,7 +43,7 @@ use crate::graphics3d::meshshaders::{read_lit_mesh_shader, read_skin_mesh_shader
 use crate::graphics3d::shader::Shader;
 use crate::graphics3d::skinmaterial::SkinValues;
 use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonMaterialChunks};
-use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
+use crate::graphics3d::texturequality::{create_quality_sampler, read_texture_level_count, read_texture_quality, TextureQualityTracker};
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::future::{Future, IntoFuture};
@@ -384,6 +385,8 @@ pub struct LitMaterial {
 	specular_texture: Cell<Option<GlTexture>>,
 	opacity_texture: Cell<Option<GlTexture>>,
 	extra_texture_bindings: RefCell<Vec<(String, u32, Option<GlTexture>)>>,
+	/// 재질 바탕의 바뀜 번호와, 그때 켜져 있던 텍스처 키워드의 비트. (그리기마다 이름으로 묻지 않으려고, read_mesh_texture_list 의 차례)
+	texture_keyword_memo: Cell<Option<(u32, u8)>>,
 	subsurface_factor: Cell<f64>,
 	/// 이 머티리얼이 지은 기본 슬롯 텍스처. (destroy 가 지운다, create_instance 로 갈라진 사본과 set_*_texture 로 준 것은 빌려 쓴다)
 	owned_texture_list: RefCell<Vec<GlTexture>>,
@@ -502,10 +505,11 @@ impl Default for LitMaterialOptions {
 }
 
 //==============================================================================
-/// 지은 텍스처와 그 값. (GPU 바이트 수, 밉 단계 수, 텍스처마다 준 이방성, 올릴 때 건 품질 값의 바뀜 차례 번호)
+/// 지은 텍스처와 그 값. (품질을 걸기 전의 샘플러, GPU 바이트 수, 밉 단계 수, 텍스처마다 준 이방성, 올릴 때 건 품질 값의 바뀜 차례 번호)
 //==============================================================================
 struct TextureCreation {
 	texture: GlTexture,
+	sampler: SamplerDescriptor,
 	byte_count: usize,
 	level_count: u32,
 	requested_anisotropy: f64,
@@ -602,6 +606,7 @@ impl LitMaterial {
 			specular_texture: Cell::new(None),
 			opacity_texture: Cell::new(None),
 			extra_texture_bindings: RefCell::new(Vec::new()),
+			texture_keyword_memo: Cell::new(None),
 			subsurface_factor: Cell::new(1.0),
 			owned_texture_list: RefCell::new(Vec::new()),
 			is_fallback_textured: Cell::new(false),
@@ -854,7 +859,7 @@ impl LitMaterial {
 		self.texture_byte_count += texture_creation.byte_count;
 		self.owned_texture_list.borrow_mut().push(texture_creation.texture);
 		if texture_creation.level_count > 1 {
-			self.texture_quality_tracker.borrow().add(texture_creation.texture, texture_creation.requested_anisotropy, texture_creation.level_count, texture_creation.quality_change_serial);
+			self.texture_quality_tracker.borrow().add(texture_creation.texture, texture_creation.sampler, texture_creation.requested_anisotropy, texture_creation.level_count, texture_creation.quality_change_serial);
 		}
 		Ok(texture_creation.texture)
 	}
@@ -870,12 +875,13 @@ impl LitMaterial {
 				image_description
 			}
 			_ => {
-				return unsafe {
-					let texture = crate::core::glstatecache::create_texture(gl)?;
-					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-					gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, 1, 1, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&fallback_color)));
-					Ok(TextureCreation { texture, byte_count: 4, level_count: 1, requested_anisotropy: 0.0, quality_change_serial: None })
-				};
+				// 텍셀이 하나라 어떻게 거르든 같다. (GL 이 새 텍스처에 주는 처음 값)
+				let sampler = SamplerDescriptor { is_minify_linear: false, ..SamplerDescriptor::new(true, MipmapFilter::Linear, WrapMode::Repeat) };
+				let texture = gl.create_device_texture(&TextureDescriptor {
+					initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&fallback_color] }),
+					..TextureDescriptor::new_plane("LitMaterialColor", TextureFormat::Rgba8Unorm, [1, 1], sampler)
+				})?;
+				return Ok(TextureCreation { texture, sampler, byte_count: 4, level_count: 1, requested_anisotropy: 0.0, quality_change_serial: None });
 			}
 		};
 
@@ -898,28 +904,31 @@ impl LitMaterial {
 		if image_description.flip_y {
 			flip_pixel_rows(&mut pixels, width as usize, height as usize);
 		}
-		let internal_format = if image_description.is_color_data {
-			glow::SRGB8_ALPHA8
+		let format = if image_description.is_color_data {
+			TextureFormat::Rgba8UnormSrgb
 		}
 		else {
-			glow::RGBA8
+			TextureFormat::Rgba8Unorm
 		};
+		let level_count = read_texture_level_count(width, height);
+		let sampler = SamplerDescriptor::new(true, MipmapFilter::Linear, WrapMode::Repeat);
 		unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl)?;
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 4);
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, width as i32, height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels)));
-			gl.generate_mipmap(glow::TEXTURE_2D);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
-			let requested_anisotropy = if image_description.anisotropy > 0.0 { image_description.anisotropy } else { 0.0 };
-			let level_count = read_texture_level_count(width, height);
-			let texture_quality = read_texture_quality();
-			apply_bound_texture_quality(gl, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit, false);
-			Ok(TextureCreation { texture, byte_count: compute_mipmap_byte_count(width, height), level_count, requested_anisotropy, quality_change_serial: texture_quality.change_serial })
 		}
+		let texture = gl.create_device_texture(&TextureDescriptor {
+			level_count,
+			usage: TextureUsage { is_sampled: true, is_mipmap_generated: true, ..TextureUsage::default() },
+			initial_data: Some(TextureData { format, image_list: &[&pixels] }),
+			..TextureDescriptor::new_plane("LitMaterial", format, [width, height], sampler)
+		})?;
+		gl.generate_device_texture_mipmap(texture);
+		let requested_anisotropy = if image_description.anisotropy > 0.0 { image_description.anisotropy } else { 0.0 };
+		let texture_quality = read_texture_quality();
+		let quality_sampler = create_quality_sampler(sampler, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit);
+		if quality_sampler != sampler {
+			gl.set_device_texture_sampler(texture, &quality_sampler);
+		}
+		Ok(TextureCreation { texture, sampler, byte_count: compute_mipmap_byte_count(width, height), level_count, requested_anisotropy, quality_change_serial: texture_quality.change_serial })
 	}
 
 	//==============================================================================
@@ -934,23 +943,11 @@ impl LitMaterial {
 		let level_count = compressed_texture.get_level_count() as u32;
 		let requested_anisotropy = if image_description.anisotropy > 0.0 { image_description.anisotropy } else { 0.0 };
 		let texture_quality = read_texture_quality();
-		unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl)?;
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			if let Err(error_message) = compressed_texture.upload_to_bound_texture(gl, image_description.is_color_data) {
-				crate::core::glstatecache::delete_texture(gl, texture);
-				return Err(error_message);
-			}
-			let minify_filter = if level_count > 1 { glow::LINEAR_MIPMAP_LINEAR } else { glow::LINEAR };
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, minify_filter as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
-			if level_count > 1 {
-				apply_bound_texture_quality(gl, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit, false);
-			}
-			Ok(TextureCreation { texture, byte_count: compressed_texture.get_byte_count(), level_count, requested_anisotropy, quality_change_serial: texture_quality.change_serial })
-		}
+		// 밉맵을 짓지 않으므로 품질까지 건 샘플러로 바로 짓는다.
+		let sampler = compressed_texture.limit_sampler(SamplerDescriptor::new(true, if level_count > 1 { MipmapFilter::Linear } else { MipmapFilter::None }, WrapMode::Repeat));
+		let quality_sampler = if level_count > 1 { create_quality_sampler(sampler, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit) } else { sampler };
+		let texture = compressed_texture.create_texture(gl, image_description.is_color_data, quality_sampler)?;
+		Ok(TextureCreation { texture, sampler, byte_count: compressed_texture.get_byte_count(), level_count, requested_anisotropy, quality_change_serial: texture_quality.change_serial })
 	}
 
 	//==============================================================================
@@ -1762,24 +1759,18 @@ impl LitMaterial {
 	//==============================================================================
 	pub fn destroy(&self, gl: &GlContext) {
 		if let Some((white_texture, normal_texture)) = self.fallback_textures.take() {
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, white_texture);
-				crate::core::glstatecache::delete_texture(gl, normal_texture);
-			}
+			gl.delete_device_texture(white_texture);
+			gl.delete_device_texture(normal_texture);
 		}
 		if let Some(black_texture) = self.legacy_black_texture.take() {
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, black_texture);
-			}
+			gl.delete_device_texture(black_texture);
 		}
 		let owned_texture_list = self.owned_texture_list.take();
 		if owned_texture_list.is_empty() {
 			return;
 		}
 		for texture in owned_texture_list {
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, texture);
-			}
+			gl.delete_device_texture(texture);
 		}
 		self.texture_quality_tracker.borrow().clear();
 	}
@@ -1875,7 +1866,18 @@ impl MeshMaterial for LitMaterial {
 			("specularTexture", "specularTexture", self.specular_texture.get()),
 			("opacityTexture", "opacityTexture", self.opacity_texture.get()),
 		];
-		let mut texture_list: Vec<(Cow<'static, str>, Option<GlTexture>)> = slot_list.into_iter().filter(|(keyword, _, _)| self.material_base.is_keyword_enabled(keyword)).map(|(_, uniform_name, texture)| (Cow::Borrowed(uniform_name), texture)).collect();
+		let version = self.material_base.get_version();
+		let keyword_mask = match self.texture_keyword_memo.get() {
+			Some((memo_version, keyword_mask)) if memo_version == version => {
+				keyword_mask
+			}
+			_ => {
+				let keyword_mask = slot_list.iter().enumerate().fold(0u8, |mask, (index, (keyword, _, _))| mask | u8::from(self.material_base.is_keyword_enabled(keyword)) << index);
+				self.texture_keyword_memo.set(Some((version, keyword_mask)));
+				keyword_mask
+			}
+		};
+		let mut texture_list: Vec<(Cow<'static, str>, Option<GlTexture>)> = slot_list.into_iter().enumerate().filter(|(index, _)| keyword_mask & 1 << index != 0).map(|(_, (_, uniform_name, texture))| (Cow::Borrowed(uniform_name), texture)).collect();
 		texture_list.extend(self.extra_texture_bindings.borrow().iter().map(|(uniform_name, _, texture)| (Cow::Owned(uniform_name.clone()), *texture)));
 		match &self.skin_values {
 			Some(skin_values) => {
@@ -2075,14 +2077,14 @@ mod tests {
 	fn failed_description_deletes_created_textures() {
 		use crate::core::imagetexturecache::fake_gl::{self, FakeGlObject};
 		let gl = fake_gl::create_context();
-		let shader_program = Rc::new(ShaderProgram::new(GlContext::from_context(&gl), "", "").expect("shader program"));
+		let shader_program = Rc::new(ShaderProgram::new(&gl, "", "").expect("shader program"));
 		let mut description = LitMaterial::create_default_description();
 		description.metallic_roughness_image = Some(LitMaterial::create_image_description(vec![1, 2, 3], None, None));
-		assert!(LitMaterial::create_from_description(GlContext::from_context(&gl), shader_program.clone(), &description).is_err());
+		assert!(LitMaterial::create_from_description(&gl, shader_program.clone(), &description).is_err());
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Texture), 0);
-		let material = LitMaterial::create_from_description(GlContext::from_context(&gl), shader_program, &LitMaterial::create_default_description()).expect("material");
+		let material = LitMaterial::create_from_description(&gl, shader_program, &LitMaterial::create_default_description()).expect("material");
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Texture), 8);
-		material.destroy(GlContext::from_context(&gl));
+		material.destroy(&gl);
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Texture), 0);
 	}
 }

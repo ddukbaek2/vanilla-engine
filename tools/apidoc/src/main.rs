@@ -11,6 +11,7 @@
 //! - counterpart 는 docs/api/counterpart.<판>.json 의 짝(vanilla.js 의 같은 항목)이다. `--counterpart <vanilla.js 의 docs/api/<판>.json>` 으로 그 표를 다시 짓는다.
 //! - 초안 모듈(이름이 experimental 이거나 experimental/ 로 시작하는 것)은 자료와 짝 표에 넣지 않는다. 초안을 가리키는 짝도 뺀다.
 //!   밖에서 닿지 않는 모듈의 아이템을 초안 모듈에서만 다시 내보냈으면 그것도 초안이다. (split_draft_modules)
+//! - `#[doc(hidden)]` 을 단 모듈과 아이템(함수, 상수, 타입)은 밖에 열지 않은 자리라 자료에 넣지 않는다. (멤버 하나에 단 것은 그대로 넣는다)
 //!   `--check`(초안은 메모리에서 지어 따로 본다), `--gaps`, `--missing`, doctest 는 초안도 본다.
 //! - 사용:
 //!   ```text
@@ -312,6 +313,37 @@ fn has_test_configuration(attributes: &[syn::Attribute]) -> bool {
 		}
 		false
 	})
+}
+
+//==============================================================================
+/// `#[doc(hidden)]` 이 붙었는지.
+//==============================================================================
+fn is_document_hidden(attributes: &[syn::Attribute]) -> bool {
+	attributes.iter().any(|attribute| {
+		if !attribute.path().is_ident("doc") {
+			return false;
+		}
+		if let syn::Meta::List(list) = &attribute.meta {
+			return list.tokens.to_string().trim() == "hidden";
+		}
+		false
+	})
+}
+
+//==============================================================================
+/// 자료에 드는 아이템의 속성. (그 밖의 아이템이면 빈 목록)
+//==============================================================================
+fn read_item_attributes(item: &syn::Item) -> &[syn::Attribute] {
+	match item {
+		syn::Item::Mod(item) => &item.attrs,
+		syn::Item::Struct(item) => &item.attrs,
+		syn::Item::Enum(item) => &item.attrs,
+		syn::Item::Trait(item) => &item.attrs,
+		syn::Item::Type(item) => &item.attrs,
+		syn::Item::Fn(item) => &item.attrs,
+		syn::Item::Const(item) => &item.attrs,
+		_ => &[],
+	}
 }
 
 //==============================================================================
@@ -955,6 +987,10 @@ impl Collector {
 	//==============================================================================
 	fn process_items(&mut self, items: &[syn::Item], module_index: usize, module_name: &str, child_directory: &Path, is_reachable: bool, source: &str) {
 		for item in items {
+			// 문서에서 숨긴 모듈과 아이템(#[doc(hidden)])은 밖에 열지 않은 자리라 읽지 않는다.
+			if is_document_hidden(read_item_attributes(item)) {
+				continue;
+			}
 			match item {
 				syn::Item::Mod(item_module) => {
 					if has_test_configuration(&item_module.attrs) {

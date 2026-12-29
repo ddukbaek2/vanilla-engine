@@ -7,7 +7,7 @@
 //==============================================================================
 use super::animationclip3d::AnimationClip3D;
 use crate::animation::animator::Animator;
-use crate::experimental::jsmath::{js_max, js_min};
+use crate::base::jsmath::{js_max, js_min};
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::rc::Rc;

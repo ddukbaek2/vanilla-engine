@@ -1,6 +1,6 @@
 [package]
 name = "vanilla-engine-apidoc"
-version = "0.4.4"
+version = "0.4.5"
 description = "vanilla-engine 의 API 문서 자료 뽑기. 엔진 소스의 문서 주석에서 docs/api/<판>.json 을 쓴다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다)
@@ -30,5 +30,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 [dev-dependencies]
 # 가이드 코드 칸이 엔진을 vanilla 로 쓴다.
 vanilla-engine = { path = "../.." }
+# 가이드의 시작 파일이 그 운영체제의 그래픽 API 를 고르는 한 줄(vanilla_nativegraphics::install)을 부른다.
+vanilla-engine-nativegraphics = { path = "../../backends/native" }
 # 가이드 3D 장의 코드 칸이 GL 상태를 glow 로 직접 건다. (엔진이 쓰는 같은 판)
 glow = "0.18"

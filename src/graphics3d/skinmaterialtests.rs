@@ -31,17 +31,17 @@ const SUN_DIRECTION: [f64; 3] = [-0.4, -1.0, -0.3];
 //==============================================================================
 /// 창 없는 컨텍스트. (전역 GL 상태 셈에 붙인다)
 //==============================================================================
-fn create_context() -> Rc<glow::Context> {
+fn create_context() -> Rc<GlContext> {
 	let glow_context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트를 짓지 못함");
-	let _ = crate::core::glstatecache::attach(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
 	glow_context
 }
 
 //==============================================================================
 /// GL 오류가 없는지.
 //==============================================================================
-fn assert_no_gl_error(glow_context: &glow::Context) {
-	assert_eq!(unsafe { glow::HasContext::get_error(glow_context) }, 0, "GL 오류 없음");
+fn assert_no_gl_error(gl: &GlContext) {
+	assert_eq!(unsafe { gl.get_error() }, 0, "GL 오류 없음");
 }
 
 //==============================================================================
@@ -224,7 +224,7 @@ fn compute_skin_sun(sun_direction: [f64; 3], roughness_minimum: f64, is_energy_n
 #[test]
 fn skin_material_sun_matches_formula() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = Target::new(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	renderer.set_hdr_output(true);
@@ -248,7 +248,7 @@ fn skin_material_sun_matches_formula() {
 		}
 	}
 	eprintln!("피부의 해 가장 큰 상대 차이 {:.5}", worst_difference);
-	assert_no_gl_error(&glow_context);
+	assert_no_gl_error(gl);
 }
 
 //==============================================================================
@@ -257,7 +257,7 @@ fn skin_material_sun_matches_formula() {
 #[test]
 fn skin_material_receives_same_shadow_and_point_light() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = Target::new(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	renderer.set_hdr_output(true);
@@ -299,7 +299,7 @@ fn skin_material_receives_same_shadow_and_point_light() {
 		assert_eq!(skin_value > 0.0, lit_value > 0.0, "점광이 닿는 끝이 같다 (x {}, 피부 {}, Lit {})", x, skin_value, lit_value);
 		assert_eq!(skin_value > 0.0, x <= 1.38, "range 안에만 닿는다 (x {}, {})", x, skin_value);
 	}
-	assert_no_gl_error(&glow_context);
+	assert_no_gl_error(gl);
 }
 
 //==============================================================================
@@ -308,7 +308,7 @@ fn skin_material_receives_same_shadow_and_point_light() {
 #[test]
 fn skin_material_receives_even_ambient_and_fog() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = Target::new(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	renderer.set_hdr_output(true);
@@ -332,7 +332,7 @@ fn skin_material_receives_even_ambient_and_fog() {
 	renderer.end_frame(gl);
 	let fog_color = read_pixel(&read_float_pixels(gl, &target.render_target), 0.0, 0.0);
 	assert!((0..3).all(|channel| (fog_color[channel] - [0.2, 0.4, 0.6][channel]).abs() < 0.002), "안개 끝 거리를 넘으면 안개 색 {:?}", fog_color);
-	assert_no_gl_error(&glow_context);
+	assert_no_gl_error(gl);
 }
 
 //==============================================================================
@@ -341,7 +341,7 @@ fn skin_material_receives_even_ambient_and_fog() {
 #[test]
 fn skin_material_hair_cutout_fringe_and_sway() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = Target::new(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	renderer.set_hdr_output(true);
@@ -392,7 +392,7 @@ fn skin_material_hair_cutout_fringe_and_sway() {
 	assert_eq!(hair_material.read_mesh_alpha_cutoff(), 0.5, "머리카락의 처음 문턱");
 	assert!(create_skin([1.0; 3]).get_fringe_material().is_none(), "옅은 가장자리 재질은 머리카락만");
 	assert_eq!(hair_material.get_fringe_material().unwrap().get_material_base().get_id(), hair_material.get_fringe_material().unwrap().get_material_base().get_id(), "옅은 가장자리 재질 하나를 다시 쓴다");
-	assert_no_gl_error(&glow_context);
+	assert_no_gl_error(gl);
 }
 
 //==============================================================================
@@ -401,7 +401,7 @@ fn skin_material_hair_cutout_fringe_and_sway() {
 #[test]
 fn skin_material_eye_and_overlays() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let target = Target::new(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	renderer.set_hdr_output(true);
@@ -425,7 +425,7 @@ fn skin_material_eye_and_overlays() {
 	assert!((0..3).all(|channel| (occlusion[channel] - base[channel] * 0.6).abs() < 0.01), "차폐가 바탕을 짙기 0.4 만큼 어둡게 한다 {:?} {:?}", base, occlusion);
 	assert!((0..3).all(|channel| fluid[channel] >= base[channel]) && fluid[0] > base[0], "유체는 더하기만 한다 {:?} {:?}", base, fluid);
 	assert!(!occlusion_material.get_material_base().get_casts_shadow() && !fluid_material.get_material_base().get_casts_shadow(), "차폐와 유체는 그림자를 드리우지 않는다");
-	assert_no_gl_error(&glow_context);
+	assert_no_gl_error(gl);
 }
 
 //==============================================================================
@@ -434,7 +434,7 @@ fn skin_material_eye_and_overlays() {
 #[test]
 fn skin_material_subsurface_scattering() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	renderer.set_hdr_output(true);
 	let sphere_mesh = build_mesh(gl, &renderer, &create_sphere_geometry(1.0, 64, 48, std::f64::consts::PI), &Matrix4::create_identity(), "#ffffff", false);
@@ -505,7 +505,7 @@ fn skin_material_subsurface_scattering() {
 	ldr_post_process.set_subsurface_scattering(&enabled);
 	assert!(!ldr_post_process.is_subsurface_scattering_enabled(), "실수 색이 아닌 씬 판에서는 그리지 않는다");
 	ldr_post_process.destroy(gl);
-	assert_no_gl_error(&glow_context);
+	assert_no_gl_error(gl);
 }
 
 //==============================================================================
@@ -514,7 +514,7 @@ fn skin_material_subsurface_scattering() {
 #[test]
 fn skin_material_prewarm_builds_every_program() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let shadow_map = create_shadow_map(gl);
 	let output = RenderTarget::new(gl, WIDTH as i32, HEIGHT as i32, false, None).expect("출력 판");
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
@@ -543,7 +543,7 @@ fn skin_material_prewarm_builds_every_program() {
 	queue.draw(gl, &mut renderer, &camera);
 	queue.end_post_process(gl, &mut renderer, output.get_framebuffer(), [0, 0, WIDTH as i32, HEIGHT as i32]);
 	assert_eq!(BUILT_SOURCE_LOG.with(|log| log.borrow().len()), 0, "미리 지은 뒤 첫 프레임은 프로그램을 짓지 않는다");
-	assert_no_gl_error(&glow_context);
+	assert_no_gl_error(gl);
 }
 
 //==============================================================================
@@ -584,7 +584,7 @@ fn skin_material_copies_and_converts() {
 #[test]
 fn human_skin_renderer_reads_skin_material() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let texture_renderer = ToonRenderer::new(gl).expect("텍스처를 짓는 렌더러");
 	let mut skin_renderer = HumanSkinRenderer::new(gl).expect("사람 피부 렌더러");
 	let model_bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/assets/ancientmountain/fox.glb")).expect("여우 파일");
@@ -640,7 +640,7 @@ fn human_skin_renderer_reads_skin_material() {
 	assert_eq!(skin_renderer.get_material_shading_mode(hair_fox.get_lit_material()), SKIN_SHADING_FACIALHAIR, "등록하지 않은 SkinMaterial 은 그 재질의 부위로 그린다");
 	assert_eq!(skin_renderer.get_material_shading_mode(&fox_material), SKIN_SHADING_SKIN, "등록하지 않은 그 밖의 머티리얼은 피부다");
 	assert!(count_fox(&skin_pixels, &hair_pixels) > 500, "부위가 다르면 화면이 다르다");
-	assert_no_gl_error(&glow_context);
+	assert_no_gl_error(gl);
 }
 
 //==============================================================================
@@ -649,7 +649,7 @@ fn human_skin_renderer_reads_skin_material() {
 #[test]
 fn skin_material_dresses_skinned_model() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	renderer.set_hdr_output(true);
 	let target = Target::new(gl);
@@ -688,10 +688,10 @@ fn skin_material_dresses_skinned_model() {
 	material.apply_with_program(gl, &shader_program);
 	unsafe {
 		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-		assert_eq!(glow::HasContext::get_parameter_texture(&*glow_context, glow::TEXTURE_BINDING_2D), Some(base_texture), "바탕색 텍스처가 유닛 0 에 묶인 채다");
+		assert_eq!(glow::HasContext::get_parameter_texture(gl.read_opengl("raw"), glow::TEXTURE_BINDING_2D), Some(base_texture), "바탕색 텍스처가 유닛 0 에 묶인 채다");
 	}
 	material.destroy(gl);
-	assert_no_gl_error(&glow_context);
+	assert_no_gl_error(gl);
 }
 
 //==============================================================================
@@ -700,7 +700,7 @@ fn skin_material_dresses_skinned_model() {
 #[test]
 fn skin_material_overlay_shaders_link() {
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let skin_mesh_shader = crate::graphics3d::meshshaders::read_skin_mesh_shader();
 	let overlay_shader = crate::graphics3d::toon::toonrenderer::read_mesh_overlay_shader(&skin_mesh_shader).expect("덮어 그리는 셰이더");
 	for pass in [ShaderPass::FakeShadow, ShaderPass::HairShadow] {
@@ -711,7 +711,7 @@ fn skin_material_overlay_shaders_link() {
 			ShaderProgram::new(gl, &sources.vertex_shader, &sources.fragment_shader).expect("프로그램 링크");
 		}
 	}
-	assert_no_gl_error(&glow_context);
+	assert_no_gl_error(gl);
 }
 
 //==============================================================================
@@ -725,7 +725,7 @@ fn skin_material_mixed_scene_image() {
 	const IMAGE_WIDTH: u32 = 640;
 	const IMAGE_HEIGHT: u32 = 360;
 	let glow_context = create_context();
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
 	renderer.set_hdr_output(true);
 	let identity = Matrix4::create_identity();
@@ -771,7 +771,7 @@ fn skin_material_mixed_scene_image() {
 	image.pixels_mut().for_each(|pixel| pixel.0[3] = 255);
 	image.save(&image_path).expect("그림 쓰기");
 	eprintln!("그림: {}", image_path);
-	assert_no_gl_error(&glow_context);
+	assert_no_gl_error(gl);
 }
 
 //==============================================================================

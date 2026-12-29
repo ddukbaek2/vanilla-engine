@@ -9,12 +9,10 @@
 //!   어트리뷰트 위치는 ShaderProgram::create_with_attribute_locations 에 넘길 것과 같게 줘야 캐시에 걸린다.
 //==============================================================================
 use crate::core::glcontext::GlContext;
-
-use crate::core::graphic::{GlProgram, GlShader};
-use crate::core::shaderprogram::convert_to_desktop_source;
-
-/// 링크가 끝났는지 묻는 값. (KHR_parallel_shader_compile 의 COMPLETION_STATUS_KHR)
-const COMPLETION_STATUS: u32 = 0x91B1;
+use crate::core::graphic::GlProgram;
+use crate::core::graphicsdevice::ProgramDescriptor;
+use crate::core::reachableprogram;
+use crate::core::shaderprogram::describe_caller;
 
 /// 미리 링크할 소스 하나. (정점 셰이더, 조각 셰이더, 어트리뷰트 위치 목록)
 pub type ShaderWarmerSource<'a> = (&'a str, &'a str, &'a [(&'a str, u32)]);
@@ -58,7 +56,7 @@ pub type ShaderWarmerSource<'a> = (&'a str, &'a str, &'a [(&'a str, u32)]);
 //==============================================================================
 pub struct ShaderWarmer {
 	is_supported: bool,
-	pending_program_list: Vec<(GlProgram, GlShader, GlShader)>,
+	pending_program_list: Vec<GlProgram>,
 }
 
 impl ShaderWarmer {
@@ -72,42 +70,29 @@ impl ShaderWarmer {
 	/// # 돌려줌
 	/// 만든 워머. 확장이 없으면 아무것도 걸지 않아 is_finished 가 바로 true 다. (컴파일이나 링크가 틀려도 오류를 내지 않는다)
 	//==============================================================================
+	#[track_caller]
 	pub fn new(gl: &GlContext, program_source_list: &[ShaderWarmerSource]) -> ShaderWarmer {
-		let is_supported = gl.supported_extensions().iter().any(|extension_name| extension_name.contains("parallel_shader_compile"));
+		let caller = std::panic::Location::caller();
+		let is_supported = gl.get_limits().has_parallel_program_build;
+		// 뒤에서 짓지 못하는 기계에서는 아래에서 짓지 않지만, 다른 기계에서는 짓는다.
+		reachableprogram::note_once(("ShaderWarmer", program_source_list), |programs| {
+			for (index, (vertex_shader_source, fragment_shader_source, _)) in program_source_list.iter().enumerate() {
+				programs.add(&format!("{} [{}]", describe_caller(caller), index), vertex_shader_source, fragment_shader_source);
+			}
+		});
 		let mut shader_warmer = ShaderWarmer { is_supported, pending_program_list: Vec::new() };
 		if !is_supported {
 			return shader_warmer;
 		}
-		for (vertex_shader_source, fragment_shader_source, attribute_location_list) in program_source_list {
-			if let Some(pending_program) = ShaderWarmer::link_program(gl, vertex_shader_source, fragment_shader_source, attribute_location_list) {
-				shader_warmer.pending_program_list.push(pending_program);
+		for (index, (vertex_shader_source, fragment_shader_source, attribute_location_list)) in program_source_list.iter().enumerate() {
+			let name = format!("{} [{}]", describe_caller(caller), index);
+			// ShaderProgram 과 같은 차례로 컴파일하고 링크를 건다. 결과는 묻지 않아 지을 수 없는 것은 넘어간다.
+			let descriptor = ProgramDescriptor { label: &name, vertex_source: vertex_shader_source, fragment_source: fragment_shader_source, attribute_locations: attribute_location_list, uniform_blocks: &[], is_deferred: true };
+			if let Ok(program) = gl.create_device_program(&descriptor) {
+				shader_warmer.pending_program_list.push(program);
 			}
 		}
 		shader_warmer
-	}
-
-	//==============================================================================
-	/// 하나를 컴파일하고 링크 걸기. (ShaderProgram 과 같은 차례, 결과는 묻지 않는다)
-	//==============================================================================
-	fn link_program(gl: &GlContext, vertex_shader_source: &str, fragment_shader_source: &str, attribute_location_list: &[(&str, u32)]) -> Option<(GlProgram, GlShader, GlShader)> {
-		let desktop_vertex_shader_source = convert_to_desktop_source(vertex_shader_source);
-		let desktop_fragment_shader_source = convert_to_desktop_source(fragment_shader_source);
-		unsafe {
-			let vertex_shader = gl.create_shader(glow::VERTEX_SHADER).ok()?;
-			gl.shader_source(vertex_shader, &desktop_vertex_shader_source);
-			gl.compile_shader(vertex_shader);
-			let fragment_shader = gl.create_shader(glow::FRAGMENT_SHADER).ok()?;
-			gl.shader_source(fragment_shader, &desktop_fragment_shader_source);
-			gl.compile_shader(fragment_shader);
-			let program = crate::core::glstatecache::create_program(gl).ok()?;
-			gl.attach_shader(program, vertex_shader);
-			gl.attach_shader(program, fragment_shader);
-			for (attribute_name, attribute_location) in attribute_location_list {
-				gl.bind_attrib_location(program, *attribute_location, attribute_name);
-			}
-			crate::core::glstatecache::link_program(gl, program);
-			Some((program, vertex_shader, fragment_shader))
-		}
 	}
 
 	//==============================================================================
@@ -117,20 +102,12 @@ impl ShaderWarmer {
 	/// - `gl`: new 에 준 것과 같은 GL 컨텍스트.
 	//==============================================================================
 	pub fn update(&mut self, gl: &GlContext) {
-		if self.pending_program_list.is_empty() {
-			return;
-		}
-		self.pending_program_list.retain(|(program, vertex_shader, fragment_shader)| {
-			let is_completed = unsafe { gl.get_program_parameter_i32(*program, COMPLETION_STATUS) != 0 };
-			if !is_completed {
-				return true;
+		self.pending_program_list.retain(|program| {
+			let is_built = gl.is_device_program_built(*program);
+			if is_built {
+				gl.delete_device_program(*program);
 			}
-			unsafe {
-				crate::core::glstatecache::delete_program(gl, *program);
-				gl.delete_shader(*vertex_shader);
-				gl.delete_shader(*fragment_shader);
-			}
-			false
+			!is_built
 		});
 	}
 

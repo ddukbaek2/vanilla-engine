@@ -8,7 +8,7 @@ use super::posemath3d::{lerp_quaternion, multiply_conjugate_quaternion, multiply
 use super::skeleton3d::{Skeleton3D, POSE3D_JOINT_VALUE_COUNT};
 use crate::base::quaternion::Quaternion;
 use crate::base::vector3::Vector3;
-use crate::experimental::jsmath::{js_max, js_min};
+use crate::base::jsmath::{js_max, js_min};
 use crate::graphics3d::skinnedmodel::SkinnedModel;
 use std::rc::Rc;
 

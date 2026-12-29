@@ -12,6 +12,7 @@
 //==============================================================================
 use crate::core::compressedtexture::{CompressedTexture, CompressedTextureFormat};
 use crate::core::graphic::GlTexture;
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};
 use crate::graphics3d::lightprobegroup::{LightProbeGroup, LightProbeGroupOptions};
 use crate::graphics3d::toon::meshbuilder::{ToonMeshArrays, VERTEX_FLOAT_COUNT};
 use crate::graphics3d::toon::toonrenderer::ToonDrawOptions;
@@ -27,42 +28,40 @@ const LIGHTMAP_BAKE_VERSION: u32 = 1;
 const TEXTURE_UPLOAD_UNIT: u32 = 4;
 
 //==============================================================================
-/// 텍스처 하나 짓기. (올리기는 콜백이 한다, 밉맵이 없고 쌍선형이고 가장자리에서 멈춘다)
+/// 라이트맵 텍스처의 샘플러. (밉맵이 없고 쌍선형이고 가장자리에서 멈춘다)
 //==============================================================================
-fn create_lightmap_texture(gl: &crate::GlContext, upload: impl FnOnce() -> Result<(), String>) -> Result<GlTexture, String> {
+const LIGHTMAP_SAMPLER: SamplerDescriptor = SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge);
+
+//==============================================================================
+/// 텍스처 하나를 제 유닛에서 짓기. (짓기는 콜백이 한다, 끝나면 유닛을 비우고 0 번을 고른다)
+//==============================================================================
+fn create_on_upload_unit(gl: &crate::GlContext, create: impl FnOnce() -> Result<GlTexture, String>) -> Result<GlTexture, String> {
 	unsafe {
-		let texture = crate::core::glstatecache::create_texture(gl)?;
 		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-		let result = upload();
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+		let result = create();
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-		match result {
-			Ok(()) => {
-				Ok(texture)
-			}
-			Err(error_message) => {
-				crate::core::glstatecache::delete_texture(gl, texture);
-				Err(error_message)
-			}
-		}
+		result
 	}
+}
+
+//==============================================================================
+/// 화소로 텍스처 짓기. (data_format 은 바이트의 형식)
+//==============================================================================
+fn create_lightmap_texture(gl: &crate::GlContext, size: [u32; 2], format: TextureFormat, data_format: TextureFormat, bytes: &[u8]) -> Result<GlTexture, String> {
+	create_on_upload_unit(gl, || {
+		gl.create_device_texture(&TextureDescriptor {
+			initial_data: Some(TextureData { format: data_format, image_list: &[bytes] }),
+			..TextureDescriptor::new_plane("Lightmap", format, size, LIGHTMAP_SAMPLER)
+		})
+	})
 }
 
 //==============================================================================
 /// 여덟 비트 RGBA 텍스처 짓기. (방향과 RGBM, 색 공간을 걸지 않는다)
 //==============================================================================
 fn create_byte_texture(gl: &crate::GlContext, width: u32, height: u32, pixels: &[u8]) -> Result<GlTexture, String> {
-	create_lightmap_texture(gl, || {
-		unsafe {
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, width as i32, height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(pixels)));
-		}
-		Ok(())
-	})
+	create_lightmap_texture(gl, [width, height], TextureFormat::Rgba8Unorm, TextureFormat::Rgba8Unorm, pixels)
 }
 
 //==============================================================================
@@ -135,12 +134,7 @@ impl Lightmap {
 			return Err(format!("Lightmap: 화소 수가 크기와 맞지 않는다. ({} x {}, 실수 {} 개)", width, height, color_data.len()));
 		}
 		let color_bytes: Vec<u8> = color_data.iter().flat_map(|value| value.to_ne_bytes()).collect();
-		let color_texture = create_lightmap_texture(gl, || {
-			unsafe {
-				gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA16F as i32, width as i32, height as i32, 0, glow::RGBA, glow::FLOAT, glow::PixelUnpackData::Slice(Some(&color_bytes)));
-			}
-			Ok(())
-		})?;
+		let color_texture = create_lightmap_texture(gl, [width, height], TextureFormat::Rgba16Float, TextureFormat::Rgba32Float, &color_bytes)?;
 		let direction_texture = match direction_data {
 			Some(direction_data) => {
 				Some(create_byte_texture(gl, width, height, direction_data)?)
@@ -171,7 +165,7 @@ impl Lightmap {
 			if compressed_texture.get_format() != CompressedTextureFormat::Rgba16Float {
 				return Err(format!("Lightmap: 라이트맵의 KTX2 는 반 정밀도 실수(rgba16Float)여야 한다. ({})", compressed_texture.get_format().get_name()));
 			}
-			(create_lightmap_texture(gl, || compressed_texture.upload_to_bound_texture(gl, false))?, compressed_texture.get_width(), compressed_texture.get_height())
+			(create_on_upload_unit(gl, || compressed_texture.create_texture(gl, false, LIGHTMAP_SAMPLER))?, compressed_texture.get_width(), compressed_texture.get_height())
 		}
 		else {
 			let (width, height, pixels) = decode_pixels(color_bytes)?;
@@ -181,9 +175,7 @@ impl Lightmap {
 			Some(direction_bytes) => {
 				let result = decode_pixels(direction_bytes).and_then(|(direction_width, direction_height, pixels)| create_byte_texture(gl, direction_width, direction_height, &pixels));
 				if result.is_err() {
-					unsafe {
-						crate::core::glstatecache::delete_texture(gl, color_texture);
-					}
+					gl.delete_device_texture(color_texture);
 				}
 				Some(result?)
 			}
@@ -201,11 +193,9 @@ impl Lightmap {
 	/// - `gl`: GL 컨텍스트.
 	//==============================================================================
 	pub fn destroy(&self, gl: &crate::GlContext) {
-		unsafe {
-			crate::core::glstatecache::delete_texture(gl, self.color_texture);
-			if let Some(direction_texture) = self.direction_texture {
-				crate::core::glstatecache::delete_texture(gl, direction_texture);
-			}
+		gl.delete_device_texture(self.color_texture);
+		if let Some(direction_texture) = self.direction_texture {
+			gl.delete_device_texture(direction_texture);
 		}
 	}
 

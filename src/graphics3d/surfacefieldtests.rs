@@ -123,8 +123,8 @@ fn count_different(first: &[u8], second: &[u8]) -> usize {
 #[test]
 fn material_chunks_follow_lifted_surface_fields() {
 	let glow_context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트를 짓지 못함");
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let mut renderer = ToonRenderer::new(gl).expect("렌더러");
 	renderer.set_async_program_build(false);
 	let ball = create_mesh(gl, &renderer, create_sphere_geometry(1.0, 48, 32, std::f64::consts::PI));
@@ -181,7 +181,7 @@ fn material_chunks_follow_lifted_surface_fields() {
 				assert!(changed_count > 200, "{}: 조각이 바꾼 값을 엔진이 따름 (다른 바이트 {})", case_name, changed_count);
 			}
 			eprintln!("{} {}", case_name, changed_count);
-			assert_eq!(unsafe { glow::HasContext::get_error(&*glow_context) }, 0, "{}: GL 오류 없음", case_name);
+			assert_eq!(unsafe { gl.get_error() }, 0, "{}: GL 오류 없음", case_name);
 		}
 	}
 }

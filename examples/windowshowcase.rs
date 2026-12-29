@@ -332,6 +332,7 @@ vanilla::game_scene!(MainScene);
 // 시작.
 //==============================================================================
 fn main() {
+	vanilla_nativegraphics::install();
 	let mut engine_configuration = EngineConfiguration::new();
 	engine_configuration.title = String::from("창 쌓기와 화면 틀 (바닐라엔진)");
 	engine_configuration.auto_resize_on_window_resize = true;

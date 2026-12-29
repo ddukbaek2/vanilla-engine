@@ -20,7 +20,7 @@ const SIZE: i32 = 128;
 /// 색과 깊이가 있는 시험 판을 지어 묶는다.
 //==============================================================================
 fn bind_target(gl: &GlContext) {
-	let raw: &glow::Context = gl.get_glow_context_unchecked();
+	let raw: &glow::Context = gl.read_opengl("raw");
 	unsafe {
 		let framebuffer = crate::core::glstatecache::create_framebuffer(gl).unwrap();
 		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
@@ -86,8 +86,8 @@ fn read_camera() -> (Matrix4, Matrix4) {
 #[test]
 fn line_batches_split_by_surface() {
 	let glow_context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트");
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	bind_target(gl);
 	let mut renderer = ToonRenderer::new(gl).expect("렌더러");
 	let mut outline = ScreenOutline::new(gl).expect("바깥선");
@@ -127,8 +127,8 @@ fn line_batches_split_by_surface() {
 #[test]
 fn prewarm_builds_surface_line_programs() {
 	let glow_context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트");
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	bind_target(gl);
 	let (view_matrix, projection_matrix) = read_camera();
 	let skinned_renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
@@ -175,8 +175,8 @@ fn prewarm_builds_surface_line_programs() {
 #[test]
 fn prewarm_builds_mesh_dissolve_programs() {
 	let glow_context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트");
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	bind_target(gl);
 	let (view_matrix, projection_matrix) = read_camera();
 	let shadow_map = ShadowMap::new(gl, 64).expect("그림자 판");
@@ -221,8 +221,8 @@ fn prewarm_builds_mesh_dissolve_programs() {
 #[test]
 fn joint_matrices_are_uploaded_once_per_frame() {
 	let glow_context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트");
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	bind_target(gl);
 	let skinned_renderer = SkinnedModelRenderer::new(gl, None, None).expect("스킨 모형 렌더러");
 	let mut renderer = ToonRenderer::new(gl).expect("렌더러");

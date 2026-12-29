@@ -96,7 +96,14 @@ impl SkyRenderer {
 	/// 생성.
 	//==============================================================================
 	pub(crate) fn new(gl: &GlContext, color_space: ColorSpace) -> Result<SkyRenderer, String> {
-		let vertex_array = unsafe { glstatecache::create_vertex_array(gl)? };
+		// 흐린 배경은 거른 반사 큐브가 지어졌을 때만 그것을 읽고, 아니면 원본을 읽는다.
+		crate::core::reachableprogram::note_once(("SkyRenderer", color_space), |programs| {
+			for path in [SkyPath::Equirectangular, SkyPath::Cube, SkyPath::Filtered, SkyPath::Sky] {
+				let (vertex_shader, fragment_shader) = SkyRenderer::read_program_sources(path, color_space);
+				programs.add(&format!("SkyRenderer/{}", path as usize), &vertex_shader, &fragment_shader);
+			}
+		});
+		let vertex_array = gl.create_device_vertex_input(&crate::core::graphicsdevice::VertexInputDescriptor::default())?;
 		Ok(SkyRenderer { color_space, vertex_array, program_list: [const { None }; SKY_PATH_COUNT], is_failure_reported: false })
 	}
 
@@ -109,9 +116,7 @@ impl SkyRenderer {
 				program.destroy(gl);
 			}
 		}
-		unsafe {
-			glstatecache::delete_vertex_array(gl, self.vertex_array);
-		}
+		gl.delete_device_vertex_input(self.vertex_array);
 	}
 
 	//==============================================================================
@@ -166,11 +171,7 @@ impl SkyRenderer {
 			let (vertex_shader, fragment_shader) = SkyRenderer::read_program_sources(path, self.color_space);
 			match ShaderProgram::new(gl, &vertex_shader, &fragment_shader) {
 				Ok(program) => {
-					unsafe {
-						if let Some(block_index) = gl.get_uniform_block_index(program.get_program(), "ToonFrame") {
-							gl.uniform_block_binding(program.get_program(), block_index, FRAME_BLOCK_BINDING);
-						}
-					}
+					gl.set_device_program_uniform_block(program.get_program(), "ToonFrame", FRAME_BLOCK_BINDING);
 					self.program_list[path as usize] = Some(program);
 				}
 				Err(error) => {
@@ -202,7 +203,7 @@ impl SkyRenderer {
 				gl.uniform_1_i32(program.get_uniform_location(gl, "skyTexture").as_ref(), unit as i32);
 				glstatecache::active_texture(gl, active_texture);
 			}
-			glstatecache::bind_vertex_array(gl, Some(self.vertex_array));
+			gl.set_device_vertex_input(Some(self.vertex_array));
 			let is_cull_face_enabled = glstatecache::is_enabled(gl, glow::CULL_FACE);
 			glstatecache::disable(gl, glow::CULL_FACE);
 			glstatecache::depth_mask(gl, false);

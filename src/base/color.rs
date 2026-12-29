@@ -12,18 +12,20 @@
 //! - 문자열에서 색을 짓는 `From<&str>` 은 원본 Graphic 의 parseColorValue 처럼 from_cache 를 거친다.
 //==============================================================================
 use crate::base::math;
+use crate::core::graphicsdevice::gldevice::HandleTable;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// 색 문자열 캐시가 드는 상한. (넘으면 가장 오래 안 쓴 것부터 버린다, 원본과 같음)
 const MAXIMUM_CACHED_COLOR_COUNT: usize = 1024;
 
 //==============================================================================
-/// 색 문자열 캐시. (키 → 풀어 둔 색과 마지막으로 쓴 번호, 쓴 번호 → 키. 원본 Map 의 넣은 차례처럼 가장 오래 안 쓴 것을 바로 찾는다)
+/// 색 문자열 캐시. (키 → 풀어 둔 색과 마지막으로 쓴 번호, 쓴 번호 → 키. 원본 Map 의 넣은 차례처럼 가장 오래 안 쓴 것부터 버린다)
+/// - 그리기마다 색을 문자열로 받는 일이 흔하다. 있는 색을 읽을 때는 마지막으로 쓴 번호만 고치고 차례표는 그대로 둔다. 차례표의 낡은 번호는 버릴 것을 고를 때 만나면 고쳐 다시 넣는다.
 //==============================================================================
 struct ColorStringCache {
-	color_table: HashMap<Rc<str>, (Color, u64)>,
+	color_table: HandleTable<Rc<str>, (Color, u64)>,
 	use_order_table: BTreeMap<u64, Rc<str>>,
 	use_count: u64,
 }
@@ -36,9 +38,6 @@ impl ColorStringCache {
 		self.use_count += 1;
 		let use_count = self.use_count;
 		if let Some((color, last_used_count)) = self.color_table.get_mut(cache_key) {
-			if let Some(cached_key) = self.use_order_table.remove(last_used_count) {
-				self.use_order_table.insert(use_count, cached_key);
-			}
 			*last_used_count = use_count;
 			return *color;
 		}
@@ -48,8 +47,15 @@ impl ColorStringCache {
 		self.use_order_table.insert(use_count, cached_key);
 		while self.color_table.len() > MAXIMUM_CACHED_COLOR_COUNT {
 			match self.use_order_table.pop_first() {
-				Some((_, oldest_cache_key)) => {
-					self.color_table.remove(&oldest_cache_key);
+				Some((listed_count, oldest_cache_key)) => {
+					match self.color_table.get(&oldest_cache_key) {
+						Some((_, last_used_count)) if *last_used_count != listed_count => {
+							self.use_order_table.insert(*last_used_count, oldest_cache_key);
+						}
+						_ => {
+							self.color_table.remove(&oldest_cache_key);
+						}
+					}
 				}
 				None => {
 					break;
@@ -63,13 +69,13 @@ impl ColorStringCache {
 thread_local! {
 	/// 색 문자열 → 풀어 둔 색. (Color::from_cache)
 	static COLOR_STRING_CACHE: RefCell<ColorStringCache> = RefCell::new(ColorStringCache {
-		color_table: HashMap::new(),
+		color_table: HandleTable::default(),
 		use_order_table: BTreeMap::new(),
 		use_count: 0,
 	});
 	/// "색 문자열@알파" → 풀어 둔 색. (Color::from_hex_cached)
 	static COLOR_HEX_CACHE: RefCell<ColorStringCache> = RefCell::new(ColorStringCache {
-		color_table: HashMap::new(),
+		color_table: HandleTable::default(),
 		use_order_table: BTreeMap::new(),
 		use_count: 0,
 	});

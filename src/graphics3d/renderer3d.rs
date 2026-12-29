@@ -24,24 +24,28 @@ use crate::base::matrix4::Matrix4;
 use crate::base::rect::Rect;
 use crate::core::compressedtexture::CompressedTexture;
 use crate::core::graphic::{GlBuffer, GlProgram, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::gldevice::HandleTable;
+use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, IndexFormat, MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureRegion, TextureUsage, VertexFormat, VertexInputBuilder, WrapMode};
 use crate::graphics3d::camera3d::Camera3D;
 use crate::graphics3d::hairshadow::HairShadowTarget;
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowMap};
 use crate::graphics3d::GlFramebuffer;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use crate::core::gluniform::GlUniformF64;
 use crate::core::shaderprogram::ShaderProgram;
-use crate::graphics3d::lightenvironment::{LightEnvironment, BAKED_FILL_BIT, BAKED_SUN_BIT, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS};
+use crate::graphics3d::lightenvironment::{LightEnvironment, BAKED_FILL_BIT, BAKED_SUN_BIT, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS, ToonPointLight};
+use crate::graphics3d::pointlightlist::{CellPointLights, InstancePointLights, PointLightCells};
 use crate::graphics3d::materialbase::MaterialBase;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::core::colorspace::{read_engine_color_space, ColorSpace};
 use crate::graphics3d::jointblock::{JointBlockBuffer, JointBlockBufferPool};
-use crate::graphics3d::skinnedmodel::{MorphTarget, SkinnedModel, MORPH_TARGET_MAXIMUM};
+use crate::graphics3d::skinnedmodel::{read_index_format, MorphTarget, SkinnedModel, MORPH_TARGET_MAXIMUM};
+use crate::graphics3d::skinnedmodelmesh::DrawableInput;
 use crate::graphics3d::drawrenderstate::{AppliedDrawRenderState, DrawRenderState};
 use crate::graphics3d::stencilstate::{CompareFunction, StencilState};
-use crate::graphics3d::texturequality::{apply_bound_texture_quality, read_texture_level_count, read_texture_quality, TextureQualityTracker};
+use crate::graphics3d::texturequality::{create_quality_sampler, read_texture_level_count, read_texture_quality, TextureQualityTracker};
 use crate::graphics3d::texturestreaming::{read_sphere_screen_height, TextureStreaming};
 use crate::graphics3d::toon::meshbuilder::{ToonMeshArrays, SKIN_FLOAT_COUNT, VERTEX_FLOAT_COUNT};
 use crate::graphics3d::toon::toonmaterial::ToonBufferUsage;
@@ -199,14 +203,27 @@ struct SavedState {
 }
 
 //==============================================================================
-/// 유니폼 블록 값의 해시. (원본 readBlockHash, FNV-1a, float 의 비트로, 프레임 블록과 재질 블록이 같이 쓴다)
+/// 유니폼 블록 값의 해시. (원본 readBlockHash, float 의 비트로, 프레임 블록과 재질 블록이 같이 쓴다)
+/// - 그리기마다 재질 블록의 76 칸을 읽는다. 네 갈래로 나눠 곱해 앞의 곱셈을 기다리지 않는다. (맥 M2 에서 한 칸씩 곱하는 FNV-1a 의 52 ns 가 17 ns) 값이 같은지는 비트로 다시 견주므로 원본의 해시와 달라도 된다.
 //==============================================================================
 pub(crate) fn read_block_hash(bits: &[u32]) -> u32 {
-	let mut hash: u32 = 2166136261;
-	for bit in bits {
-		hash = (hash ^ bit).wrapping_mul(16777619);
+	const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+	fn mix(lane: u64, low: u32, high: u32) -> u64 {
+		let product = (lane ^ (low as u64 | (high as u64) << 32)).wrapping_mul(MULTIPLIER);
+		product ^ (product >> 32)
 	}
-	hash
+	let mut lane_list: [u64; 4] = [1, 2, 3, 4];
+	let mut chunk_list = bits.chunks_exact(8);
+	for chunk in &mut chunk_list {
+		for (lane, pair) in lane_list.iter_mut().zip(chunk.chunks_exact(2)) {
+			*lane = mix(*lane, pair[0], pair[1]);
+		}
+	}
+	for (lane, pair) in lane_list.iter_mut().zip(chunk_list.remainder().chunks(2)) {
+		*lane = mix(*lane, pair[0], pair.get(1).copied().unwrap_or(0));
+	}
+	let hash = lane_list.into_iter().fold(0u64, |hash, lane| (hash ^ lane).wrapping_mul(MULTIPLIER).rotate_left(29));
+	(hash ^ (hash >> 32)) as u32
 }
 
 //==============================================================================
@@ -631,9 +648,7 @@ impl Renderer3D {
 	pub fn destroy(&self, gl: &crate::GlContext) {
 		let mut frame_ring = self.frame_ring.borrow_mut();
 		for page in frame_ring.pages.drain(..) {
-			unsafe {
-				crate::core::glstatecache::delete_buffer(gl, page.buffer);
-			}
+			gl.delete_device_buffer(page.buffer);
 		}
 		frame_ring.write_page = None;
 		frame_ring.bound_buffer = None;
@@ -709,7 +724,7 @@ impl Renderer3D {
 				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, saved_state.framebuffer);
 				crate::core::glstatecache::viewport(gl, saved_state.viewport[0], saved_state.viewport[1], saved_state.viewport[2], saved_state.viewport[3]);
 			}
-			crate::core::glstatecache::bind_vertex_array(gl, saved_state.vertex_array);
+			gl.set_device_vertex_input(saved_state.vertex_array);
 			crate::core::glstatecache::use_program(gl, saved_state.program);
 			crate::core::glstatecache::depth_mask(gl, saved_state.depth_mask);
 			crate::core::glstatecache::blend_func_separate(gl, saved_state.blend_source_rgb as u32, saved_state.blend_destination_rgb as u32, saved_state.blend_source_alpha as u32, saved_state.blend_destination_alpha as u32);
@@ -866,9 +881,7 @@ impl Renderer3D {
 		self.is_direct_pass = false;
 		self.direct_joint_matrices.set(0);
 		self.is_shadow_pass = false;
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-		}
+		gl.set_device_vertex_input(None);
 		Renderer3D::apply_active_texture(gl, glow::TEXTURE0);
 	}
 
@@ -1310,21 +1323,14 @@ impl Renderer3D {
 		let buffer = frame_ring.pages[page_index].buffer;
 		let offset = frame_ring.block_offset;
 		if frame_ring.bound_buffer != Some(buffer) || frame_ring.bound_offset != offset as i64 {
-			unsafe {
-				if FRAME_RING_SLOT_COUNT == 1 {
-					gl.bind_buffer_base(glow::UNIFORM_BUFFER, FRAME_BLOCK_BINDING, Some(buffer));
-				}
-				else {
-					gl.bind_buffer_range(glow::UNIFORM_BUFFER, FRAME_BLOCK_BINDING, Some(buffer), offset as i32, (FRAME_BLOCK_FLOAT_COUNT * 4) as i32);
-				}
-			}
+			gl.set_device_uniform_buffer(FRAME_BLOCK_BINDING, buffer, if FRAME_RING_SLOT_COUNT == 1 { None } else { Some((offset, FRAME_BLOCK_FLOAT_COUNT * 4)) });
 			frame_ring.bound_buffer = Some(buffer);
 			frame_ring.bound_offset = offset as i64;
 		}
 	}
 
 	//==============================================================================
-	/// 프레임 블록 칸 고르기. (값이 같은 칸이 있으면 그것, 없으면 이 프레임의 장 다음 칸에 buffer_sub_data, block_page 와 block_offset 에 둔다)
+	/// 프레임 블록 칸 고르기. (값이 같은 칸이 있으면 그것, 없으면 이 프레임의 장 다음 칸에 쓴다, block_page 와 block_offset 에 둔다)
 	//==============================================================================
 	fn select_frame_slot(&self, gl: &crate::GlContext, frame_ring: &mut FrameRing) {
 		let bits: Vec<u32> = frame_ring.values.iter().map(|value| value.to_bits()).collect();
@@ -1360,16 +1366,10 @@ impl Renderer3D {
 					index
 				}
 				None => {
-					let buffer = unsafe { crate::core::glstatecache::create_buffer(gl) };
-					let Ok(buffer) = buffer else {
+					let Ok(buffer) = gl.create_device_buffer(&BufferDescriptor::new_empty("FrameBlockRing", BufferKind::Uniform, BufferUpdate::Cycled, frame_ring.stride * (FRAME_RING_SLOT_COUNT - 1) + FRAME_BLOCK_FLOAT_COUNT * 4)) else {
 						// 버퍼를 지을 수 없으면 앞의 값 그대로 둔다. (그릴 수는 있다)
 						return;
 					};
-					unsafe {
-						crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
-						gl.buffer_data_size(glow::UNIFORM_BUFFER, (frame_ring.stride * (FRAME_RING_SLOT_COUNT - 1) + FRAME_BLOCK_FLOAT_COUNT * 4) as i32, glow::STATIC_DRAW);
-						crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
-					}
 					frame_ring.pages.push(FramePage { buffer, bits: vec![0; FRAME_RING_SLOT_COUNT * FRAME_BLOCK_FLOAT_COUNT], hashes: vec![0; FRAME_RING_SLOT_COUNT], count: 0, use_frame: frame_number, write_frame: frame_number });
 					frame_ring.pages.len() - 1
 				}
@@ -1389,11 +1389,7 @@ impl Renderer3D {
 		page.count = slot + 1;
 		page.use_frame = frame_number;
 		let buffer = page.buffer;
-		unsafe {
-			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
-			gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, (slot * stride) as i32, float_slice_to_bytes(&frame_ring.values));
-			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
-		}
+		gl.write_device_buffer(buffer, slot * stride, float_slice_to_bytes(&frame_ring.values), false);
 		frame_ring.block_page = Some(index);
 		frame_ring.block_offset = slot * stride;
 	}
@@ -1531,6 +1527,13 @@ impl Renderer3D {
 	}
 
 	//==============================================================================
+	/// 그 자리가 아직 그 번호의 재질 블록인지. (내보냈거나 모두 비웠거나 다른 렌더러의 것이면 거짓)
+	//==============================================================================
+	pub(crate) fn has_material_block(&self, block_index: usize, serial: u64) -> bool {
+		self.material_blocks.borrow().blocks.get(block_index).is_some_and(|block| block.serial == serial)
+	}
+
+	//==============================================================================
 	/// 재질 블록 묶기. (원본 bindMaterialBlock, 이미 묶였으면 건너뛴다)
 	//==============================================================================
 	pub(crate) fn bind_material_block(&self, gl: &crate::GlContext, block_index: usize) {
@@ -1627,9 +1630,23 @@ impl Renderer3D {
 	//==============================================================================
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn read_draw_sphere(&self, draw_bounds: DrawBounds, mesh: &ToonMesh, model_matrix: &Matrix4, instance_count: i32, instance_buffer: Option<&ToonInstanceBuffer>, instance_data: &[f32], instance_stride: usize, instance_buffer_shift: Option<[f64; 3]>, probe_anchor: Option<[f64; 3]>) -> [f64; 4] {
+		let instance_bounds = (mesh.bounding_center, mesh.bounding_radius);
+		let mut sphere = Renderer3D::read_shifted_draw_sphere(draw_bounds, mesh, instance_bounds, model_matrix, if draw_bounds == DrawBounds::BatchData { 1 } else { instance_count }, instance_buffer, instance_data, instance_stride, instance_buffer_shift);
+		for axis in 0..3 {
+			sphere[axis] = probe_anchor.map_or(sphere[axis] + self.render_origin[axis], |probe_anchor| probe_anchor[axis]);
+		}
+		sphere
+	}
+
+	//==============================================================================
+	/// 이 그리기의 경계 구 읽기. (렌더 원점을 뺀 자리, 인스턴스를 여럿 담은 그리기는 가운데들의 상자를 두르는 구에 가장 큰 반지름을 더한 것)
+	/// - instance_bounds 는 인스턴스 하나의 경계 (가운데, 반지름) 이고, instance_count 는 볼 인스턴스 수다.
+	//==============================================================================
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn read_shifted_draw_sphere(draw_bounds: DrawBounds, mesh: &ToonMesh, instance_bounds: ([f64; 3], f64), model_matrix: &Matrix4, instance_count: i32, instance_buffer: Option<&ToonInstanceBuffer>, instance_data: &[f32], instance_stride: usize, instance_buffer_shift: Option<[f64; 3]>) -> [f64; 4] {
 		let buffer_sphere = if draw_bounds == DrawBounds::InstanceBuffer { instance_buffer.and_then(|instance_buffer| read_instance_buffer_sphere(mesh, instance_buffer)) } else { None };
 		let is_instance_data = matches!(draw_bounds, DrawBounds::InstanceData | DrawBounds::BatchData);
-		let read_instance_sphere = |index: usize| read_transformed_sphere(mesh.bounding_center, mesh.bounding_radius, &instance_data[index * instance_stride..index * instance_stride + 16]);
+		let read_instance_sphere = |index: usize| read_transformed_sphere(instance_bounds.0, instance_bounds.1, &instance_data[index * instance_stride..index * instance_stride + 16]);
 		let mut sphere = match buffer_sphere {
 			Some(mut sphere) => {
 				let shift = instance_buffer_shift.unwrap_or([0.0; 3]);
@@ -1646,7 +1663,7 @@ impl Renderer3D {
 				read_transformed_sphere(center, radius, &model_matrix.elements)
 			}
 		};
-		if draw_bounds == DrawBounds::InstanceData && instance_count > 1 {
+		if is_instance_data && instance_count > 1 {
 			let mut minimum = [sphere[0], sphere[1], sphere[2]];
 			let mut maximum = minimum;
 			let mut radius = sphere[3];
@@ -1663,9 +1680,6 @@ impl Renderer3D {
 			}
 			let extent: [f64; 3] = std::array::from_fn(|axis| maximum[axis] - minimum[axis]);
 			sphere[3] = radius + (extent[0] * extent[0] + extent[1] * extent[1] + extent[2] * extent[2]).sqrt() * 0.5;
-		}
-		for axis in 0..3 {
-			sphere[axis] = probe_anchor.map_or(sphere[axis] + self.render_origin[axis], |probe_anchor| probe_anchor[axis]);
 		}
 		sphere
 	}
@@ -1856,20 +1870,16 @@ impl Renderer3D {
 	/// 인스턴스 버퍼. 버퍼를 짓지 못하면 Err(GL 의 오류 글).
 	//==============================================================================
 	pub fn create_instance_buffer(&self, gl: &crate::GlContext, instance_layout: &InstanceLayout3D, data: &[f32], usage: ToonBufferUsage) -> Result<ToonInstanceBuffer, String> {
-		let gl_usage = match usage {
+		let update = match usage {
 			ToonBufferUsage::Static => {
-				glow::STATIC_DRAW
+				BufferUpdate::Rarely
 			}
 			ToonBufferUsage::Dynamic => {
-				glow::DYNAMIC_DRAW
+				BufferUpdate::Sometimes
 			}
 		};
-		unsafe {
-			let buffer = crate::core::glstatecache::create_buffer(gl)?;
-			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
-			gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(data), gl_usage);
-			Ok(ToonInstanceBuffer { layout: instance_layout.clone(), buffer, usage: gl_usage, float_count: Cell::new(data.len()), vertex_array_list: RefCell::new(Vec::new()), id: NEXT_INSTANCE_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), generation: Cell::new(0), bounds: Cell::new(read_instance_bounds(instance_layout, data)), data: RefCell::new(if instance_layout.has_matrix() { Some(data.to_vec()) } else { None }) })
-		}
+		let buffer = gl.create_device_buffer(&BufferDescriptor::new_filled("InstanceBuffer", BufferKind::Vertex, update, float_slice_to_bytes(data)))?;
+		Ok(ToonInstanceBuffer { layout: instance_layout.clone(), buffer, float_count: Cell::new(data.len()), vertex_array_list: RefCell::new(Vec::new()), id: NEXT_INSTANCE_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), generation: Cell::new(0), bounds: Cell::new(read_instance_bounds(instance_layout, data)), data: RefCell::new(if instance_layout.has_matrix() { Some(data.to_vec()) } else { None }), uniform_values: Vec::new(), point_light_cells: None, point_light_lists: RefCell::new(Vec::new()) })
 	}
 
 	//==============================================================================
@@ -1881,10 +1891,7 @@ impl Renderer3D {
 	/// - `data`: 새 수. (인스턴스 수가 바뀌어도 된다)
 	//==============================================================================
 	pub fn update_instance_buffer(&self, gl: &crate::GlContext, instance_buffer: &ToonInstanceBuffer, data: &[f32]) {
-		unsafe {
-			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(instance_buffer.buffer));
-			gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(data), instance_buffer.usage);
-		}
+		gl.write_device_buffer(instance_buffer.buffer, 0, float_slice_to_bytes(data), true);
 		instance_buffer.float_count.set(data.len());
 		*instance_buffer.data.borrow_mut() = if instance_buffer.layout.has_matrix() { Some(data.to_vec()) } else { None };
 		instance_buffer.bounds.set(read_instance_bounds(&instance_buffer.layout, data));
@@ -1944,10 +1951,7 @@ impl Renderer3D {
 		if data.is_empty() {
 			return Ok(());
 		}
-		unsafe {
-			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(instance_buffer.buffer));
-			gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, (float_offset * 4) as i32, float_slice_to_bytes(data));
-		}
+		gl.write_device_buffer(instance_buffer.buffer, float_offset * 4, float_slice_to_bytes(data), false);
 		let mut copy = instance_buffer.data.borrow_mut();
 		if let Some(copy) = copy.as_mut() {
 			copy[float_offset..float_offset + data.len()].copy_from_slice(data);
@@ -1967,15 +1971,23 @@ impl Renderer3D {
 	/// - `instance_buffer`: create_instance_buffer 의 결과.
 	//==============================================================================
 	pub fn delete_instance_buffer(&self, gl: &crate::GlContext, instance_buffer: ToonInstanceBuffer) {
-		unsafe {
-			for (_, body_vertex_array, outline_vertex_array) in instance_buffer.vertex_array_list.borrow().iter() {
-				crate::core::glstatecache::delete_vertex_array(gl, *body_vertex_array);
-				if let Some(outline_vertex_array) = outline_vertex_array {
-					crate::core::glstatecache::delete_vertex_array(gl, *outline_vertex_array);
-				}
+		Renderer3D::delete_instance_buffer_objects(gl, instance_buffer);
+	}
+
+	//==============================================================================
+	/// 인스턴스 버퍼의 GL 객체 지우기. (렌더러 없이, 그 버퍼로 지은 버텍스 어레이도)
+	//==============================================================================
+	pub(crate) fn delete_instance_buffer_objects(gl: &crate::GlContext, instance_buffer: ToonInstanceBuffer) {
+		for (_, body_vertex_array, outline_vertex_array) in instance_buffer.vertex_array_list.borrow().iter() {
+			gl.delete_device_vertex_input(*body_vertex_array);
+			if let Some(outline_vertex_array) = outline_vertex_array {
+				gl.delete_device_vertex_input(*outline_vertex_array);
 			}
-			crate::core::glstatecache::delete_buffer(gl, instance_buffer.buffer);
 		}
+		for list in instance_buffer.point_light_lists.into_inner() {
+			list.destroy(gl);
+		}
+		gl.delete_device_buffer(instance_buffer.buffer);
 	}
 
 	//==============================================================================
@@ -2212,29 +2224,21 @@ impl Renderer3D {
 			return;
 		}
 		self.texture_quality_tracker.remove(texture);
-		unsafe {
-			crate::core::glstatecache::delete_texture(gl, texture);
-		}
+		gl.delete_device_texture(texture);
 	}
 
 	//==============================================================================
-	/// 꼭짓점 버퍼 만들기.
+	/// 꼭짓점 버퍼 만들기. (한 번 올려 오래 그린다)
 	//==============================================================================
-	pub(crate) unsafe fn create_array_buffer(gl: &crate::GlContext, data: &[f32], usage: u32) -> Option<GlBuffer> {
-		let buffer = crate::core::glstatecache::create_buffer(gl).ok()?;
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
-		gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(data), usage);
-		Some(buffer)
+	pub(crate) fn create_array_buffer(gl: &crate::GlContext, data: &[f32]) -> Option<GlBuffer> {
+		gl.create_device_buffer(&BufferDescriptor::new_filled("MeshVertices", BufferKind::Vertex, BufferUpdate::Rarely, float_slice_to_bytes(data))).ok()
 	}
 
 	//==============================================================================
-	/// 번호 버퍼 만들기. (지금 묶인 버텍스 어레이에 붙는다)
+	/// 번호 버퍼 만들기.
 	//==============================================================================
-	pub(crate) unsafe fn create_index_buffer(gl: &crate::GlContext, data: &[u32]) -> Option<GlBuffer> {
-		let buffer = crate::core::glstatecache::create_buffer(gl).ok()?;
-		crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, Some(buffer));
-		gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, index_slice_to_bytes(data), glow::STATIC_DRAW);
-		Some(buffer)
+	pub(crate) fn create_index_buffer(gl: &crate::GlContext, data: &[u32]) -> Option<GlBuffer> {
+		gl.create_device_buffer(&BufferDescriptor::new_filled("MeshIndices", BufferKind::Index, BufferUpdate::Rarely, index_slice_to_bytes(data))).ok()
 	}
 
 	//==============================================================================
@@ -2254,7 +2258,7 @@ impl Renderer3D {
 
 	//==============================================================================
 	/// 모형의 노멀 다시 올리기. (몸 꼭짓점 버퍼의 노멀 칸만 고침, 실행 중에 구면 노멀을 다시 굽는 슬라이더 같은 것, 원본 updateMeshNormals)
-	/// - 몸 꼭짓점은 VERTEX_FLOAT_COUNT 씩 이어 담겨 노멀이 꼭짓점마다 4 ~ 6 번째 수(바이트 12 ~ 23)에 든다. (attach_body_attributes 의 꼴)
+	/// - 몸 꼭짓점은 VERTEX_FLOAT_COUNT 씩 이어 담겨 노멀이 꼭짓점마다 4 ~ 6 번째 수(바이트 12 ~ 23)에 든다. (add_body_attributes 의 꼴)
 	/// - 처음 부를 때 몸 꼭짓점 버퍼를 GPU 에서 한 번 읽어 사본을 둔다. (glGetBufferSubData, WebGL2 의 getBufferSubData, 한 번 기다림) 부르지 않는 모형은 사본이 없다.
 	/// - 사본의 노멀 칸에 normals 를 쓰고, 고친 꼭짓점이 든 자리만 bufferSubData 로 올린다. 자리, 색, 재질, 무늬 칸은 사본 값 그대로라 바뀌지 않는다.
 	/// - 몸의 그리기, 인스턴스 그리기, 묶음 그리기가 모두 이 버퍼를 같이 쓴다. 바깥선 껍데기, 경계 구, 그림자 맵(깊이)은 노멀을 쓰지 않아 그대로다.
@@ -2300,16 +2304,7 @@ impl Renderer3D {
 	//==============================================================================
 	pub fn update_mesh_normals(&self, gl: &crate::GlContext, mesh: &ToonMesh, normals: &[f32], first_vertex: usize) -> Result<(), String> {
 		let mut vertex_data_copy = mesh.vertex_data_copy.borrow_mut();
-		unsafe {
-			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(mesh.vertex_buffer));
-			if vertex_data_copy.is_none() {
-				let byte_length = gl.get_buffer_parameter_i32(glow::ARRAY_BUFFER, glow::BUFFER_SIZE).max(0) as usize;
-				let mut bytes = vec![0u8; byte_length];
-				gl.get_buffer_sub_data(glow::ARRAY_BUFFER, 0, &mut bytes);
-				*vertex_data_copy = Some(bytes.chunks_exact(4).map(|value| f32::from_ne_bytes([value[0], value[1], value[2], value[3]])).collect());
-			}
-		}
-		let vertex_data_copy = vertex_data_copy.as_mut().unwrap();
+		let vertex_data_copy = vertex_data_copy.get_or_insert_with(|| gl.read_device_buffer(mesh.vertex_buffer).chunks_exact(4).map(|value| f32::from_ne_bytes([value[0], value[1], value[2], value[3]])).collect());
 		let mesh_vertex_count = vertex_data_copy.len() / VERTEX_FLOAT_COUNT;
 		let vertex_count = normals.len() / 3;
 		if normals.len() % 3 != 0 || first_vertex > mesh_vertex_count || vertex_count > mesh_vertex_count - first_vertex {
@@ -2325,9 +2320,7 @@ impl Renderer3D {
 		// 고친 꼭짓점이 든 자리만 올린다.
 		let float_start = first_vertex * VERTEX_FLOAT_COUNT;
 		let float_end = (first_vertex + vertex_count) * VERTEX_FLOAT_COUNT;
-		unsafe {
-			gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, (float_start * 4) as i32, float_slice_to_bytes(&vertex_data_copy[float_start..float_end]));
-		}
+		gl.write_device_buffer(mesh.vertex_buffer, float_start * 4, float_slice_to_bytes(&vertex_data_copy[float_start..float_end]), false);
 		Ok(())
 	}
 
@@ -2340,18 +2333,13 @@ impl Renderer3D {
 		}
 		let mut created_buffer_list = Vec::new();
 		let mut created_vertex_array_list = Vec::new();
-		let mesh = unsafe {
-			Renderer3D::build_mesh_objects(gl, arrays, &mut created_buffer_list, &mut created_vertex_array_list)
-		};
+		let mesh = Renderer3D::build_mesh_objects(gl, arrays, &mut created_buffer_list, &mut created_vertex_array_list);
 		if mesh.is_none() {
-			unsafe {
-				crate::core::glstatecache::bind_vertex_array(gl, None);
-				for vertex_array in created_vertex_array_list {
-					crate::core::glstatecache::delete_vertex_array(gl, vertex_array);
-				}
-				for buffer in created_buffer_list {
-					crate::core::glstatecache::delete_buffer(gl, buffer);
-				}
+			for vertex_array in created_vertex_array_list {
+				gl.delete_device_vertex_input(vertex_array);
+			}
+			for buffer in created_buffer_list {
+				gl.delete_device_buffer(buffer);
 			}
 		}
 		mesh
@@ -2360,7 +2348,7 @@ impl Renderer3D {
 	//==============================================================================
 	/// 모형의 버퍼와 버텍스 어레이 짓기. (지은 것을 차례로 created_* 에 적는다, 하나라도 짓지 못하면 None)
 	//==============================================================================
-	pub(crate) unsafe fn build_mesh_objects(gl: &crate::GlContext, arrays: &ToonMeshArrays, created_buffer_list: &mut Vec<GlBuffer>, created_vertex_array_list: &mut Vec<GlVertexArray>) -> Option<ToonMesh> {
+	pub(crate) fn build_mesh_objects(gl: &crate::GlContext, arrays: &ToonMeshArrays, created_buffer_list: &mut Vec<GlBuffer>, created_vertex_array_list: &mut Vec<GlVertexArray>) -> Option<ToonMesh> {
 		let is_skinned = !arrays.skin_data.is_empty();
 		let vertex_count = arrays.vertex_data.len() / VERTEX_FLOAT_COUNT;
 		let has_uv = vertex_count > 0 && arrays.uv_data.len() >= vertex_count * 2;
@@ -2375,15 +2363,15 @@ impl Renderer3D {
 		// 인스턴스 버퍼. (보통 그리기에서도 인스턴스 어트리뷰트가 켜져 있으므로 한 인스턴스 분량을 늘 채워 둔다, 비면 드라이버가 버퍼 밖을 읽는다)
 		let mut default_instance = Matrix4::default().elements.to_vec();
 		default_instance.extend_from_slice(&[1.0; 4]);
-		let instance_buffer = Renderer3D::create_array_buffer(gl, &default_instance, glow::DYNAMIC_DRAW)?;
+		let instance_buffer = gl.create_device_buffer(&BufferDescriptor::new_filled("MeshInstances", BufferKind::Vertex, BufferUpdate::EveryFrame, float_slice_to_bytes(&default_instance))).ok()?;
 		created_buffer_list.push(instance_buffer);
 
 		// 몸.
-		let vertex_buffer = Renderer3D::create_array_buffer(gl, &arrays.vertex_data, glow::STATIC_DRAW)?;
+		let vertex_buffer = Renderer3D::create_array_buffer(gl, &arrays.vertex_data)?;
 		created_buffer_list.push(vertex_buffer);
 		buffer_list.push(vertex_buffer);
 		let skin_buffer = if is_skinned {
-			let skin_buffer = Renderer3D::create_array_buffer(gl, &arrays.skin_data, glow::STATIC_DRAW)?;
+			let skin_buffer = Renderer3D::create_array_buffer(gl, &arrays.skin_data)?;
 			created_buffer_list.push(skin_buffer);
 			buffer_list.push(skin_buffer);
 			Some(skin_buffer)
@@ -2392,7 +2380,7 @@ impl Renderer3D {
 			None
 		};
 		let uv_buffer = if has_uv {
-			let uv_buffer = Renderer3D::create_array_buffer(gl, &read_uv_data(&arrays.uv_data, if has_second_uv { Some(&arrays.uv1_data) } else { None }, vertex_count), glow::STATIC_DRAW)?;
+			let uv_buffer = Renderer3D::create_array_buffer(gl, &read_uv_data(&arrays.uv_data, if has_second_uv { Some(&arrays.uv1_data) } else { None }, vertex_count))?;
 			created_buffer_list.push(uv_buffer);
 			buffer_list.push(uv_buffer);
 			Some(uv_buffer)
@@ -2400,15 +2388,18 @@ impl Renderer3D {
 		else {
 			None
 		};
-		let body_vertex_array = crate::core::glstatecache::create_vertex_array(gl).ok()?;
-		created_vertex_array_list.push(body_vertex_array);
-		crate::core::glstatecache::bind_vertex_array(gl, Some(body_vertex_array));
 		let body_index_buffer = Renderer3D::create_index_buffer(gl, &arrays.index_data)?;
 		created_buffer_list.push(body_index_buffer);
 		buffer_list.push(body_index_buffer);
+		let mut body_input = VertexInputBuilder::new();
+		Renderer3D::add_body_attributes(&mut body_input, vertex_buffer, skin_buffer, uv_buffer, has_second_uv, (body_index_buffer, IndexFormat::Uint32));
+		Renderer3D::add_instance_attributes(&mut body_input, instance_buffer);
+		let body_vertex_array = gl.create_device_vertex_input(&body_input.get_descriptor()).ok()?;
+		created_vertex_array_list.push(body_vertex_array);
 		let mut mesh = ToonMesh {
 			mesh_id: NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed),
 			body_vertex_array,
+			point_lights: RefCell::new(None),
 			body_index_count: arrays.index_data.len() as i32,
 			outline_vertex_array: None,
 			outline_index_count: 0,
@@ -2439,19 +2430,18 @@ impl Renderer3D {
 			body_index_component_type: glow::UNSIGNED_INT,
 			probe_bounds: None,
 			is_skinned_drawable: false,
+			drawable_input: None,
 			has_vertex_color: false,
 			is_pose_mirrored: false,
 		};
-		Renderer3D::attach_body_attributes(gl, &mesh);
-		Renderer3D::attach_instance_attributes(gl, instance_buffer);
 
 		// 바깥선 껍데기. (바탕 자리 3 과 미는 쪽 3, 미는 쪽은 지은 굵기의 사본 자리 - 바탕 자리, 바탕이 없으면 0)
 		if !arrays.outline_index_data.is_empty() {
-			let outline_buffer = Renderer3D::create_array_buffer(gl, &read_outline_vertex_data(&arrays.outline_vertex_data, &arrays.outline_base_data), glow::STATIC_DRAW)?;
+			let outline_buffer = Renderer3D::create_array_buffer(gl, &read_outline_vertex_data(&arrays.outline_vertex_data, &arrays.outline_base_data))?;
 			created_buffer_list.push(outline_buffer);
 			buffer_list.push(outline_buffer);
 			if is_skinned && !arrays.outline_skin_data.is_empty() {
-				let outline_skin_buffer = Renderer3D::create_array_buffer(gl, &arrays.outline_skin_data, glow::STATIC_DRAW)?;
+				let outline_skin_buffer = Renderer3D::create_array_buffer(gl, &arrays.outline_skin_data)?;
 				created_buffer_list.push(outline_skin_buffer);
 				buffer_list.push(outline_skin_buffer);
 				mesh.outline_skin_buffer = Some(outline_skin_buffer);
@@ -2466,31 +2456,30 @@ impl Renderer3D {
 				mesh.outline_color_source = RefCell::new(Some(pack_outline_colors(&arrays.outline_color_data[..outline_vertex_count * 3])));
 			}
 			if read_outline_data(&arrays.outline_depth_data, 1) {
-				let outline_depth_buffer = Renderer3D::create_array_buffer(gl, &arrays.outline_depth_data, glow::STATIC_DRAW)?;
+				let outline_depth_buffer = Renderer3D::create_array_buffer(gl, &arrays.outline_depth_data)?;
 				created_buffer_list.push(outline_depth_buffer);
 				buffer_list.push(outline_depth_buffer);
 				mesh.outline_depth_buffer = Some(outline_depth_buffer);
 			}
 			if read_outline_data(&arrays.outline_uv_data, 2) {
-				let outline_uv_buffer = Renderer3D::create_array_buffer(gl, &arrays.outline_uv_data, glow::STATIC_DRAW)?;
+				let outline_uv_buffer = Renderer3D::create_array_buffer(gl, &arrays.outline_uv_data)?;
 				created_buffer_list.push(outline_uv_buffer);
 				buffer_list.push(outline_uv_buffer);
 				mesh.outline_uv_buffer = Some(outline_uv_buffer);
 			}
-			let outline_vertex_array = crate::core::glstatecache::create_vertex_array(gl).ok()?;
-			created_vertex_array_list.push(outline_vertex_array);
-			crate::core::glstatecache::bind_vertex_array(gl, Some(outline_vertex_array));
 			let outline_index_buffer = Renderer3D::create_index_buffer(gl, &arrays.outline_index_data)?;
 			created_buffer_list.push(outline_index_buffer);
 			buffer_list.push(outline_index_buffer);
 			mesh.outline_buffer = Some(outline_buffer);
 			mesh.outline_index_buffer = Some(outline_index_buffer);
-			Renderer3D::attach_outline_attributes(gl, &mesh);
-			Renderer3D::attach_instance_attributes(gl, instance_buffer);
+			let mut outline_input = VertexInputBuilder::new();
+			Renderer3D::add_outline_attributes(&mut outline_input, &mesh);
+			Renderer3D::add_instance_attributes(&mut outline_input, instance_buffer);
+			let outline_vertex_array = gl.create_device_vertex_input(&outline_input.get_descriptor()).ok()?;
+			created_vertex_array_list.push(outline_vertex_array);
 			mesh.outline_vertex_array = Some(outline_vertex_array);
 			mesh.outline_index_count = arrays.outline_index_data.len() as i32;
 		}
-		crate::core::glstatecache::bind_vertex_array(gl, None);
 		mesh.buffer_list = buffer_list;
 
 		// 모프 타깃. (몸과 바깥선 껍데기마다 실수 텍스처 하나)
@@ -2534,7 +2523,7 @@ impl Renderer3D {
 			return None;
 		}
 		let vertex_count = vertex_range.1;
-		let maximum_texture_size = unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
+		let maximum_texture_size = gl.get_limits().maximum_texture_size;
 		let planned_height = vertex_count.div_ceil(vertex_count.clamp(1, 2048)) * 2 * target_count;
 		if maximum_texture_size > 0 && planned_height > maximum_texture_size as usize {
 			eprintln!("ToonRenderer: 모프 텍스처 높이 {} 가 이 기기의 MAX_TEXTURE_SIZE {} 를 넘어 모프 타깃을 올리지 않습니다. (꼭짓점 범위 {} 개, 타깃 {} 개)", planned_height, maximum_texture_size, vertex_count, target_count);
@@ -2542,69 +2531,68 @@ impl Renderer3D {
 		}
 		let (texture_width, rows_per_target, texel_data) = SkinnedModel::build_morph_texel_data(&morph_targets[..target_count.min(morph_targets.len())], vertex_count);
 		let texture_height = rows_per_target * 2 * target_count;
-		unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl).ok()?;
-			// create_texture 와 같이 제 유닛에 묶어 올리고 풀어 유닛 0 을 고른 채 둔다. (그리기 밖에서 불러도 엔진 2D 의 묶음을 건드리지 않는다)
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + MORPH_TEXTURE_UNIT);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA32F as i32, texture_width as i32, texture_height as i32, 0, glow::RGBA, glow::FLOAT, glow::PixelUnpackData::Slice(Some(float_slice_to_bytes(&texel_data))));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			Some(ToonMorphTexture { texture, texture_width, rows_per_target, first_vertex: vertex_range.0, vertex_count, target_count })
-		}
+		// create_texture 와 같이 제 유닛에 묶어 올리고 풀어 유닛 0 을 고른 채 둔다. (그리기 밖에서 불러도 엔진 2D 의 묶음을 건드리지 않는다)
+		let texture = create_on_unit(gl, MORPH_TEXTURE_UNIT, || {
+			gl.create_device_texture(&TextureDescriptor {
+				initial_data: Some(TextureData { format: TextureFormat::Rgba32Float, image_list: &[float_slice_to_bytes(&texel_data)] }),
+				..TextureDescriptor::new_plane("MorphTargets", TextureFormat::Rgba32Float, [texture_width as u32, texture_height as u32], SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge))
+			})
+		}).ok()?;
+		Some(ToonMorphTexture { texture, texture_width, rows_per_target, first_vertex: vertex_range.0, vertex_count, target_count })
 	}
 
 	//==============================================================================
-	/// 몸의 꼭짓점, 뼈대, UV 어트리뷰트와 번호 버퍼를 지금 묶인 버텍스 어레이에 붙이기.
+	/// 모형의 몸 꼭짓점, 뼈대, UV 어트리뷰트와 번호 버퍼를 지을 버텍스 어레이에 더하기.
 	//==============================================================================
-	pub(crate) unsafe fn attach_body_attributes(gl: &crate::GlContext, mesh: &ToonMesh) {
-		let stride = (VERTEX_FLOAT_COUNT * 4) as i32;
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(mesh.vertex_buffer));
-		for (location, size, offset) in [(0u32, 3i32, 0i32), (1, 3, 12), (2, 3, 24), (3, 2, 36), (4, 4, 44)] {
-			gl.enable_vertex_attrib_array(location);
-			gl.vertex_attrib_pointer_f32(location, size, glow::FLOAT, false, stride, offset);
+	pub(crate) fn add_mesh_body_attributes(vertex_input: &mut VertexInputBuilder, mesh: &ToonMesh) {
+		if let Some(drawable_input) = &mesh.drawable_input {
+			drawable_input.add_body(vertex_input);
+			return;
 		}
-		if let Some(skin_buffer) = mesh.skin_buffer {
-			Renderer3D::attach_skin_attributes(gl, skin_buffer);
-		}
-		if let Some(uv_buffer) = mesh.uv_buffer {
-			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(uv_buffer));
-			gl.enable_vertex_attrib_array(UV_LOCATION);
-			gl.vertex_attrib_pointer_f32(UV_LOCATION, if mesh.has_second_uv { 4 } else { 2 }, glow::FLOAT, false, if mesh.has_second_uv { 16 } else { 8 }, 0);
-		}
-		crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, Some(mesh.body_index_buffer));
+		Renderer3D::add_body_attributes(vertex_input, mesh.vertex_buffer, mesh.skin_buffer, mesh.uv_buffer, mesh.has_second_uv, (mesh.body_index_buffer, read_index_format(mesh.body_index_component_type)));
 	}
 
 	//==============================================================================
-	/// 바깥선 껍데기의 바탕 자리와 미는 쪽(노멀 자리), 뼈대 어트리뷰트와 번호 버퍼를 지금 묶인 버텍스 어레이에 붙이기.
+	/// 몸의 꼭짓점, 뼈대, UV 버퍼의 어트리뷰트와 번호 버퍼를 지을 버텍스 어레이에 더하기.
+	//==============================================================================
+	fn add_body_attributes(vertex_input: &mut VertexInputBuilder, vertex_buffer: GlBuffer, skin_buffer: Option<GlBuffer>, uv_buffer: Option<GlBuffer>, has_second_uv: bool, (index_buffer, index_format): (GlBuffer, IndexFormat)) {
+		vertex_input.add_buffer(vertex_buffer, VERTEX_FLOAT_COUNT * 4, false, [(0, VertexFormat::Float3, 0), (1, VertexFormat::Float3, 12), (2, VertexFormat::Float3, 24), (3, VertexFormat::Float2, 36), (4, VertexFormat::Float4, 44)]);
+		if let Some(skin_buffer) = skin_buffer {
+			Renderer3D::add_skin_attributes(vertex_input, skin_buffer);
+		}
+		if let Some(uv_buffer) = uv_buffer {
+			vertex_input.add_buffer(uv_buffer, if has_second_uv { 16 } else { 8 }, false, [(UV_LOCATION, if has_second_uv { VertexFormat::Float4 } else { VertexFormat::Float2 }, 0)]);
+		}
+		vertex_input.set_index(index_buffer, index_format);
+	}
+
+	//==============================================================================
+	/// 바깥선 껍데기의 바탕 자리와 미는 쪽(노멀 자리), 뼈대 어트리뷰트와 번호 버퍼를 지을 버텍스 어레이에 더하기.
 	/// - 껍데기의 꼭짓점 색(vertexColor), 깊이 밀기(vertexMaterial 의 x), 텍스처 좌표(vertexUv 의 x, y)는 그 버퍼가 있는 모형만 붙인다. (없으면 어트리뷰트 기본값 0, 꼭짓점 색 버퍼는 apply_outline_color 가 올린 뒤에만 있다, 원본 attachOutlineAttributes)
 	//==============================================================================
-	pub(crate) unsafe fn attach_outline_attributes(gl: &crate::GlContext, mesh: &ToonMesh) {
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, mesh.outline_buffer);
-		gl.enable_vertex_attrib_array(0);
-		gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 24, 0);
-		gl.enable_vertex_attrib_array(1);
-		gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, 24, 12);
+	pub(crate) fn add_outline_attributes(vertex_input: &mut VertexInputBuilder, mesh: &ToonMesh) {
+		if let Some(drawable_input) = &mesh.drawable_input {
+			drawable_input.add_outline(vertex_input);
+			return;
+		}
+		if let Some(outline_buffer) = mesh.outline_buffer {
+			vertex_input.add_buffer(outline_buffer, 24, false, [(0, VertexFormat::Float3, 0), (1, VertexFormat::Float3, 12)]);
+		}
 		if let Some(outline_skin_buffer) = mesh.outline_skin_buffer {
-			Renderer3D::attach_skin_attributes(gl, outline_skin_buffer);
+			Renderer3D::add_skin_attributes(vertex_input, outline_skin_buffer);
 		}
-		for (buffer, location, size) in [(mesh.outline_color_buffer.get(), VERTEX_COLOR_LOCATION, 3), (mesh.outline_depth_buffer, 3, 1), (mesh.outline_uv_buffer, UV_LOCATION, 2)] {
-			let Some(buffer) = buffer else {
-				continue;
-			};
-			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
-			gl.enable_vertex_attrib_array(location);
-			gl.vertex_attrib_pointer_f32(location, size, glow::FLOAT, false, size * 4, 0);
+		for (buffer, location, format) in [(mesh.outline_color_buffer.get(), VERTEX_COLOR_LOCATION, VertexFormat::Float3), (mesh.outline_depth_buffer, 3, VertexFormat::Float1), (mesh.outline_uv_buffer, UV_LOCATION, VertexFormat::Float2)] {
+			if let Some(buffer) = buffer {
+				vertex_input.add_buffer(buffer, format.read_byte_count() as usize, false, [(location, format, 0)]);
+			}
 		}
-		crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, mesh.outline_index_buffer);
+		if let Some(outline_index_buffer) = mesh.outline_index_buffer {
+			vertex_input.set_index(outline_index_buffer, IndexFormat::Uint32);
+		}
 	}
 
 	//==============================================================================
-	/// 바깥선 껍데기의 꼭짓점 색을 지금 묶인 버텍스 어레이에서 읽게 하기. (바탕색을 섞는 바깥선을 그리기 바로 앞에 부른다, 원본 applyOutlineColor)
+	/// 바깥선 껍데기의 꼭짓점 색을 버텍스 어레이에서 읽게 하기. (바탕색을 섞는 바깥선을 그릴 버텍스 어레이를 묶기 앞에 부른다, 원본 applyOutlineColor)
 	/// - 처음 부를 때 create_mesh 가 들고 있던 색을 GPU 에 올린다. 부르지 않는 모형은 색 버퍼가 없다. (버퍼를 짓지 못하면 들고 있던 색을 그대로 두고 다음 그리기에 다시 해 본다)
 	/// - 버퍼를 올리기 전에 지은 버텍스 어레이에는 색 어트리뷰트가 없어서 버텍스 어레이마다 한 번 붙인다.
 	/// - 꼭짓점 색이 없는 모형은 아무것도 하지 않는다. (부르는 쪽이 흰색 기본값을 건다)
@@ -2612,7 +2600,7 @@ impl Renderer3D {
 	pub(crate) fn apply_outline_color(gl: &crate::GlContext, mesh: &ToonMesh, vertex_array: GlVertexArray) {
 		if mesh.outline_color_buffer.get().is_none() {
 			let mut outline_color_source = mesh.outline_color_source.borrow_mut();
-			let created_buffer = outline_color_source.as_ref().and_then(|outline_color_source| unsafe { Renderer3D::create_array_buffer(gl, &unpack_outline_colors(outline_color_source), glow::STATIC_DRAW) });
+			let created_buffer = outline_color_source.as_ref().and_then(|outline_color_source| Renderer3D::create_array_buffer(gl, &unpack_outline_colors(outline_color_source)));
 			if created_buffer.is_some() {
 				mesh.outline_color_buffer.set(created_buffer);
 				*outline_color_source = None;
@@ -2625,11 +2613,9 @@ impl Renderer3D {
 		if vertex_array_list.contains(&vertex_array) {
 			return;
 		}
-		unsafe {
-			crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(outline_color_buffer));
-			gl.enable_vertex_attrib_array(VERTEX_COLOR_LOCATION);
-			gl.vertex_attrib_pointer_f32(VERTEX_COLOR_LOCATION, 3, glow::FLOAT, false, 12, 0);
-		}
+		let mut color_input = VertexInputBuilder::new();
+		color_input.add_buffer(outline_color_buffer, 12, false, [(VERTEX_COLOR_LOCATION, VertexFormat::Float3, 0)]);
+		gl.add_device_vertex_attributes(vertex_array, &color_input.get_descriptor());
 		// 지운 버텍스 어레이가 쌓이지 않게 한도에서 비운다. (다시 붙여도 같은 버퍼라 그림은 그대로다)
 		if vertex_array_list.len() >= OUTLINE_COLOR_VERTEX_ARRAY_LIMIT {
 			vertex_array_list.clear();
@@ -2638,55 +2624,79 @@ impl Renderer3D {
 	}
 
 	//==============================================================================
-	/// 뼈대 번호와 무게의 버퍼를 지금 묶인 버텍스 어레이에 어트리뷰트로 붙이기.
+	/// 뼈대 번호와 무게의 버퍼를 지을 버텍스 어레이에 어트리뷰트로 더하기.
 	//==============================================================================
-	pub(crate) unsafe fn attach_skin_attributes(gl: &crate::GlContext, skin_buffer: GlBuffer) {
-		let stride = (SKIN_FLOAT_COUNT * 4) as i32;
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(skin_buffer));
-		gl.enable_vertex_attrib_array(5);
-		gl.vertex_attrib_pointer_f32(5, 4, glow::FLOAT, false, stride, 0);
-		gl.enable_vertex_attrib_array(6);
-		gl.vertex_attrib_pointer_f32(6, 4, glow::FLOAT, false, stride, 16);
+	fn add_skin_attributes(vertex_input: &mut VertexInputBuilder, skin_buffer: GlBuffer) {
+		vertex_input.add_buffer(skin_buffer, SKIN_FLOAT_COUNT * 4, false, [(5, VertexFormat::Float4, 0), (6, VertexFormat::Float4, 16)]);
 	}
 
 	//==============================================================================
-	/// 인스턴스 버퍼를 지금 묶인 버텍스 어레이의 인스턴스 어트리뷰트로. (행렬 네 줄, 틴트, 인스턴스마다 하나씩)
+	/// 인스턴스 버퍼를 지을 버텍스 어레이에 인스턴스 어트리뷰트로 더하기. (행렬 네 줄, 틴트, 인스턴스마다 하나씩)
 	//==============================================================================
-	pub(crate) unsafe fn attach_instance_attributes(gl: &crate::GlContext, instance_buffer: GlBuffer) {
-		let stride = (DEFAULT_INSTANCE_FLOAT_COUNT * 4) as i32;
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(instance_buffer));
-		for column_index in 0..5u32 {
-			let location = INSTANCE_MATRIX_LOCATION + column_index;
-			gl.enable_vertex_attrib_array(location);
-			gl.vertex_attrib_pointer_f32(location, 4, glow::FLOAT, false, stride, (column_index * 16) as i32);
-			gl.vertex_attrib_divisor(location, 1);
-		}
+	pub(crate) fn add_instance_attributes(vertex_input: &mut VertexInputBuilder, instance_buffer: GlBuffer) {
+		vertex_input.add_buffer(instance_buffer, DEFAULT_INSTANCE_FLOAT_COUNT * 4, true, (0..5u32).map(|column_index| (INSTANCE_MATRIX_LOCATION + column_index, VertexFormat::Float4, column_index as usize * 16)));
 	}
 
 	//==============================================================================
-	/// 인스턴스 꼴의 버퍼를 지금 묶인 버텍스 어레이의 인스턴스 어트리뷰트로.
+	/// 인스턴스 꼴의 버퍼를 지을 버텍스 어레이에 인스턴스 어트리뷰트로 더하기.
 	//==============================================================================
-	pub(crate) unsafe fn attach_layout_attributes(gl: &crate::GlContext, instance_layout: &InstanceLayout3D, buffer: GlBuffer) {
-		let stride = (instance_layout.get_float_count() * 4) as i32;
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
-		let attach = |location: u32, size: i32, float_offset: usize| {
-			gl.enable_vertex_attrib_array(location);
-			gl.vertex_attrib_pointer_f32(location, size, glow::FLOAT, false, stride, (float_offset * 4) as i32);
-			gl.vertex_attrib_divisor(location, 1);
-		};
+	pub(crate) fn add_layout_attributes(vertex_input: &mut VertexInputBuilder, instance_layout: &InstanceLayout3D, buffer: GlBuffer) {
+		let mut attribute_list = Vec::new();
 		for attribute in instance_layout.get_attributes() {
 			if attribute.name == TOON_INSTANCE_MATRIX_NAME {
-				for column_index in 0..4u32 {
-					attach(INSTANCE_MATRIX_LOCATION + column_index, 4, attribute.offset + column_index as usize * 4);
-				}
+				attribute_list.extend((0..4u32).map(|column_index| (INSTANCE_MATRIX_LOCATION + column_index, VertexFormat::Float4, (attribute.offset + column_index as usize * 4) * 4)));
 			}
 			else if attribute.name == TOON_INSTANCE_TINT_NAME {
-				attach(INSTANCE_TINT_LOCATION, 4, attribute.offset);
+				attribute_list.push((INSTANCE_TINT_LOCATION, VertexFormat::Float4, attribute.offset * 4));
 			}
 			else if let Some(location) = attribute.location {
-				attach(location, attribute.size as i32, attribute.offset);
+				attribute_list.push((location, VertexFormat::new_float(attribute.size), attribute.offset * 4));
 			}
 		}
+		vertex_input.add_buffer(buffer, instance_layout.get_float_count() * 4, true, attribute_list);
+	}
+
+	//==============================================================================
+	/// 모형의 버텍스 어레이와 같은 꼴에 인스턴스 어트리뷰트만 다른 버퍼에서 읽는 버텍스 어레이 짓기. (몸, 바깥선이 있으면 바깥선, 바깥선 쪽을 짓지 못하면 먼저 지은 몸 쪽을 지운다)
+	///
+	/// # 인자
+	/// - `gl`: GL 컨텍스트.
+	/// - `mesh`: 모형.
+	/// - `add_instances`: 인스턴스 어트리뷰트를 더하는 것. (add_instance_attributes 나 add_layout_attributes)
+	///
+	/// # 돌려줌
+	/// (몸, 바깥선). 짓지 못하면 None.
+	//==============================================================================
+	pub(crate) fn create_mesh_vertex_arrays(gl: &crate::GlContext, mesh: &ToonMesh, add_instances: impl Fn(&mut VertexInputBuilder)) -> Option<(GlVertexArray, Option<GlVertexArray>)> {
+		let mut body_input = VertexInputBuilder::new();
+		Renderer3D::add_mesh_body_attributes(&mut body_input, mesh);
+		add_instances(&mut body_input);
+		let body_vertex_array = gl.create_device_vertex_input(&body_input.get_descriptor()).ok()?;
+		if mesh.outline_vertex_array.is_none() {
+			return Some((body_vertex_array, None));
+		}
+		let mut outline_input = VertexInputBuilder::new();
+		Renderer3D::add_outline_attributes(&mut outline_input, mesh);
+		add_instances(&mut outline_input);
+		match gl.create_device_vertex_input(&outline_input.get_descriptor()) {
+			Ok(outline_vertex_array) => {
+				Some((body_vertex_array, Some(outline_vertex_array)))
+			}
+			Err(_) => {
+				gl.delete_device_vertex_input(body_vertex_array);
+				None
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 모형의 몸 버텍스 어레이와 같은 꼴에 어트리뷰트를 더한 버텍스 어레이 짓기. (바깥선은 짓지 않는다)
+	//==============================================================================
+	pub(crate) fn create_body_vertex_array(gl: &crate::GlContext, mesh: &ToonMesh, add_instances: impl Fn(&mut VertexInputBuilder)) -> Option<GlVertexArray> {
+		let mut body_input = VertexInputBuilder::new();
+		Renderer3D::add_mesh_body_attributes(&mut body_input, mesh);
+		add_instances(&mut body_input);
+		gl.create_device_vertex_input(&body_input.get_descriptor()).ok()
 	}
 
 	//==============================================================================
@@ -2749,21 +2759,22 @@ impl Renderer3D {
 	/// - `mesh`: create_mesh 의 결과.
 	//==============================================================================
 	pub fn delete_mesh(&self, gl: &crate::GlContext, mesh: ToonMesh) {
-		unsafe {
-			for morph in [mesh.morph, mesh.outline_morph].into_iter().flatten() {
-				crate::core::glstatecache::delete_texture(gl, morph.texture);
-			}
-			crate::core::glstatecache::delete_vertex_array(gl, mesh.body_vertex_array);
-			if let Some(outline_vertex_array) = mesh.outline_vertex_array {
-				crate::core::glstatecache::delete_vertex_array(gl, outline_vertex_array);
-			}
-			crate::core::glstatecache::delete_buffer(gl, mesh.instance_buffer);
-			if let Some(outline_color_buffer) = mesh.outline_color_buffer.get() {
-				crate::core::glstatecache::delete_buffer(gl, outline_color_buffer);
-			}
-			for buffer in mesh.buffer_list {
-				crate::core::glstatecache::delete_buffer(gl, buffer);
-			}
+		for morph in [mesh.morph, mesh.outline_morph].into_iter().flatten() {
+			gl.delete_device_texture(morph.texture);
+		}
+		gl.delete_device_vertex_input(mesh.body_vertex_array);
+		if let Some(outline_vertex_array) = mesh.outline_vertex_array {
+			gl.delete_device_vertex_input(outline_vertex_array);
+		}
+		if let Some(point_lights) = mesh.point_lights.take() {
+			point_lights.destroy(gl);
+		}
+		gl.delete_device_buffer(mesh.instance_buffer);
+		if let Some(outline_color_buffer) = mesh.outline_color_buffer.get() {
+			gl.delete_device_buffer(outline_color_buffer);
+		}
+		for buffer in mesh.buffer_list {
+			gl.delete_device_buffer(buffer);
 		}
 	}
 }
@@ -2824,6 +2835,8 @@ pub struct InstanceLayout3D {
 	has_matrix: bool,
 	has_tint: bool,
 	has_line_id: bool,
+	/// 인스턴스마다 모형 행렬을 짓는 정점 조각. (엔진의 뿌리기만 쓴다, 없으면 빈 글, insert_instance_matrix)
+	matrix_chunk: String,
 }
 
 //==============================================================================
@@ -2896,7 +2909,35 @@ impl InstanceLayout3D {
 			attribute_list.push(ToonInstanceAttribute { name: String::from(name), size, offset: float_count, location });
 			float_count += size;
 		}
-		Ok(InstanceLayout3D { id: NEXT_INSTANCE_LAYOUT_ID.fetch_add(1, Ordering::Relaxed), attribute_list, float_count, has_matrix, has_tint, has_line_id })
+		Ok(InstanceLayout3D { id: NEXT_INSTANCE_LAYOUT_ID.fetch_add(1, Ordering::Relaxed), attribute_list, float_count, has_matrix, has_tint, has_line_id, matrix_chunk: String::new() })
+	}
+
+	//==============================================================================
+	/// 행렬 조각을 넣은 꼴 짓기. (엔진의 뿌리기만 쓴다, mat4 readInstanceMatrix(mat4 objectMatrix, vec3 localPosition) 을 내는 GLSL, insert_instance_matrix 머리말)
+	//==============================================================================
+	pub(crate) fn new_with_matrix_chunk(attributes: &[(&str, usize)], matrix_chunk: String) -> Result<InstanceLayout3D, String> {
+		let mut instance_layout = InstanceLayout3D::new(attributes)?;
+		instance_layout.matrix_chunk = matrix_chunk;
+		Ok(instance_layout)
+	}
+
+	//==============================================================================
+	/// 인스턴스마다 모형 행렬을 짓는 정점 조각 반환. (엔진의 뿌리기만 쓴다, 없으면 빈 글)
+	//==============================================================================
+	pub(crate) fn get_matrix_chunk(&self) -> &str {
+		&self.matrix_chunk
+	}
+
+	//==============================================================================
+	/// 인스턴스마다의 점광 번호 어트리뷰트 자리 반환. (엔진의 뿌리기만 쓴다, 버퍼의 point_light_cells 로 고른 번호를 이 자리에 붙인다)
+	/// - 사용자 어트리뷰트의 마지막 자리다. (선 번호도, 셋째 사용자 어트리뷰트도 없을 때만 비어 있다)
+	///
+	/// # 돌려줌
+	/// 자리. 받지 않는 꼴이면 None. (버퍼 전체가 같은 번호를 유니폼으로 받는다)
+	//==============================================================================
+	pub(crate) fn get_point_light_location(&self) -> Option<u32> {
+		let is_used = self.attribute_list.iter().any(|attribute| attribute.location == Some(TOON_INSTANCE_LINE_ID_LOCATION));
+		(!self.matrix_chunk.is_empty() && !is_used).then_some(TOON_INSTANCE_LINE_ID_LOCATION)
 	}
 
 	//==============================================================================
@@ -2979,6 +3020,43 @@ impl InstanceLayout3D {
 }
 
 //==============================================================================
+/// 정점 셰이더에 인스턴스 행렬 조각 넣기. (원본 insertInstanceMatrix, 꼴에 조각이 없으면 글이 그대로다)
+/// - 조각은 mat4 readInstanceMatrix(mat4 objectMatrix, vec3 localPosition) 하나를 낸다. objectMatrix 는 버퍼 전체의 옮김(카메라 상대, world_offset)이고, 돌려준 행렬이 그 꼭짓점의 모형 행렬이다.
+///   모프 뒤, 재질의 정점 조각과 뼈대 앞에 돈다. 몸, 바깥선 껍데기, 그림자 깊이, 선의 판이 같은 조각을 쓰니 어긋나지 않는다.
+/// - 조각은 instanceFade 도 쓴다. (flat varying, lodFade 와 같은 뜻, 1 이상이면 버리지 않는다) 조각 셰이더에는 insert_instance_fade 가 디더를 넣는다.
+///
+/// # 인자
+/// - `source`: 정점 셰이더나 그 조각.
+/// - `instance_layout`: 인스턴스 꼴.
+/// - `head_anchor`: 조각을 그 앞에 넣을 글.
+/// - `matrix_text`: 모형 행렬을 짓는 셈. (이것을 readInstanceMatrix 로 바꾼다)
+/// - `position_text`: 모형 안 자리의 이름.
+///
+/// # Panics
+/// 조각을 넣을 자리가 없으면 패닉한다. (원본은 던진다, 엔진의 정점 셰이더에는 늘 있다)
+//==============================================================================
+pub(crate) fn insert_instance_matrix(source: String, instance_layout: Option<&InstanceLayout3D>, head_anchor: &str, matrix_text: &str, position_text: &str) -> String {
+	let matrix_chunk = instance_layout.map_or("", |instance_layout| instance_layout.get_matrix_chunk());
+	if matrix_chunk.is_empty() {
+		return source;
+	}
+	let found = source.rfind(head_anchor).and_then(|head_index| source[head_index..].find(matrix_text).map(|matrix_index| (head_index, head_index + matrix_index)));
+	let Some((head_index, matrix_index)) = found else {
+		panic!("vertex shader has no place for the instance matrix");
+	};
+	format!("{}flat out highp float instanceFade;\n{}{}readInstanceMatrix(modelMatrix, {}){}", &source[..head_index], matrix_chunk, &source[head_index..matrix_index], position_text, &source[matrix_index + matrix_text.len()..])
+}
+
+//==============================================================================
+/// 인스턴스 값 올리기. (원본 uploadInstanceValues, 행렬 조각이 읽는 유니폼 배열 instanceValues, 인스턴스 버퍼마다)
+//==============================================================================
+pub(crate) fn upload_instance_values(gl: &crate::GlContext, program: &ShaderProgram, values: &[f32]) {
+	unsafe {
+		gl.uniform_4_f32_slice(program.get_uniform_location(gl, "instanceValues[0]").as_ref(), values);
+	}
+}
+
+//==============================================================================
 /// GPU 에 올린 모형.
 ///
 /// # 예제
@@ -3002,6 +3080,8 @@ impl InstanceLayout3D {
 pub struct ToonMesh {
 	pub(crate) mesh_id: u64,
 	pub(crate) body_vertex_array: GlVertexArray,
+	/// draw_mesh_instanced 의 인스턴스마다의 점광 번호. (점광이 많은 장면에서 처음 그릴 때 짓는다)
+	pub(crate) point_lights: RefCell<Option<InstancePointLights>>,
 	pub(crate) body_index_count: i32,
 	pub(crate) outline_vertex_array: Option<GlVertexArray>,
 	pub(crate) outline_index_count: i32,
@@ -3043,8 +3123,10 @@ pub struct ToonMesh {
 	pub(crate) body_index_component_type: u32,
 	/// 프로브를 고를 경계. (모형 좌표의 가운데와 반지름, 스킨 모형의 드로어블은 모형 전체의 것, None 이면 이 모형의 경계 구)
 	pub(crate) probe_bounds: Option<([f64; 3], f64)>,
-	/// 스킨 모형의 드로어블인지. (섞어 담은 몸 꼭짓점 버퍼가 없어 인스턴스 여럿으로 묶지 않는다, 원본의 vertexBuffer 가 null)
+	/// 스킨 모형의 드로어블인지. (섞어 담은 몸 꼭짓점 버퍼가 없고 꼭짓점은 drawable_input 이 붙인다, 원본의 vertexBuffer 가 null)
 	pub(crate) is_skinned_drawable: bool,
+	/// 드로어블의 꼭짓점 입력. (자동 인스턴싱의 묶음 자리, 보통 모형이면 None)
+	pub(crate) drawable_input: Option<DrawableInput>,
 	/// 모형 파일의 꼭짓점 색을 가졌는지. (Lit 과 Unlit 이 재질 키워드 vertexColor 로 받는다)
 	pub(crate) has_vertex_color: bool,
 	/// 스킨 모형의 지금 자세의 관절 행렬이 거울인지. (is_mirrored_mesh)
@@ -3247,13 +3329,18 @@ impl ToonMesh {
 pub struct ToonInstanceBuffer {
 	pub(crate) layout: InstanceLayout3D,
 	pub(crate) buffer: GlBuffer,
-	pub(crate) usage: u32,
 	pub(crate) float_count: Cell<usize>,
 	pub(crate) vertex_array_list: RefCell<Vec<(u64, GlVertexArray, Option<GlVertexArray>)>>,
 	pub(crate) id: u64,
 	pub(crate) generation: Cell<u64>,
 	pub(crate) bounds: Cell<Option<ToonInstanceBounds>>,
 	pub(crate) data: RefCell<Option<Vec<f32>>>,
+	/// 행렬 조각이 읽는 유니폼 값. (vec4 를 이어 담은 수, 꼴에 조각이 있을 때만, 없으면 빈 것)
+	pub(crate) uniform_values: Vec<f32>,
+	/// 점광을 고를 칸들. (엔진의 뿌리기만 적는다, None 이면 버퍼 전체를 물체 하나로 보고 고른다)
+	pub(crate) point_light_cells: Option<PointLightCells>,
+	/// 칸마다 고른 점광 번호의 버퍼들. (CellPointLights::apply 가 짓는다)
+	pub(crate) point_light_lists: RefCell<Vec<CellPointLights>>,
 }
 
 // 인스턴스 버퍼마다 다른 번호를 주는 셈. (그림자 캐시가 버퍼를 알아본다, 지우고 다시 지은 것이 같은 주소에 와도 다르게 본다)
@@ -3402,33 +3489,9 @@ impl ToonInstanceBuffer {
 		if let Some((_, body_vertex_array, outline_vertex_array)) = self.vertex_array_list.borrow().iter().find(|entry| entry.0 == mesh.mesh_id) {
 			return Some((*body_vertex_array, *outline_vertex_array));
 		}
-		unsafe {
-			let body_vertex_array = crate::core::glstatecache::create_vertex_array(gl).ok()?;
-			crate::core::glstatecache::bind_vertex_array(gl, Some(body_vertex_array));
-			Renderer3D::attach_body_attributes(gl, mesh);
-			Renderer3D::attach_layout_attributes(gl, &self.layout, self.buffer);
-			let mut outline_vertex_array = None;
-			if mesh.outline_vertex_array.is_some() {
-				// 바깥선 쪽을 짓지 못하면 먼저 지은 몸 쪽을 지운다.
-				let vertex_array = match crate::core::glstatecache::create_vertex_array(gl) {
-					Ok(vertex_array) => {
-						vertex_array
-					}
-					Err(_) => {
-						crate::core::glstatecache::bind_vertex_array(gl, None);
-						crate::core::glstatecache::delete_vertex_array(gl, body_vertex_array);
-						return None;
-					}
-				};
-				crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
-				Renderer3D::attach_outline_attributes(gl, mesh);
-				Renderer3D::attach_layout_attributes(gl, &self.layout, self.buffer);
-				outline_vertex_array = Some(vertex_array);
-			}
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-			self.vertex_array_list.borrow_mut().push((mesh.mesh_id, body_vertex_array, outline_vertex_array));
-			Some((body_vertex_array, outline_vertex_array))
-		}
+		let (body_vertex_array, outline_vertex_array) = Renderer3D::create_mesh_vertex_arrays(gl, mesh, |vertex_input| Renderer3D::add_layout_attributes(vertex_input, &self.layout, self.buffer))?;
+		self.vertex_array_list.borrow_mut().push((mesh.mesh_id, body_vertex_array, outline_vertex_array));
+		Some((body_vertex_array, outline_vertex_array))
 	}
 }
 
@@ -3513,14 +3576,10 @@ pub(crate) fn draw_triangle_range(gl: &crate::GlContext, component_type: u32, st
 /// 모형과 인스턴스 버퍼를 함께 묶은 몸 버텍스 어레이 짓기. (원본 createMeshInstanceVertexArray, 20 float 걸음의 행렬과 틴트 칸, 선의 판 묶음 자리가 쓴다)
 //==============================================================================
 pub(crate) fn create_mesh_instance_vertex_array(gl: &crate::GlContext, mesh: &ToonMesh, buffer: GlBuffer) -> Option<GlVertexArray> {
-	unsafe {
-		let vertex_array = crate::core::glstatecache::create_vertex_array(gl).ok()?;
-		crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
-		Renderer3D::attach_body_attributes(gl, mesh);
-		Renderer3D::attach_instance_attributes(gl, buffer);
-		crate::core::glstatecache::bind_vertex_array(gl, None);
-		Some(vertex_array)
-	}
+	let mut vertex_input = VertexInputBuilder::new();
+	Renderer3D::add_mesh_body_attributes(&mut vertex_input, mesh);
+	Renderer3D::add_instance_attributes(&mut vertex_input, buffer);
+	gl.create_device_vertex_input(&vertex_input.get_descriptor()).ok()
 }
 
 //==============================================================================
@@ -3750,7 +3809,30 @@ pub(crate) fn upload_light_environment(gl: &crate::GlContext, program: &ShaderPr
 	let sky_color = light_environment.get_sky_color();
 	let ground_color = light_environment.get_ground_color();
 	let (fill_direction, fill_color) = light_environment.get_fill_light();
-	let point_light_count = light_environment.get_point_light_count();
+	unsafe {
+		gl.uniform_3_f64(program.get_uniform_location(gl, "sunDirection").as_ref(), sun_direction[0], sun_direction[1], sun_direction[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "sunColor").as_ref(), sun_color[0], sun_color[1], sun_color[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "skyColor").as_ref(), sky_color[0], sky_color[1], sky_color[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "groundColor").as_ref(), ground_color[0], ground_color[1], ground_color[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "fillDirection").as_ref(), fill_direction[0], fill_direction[1], fill_direction[2]);
+		gl.uniform_3_f64(program.get_uniform_location(gl, "fillColor").as_ref(), fill_color[0], fill_color[1], fill_color[2]);
+	}
+	upload_point_lights(gl, program, light_environment.get_point_lights(), None, light_environment.get_point_light_count(), render_origin, removed_point_parts);
+}
+
+//==============================================================================
+/// 점광 유니폼 여덟 칸 올리기. (원본 uploadPointLights, 장면의 앞 점광이나, 점광이 많은 장면에서 이 그리기에 고른 점광)
+///
+/// # 인자
+/// - `gl`: GL 컨텍스트.
+/// - `program`: 올릴 프로그램. (use_program 한 것)
+/// - `point_lights`: 장면의 점광 목록.
+/// - `placed_indices`: 자리마다 놓을 점광의 번호. (-1 은 빈 자리, None 이면 자리와 번호가 같다)
+/// - `point_light_count`: 올릴 자리 수.
+/// - `render_origin`: 렌더 원점.
+/// - `removed_point_parts`: 뺄 점광 갈래. (LIGHT_UPLOAD_NO_POINT_* 의 합, 없으면 0)
+//==============================================================================
+pub(crate) fn upload_point_lights(gl: &crate::GlContext, program: &ShaderProgram, point_lights: &[ToonPointLight], placed_indices: Option<&[i32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS]>, point_light_count: usize, render_origin: [f64; 3], removed_point_parts: u32) {
 	let mut position_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 4];
 	let mut color_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 3];
 	let mut shape_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS * 3];
@@ -3759,7 +3841,11 @@ pub(crate) fn upload_light_environment(gl: &crate::GlContext, program: &ShaderPr
 	let is_range_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_RANGE != 0;
 	let is_decay_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_DECAY != 0;
 	let is_spot_removed = removed_point_parts & LIGHT_UPLOAD_NO_POINT_SPOT != 0;
-	for (light_index, point_light) in light_environment.get_point_lights().iter().take(point_light_count).enumerate() {
+	for light_index in 0..point_light_count.min(LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS) {
+		let point_light_index = placed_indices.map_or(Some(light_index), |placed_indices| usize::try_from(placed_indices[light_index]).ok());
+		let Some(point_light) = point_light_index.and_then(|point_light_index| point_lights.get(point_light_index)) else {
+			continue;
+		};
 		position_values[light_index * 4..light_index * 4 + 4].copy_from_slice(&[(point_light.position[0] - render_origin[0]) as f32, (point_light.position[1] - render_origin[1]) as f32, (point_light.position[2] - render_origin[2]) as f32, if is_range_removed { 0.0 } else { point_light.range as f32 }]);
 		color_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[(point_light.color[0] * point_light.intensity) as f32, (point_light.color[1] * point_light.intensity) as f32, (point_light.color[2] * point_light.intensity) as f32]);
 		shape_values[light_index * 3..light_index * 3 + 3].copy_from_slice(&[if is_decay_removed { 0.0 } else { point_light.decay as f32 }, point_light.range_exponent as f32, point_light.wrap as f32]);
@@ -3771,12 +3857,6 @@ pub(crate) fn upload_light_environment(gl: &crate::GlContext, program: &ShaderPr
 	}
 	let uploaded_point_light_count = if removed_point_parts & LIGHT_UPLOAD_NO_POINT_LIGHTS != 0 { 0 } else { point_light_count as i32 };
 	unsafe {
-		gl.uniform_3_f64(program.get_uniform_location(gl, "sunDirection").as_ref(), sun_direction[0], sun_direction[1], sun_direction[2]);
-		gl.uniform_3_f64(program.get_uniform_location(gl, "sunColor").as_ref(), sun_color[0], sun_color[1], sun_color[2]);
-		gl.uniform_3_f64(program.get_uniform_location(gl, "skyColor").as_ref(), sky_color[0], sky_color[1], sky_color[2]);
-		gl.uniform_3_f64(program.get_uniform_location(gl, "groundColor").as_ref(), ground_color[0], ground_color[1], ground_color[2]);
-		gl.uniform_3_f64(program.get_uniform_location(gl, "fillDirection").as_ref(), fill_direction[0], fill_direction[1], fill_direction[2]);
-		gl.uniform_3_f64(program.get_uniform_location(gl, "fillColor").as_ref(), fill_color[0], fill_color[1], fill_color[2]);
 		gl.uniform_1_i32(program.get_uniform_location(gl, "pointLightCount").as_ref(), uploaded_point_light_count);
 		gl.uniform_4_f32_slice(program.get_uniform_location(gl, "pointLightPositions").as_ref(), &position_values);
 		gl.uniform_3_f32_slice(program.get_uniform_location(gl, "pointLightColors").as_ref(), &color_values);
@@ -3785,6 +3865,9 @@ pub(crate) fn upload_light_environment(gl: &crate::GlContext, program: &ShaderPr
 		gl.uniform_2_f32_slice(program.get_uniform_location(gl, "pointLightCones").as_ref(), &cone_values);
 	}
 }
+
+/// 다음에 지을 유니폼 블록의 번호. (렌더러가 여럿이어도 겹치지 않아, 번호가 같으면 같은 렌더러의 같은 값이다)
+static NEXT_BLOCK_SERIAL: AtomicU64 = AtomicU64::new(1);
 
 //==============================================================================
 /// 유니폼 블록 하나. (값이 같은 블록은 하나, serial 은 지을 때마다 새로 주는 번호라 내보낸 자리에 새 값이 와도 같지 않다)
@@ -3804,13 +3887,12 @@ pub(crate) struct BlockCache {
 	pub(crate) binding: u32,
 	/// 이번에 쓴 값. (read_uniform_block 이 해시로 찾는다)
 	pub(crate) values: Vec<f32>,
-	pub(crate) table: HashMap<u32, Vec<usize>>,
+	pub(crate) table: HandleTable<u32, Vec<usize>>,
 	/// 지은 차례. (내보낼 것을 고르는 고리)
 	pub(crate) blocks: Vec<UniformBlock>,
 	pub(crate) hand: usize,
 	/// 묶었다고 아는 블록의 serial. (같으면 bind_buffer_base 를 건너뛴다)
 	pub(crate) bound_serial: u64,
-	pub(crate) next_serial: u64,
 }
 
 impl BlockCache {
@@ -3818,8 +3900,16 @@ impl BlockCache {
 	/// 새로 만든다.
 	//==============================================================================
 	pub(crate) fn new(binding: u32, float_count: usize) -> BlockCache {
-		BlockCache { binding, values: vec![0.0; float_count], table: HashMap::new(), blocks: Vec::new(), hand: 0, bound_serial: 0, next_serial: 1 }
+		BlockCache { binding, values: vec![0.0; float_count], table: HandleTable::default(), blocks: Vec::new(), hand: 0, bound_serial: 0 }
 	}
+}
+
+//==============================================================================
+/// f32 목록을 비트로 보기. (베끼지 않는다)
+//==============================================================================
+fn read_float_bits(values: &[f32]) -> &[u32] {
+	// SAFETY: f32 와 u32 는 크기와 맞춤이 같고 어느 비트나 u32 의 값이다.
+	unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), values.len()) }
 }
 
 //==============================================================================
@@ -3830,12 +3920,7 @@ impl BlockCache {
 /// block_cache.blocks 의 자리.
 //==============================================================================
 pub(crate) fn read_uniform_block(gl: &crate::GlContext, block_cache: &mut BlockCache) -> usize {
-	let value_count = block_cache.values.len();
-	let mut bits_storage = [0u32; MATERIAL_BLOCK_FLOAT_COUNT];
-	for (bit, value) in bits_storage[..value_count].iter_mut().zip(block_cache.values.iter()) {
-		*bit = value.to_bits();
-	}
-	let bits = &bits_storage[..value_count];
+	let bits = read_float_bits(&block_cache.values);
 	let hash = read_block_hash(bits);
 	if let Some(index_list) = block_cache.table.get(&hash) {
 		for &block_index in index_list {
@@ -3844,8 +3929,8 @@ pub(crate) fn read_uniform_block(gl: &crate::GlContext, block_cache: &mut BlockC
 			}
 		}
 	}
-	let serial = block_cache.next_serial;
-	block_cache.next_serial += 1;
+	let bits = bits.to_vec();
+	let serial = NEXT_BLOCK_SERIAL.fetch_add(1, Ordering::Relaxed);
 	let block_index;
 	if block_cache.blocks.len() >= MATERIAL_BLOCK_LIMIT {
 		let mut hand = block_cache.hand;
@@ -3870,17 +3955,13 @@ pub(crate) fn read_uniform_block(gl: &crate::GlContext, block_cache: &mut BlockC
 		let buffer = block_cache.blocks[hand].buffer;
 		#[cfg(test)]
 		crate::graphics3d::toon::toonrenderer::count_upload(1);
-		unsafe {
-			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
-			gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, float_slice_to_bytes(&block_cache.values));
-			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
-		}
-		block_cache.blocks[hand] = UniformBlock { buffer, bits: bits.to_vec(), hash, serial, is_used: true };
+		gl.write_device_buffer(buffer, 0, float_slice_to_bytes(&block_cache.values), false);
+		block_cache.blocks[hand] = UniformBlock { buffer, bits, hash, serial, is_used: true };
 		block_cache.hand = (hand + 1) % block_cache.blocks.len();
 		block_index = hand;
 	}
 	else {
-		let buffer = match unsafe { crate::core::glstatecache::create_buffer(gl) } {
+		let buffer = match gl.create_device_buffer(&BufferDescriptor::new_filled("MaterialBlock", BufferKind::Uniform, BufferUpdate::Rarely, float_slice_to_bytes(&block_cache.values))) {
 			Ok(buffer) => {
 				buffer
 			}
@@ -3891,12 +3972,7 @@ pub(crate) fn read_uniform_block(gl: &crate::GlContext, block_cache: &mut BlockC
 		};
 		#[cfg(test)]
 		crate::graphics3d::toon::toonrenderer::count_upload(1);
-		unsafe {
-			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, Some(buffer));
-			gl.buffer_data_u8_slice(glow::UNIFORM_BUFFER, float_slice_to_bytes(&block_cache.values), glow::STATIC_DRAW);
-			crate::core::glstatecache::bind_buffer(gl, glow::UNIFORM_BUFFER, None);
-		}
-		block_cache.blocks.push(UniformBlock { buffer, bits: bits.to_vec(), hash, serial, is_used: true });
+		block_cache.blocks.push(UniformBlock { buffer, bits, hash, serial, is_used: true });
 		block_index = block_cache.blocks.len() - 1;
 	}
 	block_cache.table.entry(hash).or_default().push(block_index);
@@ -3912,9 +3988,7 @@ pub(crate) fn bind_block(gl: &crate::GlContext, block_cache: &mut BlockCache, bl
 	if block.serial != block_cache.bound_serial {
 		#[cfg(test)]
 		crate::graphics3d::toon::toonrenderer::count_upload(2);
-		unsafe {
-			gl.bind_buffer_base(glow::UNIFORM_BUFFER, block_cache.binding, Some(block.buffer));
-		}
+		gl.set_device_uniform_buffer(block_cache.binding, block.buffer, None);
 		block_cache.bound_serial = block.serial;
 	}
 }
@@ -3924,9 +3998,7 @@ pub(crate) fn bind_block(gl: &crate::GlContext, block_cache: &mut BlockCache, bl
 //==============================================================================
 pub(crate) fn clear_block_cache(gl: &crate::GlContext, block_cache: &mut BlockCache) {
 	for block in block_cache.blocks.drain(..) {
-		unsafe {
-			crate::core::glstatecache::delete_buffer(gl, block.buffer);
-		}
+		gl.delete_device_buffer(block.buffer);
 	}
 	block_cache.table.clear();
 	block_cache.bound_serial = 0;
@@ -3965,7 +4037,7 @@ const POINT_LIGHT_CULL_MARGIN: f64 = 0.001;
 /// # 돌려줌
 /// [x, y, z, 반지름].
 //==============================================================================
-fn read_transformed_sphere(center: [f64; 3], radius: f64, elements: &[f32]) -> [f64; 4] {
+pub(crate) fn read_transformed_sphere(center: [f64; 3], radius: f64, elements: &[f32]) -> [f64; 4] {
 	let element = |index: usize| elements[index] as f64;
 	[
 		element(0) * center[0] + element(4) * center[1] + element(8) * center[2] + element(12),
@@ -4053,7 +4125,7 @@ impl PointLightCullCache {
 //==============================================================================
 /// 스포트라이트 원뿔의 각 감쇠 배와 덧셈. (glTF KHR_lights_punctual, 각 감쇠는 clamp(cos 각 x 배 + 덧셈, 0, 1) 의 제곱)
 //==============================================================================
-fn read_spot_cone(inner_cone_angle: f64, outer_cone_angle: f64) -> (f64, f64) {
+pub(crate) fn read_spot_cone(inner_cone_angle: f64, outer_cone_angle: f64) -> (f64, f64) {
 	let outer_cosine = outer_cone_angle.cos();
 	let cone_scale = 1.0 / (inner_cone_angle.min(outer_cone_angle).cos() - outer_cosine).max(0.001);
 	(cone_scale, -outer_cosine * cone_scale)
@@ -4098,18 +4170,64 @@ pub(crate) fn upload_texture(gl: &crate::GlContext, width: u32, height: u32, pix
 	if width == 0 || height == 0 || pixels.len() < byte_count {
 		return Err(format!("텍스처 바이트가 모자란다: {} x {} 에 {} 바이트", width, height, pixels.len()));
 	}
+	let descriptor = create_texture_descriptor([width, height], options, color_space);
+	create_on_unit(gl, TEXTURE_UPLOAD_UNIT, || {
+		let texture = gl.create_device_texture(&TextureDescriptor { initial_data: Some(TextureData { format: descriptor.format, image_list: &[&pixels[..byte_count]] }), ..descriptor })?;
+		if options.is_mipmapped {
+			gl.generate_device_texture_mipmap(texture);
+		}
+		Ok(texture)
+	})
+}
+
+//==============================================================================
+/// 텍스처를 제 유닛에서 짓기. (끝나면 그 유닛을 비우고 유닛 0 을 고른 채 둔다)
+///
+/// # 인자
+/// - `gl`: GL 컨텍스트.
+/// - `texture_unit`: 묶을 유닛. (0 부터의 번호)
+/// - `create`: 짓는 일.
+///
+/// # 돌려줌
+/// create 가 돌려준 것.
+//==============================================================================
+pub(crate) fn create_on_unit<R>(gl: &crate::GlContext, texture_unit: u32, create: impl FnOnce() -> R) -> R {
 	unsafe {
-		let texture = crate::core::glstatecache::create_texture(gl)?;
-		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-		// 선형 색 공간의 색 텍스처는 sRGB 형식으로 올려 GPU 가 선형으로 풀어 읽게 한다. (감마 색 공간은 지금까지처럼 RGBA)
-		let internal_format = read_texture_internal_format(options, color_space);
-		gl.tex_image_2d(glow::TEXTURE_2D, 0, internal_format as i32, width as i32, height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels[..byte_count])));
-		apply_texture_parameters(gl, options);
+		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + texture_unit);
+		let result = create();
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
 		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-		Ok(texture)
+		result
 	}
+}
+
+//==============================================================================
+/// 옵션과 색 공간으로 지을 텍스처 정하기. (처음 바이트 없음)
+/// - 선형 색 공간의 색 텍스처는 sRGB 형식으로 올려 GPU 가 선형으로 풀어 읽게 한다. (선형의 자료와 감마 색 공간은 값 그대로)
+//==============================================================================
+fn create_texture_descriptor(size: [u32; 2], options: ToonTextureOptions, color_space: ColorSpace) -> TextureDescriptor<'static> {
+	let format = if color_space == ColorSpace::Linear && options.is_color_data { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm };
+	TextureDescriptor {
+		level_count: if options.is_mipmapped { read_texture_level_count(size[0], size[1]) } else { 1 },
+		usage: TextureUsage { is_sampled: true, is_mipmap_generated: options.is_mipmapped, ..TextureUsage::default() },
+		..TextureDescriptor::new_plane("Renderer3D", format, size, create_texture_sampler(options, options.is_mipmapped))
+	}
+}
+
+//==============================================================================
+/// 옵션의 거르기와 감싸기를 담은 샘플러. (품질을 걸기 전)
+///
+/// # 인자
+/// - `options`: 되풀이, 고르게 읽기.
+/// - `is_mipmapped`: 밉맵으로 줄여 읽을지.
+//==============================================================================
+fn create_texture_sampler(options: ToonTextureOptions, is_mipmapped: bool) -> SamplerDescriptor {
+	let mipmap = match (is_mipmapped, options.is_filtered) {
+		(false, _) => MipmapFilter::None,
+		(true, false) => MipmapFilter::Nearest,
+		(true, true) => MipmapFilter::Linear,
+	};
+	SamplerDescriptor::new(options.is_filtered, mipmap, if options.is_repeated { WrapMode::Repeat } else { WrapMode::ClampToEdge })
 }
 
 //==============================================================================
@@ -4118,26 +4236,7 @@ pub(crate) fn upload_texture(gl: &crate::GlContext, width: u32, height: u32, pix
 fn upload_compressed_texture(gl: &crate::GlContext, compressed_texture: &CompressedTexture, options: ToonTextureOptions, color_space: ColorSpace) -> Result<GlTexture, String> {
 	compressed_texture.check_surface_alpha()?;
 	let is_mipmapped = options.is_mipmapped && compressed_texture.get_level_count() > 1;
-	unsafe {
-		let texture = crate::core::glstatecache::create_texture(gl)?;
-		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-		let result = compressed_texture.upload_to_bound_texture(gl, color_space == ColorSpace::Linear && options.is_color_data);
-		if result.is_ok() {
-			apply_texture_filter(gl, options, is_mipmapped);
-		}
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-		match result {
-			Ok(()) => {
-				Ok(texture)
-			}
-			Err(error_message) => {
-				crate::core::glstatecache::delete_texture(gl, texture);
-				Err(error_message)
-			}
-		}
-	}
+	create_on_unit(gl, TEXTURE_UPLOAD_UNIT, || compressed_texture.create_texture(gl, color_space == ColorSpace::Linear && options.is_color_data, create_texture_sampler(options, is_mipmapped)))
 }
 
 //==============================================================================
@@ -4146,7 +4245,7 @@ fn upload_compressed_texture(gl: &crate::GlContext, compressed_texture: &Compres
 fn apply_compressed_texture_quality(gl: &crate::GlContext, texture_quality_tracker: &TextureQualityTracker, texture: GlTexture, compressed_texture: &CompressedTexture, options: ToonTextureOptions) {
 	let level_count = compressed_texture.get_level_count() as u32;
 	if options.is_mipmapped && level_count > 1 {
-		apply_level_texture_quality(gl, texture_quality_tracker, texture, level_count, options);
+		apply_level_texture_quality(gl, texture_quality_tracker, texture, compressed_texture.limit_sampler(create_texture_sampler(options, true)), level_count, options);
 	}
 }
 
@@ -4158,76 +4257,20 @@ fn apply_uploaded_texture_quality(gl: &crate::GlContext, texture_quality_tracker
 	if !options.is_mipmapped {
 		return;
 	}
-	apply_level_texture_quality(gl, texture_quality_tracker, texture, read_texture_level_count(width, height), options);
+	apply_level_texture_quality(gl, texture_quality_tracker, texture, create_texture_sampler(options, true), read_texture_level_count(width, height), options);
 }
 
 //==============================================================================
-/// 밉 단계 수를 아는 텍스처에 품질을 걸고 다시 걸기 목록에 넣기. (보통 텍스처와 압축 텍스처가 같이 쓴다)
+/// 밉 단계 수를 아는 텍스처에 품질을 걸고 다시 걸기 목록에 넣기. (보통 텍스처와 압축 텍스처가 같이 쓴다, sampler 는 지을 때 건 것)
 //==============================================================================
-fn apply_level_texture_quality(gl: &crate::GlContext, texture_quality_tracker: &TextureQualityTracker, texture: GlTexture, level_count: u32, options: ToonTextureOptions) {
+fn apply_level_texture_quality(gl: &crate::GlContext, texture_quality_tracker: &TextureQualityTracker, texture: GlTexture, sampler: SamplerDescriptor, level_count: u32, options: ToonTextureOptions) {
 	let requested_anisotropy = crate::graphics3d::texturequality::read_requested_texture_anisotropy(options.is_filtered, options.anisotropy);
 	let texture_quality = read_texture_quality();
-	let base_level = texture_quality.mipmap_limit.min(level_count as i32 - 1).max(0);
-	let anisotropy = crate::graphics3d::texturequality::read_texture_anisotropy(requested_anisotropy, texture_quality.anisotropy_quality);
-	if anisotropy > 0.0 || base_level > 0 {
-		unsafe {
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			apply_bound_texture_quality(gl, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit, false);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-		}
+	let quality_sampler = create_quality_sampler(sampler, requested_anisotropy, level_count, texture_quality.anisotropy_quality, texture_quality.mipmap_limit);
+	if quality_sampler != sampler {
+		create_on_unit(gl, TEXTURE_UPLOAD_UNIT, || gl.set_device_texture_sampler(texture, &quality_sampler));
 	}
-	texture_quality_tracker.add(texture, requested_anisotropy, level_count, texture_quality.change_serial);
-}
-
-//==============================================================================
-/// 묶인 텍스처에 밉맵과 거르기, 감싸기 걸기. (upload_texture 와 ToonTextureFuture 가 다 올린 뒤 부른다)
-///
-/// # 인자
-/// - `gl`: GL 컨텍스트. (TEXTURE_2D 에 텍스처가 묶여 있다)
-/// - `options`: 밉맵, 되풀이, 고르게 읽기.
-//==============================================================================
-unsafe fn apply_texture_parameters(gl: &crate::GlContext, options: ToonTextureOptions) {
-	unsafe {
-		if options.is_mipmapped {
-			gl.generate_mipmap(glow::TEXTURE_2D);
-		}
-		apply_texture_filter(gl, options, options.is_mipmapped);
-	}
-}
-
-//==============================================================================
-/// 묶인 텍스처에 거르기와 감싸기 걸기. (밉맵은 이미 있다)
-///
-/// # 인자
-/// - `gl`: GL 컨텍스트. (TEXTURE_2D 에 텍스처가 묶여 있다)
-/// - `options`: 되풀이, 고르게 읽기.
-/// - `is_mipmapped`: 밉맵으로 줄여 읽을지.
-//==============================================================================
-unsafe fn apply_texture_filter(gl: &crate::GlContext, options: ToonTextureOptions, is_mipmapped: bool) {
-	unsafe {
-		let wrap = if options.is_repeated { glow::REPEAT } else { glow::CLAMP_TO_EDGE };
-		let magnify_filter = if options.is_filtered { glow::LINEAR } else { glow::NEAREST };
-		let mut minify_filter = magnify_filter;
-		if is_mipmapped {
-			minify_filter = if options.is_filtered { glow::LINEAR_MIPMAP_LINEAR } else { glow::NEAREST_MIPMAP_NEAREST };
-		}
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, minify_filter as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, magnify_filter as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap as i32);
-	}
-}
-
-//==============================================================================
-/// 텍스처 내부 형식 고르기. (선형 색 공간의 색 텍스처는 SRGB8_ALPHA8, 선형의 자료는 RGBA8, 감마는 RGBA, upload_texture 와 같다)
-//==============================================================================
-fn read_texture_internal_format(options: ToonTextureOptions, color_space: ColorSpace) -> u32 {
-	if color_space == ColorSpace::Linear {
-		return if options.is_color_data { glow::SRGB8_ALPHA8 } else { glow::RGBA8 };
-	}
-	glow::RGBA
+	texture_quality_tracker.add(texture, sampler, requested_anisotropy, level_count, texture_quality.change_serial);
 }
 
 /// create_texture_async 가 한 프레임에 올리는 바이트의 기본값. (넘는 그림은 줄 띠로 나눠 프레임마다 올린다, 4 MiB 는 1024 x 1024 RGBA 한 장, 원본과 같다)
@@ -4307,7 +4350,7 @@ enum ToonTextureDecode {
 //==============================================================================
 pub struct ToonTextureFuture {
 	/// 텍스처를 지을 GL 컨텍스트. (Graphic 이 지은 것의 약한 참조)
-	gl_owner: Option<std::rc::Weak<glow::Context>>,
+	gl_owner: Option<std::rc::Weak<crate::core::glcontext::GlContext>>,
 	options: ToonTextureOptions,
 	color_space: ColorSpace,
 	upload_bytes_per_frame: usize,
@@ -4440,27 +4483,27 @@ impl ToonTextureFuture {
 }
 
 //==============================================================================
-/// 띠 하나 올리기. (첫 띠에서 텍스처를 짓고 자리를 잡는다, 마지막 띠 뒤에 밉맵과 거르기를 건다)
+/// 띠 하나 올리기. (첫 띠에서 텍스처를 짓고 자리를 잡는다, 마지막 띠 뒤에 밉맵을 짓는다)
 ///
 /// # 돌려줌
 /// 다 올렸으면 true.
 //==============================================================================
-unsafe fn upload_texture_band(gl: &crate::GlContext, upload: &mut ToonTextureUpload, band_row_count: u32, options: ToonTextureOptions, color_space: ColorSpace) -> Result<bool, String> {
-	unsafe {
-		let row_start = upload.next_row;
-		let row_count = band_row_count.min(upload.height - row_start);
-		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
-		match upload.texture {
+fn upload_texture_band(gl: &crate::GlContext, upload: &mut ToonTextureUpload, band_row_count: u32, options: ToonTextureOptions, color_space: ColorSpace) -> Result<bool, String> {
+	let row_start = upload.next_row;
+	let row_count = band_row_count.min(upload.height - row_start);
+	let descriptor = create_texture_descriptor([upload.width, upload.height], options, color_space);
+	let region = TextureRegion { level: 0, layer: 0, origin: [0, row_start], size: [upload.width, row_count] };
+	create_on_unit(gl, TEXTURE_UPLOAD_UNIT, || {
+		let texture = match upload.texture {
 			Some(texture) => {
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
+				texture
 			}
 			None => {
-				let texture = crate::core::glstatecache::create_texture(gl)?;
+				let texture = gl.create_device_texture(&descriptor)?;
 				upload.texture = Some(texture);
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-				gl.tex_image_2d(glow::TEXTURE_2D, 0, read_texture_internal_format(options, color_space) as i32, upload.width as i32, upload.height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+				texture
 			}
-		}
+		};
 		match &upload.source {
 			// 압축 텍스처는 나누지 않는다. (poll 이 upload_texture_whole 로 보낸다)
 			ToonTextureSource::Compressed(_) => {
@@ -4474,26 +4517,20 @@ unsafe fn upload_texture_band(gl: &crate::GlContext, upload: &mut ToonTextureUpl
 			ToonTextureSource::Pixels(pixels) => {
 				let row_bytes = upload.width as usize * 4;
 				let band_pixels = &pixels[row_start as usize * row_bytes..(row_start + row_count) as usize * row_bytes];
-				gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, row_start as i32, upload.width as i32, row_count as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(band_pixels)));
+				gl.write_device_texture(texture, &region, descriptor.format, band_pixels, row_bytes);
 			}
 			#[cfg(target_arch = "wasm32")]
 			ToonTextureSource::Bitmap(bitmap) => {
-				// 그림 안의 띠는 UNPACK_SKIP_ROWS 로 고른다. (WebGL2, 원본과 같다)
-				let skip_row_count = gl.get_parameter_i32(glow::UNPACK_SKIP_ROWS);
-				gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, row_start as i32);
-				gl.tex_sub_image_2d_with_image_bitmap_and_width_and_height(glow::TEXTURE_2D, 0, 0, row_start as i32, upload.width as i32, row_count as i32, glow::RGBA, glow::UNSIGNED_BYTE, bitmap);
-				gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, skip_row_count);
+				gl.write_device_texture_from_image_bitmap(texture, &region, descriptor.format, bitmap);
 			}
 		}
 		upload.next_row = row_start + row_count;
 		let is_finished = upload.next_row >= upload.height;
-		if is_finished {
-			apply_texture_parameters(gl, options);
+		if is_finished && options.is_mipmapped {
+			gl.generate_device_texture_mipmap(texture);
 		}
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-		crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
 		Ok(is_finished)
-	}
+	})
 }
 
 //==============================================================================
@@ -4510,32 +4547,23 @@ fn upload_texture_whole(gl: &crate::GlContext, upload: &ToonTextureUpload, optio
 		}
 		#[cfg(target_arch = "wasm32")]
 		ToonTextureSource::Bitmap(bitmap) => {
-			unsafe {
-				let texture = crate::core::glstatecache::create_texture(gl)?;
-				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-				gl.tex_image_2d_with_image_bitmap(glow::TEXTURE_2D, 0, read_texture_internal_format(options, color_space) as i32, glow::RGBA, glow::UNSIGNED_BYTE, bitmap);
-				apply_texture_parameters(gl, options);
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+			create_on_unit(gl, TEXTURE_UPLOAD_UNIT, || {
+				let texture = gl.create_device_texture_from_image_bitmap(&create_texture_descriptor([upload.width, upload.height], options, color_space), bitmap)?;
+				if options.is_mipmapped {
+					gl.generate_device_texture_mipmap(texture);
+				}
 				Ok(texture)
-			}
+			})
 		}
 		#[cfg(target_arch = "wasm32")]
 		ToonTextureSource::Element(image_element) => {
-			unsafe {
-				let texture = crate::core::glstatecache::create_texture(gl)?;
-				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UPLOAD_UNIT);
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-				// 박힌 색 프로필은 바꾸지 않는다. (ImageBitmap 의 colorSpaceConversion none 과 같게, 알파 곱하기와 뒤집기는 엔진이 켜지 않는 처음 값이 거짓이다)
-				gl.pixel_store_i32(UNPACK_COLORSPACE_CONVERSION_WEBGL, 0);
-				gl.tex_image_2d_with_html_image(glow::TEXTURE_2D, 0, read_texture_internal_format(options, color_space) as i32, glow::RGBA, glow::UNSIGNED_BYTE, image_element);
-				gl.pixel_store_i32(UNPACK_COLORSPACE_CONVERSION_WEBGL, BROWSER_DEFAULT_WEBGL);
-				apply_texture_parameters(gl, options);
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-				crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
+			create_on_unit(gl, TEXTURE_UPLOAD_UNIT, || {
+				let texture = gl.create_device_texture_from_image_element(&create_texture_descriptor([upload.width, upload.height], options, color_space), image_element)?;
+				if options.is_mipmapped {
+					gl.generate_device_texture_mipmap(texture);
+				}
 				Ok(texture)
-			}
+			})
 		}
 	}
 }
@@ -4557,20 +4585,12 @@ fn create_streamed_texture(gl: &crate::GlContext, texture_streaming: &TextureStr
 			let plain_options = ToonTextureOptions { is_mipmapped: false, is_color_data: false, is_streamed: false, ..options };
 			let texture = upload_texture_whole(gl, upload, plain_options, ColorSpace::Gamma)?;
 			let pixels = crate::core::imagetexturecache::read_texture_pixels(gl, texture, upload.width, upload.height);
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, texture);
-			}
+			gl.delete_device_texture(texture);
 			let pixels = pixels.ok_or_else(|| String::from("ToonTextureFuture: 그림의 픽셀을 되읽지 못했다"))?;
 			texture_streaming.create_texture(gl, upload.width, upload.height, &pixels, options, color_space)
 		}
 	}
 }
-
-/// WebGL 의 올리기 설정. (박힌 색 프로필 바꾸기와 그 처음 값, glow 에 없는 상수)
-#[cfg(target_arch = "wasm32")]
-const UNPACK_COLORSPACE_CONVERSION_WEBGL: u32 = 0x9243;
-#[cfg(target_arch = "wasm32")]
-const BROWSER_DEFAULT_WEBGL: i32 = 0x9244;
 
 //==============================================================================
 /// 브라우저에 그림 풀기 맡기기. (웹, createImageBitmap, 곧은 알파 색이 뭉개지는 사파리에서 알파가 있는 그림만 그림 요소, 원본 decodeStraightImage)
@@ -4632,7 +4652,7 @@ impl std::future::Future for ToonTextureFuture {
 			this.upload = None;
 			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 텍스처를 지을 GL 컨텍스트가 사라졌다")));
 		};
-		let gl = crate::core::glcontext::GlContext::from_context(&gl_owner);
+		let gl: &crate::core::glcontext::GlContext = &gl_owner;
 		let Some(upload) = this.upload.as_mut() else {
 			return std::task::Poll::Ready(Err(String::from("ToonTextureFuture: 올릴 그림이 없다")));
 		};
@@ -4671,7 +4691,7 @@ impl std::future::Future for ToonTextureFuture {
 			return std::task::Poll::Ready(result);
 		}
 		let band_row_count = (this.upload_bytes_per_frame / (upload.width as usize * 4)).max(1).min(u32::MAX as usize) as u32;
-		match unsafe { upload_texture_band(gl, upload, band_row_count, this.options, this.color_space) } {
+		match upload_texture_band(gl, upload, band_row_count, this.options, this.color_space) {
 			Ok(true) => {
 				let texture = upload.texture.take();
 				if let Some(texture) = texture {
@@ -4714,9 +4734,7 @@ impl ToonTextureFuture {
 	fn delete_pending_texture(&mut self) {
 		let texture = self.upload.as_mut().and_then(|upload| upload.texture.take());
 		if let (Some(texture), Some(gl_owner)) = (texture, self.gl_owner.as_ref().and_then(|gl_owner| gl_owner.upgrade())) {
-			unsafe {
-				crate::core::glstatecache::delete_texture(crate::core::glcontext::GlContext::from_context(&gl_owner), texture);
-			}
+			gl_owner.delete_device_texture(texture);
 		}
 		self.close_upload();
 	}

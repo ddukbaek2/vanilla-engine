@@ -44,6 +44,8 @@
 //==============================================================================
 use crate::core::glcontext::GlContext;
 use crate::core::graphic::{GlProgram, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, WrapMode};
+use crate::core::reachableprogram::{self, ReachableFeature};
 use crate::core::shaderprogram::{ProgramUse, ShaderProgram};
 use crate::graphics3d::environmentlight::{EnvironmentBlockBuffer, ProbeFeatures, ENVIRONMENT_REFLECTION_SAMPLER_NAME, ENVIRONMENT_REFLECTION_TEXTURE_UNIT, LIGHTMAP_DIRECTION_SAMPLER_NAME, LIGHTMAP_DIRECTION_TEXTURE_UNIT, LIGHTMAP_SAMPLER_NAME, LIGHTMAP_SCALE_OFFSET_NAME, LIGHTMAP_SETTINGS_NAME, LIGHTMAP_TEXTURE_UNIT, LIGHT_PROBE_VALUES_NAME, REFLECTION_PROBE_SAMPLER_NAME, REFLECTION_PROBE_TEXTURE_UNIT, REFLECTION_PROBE_VALUES_NAME};
 use crate::graphics3d::reflectionprobe::ReflectionProbeSelection;
@@ -54,14 +56,15 @@ use crate::graphics3d::lightmap::Lightmap;
 use crate::graphics3d::litshader::{insert_skinned_environment, insert_skinned_lightmap_uv, is_skinned_environment_supported, is_skinned_lightmap_supported, morph_glsl_source, read_lit_shader};
 // 옛 자리에서도 같은 글. (모프 타깃 GLSL 과 스킨 모형 꼴의 본 패스 원본)
 pub use crate::graphics3d::litshader::{MORPH_GLSL, SKINNED_FRAGMENTSHADER_SOURCE, SKINNED_VERTEXSHADER_SOURCE};
-use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, upload_light_environment};
+use crate::graphics3d::pointlightlist::{read_empty_place_mask, PointLightList};
+use crate::graphics3d::renderer3d::{clear_baked_light_uniforms, create_on_unit, upload_light_environment, upload_point_lights};
 use crate::graphics3d::drawqueue3d::DrawQueue3D;
 use crate::graphics3d::legacylitmaterial::{LegacyLitMaterial, LegacyLitView};
 use crate::graphics3d::litmaterial::TEXTURE_UNIT_SHADOWMAP;
 use crate::graphics3d::renderer3d::DirectPass3D;
 use crate::graphics3d::skinnedmodelmesh::{find_drawable_options, read_skinned_draw_options, DrawableKey3D, DrawableOptions3D};
 use crate::graphics3d::toon::toonrenderer::{ToonDrawOptions, ToonRenderer, ToonRendererOptions};
-use crate::graphics3d::skinnedmodel::{Drawable, SkinnedModel, SkinnedVertexLayout};
+use crate::graphics3d::skinnedmodel::{read_index_format, Drawable, SkinnedModel, SkinnedVertexLayout};
 use crate::core::gluniform::GlUniformF64;
 use crate::base::matrix4::Matrix4;
 use crate::core::qualitysettings::{QualityItem, ShadowFilter};
@@ -70,7 +73,7 @@ use crate::graphics3d::shadowmap::{create_relative_light_view_projection_matrix,
 use crate::graphics3d::drawrenderstate::DrawRenderState;
 use crate::graphics3d::shadowregion::{find_skinned_shadow_region, insert_skinned_character_shadow, insert_skinned_shadow_region, is_skinned_character_shadow_supported, read_region_light_elements, SkinnedShadowRegion};
 use crate::graphics3d::skinshader::{insert_skin_shading_defines, SKIN_SHADING_KEYWORD_DEFINE_TABLE};
-use crate::graphics3d::stencilstate::StencilState;
+use crate::graphics3d::stencilstate::{CompareFunction, StencilState};
 use crate::graphics3d::surfacefield::lift_surface_fields;
 use std::cell::{Cell, RefCell, RefMut};
 use std::rc::Rc;
@@ -246,6 +249,10 @@ pub struct SkinnedModelRenderer {
 	supported_variant_mask: u32,
 	/// 환경광 블록과 반사 큐브맵의 묶음.
 	environment_block_buffer: EnvironmentBlockBuffer,
+	/// 점광을 고를 값. (점광이 LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS 보다 많은 장면에서만 쓴다)
+	point_light_list: RefCell<PointLightList>,
+	/// 점광을 고를 구. (렌더 원점을 뺀 자리, draw 안에서만)
+	point_light_sphere: Cell<[f64; 4]>,
 	/// 받을 라이트맵의 자리와 그 안의 자리. (None 이면 받지 않는다)
 	lightmap_index: Option<usize>,
 	lightmap_scale_offset: [f64; 4],
@@ -420,6 +427,8 @@ impl SkinnedModelRenderer {
 			is_lit_light_read,
 			supported_variant_mask,
 			environment_block_buffer: EnvironmentBlockBuffer::default(),
+			point_light_list: RefCell::new(PointLightList::default()),
+			point_light_sphere: Cell::new([0.0; 4]),
 			lightmap_index: None,
 			lightmap_scale_offset: [1.0, 1.0, 0.0, 0.0],
 			is_lightmap_drawn: Cell::new(false),
@@ -600,24 +609,15 @@ impl SkinnedModelRenderer {
 	/// - sampler2DShadow 유닛에 비교 모드가 없는 텍스처가 묶이면 WebGL 이 그리기를 거부하고, 깊이 텍스처가 없으면 맥 드라이버가 알린다.
 	//==============================================================================
 	fn create_empty_shadow_texture(gl: &GlContext) -> Result<GlTexture, String> {
-		unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl)?;
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0 + TEXTURE_UNIT_SHADOWMAP);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			// 웹의 glow 는 UNSIGNED_INT 바이트를 u32 배열로 보므로 4 바이트 맞춘 u32 에서 바이트를 읽는다.
+		create_on_unit(gl, TEXTURE_UNIT_SHADOWMAP, || {
+			// 웹의 glow 는 깊이 바이트를 u32 배열로 보므로 4 바이트 맞춘 u32 에서 바이트를 읽는다.
 			let depth_values = [u32::MAX];
-			let depth_bytes = std::slice::from_raw_parts(depth_values.as_ptr() as *const u8, std::mem::size_of_val(&depth_values));
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, 1, 1, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, glow::PixelUnpackData::Slice(Some(depth_bytes)));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_COMPARE_MODE, glow::COMPARE_REF_TO_TEXTURE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_COMPARE_FUNC, glow::LEQUAL as i32);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, None);
-			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			Ok(texture)
-		}
+			let depth_bytes = unsafe { std::slice::from_raw_parts(depth_values.as_ptr() as *const u8, std::mem::size_of_val(&depth_values)) };
+			gl.create_device_texture(&TextureDescriptor {
+				initial_data: Some(TextureData { format: TextureFormat::Depth24, image_list: &[depth_bytes] }),
+				..TextureDescriptor::new_plane("EmptyShadow", TextureFormat::Depth24, [1, 1], SamplerDescriptor { compare: Some(CompareFunction::LessEqual), ..SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge) })
+			})
+		})
 	}
 
 	//==============================================================================
@@ -716,6 +716,9 @@ impl SkinnedModelRenderer {
 			self.light_environment.prepare_environment(gl);
 		}
 		self.select_draw_probes(skinned_model, model_matrix_elements);
+		if self.light_environment.is_point_light_listed() {
+			self.point_light_sphere.set(SkinnedModelRenderer::read_joint_sphere(skinned_model, model_matrix_elements));
+		}
 		self.draw_drawables(gl, skinned_model, &|_drawable| true, &read_default_render_queue, &|shader_program: &ShaderProgram| {
 			let view_projection_location = shader_program.get_uniform_location(gl, "viewProjectionMatrix");
 			let model_matrix_location = shader_program.get_uniform_location(gl, "modelMatrix");
@@ -766,6 +769,9 @@ impl SkinnedModelRenderer {
 			let shadow_extinction = if self.is_shadow_extinction_enabled.get() && self.shadow_region.is_some() && shadow_input.is_some() { material.get_shadow_extinction() } else { 0.0 };
 			let is_shadow_extinction = shadow_extinction > 0.0;
 			let material_variant = read_material_variant(drawable);
+			if reachableprogram::is_recording() {
+				self.note_reachable_variants(material.get_shadow_extinction() > 0.0, material_variant);
+			}
 			if !matches!(&current, Some((_, _, is_extinction_program, program_material_variant)) if *is_extinction_program == is_shadow_extinction && *program_material_variant == material_variant) {
 				if is_shadow_depth_read {
 					self.bind_shadow_depth_sampler(gl, false);
@@ -803,9 +809,7 @@ impl SkinnedModelRenderer {
 			draw_drawable_triangles(gl, drawable, skinned_model.read_drawable_vertex_array(gl, drawable, vertex_layout.as_deref()).unwrap_or(drawable.vertex_array));
 			DrawRenderState::release(gl, applied_render_state);
 		}
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-		}
+		gl.set_device_vertex_input(None);
 		if is_shadow_depth_read {
 			self.bind_shadow_depth_sampler(gl, false);
 		}
@@ -1062,11 +1066,77 @@ impl SkinnedModelRenderer {
 	/// 그리기에 쓸 본 패스 프로그램. (원본 readDrawShaderProgram, get_active_shader_program 과 같고, 그림자 꿰뚫음을 켠 재질이면 그 갈래를, 재질 변형이 있으면 그 정의를 넣은 변형)
 	//==============================================================================
 	pub(crate) fn read_draw_shader_program(&self, gl: &GlContext, is_shadow_extinction: bool, material_variant: u32) -> Rc<ShaderProgram> {
+		self.note_reachable_variants(is_shadow_extinction, material_variant);
 		let variant_mask = self.read_variant_mask(self.shadow_filter.get()) | if is_shadow_extinction { VARIANT_SHADOW_EXTINCTION & self.supported_variant_mask } else { 0 } | self.read_material_variant_mask(material_variant);
 		if variant_mask == 0 {
 			return self.shader_program.clone();
 		}
 		self.read_filter_shader_program(gl, variant_mask)
+	}
+
+	//==============================================================================
+	/// 품질이 바뀌면 지을 본 패스 변형을 셰이더 적기에 알리기. (적기를 켰을 때만, 그리기마다 품질 값 한 벌씩을 걸어 보며 read_variant_mask 로 고른다)
+	/// - 셰이더를 주지 않은 렌더러의 보통 그리기는 품은 툰 렌더러가 적는다. (공통 길)
+	///
+	/// # 인자
+	/// - `is_shadow_extinction_given`: 재질이 그림자 꿰뚫음을 주었는지. (품질이 껐어도)
+	/// - `material_variant`: 재질이 고르는 변형. (read_skin_shading_mask 의 비트)
+	//==============================================================================
+	fn note_reachable_variants(&self, is_shadow_extinction_given: bool, material_variant: u32) {
+		if !reachableprogram::is_recording() {
+			return;
+		}
+		let light_environment = &self.light_environment;
+		light_environment.follow_quality_settings();
+		let lightmap = light_environment.read_lightmap(self.lightmap_index);
+		let has_character_shadow = self.received_shadow.as_ref().map(|received_shadow| received_shadow.target.get().character_resolution > 0);
+		let is_character_reachable = has_character_shadow == Some(true) || (has_character_shadow.is_some() && reachableprogram::is_feature_reachable(ReachableFeature::CharacterShadow));
+		let owner_key = (light_environment.get_id(), self.supported_variant_mask);
+		let state_shape = (self.shadow_filter.get(), self.is_shadow_filter_quality_following.get(), is_shadow_extinction_given, material_variant, has_character_shadow, is_character_reachable);
+		let light_shape = (light_environment.read_variant_shape(), lightmap.map(|lightmap| lightmap.get_direction_texture().is_some()), self.is_lightmap_drawn.get(), self.draw_light_probe_sphere.get().is_some());
+		if !reachableprogram::is_first_note(&("SkinnedModelRenderer", owner_key, state_shape, light_shape)) {
+			return;
+		}
+		let shadow_filter_list: &[ShadowFilter] = if self.is_shadow_filter_quality_following.get() { &[ShadowFilter::Hard, ShadowFilter::Pcf3x3, ShadowFilter::Pcss16] } else { &[self.shadow_filter.get()] };
+		let material_mask = self.read_material_variant_mask(material_variant);
+		let current_state = light_environment.read_quality_state();
+		let current_selection = self.draw_probe_selection.take();
+		for light_state in light_environment.list_quality_states(true, lightmap.is_some()) {
+			light_environment.apply_quality_state(&light_state);
+			// 프로브와 반사 큐브는 반사를 켠 품질에서만 지어진다. 다 지어진 뒤의 것도 본다.
+			let is_reflection_enabled = light_environment.is_reflection_enabled();
+			let is_probe_reachable = is_reflection_enabled && light_environment.get_reflection_probes().is_some();
+			for is_probe_lit in if is_probe_reachable { [false, true].as_slice() } else { &[false] } {
+				*self.draw_probe_selection.borrow_mut() = is_probe_lit.then(ReflectionProbeSelection::default);
+				let is_cube_read = is_reflection_enabled && light_environment.get_environment_map().is_some() && (!is_probe_lit || light_environment.is_reflection_probe_blending());
+				for shadow_filter in shadow_filter_list {
+					let variant_mask = self.read_variant_mask(*shadow_filter) & !VARIANT_CHARACTER_SHADOW | material_mask;
+					for (is_added, added_bit) in [(true, 0), (is_character_reachable, VARIANT_CHARACTER_SHADOW), (is_shadow_extinction_given, VARIANT_SHADOW_EXTINCTION), (is_character_reachable && is_shadow_extinction_given, VARIANT_CHARACTER_SHADOW | VARIANT_SHADOW_EXTINCTION)] {
+						if !is_added {
+							continue;
+						}
+						for cube_bit in [0, if is_cube_read { VARIANT_ENVIRONMENT_REFLECTION } else { 0 }] {
+							self.note_reachable_variant(owner_key, (variant_mask | added_bit | cube_bit) & self.supported_variant_mask);
+						}
+					}
+				}
+			}
+		}
+		*self.draw_probe_selection.borrow_mut() = current_selection;
+		light_environment.apply_quality_state(&current_state);
+	}
+
+	//==============================================================================
+	/// 본 패스 변형 하나 적기. (변형이 없는 것은 지을 때 적힌다)
+	//==============================================================================
+	fn note_reachable_variant(&self, owner_key: (u32, u32), variant_mask: u32) {
+		if variant_mask == 0 {
+			return;
+		}
+		reachableprogram::note_once(("SkinnedModelRenderer/variant", owner_key, variant_mask), |programs| {
+			let (vertex_shader_source, fragment_shader_source) = self.read_variant_sources(variant_mask);
+			programs.add(&format!("SkinnedModelRenderer {}", SkinnedModelRenderer::list_variant_defines(variant_mask).join(" ")), &vertex_shader_source, &fragment_shader_source);
+		});
 	}
 
 	//==============================================================================
@@ -1153,8 +1223,10 @@ impl SkinnedModelRenderer {
 			// 해의 색은 π 를 곱해 넘긴다. (확산이 바탕색 x 해 색 x N.L 이 되는 꼴, f32 로 먼저 곱해 셰이더 상수로 접히던 값과 같다)
 			let baked_light_mask = self.read_received_baked_light_mask();
 			clear_baked_light_uniforms(gl, shader_program, baked_light_mask);
+			let placed_indices = if light_environment.is_point_light_listed() { Some(self.apply_placed_point_lights(gl, shader_program, light_environment, baked_light_mask != 0)) } else { None };
+			let point_light_culled_mask = placed_indices.as_ref().map_or(baked_light_mask & BAKED_POINT_LIGHT_MASK, read_empty_place_mask);
 			unsafe {
-				gl.uniform_1_i32(shader_program.get_uniform_location(gl, "pointLightCulledMask").as_ref(), (baked_light_mask & BAKED_POINT_LIGHT_MASK) as i32);
+				gl.uniform_1_i32(shader_program.get_uniform_location(gl, "pointLightCulledMask").as_ref(), point_light_culled_mask as i32);
 			}
 			let sun_color = if baked_light_mask & BAKED_SUN_BIT != 0 { [0.0; 3] } else { light_environment.get_sun_color() };
 			let sun_radiance = sun_color.map(|value| value as f32 * LIGHT_COLOR_SCALE);
@@ -1163,7 +1235,7 @@ impl SkinnedModelRenderer {
 				gl.uniform_3_f32(sun_radiance_location.as_ref(), sun_radiance[0], sun_radiance[1], sun_radiance[2]);
 			}
 			if shader_program.get_uniform_location(gl, "localShadowTexture").is_some() {
-				self.apply_local_shadow_uniforms(gl, shader_program, light_environment);
+				self.apply_local_shadow_uniforms(gl, shader_program, light_environment, placed_indices.as_ref());
 			}
 			let draw_probe_selection = self.draw_probe_selection.borrow();
 			let probe_features = ProbeFeatures { is_light_probe: self.draw_light_probe_sphere.get().is_some(), is_reflection_probe: draw_probe_selection.is_some(), is_blending: draw_probe_selection.is_some() && light_environment.is_reflection_probe_blending(), is_lightmap: self.is_lightmap_drawn.get(), ..ProbeFeatures::default() };
@@ -1205,11 +1277,32 @@ impl SkinnedModelRenderer {
 	}
 
 	//==============================================================================
+	/// 점광이 여덟보다 많은 장면에서 이 모델에 걸 점광을 골라 여덟 칸 유니폼에 올리기. (원본 applyPlacedPointLights, 지금 자세의 뼈 자리들을 두르는 구에 센 것부터 한도까지)
+	///
+	/// # 인자
+	/// - `shader_program`: 지금 쓰는 본 패스 프로그램.
+	/// - `light_environment`: 장면 빛.
+	/// - `is_baked_skipped`: 직접까지 구운 점광을 뺄지.
+	///
+	/// # 돌려줌
+	/// 칸마다 놓은 빛 번호. (빈 칸은 -1)
+	//==============================================================================
+	fn apply_placed_point_lights(&self, gl: &GlContext, shader_program: &ShaderProgram, light_environment: &LightEnvironment, is_baked_skipped: bool) -> [i32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS] {
+		let mut point_light_list = self.point_light_list.borrow_mut();
+		let record_index = point_light_list.read_record(gl, light_environment, self.render_origin, std::iter::empty());
+		let record = point_light_list.get_record(record_index);
+		let placed_indices = record.read_placed_indices(&record.select_point_lights(&self.point_light_sphere.get(), light_environment.get_point_light_count(), false, is_baked_skipped));
+		upload_point_lights(gl, shader_program, light_environment.get_point_lights(), Some(&placed_indices), placed_indices.len(), self.render_origin, 0);
+		placed_indices
+	}
+
+	//==============================================================================
 	/// 점광과 스포트라이트 그림자의 유니폼 적용. (원본 applyLocalShadowUniforms, 장면 빛이 받는 아틀라스의 칸 자리와 깊이 텍스처)
 	/// - 칸 자리의 뜻은 툰 렌더러의 프레임 블록과 같다. (localShadowAtlas 는 격자 수, 칸 크기, 텍셀 크기, 세기, 점광마다 pointLightShadowSlots 는 칸 번호 + 1)
 	/// - 빛의 자리와 칸 나눔은 깊이를 마지막으로 그린 때의 것이다. (ReceivedAtlasValues)
+	/// - `placed_indices` 는 점광 칸마다 놓은 빛 번호다. (apply_placed_point_lights, None 이면 칸 번호와 같은 빛)
 	//==============================================================================
-	fn apply_local_shadow_uniforms(&self, gl: &GlContext, shader_program: &ShaderProgram, light_environment: &LightEnvironment) {
+	fn apply_local_shadow_uniforms(&self, gl: &GlContext, shader_program: &ShaderProgram, light_environment: &LightEnvironment, placed_indices: Option<&[i32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS]>) {
 		let Some(shadow_atlas) = light_environment.get_received_shadow_atlas() else {
 			return;
 		};
@@ -1223,8 +1316,9 @@ impl SkinnedModelRenderer {
 		let mut tile_values = [0.0f32; SHADOW_ATLAS_MAXIMUM_LIGHTS];
 		let mut slot_values = [0.0f32; LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS];
 		for (slot, light) in received.light_list.iter().take(SHADOW_ATLAS_MAXIMUM_LIGHTS).enumerate() {
-			if light.light_index < LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS {
-				slot_values[light.light_index] = (slot + 1) as f32;
+			let place = placed_indices.map_or(Some(light.light_index), |placed_indices| placed_indices.iter().position(|light_index| *light_index == light.light_index as i32));
+			if let Some(place) = place.filter(|place| *place < LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS) {
+				slot_values[place] = (slot + 1) as f32;
 			}
 			let offset = slot * 4;
 			for axis in 0..3 {
@@ -1265,7 +1359,33 @@ impl SkinnedModelRenderer {
 		if let Some((_, program)) = self.filter_shader_program_list.borrow().iter().find(|(listed_mask, _)| *listed_mask == variant_mask) {
 			return program.clone();
 		}
-		let define_name_list: Vec<&str> = VARIANT_DEFINE_LIST.iter().filter(|(variant_bit, _)| variant_mask & variant_bit != 0).map(|(_, define_name)| *define_name).collect();
+		let (vertex_shader_source, fragment_shader_source) = self.read_variant_sources(variant_mask);
+		let define_name_list = SkinnedModelRenderer::list_variant_defines(variant_mask);
+		let program = match ShaderProgram::create_named(gl, &format!("SkinnedModelRenderer {}", define_name_list.join(" ")), &vertex_shader_source, &fragment_shader_source, &[], false) {
+			Ok(program) => {
+				Rc::new(if self.common_path.is_some() { program.watch_use(self.program_use.clone()) } else { program })
+			}
+			Err(error) => {
+				eprintln!("[SkinnedModelRenderer] 본 패스 변형 {} 을 짓지 못해 기본 프로그램으로 그린다: {}", define_name_list.join(", "), error);
+				self.shader_program.clone()
+			}
+		};
+		self.filter_shader_program_list.borrow_mut().push((variant_mask, program.clone()));
+		program
+	}
+
+	//==============================================================================
+	/// 변형이 켠 정의의 이름. (VARIANT_DEFINE_LIST 의 차례)
+	//==============================================================================
+	fn list_variant_defines(variant_mask: u32) -> Vec<&'static str> {
+		VARIANT_DEFINE_LIST.iter().filter(|(variant_bit, _)| variant_mask & variant_bit != 0).map(|(_, define_name)| *define_name).collect()
+	}
+
+	//==============================================================================
+	/// 본 패스 변형의 두 글. (정점, 조각, 지을 때와 셰이더 적기가 같이 쓴다)
+	//==============================================================================
+	fn read_variant_sources(&self, variant_mask: u32) -> (String, String) {
+		let define_name_list = SkinnedModelRenderer::list_variant_defines(variant_mask);
 		let define_text: String = define_name_list.iter().map(|define_name| format!("#define {}\n", define_name)).collect();
 		let is_harmonics = variant_mask & VARIANT_ENVIRONMENT_DIFFUSE != 0;
 		let is_reflection = variant_mask & VARIANT_ENVIRONMENT_REFLECTION != 0;
@@ -1291,17 +1411,7 @@ impl SkinnedModelRenderer {
 		let vertex_shader_source = if variant_mask & VARIANT_LIGHTMAP != 0 { insert_skinned_lightmap_uv(&self.vertex_shader_source) } else { self.vertex_shader_source.clone() };
 		let vertex_shader_source = if variant_mask & VARIANT_SKIN_HAIR != 0 { insert_skin_shading_defines(&vertex_shader_source, &[SKIN_SHADING_KEYWORD_DEFINE_TABLE[1].1]) } else { vertex_shader_source };
 		let vertex_shader_source = if variant_mask & VARIANT_CHARACTER_SHADOW != 0 { insert_skinned_character_shadow(&vertex_shader_source) } else { vertex_shader_source };
-		let program = match ShaderProgram::new(gl, &vertex_shader_source, &fragment_shader_source) {
-			Ok(program) => {
-				Rc::new(if self.common_path.is_some() { program.watch_use(self.program_use.clone()) } else { program })
-			}
-			Err(error) => {
-				eprintln!("[SkinnedModelRenderer] 본 패스 변형 {} 을 짓지 못해 기본 프로그램으로 그린다: {}", define_name_list.join(", "), error);
-				self.shader_program.clone()
-			}
-		};
-		self.filter_shader_program_list.borrow_mut().push((variant_mask, program.clone()));
-		program
+		(vertex_shader_source, fragment_shader_source)
 	}
 
 
@@ -1349,6 +1459,9 @@ impl SkinnedModelRenderer {
 				}
 			}
 			return ShaderProgramPrewarm::new(unit_list.into_iter().map(ShaderProgramKey::create_prewarm_unit).collect());
+		}
+		for material_variant in self.prewarm_material_variant_list.borrow().iter() {
+			self.note_reachable_variants(false, *material_variant);
 		}
 		let mut variant_mask_list: Vec<u32> = Vec::new();
 		// 프로브를 건 장면이면 프로브를 받는 변형도. (찍기 전이면 찍은 뒤의 것으로 본다)
@@ -1468,6 +1581,18 @@ impl SkinnedModelRenderer {
 	/// 모델의 월드 경계 구. (지금 자세의 뼈 자리들을 두르는 구, 뼈가 없으면 모델 행렬의 자리, set_probe_anchor 를 정했으면 가운데가 그 자리)
 	//==============================================================================
 	fn read_model_sphere(&self, skinned_model: &SkinnedModel, model_elements: &[f32; 16]) -> [f64; 4] {
+		let mut sphere = SkinnedModelRenderer::read_joint_sphere(skinned_model, model_elements);
+		for (axis, value) in sphere.iter_mut().take(3).enumerate() {
+			let center = self.render_origin[axis] + *value;
+			*value = self.probe_anchor.map_or(center, |probe_anchor| probe_anchor[axis]);
+		}
+		sphere
+	}
+
+	//==============================================================================
+	/// 지금 자세의 뼈 자리들을 두르는 구. (원본 writeJointSphere, 모델 행렬과 같은 원점, 뼈가 없으면 모델의 자리와 반지름 0)
+	//==============================================================================
+	fn read_joint_sphere(skinned_model: &SkinnedModel, model_elements: &[f32; 16]) -> [f64; 4] {
 		let mut minimum = [f64::INFINITY; 3];
 		let mut maximum = [f64::NEG_INFINITY; 3];
 		let node_list = skinned_model.get_node_list();
@@ -1484,8 +1609,7 @@ impl SkinnedModelRenderer {
 		let has_joint = minimum[0] <= maximum[0];
 		let mut sphere = [0.0; 4];
 		for axis in 0..3 {
-			let center = self.render_origin[axis] + if has_joint { (minimum[axis] + maximum[axis]) * 0.5 } else { model_elements[12 + axis] as f64 };
-			sphere[axis] = self.probe_anchor.map_or(center, |probe_anchor| probe_anchor[axis]);
+			sphere[axis] = if has_joint { (minimum[axis] + maximum[axis]) * 0.5 } else { model_elements[12 + axis] as f64 };
 		}
 		if has_joint {
 			let extent: [f64; 3] = std::array::from_fn(|axis| maximum[axis] - minimum[axis]);
@@ -1822,9 +1946,7 @@ impl SkinnedModelRenderer {
 			self.apply_morph_uniforms(gl, depth_shader_program, drawable);
 			draw_drawable_triangles(gl, drawable, skinned_model.read_drawable_vertex_array(gl, drawable, vertex_layout.as_deref()).unwrap_or(drawable.vertex_array));
 		}
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-		}
+		gl.set_device_vertex_input(None);
 	}
 
 	//==============================================================================
@@ -1891,16 +2013,14 @@ impl SkinnedModelRenderer {
 			};
 			self.upload_joint_matrices(gl, &skin.joint_matrix_array);
 			self.apply_morph_uniforms(gl, wireframe_shader_program, drawable);
+			gl.set_device_index_buffer(drawable.vertex_array, Some((wireframe_index_buffer, read_index_format(drawable.wireframe_index_component_type))));
+			gl.set_device_vertex_input(Some(drawable.vertex_array));
 			unsafe {
-				crate::core::glstatecache::bind_vertex_array(gl, Some(drawable.vertex_array));
-				crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, Some(wireframe_index_buffer));
 				crate::core::glstatecache::draw_elements(gl, glow::LINES, drawable.wireframe_index_count as i32, drawable.wireframe_index_component_type, 0);
-				crate::core::glstatecache::bind_buffer(gl, glow::ELEMENT_ARRAY_BUFFER, drawable.index_buffer);
 			}
+			gl.set_device_index_buffer(drawable.vertex_array, drawable.index_buffer.map(|index_buffer| (index_buffer, read_index_format(drawable.index_component_type))));
 		}
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-		}
+		gl.set_device_vertex_input(None);
 	}
 
 	//==============================================================================
@@ -2404,7 +2524,7 @@ fn read_default_render_queue(drawable: &Drawable) -> i32 {
 //==============================================================================
 fn draw_drawable_triangles(gl: &GlContext, drawable: &Drawable, vertex_array: GlVertexArray) {
 	unsafe {
-		crate::core::glstatecache::bind_vertex_array(gl, Some(vertex_array));
+		gl.set_device_vertex_input(Some(vertex_array));
 		if drawable.is_indexed {
 			crate::core::glstatecache::draw_elements(gl, glow::TRIANGLES, drawable.index_count as i32, drawable.index_component_type, drawable.index_byte_offset);
 		}

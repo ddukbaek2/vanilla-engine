@@ -2,6 +2,7 @@
 //! 제3자 라이선스 모음 짓기. (배포물에 넣는 THIRD_PARTY_LICENSES.md, 유니티의 Third Party Notices, 언리얼의 ThirdParty 라이선스 모음과 같은 몫)
 //! - `cargo metadata --filter-platform` 으로 대상마다(데스크탑 세 OS 의 x86_64 와 aarch64, 웹 wasm32) 뿌리 패키지에서 닿는 크레이트를 모아 합친다.
 //!   일반 의존과 빌드 의존(절차 매크로, 빌드 스크립트가 지은 코드도 실행 파일에 든다)을 따라가고 개발 의존은 뺀다. 뿌리 워크스페이스의 멤버는 뺀다. (그 저장소 자신의 것이라 LICENSE 가 맡는다)
+//!   뿌리 패키지가 Cargo.toml 의 [package.metadata.vanilla-engine-licenses] companions 에 적은 패키지도 뿌리로 친다. (이 저장소는 데모에 함께 드는 그래픽 백엔드)
 //! - 크레이트마다 풀린 크레이트 폴더(cargo 레지스트리, git 체크아웃, 경로 의존)의 LICENSE, LICENCE, COPYING, COPYRIGHT, NOTICE, UNLICENSE 파일과 LICENSES 폴더, Cargo.toml 의 license-file 을 읽는다.
 //! - 라이선스 식(SPDX, 옛 꼴의 "/" 는 OR)의 OR 는 하나를 고른다. 크레이트에 그 전문 파일이 있는 것을 먼저, 그 가운데 표기 의무가 가벼운 것(PREFERENCE 차례)을 고른다. AND 는 모두 싣고, WITH 는 예외 이름을 함께 적는다.
 //! - 표기 의무가 없는 라이선스(CC0-1.0, Unlicense, 0BSD, MIT-0)를 고른 크레이트는 끝에 한 줄씩만 적는다.
@@ -193,6 +194,16 @@ fn read_metadata(arguments: &Arguments, target: &str) -> Result<Value, String> {
 }
 
 //==============================================================================
+/// 뿌리 패키지가 함께 모으라고 적은 패키지의 id. (Cargo.toml 의 [package.metadata.vanilla-engine-licenses] companions 의 이름들)
+/// - 뿌리가 기대지 않지만 그 저장소의 배포물에 같이 드는 크레이트다. (엔진의 데모가 쓰는 그래픽 백엔드) 그 뿌리를 의존으로 쓰는 게임의 파일에는 상관이 없다.
+//==============================================================================
+fn list_companions(metadata: &Value, root: Option<&str>) -> Vec<String> {
+	let package_list: Vec<&Value> = metadata["packages"].as_array().into_iter().flatten().collect();
+	let companion_names: Vec<&str> = package_list.iter().filter(|package| package["id"].as_str() == root).flat_map(|package| package["metadata"]["vanilla-engine-licenses"]["companions"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
+	package_list.iter().filter(|package| package["name"].as_str().is_some_and(|name| companion_names.contains(&name))).filter_map(|package| package["id"].as_str()).map(String::from).collect()
+}
+
+//==============================================================================
 /// 뿌리 패키지에서 일반 의존과 빌드 의존으로 닿는 패키지 id 를 모은다.
 //==============================================================================
 fn collect_reachable(metadata: &Value, reachable: &mut HashSet<String>) {
@@ -214,6 +225,7 @@ fn collect_reachable(metadata: &Value, reachable: &mut HashSet<String>) {
 			}
 		}
 	}
+	pending.extend(list_companions(metadata, resolve["root"].as_str()));
 	let mut visited: HashSet<String> = HashSet::new();
 	while let Some(identifier) = pending.pop() {
 		if !visited.insert(identifier.clone()) {

@@ -14,7 +14,7 @@ use crate::animation::animator::{AnimationCondition, AnimationConditionMode, Ani
 use crate::base::quaternion::Quaternion;
 use crate::base::trigonometry;
 use crate::base::vector3::Vector3;
-use crate::experimental::jsmath::{js_max, js_min};
+use crate::base::jsmath::{js_max, js_min};
 use std::rc::Rc;
 
 //==============================================================================

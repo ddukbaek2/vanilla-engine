@@ -16,6 +16,8 @@
 //!   가려진 창에 콜백이 오지 않으면 주 스레드가 거기서 멈춰 가려짐도 알릴 수 없다. 그래서 SDL 처럼 EGL 스왑 간격을 0 으로 두고
 //!   콜백 기다림을 엔진이 맡는다. 지난 프레임 콜백을 1/20 초까지 기다리고, 안 오면 그대로 그린다. (SDL src/video/wayland Wayland_WaitForSwapInterval 의 20Hz)
 //!   콜백은 크롬처럼 하나만 띄워 둔다.
+//! - 끼운 그래픽 장치의 창에도 붙는다. 메사의 Vulkan 도 FIFO 로 넘기면 같은 자리에서 멈추므로, 장치는 서지 않는 길로 넘기고 걸음은 여기서 맞춘다.
+//!   넘기는 앞에 콜백을 부탁하고 넘긴 뒤에 기다린다. 가려짐은 보지 않는다.
 //! - 가르는 부분(FrameCallbackOcclusion)은 다른 OS 에서도 시험으로 돈다.
 //==============================================================================
 use web_time::Instant;
@@ -213,6 +215,16 @@ mod wayland {
 		//==============================================================================
 		pub(in crate::platform::desktop) fn finish_swap(&mut self) {
 			let _ = self.connection.flush();
+		}
+
+		//==============================================================================
+		/// 화면을 넘긴 뒤 다음 프레임까지 기다리기. (끼운 장치가 프레임을 닫으면서 넘긴 뒤, 수직 동기가 아니면 기다리지 않는다)
+		//==============================================================================
+		pub(in crate::platform::desktop) fn wait_swap(&mut self, use_vertical_sync: bool) {
+			self.dispatch_pending_events();
+			if use_vertical_sync && self.state.occlusion.is_callback_pending() {
+				self.wait_frame_callback(Duration::from_millis(VERTICAL_SYNC_WAIT_MILLISECONDS));
+			}
 		}
 
 		//==============================================================================

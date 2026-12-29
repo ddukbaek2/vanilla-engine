@@ -22,6 +22,7 @@
 //==============================================================================
 use crate::core::colorspace::ColorSpace;
 use crate::core::glcontext::GlContext;
+use crate::core::graphicsdevice::shaderpack::{read_sha256, write_hash_text};
 use crate::core::qualitysettings::ShadowFilter;
 use crate::core::shaderprogram::BUILT_SOURCE_LOG;
 use crate::graphics3d::ambientocclusioneffect::AmbientOcclusionEffect;
@@ -39,6 +40,7 @@ use crate::graphics3d::lightenvironment::ToonPointLight;
 use crate::graphics3d::litmaterial::{LitMaterial, LitMaterialOptions};
 use crate::graphics3d::multilevelbloomeffect::MultiLevelBloomEffect;
 use crate::graphics3d::shader::{IndirectMode, Shader, ShaderLibrary, ShaderPass, ShaderProgramRequest};
+use crate::graphics3d::screenoutline::{read_line_variant_sources, LINE_VARIANT_ALPHA_TEST, LINE_VARIANT_DISSOLVE, LINE_VARIANT_DOUBLE_SIDED, LINE_VARIANT_MATERIAL, LINE_VARIANT_MATERIAL_TARGET, LINE_VARIANT_MORPH, LINE_VARIANT_UV_MOTION};
 use crate::graphics3d::shadowmap::{ShadowAtlas, ShadowMap};
 use crate::graphics3d::skinnedmodelrenderer::SkinnedModelRenderer;
 use crate::graphics3d::subsurfacescatteringeffect::SubsurfaceScatteringEffect;
@@ -66,62 +68,11 @@ const WIDTH: i32 = 64;
 const HEIGHT: i32 = 48;
 
 //==============================================================================
-/// SHA-256. (FIPS 180-4, 16 진 소문자, 원본 시험의 node crypto 와 같은 값)
-//==============================================================================
-fn read_sha256(text: &str) -> String {
-	const ROUND_CONSTANTS: [u32; 64] = [
-		0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-		0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-		0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-		0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-	];
-	let mut state: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-	let mut message = text.as_bytes().to_vec();
-	let bit_length = (message.len() as u64) * 8;
-	message.push(0x80);
-	while message.len() % 64 != 56 {
-		message.push(0);
-	}
-	message.extend_from_slice(&bit_length.to_be_bytes());
-	for block in message.chunks(64) {
-		let mut words = [0u32; 64];
-		for index in 0..16 {
-			words[index] = u32::from_be_bytes([block[index * 4], block[index * 4 + 1], block[index * 4 + 2], block[index * 4 + 3]]);
-		}
-		for index in 16..64 {
-			let small_sigma0 = words[index - 15].rotate_right(7) ^ words[index - 15].rotate_right(18) ^ (words[index - 15] >> 3);
-			let small_sigma1 = words[index - 2].rotate_right(17) ^ words[index - 2].rotate_right(19) ^ (words[index - 2] >> 10);
-			words[index] = words[index - 16].wrapping_add(small_sigma0).wrapping_add(words[index - 7]).wrapping_add(small_sigma1);
-		}
-		let mut working = state;
-		for index in 0..64 {
-			let big_sigma1 = working[4].rotate_right(6) ^ working[4].rotate_right(11) ^ working[4].rotate_right(25);
-			let choice = (working[4] & working[5]) ^ (!working[4] & working[6]);
-			let first = working[7].wrapping_add(big_sigma1).wrapping_add(choice).wrapping_add(ROUND_CONSTANTS[index]).wrapping_add(words[index]);
-			let big_sigma0 = working[0].rotate_right(2) ^ working[0].rotate_right(13) ^ working[0].rotate_right(22);
-			let majority = (working[0] & working[1]) ^ (working[0] & working[2]) ^ (working[1] & working[2]);
-			let second = big_sigma0.wrapping_add(majority);
-			working[7] = working[6];
-			working[6] = working[5];
-			working[5] = working[4];
-			working[4] = working[3].wrapping_add(first);
-			working[3] = working[2];
-			working[2] = working[1];
-			working[1] = working[0];
-			working[0] = first.wrapping_add(second);
-		}
-		for index in 0..8 {
-			state[index] = state[index].wrapping_add(working[index]);
-		}
-	}
-	state.iter().map(|word| format!("{:08x}", word)).collect()
-}
-
-//==============================================================================
 /// 짝의 해시 글. (정점 해시와 조각 해시를 띄어 쓴다)
 //==============================================================================
 fn read_pair_hash(pair: &(String, String)) -> String {
-	format!("{} {}", read_sha256(&pair.0), read_sha256(&pair.1))
+	let read_hash_text = |text: &str| write_hash_text(&read_sha256(text.as_bytes()));
+	format!("{} {}", read_hash_text(&pair.0), read_hash_text(&pair.1))
 }
 
 //==============================================================================
@@ -191,11 +142,11 @@ fn create_lit_skinned_renderer(gl: &GlContext) -> SkinnedModelRenderer {
 //==============================================================================
 fn create_output_framebuffer(gl: &GlContext) -> GlFramebuffer {
 	use glow::HasContext;
-	let raw: &glow::Context = gl.get_glow_context_unchecked();
+	let raw: &glow::Context = gl.read_opengl("raw");
 	unsafe {
 		let color_texture = crate::core::glstatecache::create_texture(gl).expect("색 텍스처");
 		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(color_texture));
-		GlContext::from_context(raw).tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, WIDTH, HEIGHT, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+		gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, WIDTH, HEIGHT, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
 		let framebuffer = crate::core::glstatecache::create_framebuffer(gl).expect("프레임버퍼");
 		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
 		raw.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(color_texture), 0);
@@ -352,6 +303,19 @@ fn program_source_hash_matches_table() {
 	let surface_coverage_bit = toon_shader.read_material_keyword_bit("surfaceCoverage");
 	add_sources(table, "toon/drawon/surfaceCoverage", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | surface_coverage_bit), light_feature_all, false)[..1], Some(&TOON_SET_NAMES));
 	add_sources(table, "toon/drawon/surfaceCoverageNormals", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | surface_coverage_bit | toon_shader.read_material_keyword_bit("parallax")), light_feature_all | toon_shader.read_scene_keyword_bit("rimShade") | toon_shader.read_scene_keyword_bit("lightmapDiffuse"), false)[..1], Some(&TOON_SET_NAMES));
+	// 텍스처 좌표의 움직임. (몸, 바깥선, 알파 시험 그림자 깊이, 알파 시험 선의 판이 같은 갈래를 켠다, 바깥선은 읽는 텍스처마다와 모두 켠 것, 바깥선 낱말 비트 32)
+	let uv_motion_bit = toon_shader.read_material_keyword_bit("uvMotion");
+	add_sources(table, "toon/uvmotion", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all | uv_motion_bit), light_feature_all, true), Some(&TOON_SET_NAMES));
+	add_sources(table, "toon/uvmotiondissolve", &ToonRenderer::read_variant_program_sources(None, None, false, ColorSpace::Linear, true, Some(draw_feature_all | 16384 | uv_motion_bit | dissolve_bit), light_feature_all, true), Some(&TOON_SET_NAMES));
+	for (name, outline_mask) in [("width", 1), ("color", 2), ("basecolor", 4), ("all", outline_feature_all | 8)] {
+		add_sources(table, "toon/outlineon/uvmotion", &[ToonRenderer::read_outline_program_sources(None, None, gamma, false, false, outline_mask | 32)], Some(&[name]));
+	}
+	for (name, variant_index) in [("alphatest", LINE_VARIANT_ALPHA_TEST | LINE_VARIANT_UV_MOTION), ("all", LINE_VARIANT_MORPH | LINE_VARIANT_DISSOLVE | LINE_VARIANT_DOUBLE_SIDED | LINE_VARIANT_ALPHA_TEST | LINE_VARIANT_MATERIAL_TARGET | LINE_VARIANT_MATERIAL | LINE_VARIANT_UV_MOTION)] {
+		let (vertex_source, fragment_source) = read_line_variant_sources(variant_index);
+		add_sources(table, "screenoutline/uvmotion", &[(vertex_source.into_owned(), fragment_source.into_owned())], Some(&[name]));
+	}
+	// 림 들기. (림 갈래와 같이 켠 몸)
+	add_sources(table, "toon/lighton/rimLift", &ToonRenderer::read_variant_program_sources(None, None, false, gamma, false, Some(draw_feature_all), light_feature_all | toon_shader.read_scene_keyword_bit("rimLift"), false)[..1], Some(&TOON_SET_NAMES));
 	// 가짜 그림자. (그림자 깊이의 글에 밀기와 색을 넣은 것)
 	add_sources(table, "toon/fakeshadow", &[ToonRenderer::read_fake_shadow_program_sources(None, None, gamma, false, false, false, false)], Some(&["default"]));
 	add_sources(table, "toon/fakeshadow", &[ToonRenderer::read_fake_shadow_program_sources(None, None, ColorSpace::Linear, false, false, false, false)], Some(&["linear"]));
@@ -549,8 +513,8 @@ fn program_source_hash_matches_table() {
 	let Some(glow_context) = crate::core::glstatecache::tests::create_surfaceless_context() else {
 		panic!("창 없는 GL 컨텍스트를 짓지 못함");
 	};
-	let _ = crate::core::glstatecache::attach(&glow_context);
-	let gl: &GlContext = GlContext::from_context(&glow_context);
+	crate::core::glstatecache::attach(&glow_context);
+	let gl: &GlContext = &glow_context;
 	let framebuffer = create_output_framebuffer(gl);
 	let gamma_options = ToonPostProcessOptions { color_space: ColorSpace::Gamma, ..ToonPostProcessOptions::default() };
 	run_step(table, "skinnedmodelrenderer", || {
@@ -803,8 +767,11 @@ fn program_source_hash_matches_table() {
 		}
 		effect.destroy(gl);
 	});
-	let gl_error = unsafe { glow::HasContext::get_error(&*glow_context) };
+	let gl_error = unsafe { gl.get_error() };
 	assert_eq!(gl_error, 0, "GL 오류 없음");
+	// 글의 선언을 읽는 것(빈 장치와 검사 장치가 쓴다)이 GL 의 답과 같다.
+	let text_difference_list: Vec<String> = source_table.iter().flat_map(|(name, (vertex_source, fragment_source))| crate::core::graphicsdevice::shadertext::list_opengl_differences(gl, vertex_source, fragment_source).into_iter().map(move |difference| format!("{}: {}", name, difference))).collect();
+	assert!(text_difference_list.is_empty(), "셰이더 글에서 읽은 것이 GL 과 다르다: {}", text_difference_list.join(", "));
 	if let Ok(dump_path) = std::env::var("VANILLA_DUMP_PROGRAM_SOURCE") {
 		let dump_path = std::path::Path::new(&dump_path);
 		std::fs::create_dir_all(dump_path).expect("글 폴더");
@@ -862,13 +829,4 @@ fn struct_list_reads_names_and_fields() {
 	assert!(has_exact_field(struct_list[0].1));
 	assert!(!has_exact_field(struct_list[1].1));
 	assert!(!has_exact_field("\tvec3 diffuseNormal;\n\tfloat uvScale;\n"));
-}
-
-//==============================================================================
-/// SHA-256 이 알려진 값과 같다. (FIPS 180-4 의 "abc", 빈 글)
-//==============================================================================
-#[test]
-fn sha256_matches_known_values() {
-	assert_eq!(read_sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-	assert_eq!(read_sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
 }

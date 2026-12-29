@@ -73,7 +73,7 @@ use std::rc::{Rc, Weak};
 use web_time::Instant;
 
 /// 엔진 판. (원본 vanilla.js 0.3.2 를 옮긴 첫 판)
-const ENGINE_VERSION: Version = Version::create(0, 4, 4);
+const ENGINE_VERSION: Version = Version::create(0, 4, 5);
 
 /// 설정의 기본 창 제목. (데스크탑 창 제목, 웹은 이 기본값이면 원본처럼 문서 제목을 바꾸지 않는다. 원본 기본값은 빈 글)
 pub(crate) const DEFAULT_ENGINE_TITLE: &str = "vanilla-engine";
@@ -324,7 +324,8 @@ pub type PageEventListener = Rc<RefCell<dyn FnMut(PageEvent)>>;
 //==============================================================================
 /// 창 방식. (원본 WindowMode, Engine::set_window_mode, Engine::get_window_mode)
 /// - Windowed: 창. (웹은 브라우저 창 안의 페이지)
-/// - Fullscreen: 경계 없는 전체 화면. (창이 모니터를 덮는다, 모니터 해상도는 바꾸지 않는다. 해상도를 바꾸는 배타 전체 화면은 없다)
+/// - Fullscreen: 경계 없는 전체 화면. (창이 모니터를 덮는다, 모니터 해상도는 바꾸지 않는다)
+/// - ExclusiveFullscreen: 배타 전체 화면. (모니터의 해상도와 주사율을 바꾸고 혼자 쓴다, 유니티 FullScreenMode.ExclusiveFullScreen. 데스크탑만, 웹은 경계 없는 전체 화면이 된다)
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowMode {
@@ -332,6 +333,21 @@ pub enum WindowMode {
 	Windowed,
 	/// 경계 없는 전체 화면.
 	Fullscreen,
+	/// 배타 전체 화면. (모니터의 해상도와 주사율을 바꾼다)
+	ExclusiveFullscreen,
+}
+
+//==============================================================================
+/// 모니터가 받는 해상도와 주사율. (Engine::read_monitor_mode_list, Engine::set_exclusive_fullscreen, 유니티 Resolution)
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonitorMode {
+	/// 너비. (물리 픽셀)
+	pub width: u32,
+	/// 높이. (물리 픽셀)
+	pub height: u32,
+	/// 주사율. (Hz, 모르면 0)
+	pub refresh_rate: f64,
 }
 
 //==============================================================================
@@ -339,7 +355,7 @@ pub enum WindowMode {
 //==============================================================================
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphicContextEvent {
-	/// GL 컨텍스트를 잃음. (GPU 메모리 부족, 드라이버 재설정, 백그라운드 회수. 잃은 동안 엔진은 그리지 않고 씬 갱신만 한다)
+	/// 그래픽 컨텍스트를 잃음. (웹은 GPU 메모리 부족, 드라이버 재설정, 백그라운드 회수. 끼운 그래픽 장치로 도는 데스크탑은 드라이버를 새로 깔거나 GPU 가 재설정되거나 외장 GPU 를 뽑았을 때. 잃은 동안 엔진은 그리지 않고 씬 갱신만 한다)
 	Lost,
 	/// 컨텍스트가 되살아나 엔진이 기본 자원을 다시 지음. (게임이 지은 GL 객체와 3D 렌더러, 렌더 타겟은 죽었으니 이때 다시 짓는다)
 	Restored,
@@ -506,6 +522,8 @@ pub struct Engine {
 	dev_tools_inspect_request: std::cell::Cell<Option<crate::core::node::nodetree::NodeId>>,
 	/// 전역 LOD 배율. (LodGroup 의 화면 높이 비율에 곱한다, 기본 1)
 	lod_bias: Cell<f64>,
+	/// 전역 뿌리기 밀도 배율. (Foliage3D 가 읽는다, 기본 1)
+	foliage_density_scale: Cell<f64>,
 	/// 전역 LOD 배율이 품질 항목 LodBias 를 따르는지. (처음 따름, set_lod_bias 를 부르면 끈다)
 	is_lod_bias_quality_following: Cell<bool>,
 	/// LOD 배율을 마지막으로 따른 품질 설정 바뀜 차례 번호. (None 이면 다음 프레임 머리에 다시 건다)
@@ -591,6 +609,7 @@ impl Engine {
 			modal_dialog_list: RefCell::new(std::collections::VecDeque::new()),
 			dev_tools_inspect_request: std::cell::Cell::new(None),
 			lod_bias: Cell::new(1.0),
+			foliage_density_scale: Cell::new(1.0),
 			is_lod_bias_quality_following: Cell::new(true),
 			applied_lod_bias_quality_change_serial: Cell::new(None),
 			task_executor: TaskExecutor::new(),
@@ -1721,8 +1740,9 @@ impl Engine {
 	}
 
 	//==============================================================================
-	/// 창 방식 설정. (원본 setWindowMode, 창과 경계 없는 전체 화면, 유니티 Screen.fullScreenMode 의 Windowed 와 FullScreenWindow)
+	/// 창 방식 설정. (원본 setWindowMode, 창과 경계 없는 전체 화면과 배타 전체 화면, 유니티 Screen.fullScreenMode 의 Windowed, FullScreenWindow, ExclusiveFullScreen)
 	/// - 데스크탑은 창을 그 창이 있는 모니터의 경계 없는 전체 화면(winit Fullscreen::Borderless)으로 한다. 모니터 해상도는 바꾸지 않는다.
+	/// - ExclusiveFullscreen 은 모니터의 지금 해상도로 배타 전체 화면을 한다. 해상도를 고르려면 set_exclusive_fullscreen 을 부른다.
 	/// - 웹은 원본처럼 Fullscreen API 로 문서 전체(document.documentElement)를 전체 화면으로 한다. 브라우저는 사용자 동작(누름, 키) 처리기 안에서 부른 것만 받고,
 	///   그 밖에서 부르면 거절되어 아무것도 바뀌지 않는다. (다시 걸지 않는다)
 	/// - 전체 화면에서 나오는 것(Windowed)은 사용자 동작이 없어도 된다. 사용자는 Esc(웹)나 운영체제 단추(맥 초록 단추)로도 들어가고 나온다.
@@ -1784,7 +1804,7 @@ impl Engine {
 	/// - 창이 있으면 그 창의 지금 상태를 읽는다. (운영체제가 바꾼 것도 맞다) 창이 없으면 마지막으로 알린 상태다.
 	///
 	/// # 돌려줌
-	/// WindowMode::Windowed 나 WindowMode::Fullscreen.
+	/// WindowMode::Windowed, WindowMode::Fullscreen, WindowMode::ExclusiveFullscreen 가운데 하나.
 	//==============================================================================
 	pub fn get_window_mode(&self) -> WindowMode {
 		let window_mode = platform::get_window_mode(self.platform_window.borrow().as_ref());
@@ -1810,7 +1830,7 @@ impl Engine {
 	/// - `window_mode`: 지금 실제 창 방식.
 	//==============================================================================
 	pub(crate) fn update_window_mode(&self, window_mode: WindowMode) {
-		let is_fullscreen = window_mode == WindowMode::Fullscreen;
+		let is_fullscreen = window_mode != WindowMode::Windowed;
 		if self.is_fullscreen.get() == is_fullscreen {
 			return;
 		}
@@ -1821,6 +1841,61 @@ impl Engine {
 			PageEvent::FullscreenExited
 		};
 		self.dispatch_page_event(page_event);
+	}
+
+	//==============================================================================
+	/// 배타 전체 화면 설정. (원본 setExclusiveFullscreen, 모니터의 해상도와 주사율을 바꾸고 혼자 쓴다, 유니티 Screen.SetResolution 에 ExclusiveFullScreen 을 준 것)
+	/// - 창이 있는 모니터를 read_monitor_mode_list 가 준 것 가운데 하나로 바꾼다. 너비와 높이가 같은 것이 여럿이면 주사율이 가장 가까운 것이고, 주사율이 0 이면 가장 높은 것이다.
+	/// - 나올 때는 set_window_mode 에 Windowed 나 Fullscreen 을 준다. 모니터는 원래 해상도로 돌아온다. 엔진이 끝날 때도 돌려놓는다.
+	/// - 윈도우에서 다른 창으로 넘어가면(Alt+Tab) 모니터를 원래대로 돌리고 창을 접어 두고, 돌아오면 고른 해상도로 다시 들어간다. 그동안에도 get_window_mode 는 ExclusiveFullscreen 이다.
+	/// - 맥은 배타 전체 화면인 동안 다른 앱으로 넘어갈 수 없다. (운영체제의 제약)
+	/// - 배타 전체 화면이 없는 곳(웹, 웨이랜드)에서는 경계 없는 전체 화면으로 하고 false 다. 모니터가 받지 않는 해상도, 창이 없을 때, 검증용 숨긴 창에서는 아무것도 바꾸지 않고 false 다.
+	///
+	/// # 인자
+	/// - `monitor_mode`: 바꿀 해상도와 주사율. (None 이면 모니터의 지금 것)
+	///
+	/// # 돌려줌
+	/// 배타 전체 화면이 되었으면 true.
+	///
+	/// # 예제
+	/// 모니터가 받는 해상도 가운데 1920x1080 을 골라 들어가기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration, WindowMode};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// let monitor_mode_list = engine.read_monitor_mode_list();
+	/// for monitor_mode in &monitor_mode_list {
+	/// 	println!("{} x {} at {:.2} Hz", monitor_mode.width, monitor_mode.height, monitor_mode.refresh_rate);
+	/// }
+	///
+	/// // Call this from a settings screen or a key handler.
+	/// fn use_full_hd(engine: &Engine) {
+	/// 	let monitor_mode = engine.read_monitor_mode_list().into_iter().find(|monitor_mode| (monitor_mode.width, monitor_mode.height) == (1920, 1080));
+	/// 	if monitor_mode.is_none() || !engine.set_exclusive_fullscreen(monitor_mode) {
+	/// 		// The monitor or the platform has no such mode. Borderless fullscreen works everywhere.
+	/// 		engine.set_window_mode(WindowMode::Fullscreen);
+	/// 	}
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_exclusive_fullscreen(&self, monitor_mode: Option<MonitorMode>) -> bool {
+		let window_mode = platform::set_exclusive_fullscreen(self.platform_window.borrow().as_ref(), monitor_mode);
+		if let Some(window_mode) = window_mode {
+			self.update_window_mode(window_mode);
+		}
+		window_mode == Some(WindowMode::ExclusiveFullscreen)
+	}
+
+	//==============================================================================
+	/// 모니터가 받는 해상도와 주사율 읽기. (원본 readMonitorModeList, 지금 창이 있는 모니터, 유니티 Screen.resolutions)
+	/// - 큰 해상도부터, 같은 해상도는 높은 주사율부터다. 색 깊이만 다른 것은 하나로 합친다.
+	/// - 배타 전체 화면이 없는 곳(웹, 웨이랜드)과 창이 없을 때는 비어 있다. (비어 있으면 설정 화면에서 배타 전체 화면을 빼면 된다)
+	///
+	/// # 돌려줌
+	/// 해상도와 주사율의 목록.
+	//==============================================================================
+	pub fn read_monitor_mode_list(&self) -> Vec<MonitorMode> {
+		platform::read_monitor_mode_list(self.platform_window.borrow().as_ref())
 	}
 
 	//==============================================================================
@@ -2650,6 +2725,41 @@ impl Engine {
 	}
 
 	//==============================================================================
+	/// 전역 뿌리기 밀도 배율 설정. (원본 setFoliageDensityScale, 언리얼 foliage.DensityScale, 유니티 Terrain.detailObjectDensity, 실행 중에 바꿀 수 있다)
+	/// - Foliage3D 가 밀도 배율을 받는 종류(FoliageType::is_density_scaled)에서 심은 것의 이만큼만 그린다. 받지 않는 종류는 그대로다. 심은 자료는 바뀌지 않는다.
+	/// - 빠지는 것은 심은 자리로 정해져 카메라가 움직여도 바뀌지 않고, 배율을 올리면 그리던 것에 더해지기만 한다. 그림자와 광선에서도 함께 빠진다.
+	/// - 0 과 1 사이로 자르고, 유한한 수가 아니면 1 로 둔다.
+	///
+	/// # 인자
+	/// - `foliage_density_scale`: 그리는 몫. (0 ~ 1, 기본 1)
+	///
+	/// # 예제
+	/// 낮은 품질에서 풀을 반만 그리기
+	/// ```rust
+	/// use vanilla::{Engine, EngineConfiguration};
+	///
+	/// let engine = Engine::new(EngineConfiguration::new());
+	/// engine.set_foliage_density_scale(0.5);
+	/// assert_eq!(engine.get_foliage_density_scale(), 0.5);
+	/// engine.set_foliage_density_scale(3.0);
+	/// assert_eq!(engine.get_foliage_density_scale(), 1.0);
+	/// ```
+	//==============================================================================
+	pub fn set_foliage_density_scale(&self, foliage_density_scale: f64) {
+		self.foliage_density_scale.set(if foliage_density_scale.is_finite() { foliage_density_scale.clamp(0.0, 1.0) } else { 1.0 });
+	}
+
+	//==============================================================================
+	/// 전역 뿌리기 밀도 배율 반환. (원본 getFoliageDensityScale)
+	///
+	/// # 돌려줌
+	/// 그리는 몫. (0 ~ 1, 기본 1)
+	//==============================================================================
+	pub fn get_foliage_density_scale(&self) -> f64 {
+		self.foliage_density_scale.get()
+	}
+
+	//==============================================================================
 	/// 시간 관리자.
 	///
 	/// # 돌려줌
@@ -2879,6 +2989,8 @@ impl Engine {
 	//==============================================================================
 	/// 그래픽 컨텍스트 이벤트 리스너 더하기. (원본 addGraphicContextEventListener, 리스너를 버리면 더 부르지 않는다)
 	/// - 컨텍스트를 잃으면 Lost, 되살아나 엔진이 기본 자원을 다시 지으면 Restored 를 넘긴다. 잃은 동안 엔진은 그리지 않고 씬 갱신만 한다.
+	/// - 웹과, 끼운 그래픽 장치(DirectX 12, Metal, 바깥 플랫폼의 장치)로 도는 네이티브에서 같게 온다. 데스크탑은 드라이버를 새로 깔거나 GPU 가 재설정되면 잃고, 엔진이 같은 창에 새 장치를 지은 뒤 Restored 가 온다. OpenGL 로 도는 데스크탑에서는 오지 않는다.
+	/// - 그림과 글자와 2D 의 효과는 엔진이 되살린다. 게임이 지은 셰이더와 렌더 타깃과 3D 렌더러와 메시는 Restored 에서 게임이 다시 짓는다. 옛것을 지우지 않아도 되고, 지워도 새것을 건드리지 않는다.
 	///
 	/// # 인자
 	/// - `graphic_context_event_listener`: 더할 리스너. (엔진은 약한 참조로 든다, 부른 쪽이 살려 둔다)
@@ -3210,6 +3322,7 @@ struct GpuThroughputMeasurement {
 /// - VANILLA_CAPTURE_PATH:   저장 경로. "{frame}" 은 프레임 번호로 바뀐다. 예: shots/shot_{frame}.png
 /// - VANILLA_CAPTURE_FRAMES: 저장할 프레임 번호, 쉼표로 여럿. (기본 120, 프레임 번호는 1 에서 시작하고 0 은 첫 프레임으로 본다)
 /// - VANILLA_CAPTURE_EXIT:   1 이면 마지막 저장 뒤 끝낸다.
+/// - VANILLA_CAPTURE_SAMPLE_COUNT: 화면의 표본 수를 정한다. (1 이면 멀티샘플 없이, 드라이버가 다른 두 그림을 견줄 때)
 /// - VANILLA_CAPTURE_SHOW_WINDOW: 1 이면 창을 보인다. (찍기 모드의 데스크탑 창은 기본으로 숨긴다)
 /// - 찍기 모드는 표준 오류에 프레임마다 "Engine: 찍기 진행 프레임 <번호> / <마지막 번호>, <지난 초> 초" 를, 데스크탑은 처음에 GL 렌더러와 판을 남긴다.
 /// - 찍기 모드는 결정적으로 찍게 TimeManager 의 시간이 실제 시각 대신 프레임마다 1/60 초씩 간다. (프레임 번호 x 1000 / 60 밀리초 x 0.001, 원본 ?capture 찍기 모드와 같은 셈)
@@ -3323,18 +3436,56 @@ impl EngineRunner {
 	}
 
 	//==============================================================================
-	/// 컨텍스트를 잃음. (웹 플랫폼이 webglcontextlost 에서 부른다, 원본 Graphic 의 webglcontextlost 핸들러와 Engine 의 알림)
-	/// - 잃은 깃발을 세우고, 쌓인 묶음을 버리고, GL 상태 기억을 잊고, 엔진 오류 길(표준 오류)로 한 번 알리고, 리스너에 Lost 를 넘긴다.
+	/// 컨텍스트를 잃음. (웹 플랫폼은 webglcontextlost 에서, 네이티브는 끼운 그래픽 장치를 잃은 프레임 뒤에 부른다, 원본 Graphic 의 webglcontextlost 핸들러와 Engine 의 알림)
+	/// - 잃은 깃발을 세우고(끼운 장치는 앞단이 이미 세웠다), 쌓인 묶음을 버리고, GL 상태 기억을 잊고, 엔진 오류 길(표준 오류)로 한 번 알리고, 리스너에 Lost 를 넘긴다.
 	//==============================================================================
-	#[cfg(target_arch = "wasm32")]
 	pub(crate) fn handle_context_lost(&self) {
+		#[cfg(target_arch = "wasm32")]
 		crate::core::glcontext::GlContext::set_context_lost(true);
 		if let Some(mut graphic) = self.engine.get_graphic_mut() {
 			graphic.discard_batch_for_context_loss();
 			graphic.reset_gl_state_cache();
 		}
+		#[cfg(target_arch = "wasm32")]
 		eprintln!("Engine: WebGL2 context lost. Drawing is paused until the context is restored.");
+		#[cfg(not(target_arch = "wasm32"))]
+		eprintln!("Engine: 그래픽 장치를 잃었습니다. 새 장치를 지을 때까지 그리지 않습니다.");
 		self.engine.dispatch_graphic_context_event(GraphicContextEvent::Lost);
+	}
+
+	//==============================================================================
+	/// 잃은 그래픽 장치 버리기. (새것을 짓기 앞에, 창에 붙은 화면 판이 떨어진다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn discard_lost_device(&self) {
+		if let Some(graphic) = self.engine.get_graphic() {
+			graphic.get_gl().discard_lost_device();
+		}
+	}
+
+	//==============================================================================
+	/// 잃은 그래픽 장치를 새것으로 바꾸기. (네이티브, 웹의 handle_context_restored 자리)
+	/// - 새 장치를 끼우고, 기본 자원을 다시 짓고, 기기의 한도를 다시 읽고, 리스너에 Restored 를 넘긴다.
+	///
+	/// # 인자
+	/// - `device`: 새 장치.
+	///
+	/// # 돌려줌
+	/// 기본 자원을 짓지 못하면 까닭. (새 장치도 버리고 잃은 채로 둔다, 부르는 쪽이 뒤에 다시 해 본다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	pub(crate) fn replace_lost_device(&self, device: Box<dyn crate::core::graphicsdevice::GraphicsDevice>) -> Result<(), String> {
+		if let Some(mut graphic) = self.engine.get_graphic_mut() {
+			graphic.get_gl().replace_installed_device(device);
+			if let Err(error) = graphic.restore_context_resources() {
+				graphic.get_gl().expect_installed().lose();
+				return Err(error);
+			}
+			self.engine.quality_settings.borrow_mut().read_device_limits_from(graphic.get_gl());
+		}
+		eprintln!("Engine: 새 그래픽 장치를 끼우고 엔진의 자원을 다시 지었습니다. 게임이 지은 그래픽 자원은 게임이 다시 짓습니다.");
+		self.engine.dispatch_graphic_context_event(GraphicContextEvent::Restored);
+		Ok(())
 	}
 
 	//==============================================================================
@@ -3414,6 +3565,11 @@ impl EngineRunner {
 			}
 		};
 		let (width, height, pixels) = graphic.read_framebuffer_pixels();
+		// 끼운 그래픽 장치를 검사 장치로 감쌌으면 화면을 읽은 것까지 본 수를 남긴다. (VANILLA_GRAPHICS_DEVICE_CHECK=1)
+		#[cfg(not(target_arch = "wasm32"))]
+		if let Some(check_summary) = crate::core::graphicsdevice::checkdevice::read_check_summary() {
+			eprintln!("그래픽 장치 검사: 프레임 {} 까지 {}", frame_number, check_summary);
+		}
 		let output_path = capture_request.output_path.replace("{frame}", &frame_number.to_string());
 		let save_result = encode_png(&pixels, width, height).and_then(|png_bytes| platform::save_capture_file(&output_path, &png_bytes));
 		match save_result {
@@ -4032,6 +4188,19 @@ pub(crate) fn read_global_quality_snapshot() -> Option<(u64, crate::core::qualit
 	let engine = crate::core::globalengine::get_global_engine().ok()?;
 	let quality_settings = engine.quality_settings.try_borrow().ok()?;
 	Some((quality_settings.get_change_serial(), quality_settings.read_values()))
+}
+
+//==============================================================================
+/// 전역 엔진의 품질 단계마다의 값 읽기. (셰이더 적기만 쓴다, 하는 사람이 단계를 바꾸면 가질 값, 엔진이 없거나 빌려 쓰는 중이면 빈 목록)
+//==============================================================================
+pub(crate) fn read_global_quality_level_values() -> Vec<crate::core::qualitysettings::QualityValues> {
+	let Ok(engine) = crate::core::globalengine::get_global_engine() else {
+		return Vec::new();
+	};
+	let Ok(quality_settings) = engine.quality_settings.try_borrow() else {
+		return Vec::new();
+	};
+	QualityLevel::ALL.iter().map(|level| quality_settings.read_level_values(*level)).collect()
 }
 
 //==============================================================================

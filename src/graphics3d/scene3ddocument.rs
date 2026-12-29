@@ -23,9 +23,12 @@
 //! }
 //! ```
 //==============================================================================
+use crate::graphics3d::foliagedata::{FOLIAGE_MAXIMUM_LEVELS, FOLIAGE_MAXIMUM_TYPES};
+use crate::graphics3d::sceneerror3d::create_scene_error;
+use crate::graphics3d::terraindata::TERRAIN_MAXIMUM_LAYERS;
 use crate::misc::storagetext::{self, read_array_index_key, JsonSurrogateTable};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 //==============================================================================
 // 전역 상수 목록.
@@ -133,6 +136,8 @@ pub(crate) enum SceneValueType {
 	Numbers,
 	/// 이름마다 수인 객체.
 	Weights,
+	/// 게임의 값인 객체. (안은 살피지 않는다, glTF 의 extras 와 같은 뜻)
+	Record,
 	/// 그림 파일의 경로나 { file, isRepeated, ... }.
 	Texture,
 	/// 재질 하나. (type 마다 표가 다르다)
@@ -150,7 +155,7 @@ pub(crate) enum SceneValueType {
 /// 칸 이름 → 꼴.
 pub(crate) type SceneTable = &'static [(&'static str, SceneValueType)];
 
-use SceneValueType::{Amount, Boolean, Choice, Drawable, File, List, Material, Number, Numbers, Table, Text, Texture, Vector, Weights};
+use SceneValueType::{Amount, Boolean, Choice, Drawable, File, List, Material, Number, Numbers, Record, Table, Text, Texture, Vector, Weights};
 
 /// 고르는 글의 목록. (엔진의 열거 값과 같은 글)
 const COLOR_SPACE_LIST: &[&str] = &["gamma", "linear"];
@@ -164,7 +169,7 @@ const MATERIAL_TYPE_LIST: &[&str] = &["lit", "toon", "unlit", "skin"];
 /// 카메라. (Camera3D, 각은 라디안이고 fieldOfView 는 세로 시야각이다)
 const CAMERA_TABLE: SceneTable = &[
 	("name", Text), ("isOrthographic", Boolean), ("fieldOfView", Number), ("orthographicHeight", Number), ("nearDistance", Number), ("farDistance", Number), ("eyePosition", Vector(3)), ("targetPosition", Vector(3)),
-	("upDirection", Vector(3)), ("fit", Table(&[("object", Text), ("margin", Number)])),
+	("upDirection", Vector(3)), ("parent", Text), ("fit", Table(&[("object", Text), ("margin", Number)])),
 ];
 /// 장면 빛. (LightEnvironment 의 해, 채움 빛, 바탕빛, 점광과 스포트라이트)
 const POINT_LIGHT_TABLE: SceneTable = &[
@@ -204,7 +209,7 @@ const TOON_TABLE: SceneTable = &[
 	("shadeRamp", Table(&[("positions", Numbers), ("colors", List(&Vector(3))), ("feathers", Numbers), ("isHalfLambert", Boolean)])),
 	("rampTexture", Table(&[("file", File), ("isHalfLambert", Boolean), ("rowCount", Number), ("hasSpecularRows", Boolean), ("isFiltered", Boolean)])),
 	("specular", Table(&[("strength", Number), ("exponent", Number), ("feather", Number), ("color", Vector(3))])), ("specularRamp", Table(&[("positions", Numbers), ("colors", List(&Vector(3))), ("feathers", Numbers)])),
-	("rimLight", Table(&[("color", Vector(3)), ("power", Number), ("feather", Number), ("lightMask", Number)])), ("shadeRimLight", Table(&[("color", Vector(3)), ("power", Number)])),
+	("rimLight", Table(&[("color", Vector(3)), ("power", Number), ("feather", Number), ("lightMask", Number), ("lift", Number)])), ("shadeRimLight", Table(&[("color", Vector(3)), ("power", Number)])),
 	("rimShade", Table(&[("color", Vector(3)), ("strength", Number), ("border", Number), ("feather", Number), ("fresnelPower", Number), ("normalStrength", Number)])),
 	("backlight", Table(&[("color", Vector(3)), ("border", Number), ("feather", Number), ("directivity", Number), ("viewInfluence", Number), ("receivesShadow", Boolean), ("isBackfaceDisabled", Boolean)])),
 	("lightColorUsage", Table(LIGHT_COLOR_USAGE_TABLE)), ("isLightIntensityLimited", Boolean), ("isEnvironmentDiffuse", Boolean), ("isLightProbeDiffuse", Boolean), ("isLightmapDiffuse", Boolean), ("outlineColor", Vector(4)),
@@ -235,7 +240,7 @@ const HAIR_SHADOW_TABLE: SceneTable = &[
 ];
 /// 반사 프로브. (ReflectionProbe 의 값, faceFiles 를 주면 찍지 않고 그 그림으로 채운다)
 const REFLECTION_PROBE_TABLE: SceneTable = &[
-	("name", Text), ("position", Vector(3)), ("minimum", Vector(3)), ("maximum", Vector(3)), ("blendDistance", Number), ("priority", Number), ("intensity", Number), ("isBoxProjected", Boolean),
+	("name", Text), ("parent", Text), ("position", Vector(3)), ("minimum", Vector(3)), ("maximum", Vector(3)), ("blendDistance", Number), ("priority", Number), ("intensity", Number), ("isBoxProjected", Boolean),
 	("projectionMinimum", Vector(3)), ("projectionMaximum", Vector(3)), ("nearDistance", Number), ("farDistance", Number), ("refresh", Choice(&["once", "manual", "continuous"])), ("faceFiles", List(&File)),
 ];
 /// 재질 상태. (MaterialBase, 모든 재질)
@@ -308,22 +313,88 @@ const MATERIAL_HEAD_TABLE: SceneTable = &[
 ];
 /// 기본 도형. (만드는 함수의 인자 이름)
 const MESH_TABLE: SceneTable = &[
-	("type", Choice(&["box", "roundedBox", "sphere", "cylinder", "capsule", "torus", "plane"])), ("width", Number), ("height", Number), ("depth", Number), ("radius", Number), ("segments", Number), ("widthSegments", Number),
+	("type", Choice(&["box", "roundedBox", "sphere", "cylinder", "capsule", "torus", "plane", "wedge", "prism", "pyramid", "stairs", "doorway"])), ("width", Number), ("height", Number), ("depth", Number), ("radius", Number), ("segments", Number), ("widthSegments", Number),
 	("heightSegments", Number), ("radiusTop", Number), ("radiusBottom", Number), ("radialSegments", Number), ("length", Number), ("capSegments", Number), ("tube", Number), ("tubularSegments", Number),
 	("outlineWidth", Number),
+	("stepCount", Number), ("openingWidth", Number), ("openingHeight", Number), ("openingBottom", Number), ("archHeight", Number), ("archSegments", Number),
 ];
+/// 지형. (Terrain3D, 높이와 레이어 무게는 file 의 TerrainData 이고 레이어의 값과 그림은 여기 적는다)
+const TERRAIN_LAYER_TABLE: SceneTable = &[
+	("name", Text), ("tileSize", Number), ("color", Vector(3)), ("roughness", Number), ("metallic", Number), ("normalScale", Number), ("baseColorTexture", File), ("heightTexture", File), ("normalTexture", File),
+	("occlusionRoughnessTexture", File),
+];
+const TERRAIN_TABLE: SceneTable = &[
+	("file", File), ("layers", List(&Table(TERRAIN_LAYER_TABLE))), ("materialType", Choice(&["lit", "toon"])), ("isTriplanar", Boolean), ("triplanarSharpness", Number), ("isHeightBlended", Boolean),
+	("heightTransition", Number), ("textureSize", Number), ("anisotropy", Number), ("pixelError", Number), ("patchSize", Number),
+];
+/// 지형 레이어의 그림 칸. (파일 경로)
+pub(crate) const TERRAIN_LAYER_TEXTURE_NAME_LIST: [&str; 4] = ["baseColorTexture", "heightTexture", "normalTexture", "occlusionRoughnessTexture"];
+/// 뿌리기. (심은 것과 종류의 심는 값, 단계의 거리는 file 에 있고, 여기는 종류마다 그릴 것과 바람을 적는다)
+const FOLIAGE_MESH_TABLE: SceneTable = &[
+	("type", Choice(&["grassTuft", "crossPlane"])), ("height", Number), ("groundNormal", Number), ("segmentCount", Number),
+	("bladeCount", Number), ("bladeWidth", Number), ("radius", Number), ("bend", Number), ("rootColor", Text), ("tipColor", Text), ("seed", Number),
+	("width", Number), ("planeCount", Number), ("color", Text),
+];
+const FOLIAGE_LEVEL_TABLE: SceneTable = &[
+	("model", File), ("mesh", Table(FOLIAGE_MESH_TABLE)), ("material", Text),
+];
+const FOLIAGE_TABLE: SceneTable = &[
+	("file", File), ("surface", Text), ("wind", Table(&[("direction", Number), ("strength", Number), ("speed", Number)])), ("types", List(&Table(&[("levels", List(&Table(FOLIAGE_LEVEL_TABLE))), ("collider", Table(FOLIAGE_COLLIDER_TABLE))]))),
+];
+/// 물체에 단 점광이나 스포트라이트. (자리는 물체의 자리, 스포트라이트는 물체의 -Z 쪽을 비춘다, glTF 의 KHR_lights_punctual 과 같은 뜻)
+const OBJECT_LIGHT_TABLE: SceneTable = &[
+	("type", Choice(&["point", "spot"])), ("color", Vector(3)), ("intensity", Number), ("range", Number), ("decay", Number), ("rangeExponent", Number), ("wrap", Number),
+	("innerConeAngle", Number), ("outerConeAngle", Number), ("bakeMode", Choice(BAKE_MODE_LIST)), ("castsShadow", Boolean), ("shadowNear", Number),
+];
+/// 충돌 모양. (유니티의 Collider 자리, 적은 물체만 충돌을 만든다. 종류의 이름은 ShapeType3D 와 같고 none 은 값을 둔 채 끈다)
+const COLLIDER_TABLE: SceneTable = &[
+	("type", Choice(&["box", "sphere", "capsule", "convexHull", "triangleMesh", "heightField", "none"])), ("center", Vector(3)), ("size", Vector(3)), ("radius", Number), ("height", Number), ("axis", Choice(&["x", "y", "z"])), ("maximumVertices", Number), ("isDoubleSided", Boolean),
+	("friction", Number), ("restitution", Number), ("categoryBits", Number), ("maskBits", Number), ("groupIndex", Number), ("isSensor", Boolean),
+];
+/// 심은 것의 충돌 모양. (종류마다 하나, 뿌리에서 선 상자나 공이나 캡슐)
+const FOLIAGE_COLLIDER_TABLE: SceneTable = &[
+	("type", Choice(&["box", "sphere", "capsule", "none"])), ("center", Vector(3)), ("size", Vector(3)), ("radius", Number), ("height", Number),
+	("friction", Number), ("restitution", Number), ("categoryBits", Number), ("maskBits", Number), ("groupIndex", Number), ("isSensor", Boolean),
+];
+/// 물체의 길 찾기. (구역과 빼기)
+const OBJECT_NAVIGATION_TABLE: SceneTable = &[
+	("area", Number), ("isIgnored", Boolean),
+];
+/// 물체의 구역 상자.
+const NAVIGATION_VOLUME_TABLE: SceneTable = &[
+	("center", Vector(3)), ("size", Vector(3)), ("area", Number),
+];
+/// 씬의 길 찾기. (구운 파일, 굽는 설정, 구역)
+const NAVIGATION_TABLE: SceneTable = &[
+	("file", File), ("sourceHash", Text), ("agentRadius", Number), ("agentHeight", Number), ("stepHeight", Number), ("slopeLimit", Number), ("cellSize", Number), ("tileSize", Number),
+	("minimumRegionArea", Number), ("edgeMaximumError", Number), ("detailSampleDistance", Number), ("detailMaximumError", Number),
+	("areas", List(&Table(&[("index", Number), ("name", Text), ("cost", Number), ("isBlocked", Boolean)]))),
+];
+/// 구역 값의 수. (NAVIGATION3D_MAXIMUM_AREAS 와 같다, 이 층은 길 찾기를 모른다)
+const NAVIGATION_AREA_COUNT: usize = 64;
+/// 값의 범위까지 살피는 도형. (맵용 도형)
+const MAP_MESH_TYPE_LIST: [&str; 5] = ["wedge", "prism", "pyramid", "stairs", "doorway"];
 /// 물체.
 const OBJECT_TABLE: SceneTable = &[
-	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("model", File), ("mesh", Table(MESH_TABLE)),
+	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("terrain", Table(TERRAIN_TABLE)), ("foliage", Table(FOLIAGE_TABLE)), ("model", File), ("isMtoonFollowed", Boolean), ("mesh", Table(MESH_TABLE)),
 	("fit", Table(&[("size", Number), ("axis", Choice(&["largest", "height"]))])), ("material", Text), ("drawableMaterials", List(&Table(&[("drawable", Drawable), ("material", Text), ("isVisible", Boolean)]))),
-	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
+	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean), ("isLoop", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
+	("light", Table(OBJECT_LIGHT_TABLE)),
+	("collider", Table(COLLIDER_TABLE)), ("navigation", Table(OBJECT_NAVIGATION_TABLE)), ("navigationVolume", Table(NAVIGATION_VOLUME_TABLE)),
 ];
+/// 프리팹을 놓은 물체가 함께 적지 못하는 칸. (안의 물체는 원본 파일이 정한다)
+const PREFAB_EXCLUDED_NAME_LIST: [&str; 13] = ["terrain", "foliage", "model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "drawOptions", "isSlot", "light"];
+/// 지형인 물체가 함께 적지 못하는 칸. (모양과 재질은 terrain 이 정한다)
+const TERRAIN_EXCLUDED_NAME_LIST: [&str; 11] = ["foliage", "model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "isSlot", "light"];
+/// 뿌리기인 물체가 함께 적지 못하는 칸. (모양과 재질은 foliage 가 정한다)
+const FOLIAGE_EXCLUDED_NAME_LIST: [&str; 10] = ["model", "isMtoonFollowed", "mesh", "fit", "material", "drawableMaterials", "animation", "morphWeights", "isSlot", "light"];
 /// 맨 위. (materials 는 type 마다 표가 달라 따로 살핀다)
 pub(crate) const SCENE_TABLE: SceneTable = &[
 	("kind", Text), ("version", Number), ("name", Text), ("colorSpace", Choice(COLOR_SPACE_LIST)), ("activeCamera", Text), ("cameras", List(&Table(CAMERA_TABLE))), ("light", Table(LIGHT_TABLE)),
 	("environment", Table(ENVIRONMENT_TABLE)), ("fog", Table(FOG_TABLE)), ("shadow", Table(SHADOW_TABLE)), ("toon", Table(TOON_TABLE)), ("postProcess", Table(POST_PROCESS_TABLE)),
 	("screenOutline", Table(SCREEN_OUTLINE_TABLE)), ("hairShadow", Table(HAIR_SHADOW_TABLE)), ("lightmap", File), ("lightProbes", File), ("reflectionProbes", List(&Table(REFLECTION_PROBE_TABLE))),
 	("materials", List(&Material)), ("objects", List(&Table(OBJECT_TABLE))),
+	("navigation", Table(NAVIGATION_TABLE)),
 ];
 /// 텍스처를 객체로 적은 꼴.
 const TEXTURE_TABLE: SceneTable = &[
@@ -375,10 +446,89 @@ fn is_number_list(value: &Value) -> bool {
 }
 
 //==============================================================================
+/// 칸의 바란 꼴. (SceneError3D 의 코드와 글과 이름들을 낸다)
+//==============================================================================
+#[derive(Clone, Copy)]
+enum SceneExpectation {
+	Number,
+	Boolean,
+	Text,
+	/// 파일의 경로. (글)
+	File(&'static str),
+	Amount,
+	Drawable,
+	Array,
+	Object,
+	Numbers,
+	Weights,
+	Texture,
+	/// 수의 배열. (개수)
+	Vector(usize),
+	/// 정해진 글 가운데 하나.
+	Choice(&'static [&'static str]),
+	FoliageMeshType,
+	Positive,
+	/// 가장 작은 값.
+	Minimum(f64),
+	/// 가장 작은 값과 큰 값, 단위의 글.
+	Range(f64, f64, &'static str),
+	/// 가장 작은 정수와 큰 정수.
+	Integer(f64, f64),
+	/// 가장 작은 정수와 큰 정수, 글.
+	IntegerAs(f64, f64, &'static str),
+	PositiveVector,
+	/// 배열의 것의 이름과 가장 많은 수.
+	Count(&'static str, usize),
+	Color,
+	FoliageCollider,
+	FoliageLevel,
+}
+
+impl SceneExpectation {
+	//==============================================================================
+	/// 코드, 글, 이름들.
+	//==============================================================================
+	fn describe(self) -> (&'static str, String, Vec<String>) {
+		let describe_text = |code: &'static str, text: &str| (code, String::from(text), Vec::new());
+		let describe_range = |code: &'static str, minimum: f64, maximum: f64, text: String| (code, text, vec![minimum.to_string(), maximum.to_string()]);
+		match self {
+			SceneExpectation::Number => describe_text("numberExpected", "수"),
+			SceneExpectation::Boolean => describe_text("booleanExpected", "true 나 false"),
+			SceneExpectation::Text => describe_text("textExpected", "글"),
+			SceneExpectation::File(text) => describe_text("fileExpected", text),
+			SceneExpectation::Amount => describe_text("amountExpected", "0 ~ 1 의 수나 true, false"),
+			SceneExpectation::Drawable => describe_text("drawableExpected", "드로어블의 이름이나 번호"),
+			SceneExpectation::Array => describe_text("arrayExpected", "배열"),
+			SceneExpectation::Object => describe_text("objectExpected", "객체"),
+			SceneExpectation::Numbers => describe_text("numberArrayExpected", "수의 배열"),
+			SceneExpectation::Weights => describe_text("weightsExpected", "이름마다 수인 객체"),
+			SceneExpectation::Texture => describe_text("textureExpected", "그림 파일의 경로나 { file, isRepeated, isMipmapped, isFiltered, anisotropy }"),
+			SceneExpectation::Vector(length) => ("vectorExpected", format!("수 {} 개의 배열", length), vec![length.to_string()]),
+			SceneExpectation::Choice(choice_list) => {
+				let choice_text = choice_list.iter().map(|choice| format!("\"{}\"", choice)).collect::<Vec<String>>().join(", ");
+				("choiceExpected", format!("{} 가운데 하나", choice_text), choice_list.iter().copied().map(String::from).collect())
+			}
+			SceneExpectation::FoliageMeshType => ("choiceExpected", String::from("\"grassTuft\" 나 \"crossPlane\""), vec![String::from("grassTuft"), String::from("crossPlane")]),
+			SceneExpectation::Positive => describe_text("positiveNumberExpected", "0 보다 큰 수"),
+			SceneExpectation::Minimum(minimum) => ("minimumNumberExpected", format!("{} 이상의 수", minimum), vec![minimum.to_string()]),
+			SceneExpectation::Range(minimum, maximum, unit_text) => describe_range("numberRangeExpected", minimum, maximum, format!("{} ~ {} 의 {}", minimum, maximum, unit_text)),
+			SceneExpectation::Integer(minimum, maximum) => describe_range("integerRangeExpected", minimum, maximum, format!("{} ~ {} 의 정수", minimum, maximum)),
+			SceneExpectation::IntegerAs(minimum, maximum, text) => describe_range("integerRangeExpected", minimum, maximum, String::from(text)),
+			SceneExpectation::PositiveVector => ("positiveVectorExpected", String::from("0 보다 큰 수 3 개의 배열"), vec![String::from("3")]),
+			SceneExpectation::Count(item_text, maximum) => ("itemCountExpected", format!("{} {} 개까지의 배열", item_text, maximum), vec![maximum.to_string()]),
+			SceneExpectation::Color => describe_text("colorExpected", "\"#rrggbb\" 꼴의 글"),
+			SceneExpectation::FoliageCollider => describe_text("foliageColliderExpected", "size 를 적은 box, radius 를 적은 sphere, radius 와 height 를 적은 capsule, none 가운데 하나"),
+			SceneExpectation::FoliageLevel => describe_text("foliageLevelExpected", "model 이나 mesh 하나를 적은 객체"),
+		}
+	}
+}
+
+//==============================================================================
 /// 틀린 칸의 글. (자리와 바란 꼴)
 //==============================================================================
-fn create_invalid_error(path: &str, expectation: &str) -> String {
-	format!("Scene3D: {} 은(는) {} 이어야 한다.", path, expectation)
+fn create_invalid_error(path: &str, expectation: SceneExpectation) -> String {
+	let (code, expectation_text, name_list) = expectation.describe();
+	create_scene_error(code, format!("Scene3D: {} 은(는) {} 이어야 한다.", path, expectation_text), &name_list.iter().map(String::as_str).collect::<Vec<&str>>(), &[path])
 }
 
 //==============================================================================
@@ -400,35 +550,35 @@ pub(crate) fn check_scene_value(value: &Value, value_type: SceneValueType, path:
 		Choice(choice_list) => {
 			let is_valid = value.as_str().is_some_and(|text| choice_list.contains(&text));
 			if !is_valid {
-				let choice_text = choice_list.iter().map(|choice| format!("\"{}\"", choice)).collect::<Vec<String>>().join(", ");
-				return Err(create_invalid_error(path, &format!("{} 가운데 하나", choice_text)));
+				return Err(create_invalid_error(path, SceneExpectation::Choice(choice_list)));
 			}
-			(true, "")
+			return Ok(());
 		}
 		List(item_type) => {
 			let Some(items) = value.as_array() else {
-				return Err(create_invalid_error(path, "배열"));
+				return Err(create_invalid_error(path, SceneExpectation::Array));
 			};
 			for (index, item) in items.iter().enumerate() {
 				check_scene_value(item, *item_type, &format!("{}[{}]", path, index))?;
 			}
-			(true, "")
+			return Ok(());
 		}
 		Table(table) => {
 			let Some(record) = value.as_object() else {
-				return Err(create_invalid_error(path, "객체"));
+				return Err(create_invalid_error(path, SceneExpectation::Object));
 			};
 			check_scene_record(record, table, path)?;
-			(true, "")
+			return Ok(());
 		}
-		Number => (value.is_number(), "수"),
-		Boolean => (value.is_boolean(), "true 나 false"),
-		Text => (value.is_string(), "글"),
-		File => (value.as_str().is_some_and(|text| !text.is_empty()), "씬 파일에서 본 파일 경로"),
-		Amount => (value.is_number() || value.is_boolean(), "0 ~ 1 의 수나 true, false"),
-		Drawable => (value.is_string() || value.as_f64().is_some_and(|number| number >= 0.0 && number.fract() == 0.0), "드로어블의 이름이나 번호"),
-		Numbers => (is_number_list(value), "수의 배열"),
-		Weights => (value.as_object().is_some_and(|record| record.values().all(Value::is_number)), "이름마다 수인 객체"),
+		Number => (value.is_number(), SceneExpectation::Number),
+		Boolean => (value.is_boolean(), SceneExpectation::Boolean),
+		Text => (value.is_string(), SceneExpectation::Text),
+		File => (value.as_str().is_some_and(|text| !text.is_empty()), SceneExpectation::File("씬 파일에서 본 파일 경로")),
+		Amount => (value.is_number() || value.is_boolean(), SceneExpectation::Amount),
+		Drawable => (value.is_string() || value.as_f64().is_some_and(|number| number >= 0.0 && number.fract() == 0.0), SceneExpectation::Drawable),
+		Numbers => (is_number_list(value), SceneExpectation::Numbers),
+		Weights => (value.as_object().is_some_and(|record| record.values().all(Value::is_number)), SceneExpectation::Weights),
+		Record => (value.is_object(), SceneExpectation::Object),
 		Texture => {
 			let is_valid = match value {
 				Value::Object(record) => {
@@ -439,17 +589,17 @@ pub(crate) fn check_scene_value(value: &Value, value_type: SceneValueType, path:
 					value.as_str().is_some_and(|text| !text.is_empty())
 				}
 			};
-			(is_valid, "그림 파일의 경로나 { file, isRepeated, isMipmapped, isFiltered, anisotropy }")
+			(is_valid, SceneExpectation::Texture)
 		}
 		Material => {
 			check_scene_material(value, path)?;
-			(true, "")
+			return Ok(());
 		}
 		Vector(length) => {
 			if !is_number_list(value) || value.as_array().map_or(0, Vec::len) != length {
-				return Err(create_invalid_error(path, &format!("수 {} 개의 배열", length)));
+				return Err(create_invalid_error(path, SceneExpectation::Vector(length)));
 			}
-			(true, "")
+			return Ok(());
 		}
 	};
 	if is_valid { Ok(()) } else { Err(create_invalid_error(path, expectation)) }
@@ -473,7 +623,7 @@ pub(crate) fn check_scene_record(record: &Map<String, Value>, table: SceneTable,
 //==============================================================================
 pub(crate) fn check_scene_material(material: &Value, path: &str) -> Result<(), String> {
 	let Some(record) = material.as_object() else {
-		return Err(create_invalid_error(path, "객체"));
+		return Err(create_invalid_error(path, SceneExpectation::Object));
 	};
 	check_scene_record(record, MATERIAL_HEAD_TABLE, path)?;
 	check_scene_record(record, MATERIAL_STATE_TABLE, path)?;
@@ -493,9 +643,332 @@ pub(crate) fn read_material_type(material: &Value) -> &str {
 pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), String> {
 	check_scene_value(object, Table(OBJECT_TABLE), path)?;
 	if object.get("model").is_some_and(Value::is_string) && object.get("mesh").is_some_and(Value::is_object) {
-		return Err(format!("Scene3D: {} 에 model 과 mesh 가 같이 있다. 하나만 적는다.", path));
+		return Err(create_scene_error("meshWithModel", format!("Scene3D: {} 에 model 과 mesh 가 같이 있다. 하나만 적는다.", path), &[], &[path]));
+	}
+	check_scene_mesh(object, path)?;
+	if object.get("prefab").is_some_and(Value::is_string) {
+		if let Some(excluded_name) = PREFAB_EXCLUDED_NAME_LIST.into_iter().find(|name| read_given(object, name).is_some()) {
+			return Err(create_scene_error("excludedWithPrefab", format!("Scene3D: {} 에 prefab 과 {} 이(가) 같이 있다. 프리팹을 놓은 물체에는 자리와 보임, tag, userData 만 적는다.", path, excluded_name), &[excluded_name], &[path]));
+		}
+	}
+	if let Some(terrain) = object.get("terrain").filter(|terrain| terrain.is_object()) {
+		check_scene_terrain(object, terrain, path)?;
+	}
+	if let Some(foliage) = object.get("foliage").filter(|foliage| foliage.is_object()) {
+		check_scene_foliage(object, foliage, path)?;
+	}
+	check_scene_collider(object, path)?;
+	check_scene_object_navigation(object, path)
+}
+
+//==============================================================================
+/// 맵용 도형의 값 살피기. (크기와 단과 마디의 수)
+//==============================================================================
+fn check_scene_mesh(object: &Value, path: &str) -> Result<(), String> {
+	let Some(mesh) = object.get("mesh").filter(|mesh| mesh.get("type").and_then(Value::as_str).is_some_and(|mesh_type| MAP_MESH_TYPE_LIST.contains(&mesh_type))) else {
+		return Ok(());
+	};
+	let mesh_path = format!("{}.mesh", path);
+	for name in ["width", "height", "depth", "openingWidth", "openingHeight"] {
+		check_range(mesh, name, &mesh_path, &|value| value > 0.0, SceneExpectation::Positive)?;
+	}
+	for name in ["openingBottom", "archHeight"] {
+		check_range(mesh, name, &mesh_path, &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
+	}
+	check_range(mesh, "stepCount", &mesh_path, &|value| value.fract() == 0.0 && (1.0..=256.0).contains(&value), SceneExpectation::Integer(1.0, 256.0))?;
+	check_range(mesh, "archSegments", &mesh_path, &|value| value.fract() == 0.0 && (1.0..=64.0).contains(&value), SceneExpectation::Integer(1.0, 64.0))
+}
+
+//==============================================================================
+/// 물체의 충돌 칸 살피기. (모양이 되는 물체인지, 값의 범위)
+//==============================================================================
+fn check_scene_collider(object: &Value, path: &str) -> Result<(), String> {
+	let Some(collider) = object.get("collider").filter(|collider| collider.is_object()) else {
+		return Ok(());
+	};
+	let collider_path = format!("{}.collider", path);
+	let collider_type = collider.get("type").and_then(Value::as_str).unwrap_or("");
+	let fail = |code: &str, reason: &str| Err(create_scene_error(code, format!("Scene3D: {} 을(를) 쓸 수 없다. {}", collider_path, reason), &[], &[&collider_path]));
+	let is_table = |name: &str| object.get(name).is_some_and(Value::is_object);
+	check_collider_values(collider, &collider_path)?;
+	check_range(collider, "maximumVertices", &collider_path, &|value| value.fract() == 0.0 && (4.0..=64.0).contains(&value), SceneExpectation::Integer(4.0, 64.0))?;
+	if collider_type == "none" {
+		return Ok(());
+	}
+	if object.get("prefab").is_some_and(Value::is_string) {
+		return fail("colliderOnPrefab", "프리팹을 놓은 물체에는 type 이 none 인 것(안의 충돌을 모두 끄기)만 적는다. 모양은 원본 파일이 정한다.");
+	}
+	if is_table("foliage") {
+		return fail("colliderOnFoliage", "뿌리기의 충돌은 foliage.types 의 종류마다 collider 로 적는다.");
+	}
+	if is_table("terrain") {
+		if !collider_type.is_empty() && collider_type != "heightField" {
+			return fail("colliderOnTerrain", "지형의 충돌은 heightField 뿐이다.");
+		}
+		return Ok(());
+	}
+	if collider_type == "heightField" {
+		return fail("heightFieldWithoutTerrain", "heightField 는 terrain 이 있는 물체에만 적는다.");
+	}
+	if object.get("model").is_some_and(Value::is_string) || is_table("mesh") || object.get("isSlot").and_then(Value::as_bool) == Some(true) {
+		return Ok(());
+	}
+	// 모형도 도형도 없는 물체. (모양을 잴 것이 없어 크기를 모두 적어야 한다)
+	if !is_collider_sized(collider, collider_type) {
+		return fail("colliderSizeMissing", "모형도 도형도 없는 물체에는 size 를 적은 box, radius 를 적은 sphere, radius 와 height 를 적은 capsule 만 된다.");
 	}
 	Ok(())
+}
+
+//==============================================================================
+/// 모형을 재지 않고 지을 만큼 크기를 적었는지. (상자, 공, 캡슐)
+//==============================================================================
+fn is_collider_sized(collider: &Value, collider_type: &str) -> bool {
+	let is_number = |name: &str| collider.get(name).is_some_and(Value::is_number);
+	match collider_type {
+		"box" => collider.get("size").is_some_and(Value::is_array),
+		"sphere" => is_number("radius"),
+		"capsule" => is_number("radius") && is_number("height"),
+		_ => false,
+	}
+}
+
+//==============================================================================
+/// 세 수가 모두 0 보다 큰지 살피기.
+//==============================================================================
+fn check_size(record: &Value, record_path: &str) -> Result<(), String> {
+	match record.get("size").and_then(Value::as_array) {
+		Some(values) if !values.iter().all(|value| value.as_f64().is_some_and(|value| value > 0.0)) => Err(create_invalid_error(&format!("{}.size", record_path), SceneExpectation::PositiveVector)),
+		_ => Ok(()),
+	}
+}
+
+//==============================================================================
+/// 충돌 칸의 값의 범위 살피기. (물체와 심은 것이 같이 쓴다)
+//==============================================================================
+fn check_collider_values(collider: &Value, path: &str) -> Result<(), String> {
+	let is_bits = |value: f64| value.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&value);
+	check_size(collider, path)?;
+	check_range(collider, "radius", path, &|value| value > 0.0, SceneExpectation::Positive)?;
+	check_range(collider, "height", path, &|value| value > 0.0, SceneExpectation::Positive)?;
+	check_range(collider, "friction", path, &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
+	check_range(collider, "restitution", path, &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
+	check_range(collider, "categoryBits", path, &is_bits, SceneExpectation::Integer(0.0, 4294967295.0))?;
+	check_range(collider, "maskBits", path, &is_bits, SceneExpectation::Integer(0.0, 4294967295.0))?;
+	check_range(collider, "groupIndex", path, &|value| value.fract() == 0.0 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value), SceneExpectation::IntegerAs(f64::from(i32::MIN), f64::from(i32::MAX), "32 비트 정수"))
+}
+
+//==============================================================================
+/// 심은 것의 충돌 칸 살피기. (뿌리기의 그림은 잎까지 커서 크기를 저절로 재지 않는다)
+//==============================================================================
+fn check_foliage_collider(collider: &Value, path: &str) -> Result<(), String> {
+	let collider_type = collider.get("type").and_then(Value::as_str).unwrap_or("");
+	check_collider_values(collider, path)?;
+	if collider_type != "none" && !is_collider_sized(collider, collider_type) {
+		return Err(create_invalid_error(path, SceneExpectation::FoliageCollider));
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 물체의 길 찾기 칸 살피기. (구역과 구역 상자)
+//==============================================================================
+fn check_scene_object_navigation(object: &Value, path: &str) -> Result<(), String> {
+	let is_area = |value: f64| value.fract() == 0.0 && (0.0..NAVIGATION_AREA_COUNT as f64).contains(&value);
+	let area_expectation = SceneExpectation::Integer(0.0, (NAVIGATION_AREA_COUNT - 1) as f64);
+	if let Some(navigation) = object.get("navigation") {
+		check_range(navigation, "area", &format!("{}.navigation", path), &is_area, area_expectation)?;
+	}
+	if let Some(volume) = object.get("navigationVolume").filter(|volume| volume.is_object()) {
+		let volume_path = format!("{}.navigationVolume", path);
+		if !volume.get("size").is_some_and(Value::is_array) {
+			return Err(create_invalid_error(&format!("{}.size", volume_path), SceneExpectation::PositiveVector));
+		}
+		check_size(volume, &volume_path)?;
+		check_range(volume, "area", &volume_path, &is_area, area_expectation)?;
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 씬의 길 찾기 칸 살피기. (굽는 설정의 범위, 구역의 번호와 비용)
+///
+/// # 인자
+/// - `navigation`: 맨 위의 navigation. (적지 않았으면 Null)
+//==============================================================================
+pub(crate) fn check_scene_navigation(navigation: &Value) -> Result<(), String> {
+	check_scene_value(navigation, Table(NAVIGATION_TABLE), "navigation")?;
+	for name in ["agentHeight", "cellSize"] {
+		check_range(navigation, name, "navigation", &|value| value > 0.0, SceneExpectation::Positive)?;
+	}
+	for name in ["agentRadius", "stepHeight", "minimumRegionArea", "edgeMaximumError", "detailSampleDistance", "detailMaximumError"] {
+		check_range(navigation, name, "navigation", &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
+	}
+	check_range(navigation, "slopeLimit", "navigation", &|value| (0.0..=std::f64::consts::FRAC_PI_2).contains(&value), SceneExpectation::Range(0.0, std::f64::consts::FRAC_PI_2, "라디안"))?;
+	check_range(navigation, "tileSize", "navigation", &|value| value.fract() == 0.0 && (16.0..=256.0).contains(&value), SceneExpectation::Integer(16.0, 256.0))?;
+	let mut index_set: HashSet<u64> = HashSet::new();
+	for (position, area) in navigation.get("areas").and_then(Value::as_array).into_iter().flatten().enumerate() {
+		let area_path = format!("navigation.areas[{}]", position);
+		let index = area.get("index").and_then(Value::as_f64).filter(|index| index.fract() == 0.0 && (1.0..NAVIGATION_AREA_COUNT as f64).contains(index));
+		let index = index.ok_or_else(|| create_invalid_error(&format!("{}.index", area_path), SceneExpectation::Integer(1.0, (NAVIGATION_AREA_COUNT - 1) as f64)))? as u64;
+		if !index_set.insert(index) {
+			return Err(create_scene_error("areaRepeated", format!("Scene3D: navigation.areas 에 구역 {} 이(가) 겹친다.", index), &[&index.to_string()], &["navigation.areas"]));
+		}
+		check_range(area, "cost", &area_path, &|value| value > 0.0, SceneExpectation::Positive)?;
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 지형인 물체 살피기. (파일, 레이어 수, 값의 범위, 돌리거나 늘리지 않는 것)
+//==============================================================================
+fn check_scene_terrain(object: &Value, terrain: &Value, path: &str) -> Result<(), String> {
+	let terrain_path = format!("{}.terrain", path);
+	if let Some(excluded_name) = TERRAIN_EXCLUDED_NAME_LIST.into_iter().find(|name| read_given(object, name).is_some()) {
+		return Err(create_scene_error("excludedWithTerrain", format!("Scene3D: {} 에 terrain 과 {} 이(가) 같이 있다. 지형의 모양과 재질은 terrain 에만 적는다.", path, excluded_name), &[excluded_name], &[path]));
+	}
+	if !terrain.get("file").is_some_and(Value::is_string) {
+		return Err(create_invalid_error(&format!("{}.file", terrain_path), SceneExpectation::File("지형 자료 파일의 경로")));
+	}
+	check_scene_upright(object, path, "terrain", "지형은", "크기는 지형 자료의 가로와 세로로 정한다")?;
+	let is_unit = |value: f64| (0.0..=1.0).contains(&value);
+	let layers = read_terrain_layers(terrain);
+	if layers.len() > TERRAIN_MAXIMUM_LAYERS {
+		return Err(create_invalid_error(&format!("{}.layers", terrain_path), SceneExpectation::Count("레이어", TERRAIN_MAXIMUM_LAYERS)));
+	}
+	check_range(terrain, "textureSize", &terrain_path, &|value| value.fract() == 0.0 && (1.0..=4096.0).contains(&value), SceneExpectation::Integer(1.0, 4096.0))?;
+	check_range(terrain, "patchSize", &terrain_path, &|value| value >= 1.0, SceneExpectation::Minimum(1.0))?;
+	check_range(terrain, "anisotropy", &terrain_path, &|value| value >= 1.0, SceneExpectation::Minimum(1.0))?;
+	check_range(terrain, "pixelError", &terrain_path, &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
+	check_range(terrain, "heightTransition", &terrain_path, &is_unit, SceneExpectation::Range(0.0, 1.0, "수"))?;
+	check_range(terrain, "triplanarSharpness", &terrain_path, &|value| (1.0..=16.0).contains(&value), SceneExpectation::Range(1.0, 16.0, "수"))?;
+	for (index, layer) in layers.iter().enumerate() {
+		let layer_path = format!("{}.layers[{}]", terrain_path, index);
+		if !layer.is_object() {
+			return Err(create_invalid_error(&layer_path, SceneExpectation::Object));
+		}
+		check_range(layer, "tileSize", &layer_path, &|value| value > 0.0, SceneExpectation::Positive)?;
+		check_range(layer, "roughness", &layer_path, &is_unit, SceneExpectation::Range(0.0, 1.0, "수"))?;
+		check_range(layer, "metallic", &layer_path, &is_unit, SceneExpectation::Range(0.0, 1.0, "수"))?;
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 옮기기만 하는 물체의 돌림과 크기 살피기. (지형, 뿌리기)
+//==============================================================================
+fn check_scene_upright(object: &Value, path: &str, kind: &str, subject: &str, size_text: &str) -> Result<(), String> {
+	let is_every_number = |name: &str, count: usize, expected: f64| object.get(name).and_then(Value::as_array).is_none_or(|values| values.iter().take(count).all(|value| value.as_f64() == Some(expected)));
+	if !is_every_number("rotation", 3, 0.0) {
+		return Err(create_scene_error(&format!("{}Rotated", kind), format!("Scene3D: {}.rotation 이 돌아 있다. {} 옮기기만 하고 돌리지 못한다.", path, subject), &[], &[&format!("{}.rotation", path)]));
+	}
+	if !is_every_number("scale", 3, 1.0) {
+		return Err(create_scene_error(&format!("{}Scaled", kind), format!("Scene3D: {}.scale 이 1 이 아니다. {} 늘리지 못한다. ({})", path, subject, size_text), &[], &[&format!("{}.scale", path)]));
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 적은 칸의 값이 되는 범위인지 살피기.
+//==============================================================================
+fn check_range(record: &Value, name: &str, record_path: &str, is_valid: &dyn Fn(f64) -> bool, expectation: SceneExpectation) -> Result<(), String> {
+	match record.get(name).and_then(Value::as_f64) {
+		Some(value) if !is_valid(value) => Err(create_invalid_error(&format!("{}.{}", record_path, name), expectation)),
+		_ => Ok(()),
+	}
+}
+
+//==============================================================================
+/// 뿌리기 물체 살피기. (함께 적지 못하는 칸, 옮기기만 하는 자리, 단계마다 모형이나 도형 하나, 값의 범위)
+//==============================================================================
+fn check_scene_foliage(object: &Value, foliage: &Value, path: &str) -> Result<(), String> {
+	let foliage_path = format!("{}.foliage", path);
+	if let Some(excluded_name) = FOLIAGE_EXCLUDED_NAME_LIST.into_iter().find(|name| read_given(object, name).is_some()) {
+		return Err(create_scene_error("excludedWithFoliage", format!("Scene3D: {} 에 foliage 와 {} 이(가) 같이 있다. 뿌리기의 모양과 재질은 foliage 에만 적는다.", path, excluded_name), &[excluded_name], &[path]));
+	}
+	if !foliage.get("file").is_some_and(Value::is_string) {
+		return Err(create_invalid_error(&format!("{}.file", foliage_path), SceneExpectation::File("뿌리기 자료 파일의 경로")));
+	}
+	check_scene_upright(object, path, "foliage", "뿌리기는", "크기는 심은 것마다 정한다")?;
+	if let Some(wind) = foliage.get("wind") {
+		check_range(wind, "strength", &format!("{}.wind", foliage_path), &|value| (0.0..=1.0).contains(&value), SceneExpectation::Range(0.0, 1.0, "수"))?;
+	}
+	let types = read_foliage_types(foliage);
+	if types.len() > FOLIAGE_MAXIMUM_TYPES {
+		return Err(create_invalid_error(&format!("{}.types", foliage_path), SceneExpectation::Count("종류", FOLIAGE_MAXIMUM_TYPES)));
+	}
+	for (type_index, foliage_type) in types.iter().enumerate() {
+		let type_path = format!("{}.types[{}]", foliage_path, type_index);
+		if !foliage_type.is_object() {
+			return Err(create_invalid_error(&type_path, SceneExpectation::Object));
+		}
+		if let Some(collider) = foliage_type.get("collider").filter(|collider| collider.is_object()) {
+			check_foliage_collider(collider, &format!("{}.collider", type_path))?;
+		}
+		let levels = read_foliage_levels(foliage_type);
+		if levels.len() > FOLIAGE_MAXIMUM_LEVELS {
+			return Err(create_invalid_error(&format!("{}.levels", type_path), SceneExpectation::Count("단계", FOLIAGE_MAXIMUM_LEVELS)));
+		}
+		for (level_index, level) in levels.iter().enumerate() {
+			let level_path = format!("{}.levels[{}]", type_path, level_index);
+			let mesh = level.get("mesh").filter(|mesh| mesh.is_object());
+			if level.get("model").is_some_and(Value::is_string) == mesh.is_some() {
+				return Err(create_invalid_error(&level_path, SceneExpectation::FoliageLevel));
+			}
+			if let Some(mesh) = mesh {
+				check_foliage_mesh(mesh, &format!("{}.mesh", level_path))?;
+			}
+		}
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 뿌리는 풀과 판의 값 살피기.
+//==============================================================================
+fn check_foliage_mesh(mesh: &Value, path: &str) -> Result<(), String> {
+	let Some(mesh_type) = mesh.get("type").and_then(Value::as_str) else {
+		return Err(create_invalid_error(&format!("{}.type", path), SceneExpectation::FoliageMeshType));
+	};
+	for name in ["height", "bladeWidth", "width"] {
+		check_range(mesh, name, path, &|value| value > 0.0, SceneExpectation::Positive)?;
+	}
+	for name in ["radius", "bend"] {
+		check_range(mesh, name, path, &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
+	}
+	for (name, maximum) in [("bladeCount", 256.0), ("planeCount", 8.0), ("segmentCount", if mesh_type == "grassTuft" { 8.0 } else { 16.0 })] {
+		check_range(mesh, name, path, &|value| value.fract() == 0.0 && (1.0..=maximum).contains(&value), SceneExpectation::Integer(1.0, maximum))?;
+	}
+	check_range(mesh, "groundNormal", path, &|value| (0.0..=1.0).contains(&value), SceneExpectation::Range(0.0, 1.0, "수"))?;
+	check_range(mesh, "seed", path, &|value| value.fract() == 0.0 && (0.0..=f64::from(i32::MAX)).contains(&value), SceneExpectation::IntegerAs(0.0, f64::from(i32::MAX), "0 이상의 정수"))?;
+	for name in ["rootColor", "tipColor", "color"] {
+		let is_color = |color: &str| color.len() == 7 && color.starts_with('#') && color[1..].bytes().all(|digit| digit.is_ascii_hexdigit());
+		if mesh.get(name).and_then(Value::as_str).is_some_and(|color| !is_color(color)) {
+			return Err(create_invalid_error(&format!("{}.{}", path, name), SceneExpectation::Color));
+		}
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 뿌리기의 종류 목록. (뿌리기 자료의 종류와 같은 차례, 적지 않았으면 빈 목록)
+//==============================================================================
+pub(crate) fn read_foliage_types(foliage: &Value) -> &[Value] {
+	foliage.get("types").and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+//==============================================================================
+/// 종류의 단계 목록. (뿌리기 자료의 단계와 같은 차례, 적지 않았으면 빈 목록)
+//==============================================================================
+pub(crate) fn read_foliage_levels(foliage_type: &Value) -> &[Value] {
+	foliage_type.get("levels").and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+//==============================================================================
+/// 지형의 레이어 목록. (적지 않았으면 빈 목록)
+//==============================================================================
+pub(crate) fn read_terrain_layers(terrain: &Value) -> &[Value] {
+	terrain.get("layers").and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
 //==============================================================================
@@ -519,7 +992,7 @@ pub(crate) fn check_scene_section(section: SceneSection3D, values: &Value) -> Re
 	if section == SceneSection3D::Fog && values.is_object() {
 		for name in ["color", "startDistance", "endDistance"] {
 			if read_given(values, name).is_none() {
-				return Err(format!("Scene3D: fog.{} 이(가) 없다. 안개는 color, startDistance, endDistance 를 모두 적는다.", name));
+				return Err(create_scene_error("fogIncomplete", format!("Scene3D: fog.{} 이(가) 없다. 안개는 color, startDistance, endDistance 를 모두 적는다.", name), &[name], &[&format!("fog.{}", name)]));
 			}
 		}
 	}
@@ -534,10 +1007,10 @@ fn check_names(list: &[Value], path: &str) -> Result<(), String> {
 	for (index, item) in list.iter().enumerate() {
 		let name = item.get("name").and_then(Value::as_str).unwrap_or("");
 		if name.is_empty() {
-			return Err(format!("Scene3D: {}[{}].name 이(가) 없다.", path, index));
+			return Err(create_scene_error("nameMissing", format!("Scene3D: {}[{}].name 이(가) 없다.", path, index), &[], &[&format!("{}[{}].name", path, index)]));
 		}
 		if !name_set.insert(name) {
-			return Err(format!("Scene3D: {} 에 이름 \"{}\" 이(가) 겹친다.", path, name));
+			return Err(create_scene_error("nameRepeated", format!("Scene3D: {} 에 이름 \"{}\" 이(가) 겹친다.", path, name), &[name], &[&format!("{}[{}].name", path, index)]));
 		}
 	}
 	Ok(())
@@ -554,22 +1027,44 @@ pub(crate) fn read_scene_name(record: &Value) -> &str {
 /// 물체의 부모 살피기. (없는 부모, 돌고 도는 부모)
 ///
 /// # 인자
-/// - `object_list`: 물체 목록.
+/// - `object_list`: 살필 물체 목록.
+/// - `find_object`: 이름 → 물체. (부모가 바뀐 물체만 살필 때도 모든 물체에서 찾는다)
 //==============================================================================
-pub(crate) fn check_scene_parents(object_list: &[&Value]) -> Result<(), String> {
+pub(crate) fn check_scene_parents<'v>(object_list: &[&'v Value], find_object: impl Fn(&str) -> Option<&'v Value>) -> Result<(), String> {
+	// 맨 위까지 이어지는 것을 본 물체. (위는 다시 보지 않는다)
+	let mut checked_set: HashSet<&str> = HashSet::new();
 	for object in object_list {
-		let mut visited_list = vec![read_scene_name(object)];
+		let mut visited_set: HashSet<&str> = HashSet::from([read_scene_name(object)]);
 		let mut current: &Value = object;
 		while let Some(parent_name) = current.get("parent").and_then(Value::as_str) {
-			// 이름이 겹친 목록은 앞에서 걸렀다. (원본의 Map 은 뒤의 것을 쓴다)
-			let Some(parent) = object_list.iter().rev().find(|candidate| read_scene_name(candidate) == parent_name) else {
-				return Err(format!("Scene3D: 물체 \"{}\" 의 부모 \"{}\" 이(가) 없다.", read_scene_name(current), parent_name));
-			};
-			if visited_list.contains(&parent_name) {
-				return Err(format!("Scene3D: 물체 \"{}\" 의 부모가 돌고 돈다.", read_scene_name(object)));
+			if checked_set.contains(read_scene_name(current)) {
+				break;
 			}
-			visited_list.push(parent_name);
+			let Some(parent) = find_object(parent_name) else {
+				return Err(create_scene_error("parentMissing", format!("Scene3D: 물체 \"{}\" 의 부모 \"{}\" 이(가) 없다.", read_scene_name(current), parent_name), &[parent_name], &[&format!("objects \"{}\".parent", read_scene_name(current))]));
+			};
+			if !visited_set.insert(parent_name) {
+				return Err(create_scene_error("parentCycle", format!("Scene3D: 물체 \"{}\" 의 부모가 돌고 돈다.", read_scene_name(object)), &[read_scene_name(object)], &[&format!("objects \"{}\".parent", read_scene_name(object))]));
+			}
 			current = parent;
+		}
+		checked_set.extend(visited_set);
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 카메라와 반사 프로브가 달린 물체 살피기. (없는 물체면 Err)
+///
+/// # 인자
+/// - `list`: 카메라나 반사 프로브의 목록.
+/// - `list_name`: 알림 글에 쓸 목록의 이름.
+/// - `has_object`: (이름) → 그 물체가 있으면 true.
+//==============================================================================
+pub(crate) fn check_scene_attachments(list: &[Value], list_name: &str, has_object: impl Fn(&str) -> bool) -> Result<(), String> {
+	for (index, item) in list.iter().enumerate() {
+		if let Some(parent_name) = item.get("parent").and_then(Value::as_str).filter(|parent_name| !has_object(parent_name)) {
+			return Err(create_scene_error("parentMissing", format!("Scene3D: {}[{}] 의 부모 \"{}\" 이(가) objects 에 없다.", list_name, index, parent_name), &[parent_name], &[&format!("{}[{}].parent", list_name, index)]));
 		}
 	}
 	Ok(())
@@ -592,44 +1087,115 @@ pub(crate) fn read_scene_list<'v>(data: &'v Map<String, Value>, name: &str) -> &
 /// 씬 문서. (글이 JSON 이 아니거나, 3D 씬이 아니거나, 이 엔진보다 새 판이거나, 아는 칸의 꼴이 틀리면 Err)
 //==============================================================================
 pub(crate) fn parse_scene_text(json_text: &str) -> Result<Map<String, Value>, String> {
-	let data: Value = serde_json::from_str(json_text.strip_prefix('\u{feff}').unwrap_or(json_text)).map_err(|error| format!("Scene3D: 씬 파일이 JSON 이 아니다. ({})", error))?;
+	let data: Value = serde_json::from_str(json_text.strip_prefix('\u{feff}').unwrap_or(json_text)).map_err(|error| create_scene_error("fileNotJson", format!("Scene3D: 씬 파일이 JSON 이 아니다. ({})", error), &[&error.to_string()], &[]))?;
 	let data = match data {
 		Value::Object(data) if data.get("kind").and_then(Value::as_str) == Some(SCENE3D_KIND) => {
 			data
 		}
 		_ => {
-			return Err(format!("Scene3D: 3D 씬 파일이 아니다. (맨 위의 kind 가 \"{}\" 여야 한다)", SCENE3D_KIND));
+			return Err(create_scene_error("fileNotScene", format!("Scene3D: 3D 씬 파일이 아니다. (맨 위의 kind 가 \"{}\" 여야 한다)", SCENE3D_KIND), &[], &["kind"]));
 		}
 	};
-	let version = data.get("version").and_then(Value::as_f64).filter(|version| version.fract() == 0.0 && *version >= 1.0).ok_or("Scene3D: version 은 1 이상의 정수여야 한다.")?;
+	let version = data.get("version").and_then(Value::as_f64).filter(|version| version.fract() == 0.0 && *version >= 1.0).ok_or_else(|| create_scene_error("versionInvalid", String::from("Scene3D: version 은 1 이상의 정수여야 한다."), &[], &["version"]))?;
 	if version > SCENE3D_VERSION as f64 {
-		return Err(format!("Scene3D: 이 엔진이 읽는 씬 파일은 {} 판까지다. (파일은 {} 판)", SCENE3D_VERSION, version));
+		return Err(create_scene_error("versionTooNew", format!("Scene3D: 이 엔진이 읽는 씬 파일은 {} 판까지다. (파일은 {} 판)", SCENE3D_VERSION, version), &[&SCENE3D_VERSION.to_string(), &version.to_string()], &["version"]));
 	}
 	check_scene_record(&data, SCENE_TABLE, "")?;
 	for section in SceneSection3D::ALL {
 		check_scene_section(section, data.get(section.get_name()).unwrap_or(&Value::Null))?;
 	}
+	check_scene_navigation(data.get("navigation").unwrap_or(&Value::Null))?;
 	let camera_list = read_scene_list(&data, "cameras");
 	check_names(camera_list, "cameras")?;
 	if let Some(active_name) = data.get("activeCamera").and_then(Value::as_str) {
 		if !camera_list.iter().any(|camera| read_scene_name(camera) == active_name) {
-			return Err(format!("Scene3D: activeCamera \"{}\" 이(가) cameras 에 없다.", active_name));
+			return Err(create_scene_error("cameraMissing", format!("Scene3D: activeCamera \"{}\" 이(가) cameras 에 없다.", active_name), &[active_name], &["activeCamera"]));
 		}
 	}
 	let material_list = read_scene_list(&data, "materials");
 	check_names(material_list, "materials")?;
 	let object_list = read_scene_list(&data, "objects");
 	check_names(object_list, "objects")?;
+	let material_name_set: HashSet<&str> = material_list.iter().map(read_scene_name).collect();
 	for (index, object) in object_list.iter().enumerate() {
 		check_scene_object(object, &format!("objects[{}]", index))?;
 		for material_name in read_object_material_names(object) {
-			if !material_list.iter().any(|material| read_scene_name(material) == material_name) {
-				return Err(format!("Scene3D: 물체 \"{}\" 의 재질 \"{}\" 이(가) materials 에 없다.", read_scene_name(object), material_name));
+			if !material_name_set.contains(material_name) {
+				return Err(create_scene_error("materialMissing", format!("Scene3D: 물체 \"{}\" 의 재질 \"{}\" 이(가) materials 에 없다.", read_scene_name(object), material_name), &[material_name], &[&format!("objects \"{}\"", read_scene_name(object))]));
 			}
 		}
 	}
-	check_scene_parents(&object_list.iter().collect::<Vec<&Value>>())?;
+	let object_table: HashMap<&str, &Value> = object_list.iter().map(|object| (read_scene_name(object), object)).collect();
+	check_scene_parents(&object_list.iter().collect::<Vec<&Value>>(), |name| object_table.get(name).copied())?;
+	for list_name in ["cameras", "reflectionProbes"] {
+		check_scene_attachments(read_scene_list(&data, list_name), list_name, |name| object_table.contains_key(name))?;
+	}
 	Ok(data)
+}
+
+//==============================================================================
+/// 프리팹 파일의 물체와 재질을 씬에서 본 것으로. (파일의 경로는 프리팹의 폴더에서 풀고, 재질의 이름은 파일마다 따로인 "파일#이름" 이 된다)
+/// - 카메라와 빛, 환경, 후처리 같은 구역은 읽지 않는다. 빈 자리(isSlot)와 구울 때의 이름은 그 파일의 것이라 뺀다.
+///
+/// # 인자
+/// - `data`: parse_scene_text 가 돌려준 문서.
+/// - `file`: 프리팹 파일의 경로. (씬 파일의 폴더에서 본 자리)
+///
+/// # 돌려줌
+/// 재질과 물체. (물체의 이름과 부모는 파일의 것 그대로)
+//==============================================================================
+pub(crate) fn read_scene_prefab(data: &Map<String, Value>, file: &str) -> (Vec<Value>, Vec<Value>) {
+	let directory = read_scene_directory(file);
+	let join_file = |record: &mut Value, name: &str| {
+		if let Some(path) = record.get(name).and_then(Value::as_str).map(|path| join_scene_path(directory, path)) {
+			record[name] = Value::from(path);
+		}
+	};
+	let join_material_name = |record: &mut Value, name: &str| {
+		if let Some(material_name) = record.get(name).and_then(Value::as_str).map(|material_name| format!("{}#{}", file, material_name)) {
+			record[name] = Value::from(material_name);
+		}
+	};
+	let mut material_list = read_scene_list(data, "materials").to_vec();
+	for material in &mut material_list {
+		join_material_name(material, "name");
+		let table = read_material_table(read_material_type(material));
+		for (name, _) in table.iter().filter(|(_, value_type)| *value_type == Texture) {
+			join_file(material, name);
+			if let Some(texture) = material.get_mut(name).filter(|texture| texture.is_object()) {
+				join_file(texture, "file");
+			}
+		}
+	}
+	let mut object_list = read_scene_list(data, "objects").to_vec();
+	for object in &mut object_list {
+		if let Some(record) = object.as_object_mut() {
+			record.shift_remove("isSlot");
+			record.shift_remove("lightmapName");
+		}
+		join_file(object, "model");
+		join_file(object, "prefab");
+		if let Some(terrain) = object.get_mut("terrain").filter(|terrain| terrain.is_object()) {
+			join_file(terrain, "file");
+			for layer in terrain.get_mut("layers").and_then(Value::as_array_mut).into_iter().flatten() {
+				TERRAIN_LAYER_TEXTURE_NAME_LIST.into_iter().for_each(|name| join_file(layer, name));
+			}
+		}
+		if let Some(foliage) = object.get_mut("foliage").filter(|foliage| foliage.is_object()) {
+			join_file(foliage, "file");
+			for foliage_type in foliage.get_mut("types").and_then(Value::as_array_mut).into_iter().flatten() {
+				for level in foliage_type.get_mut("levels").and_then(Value::as_array_mut).into_iter().flatten() {
+					join_file(level, "model");
+					join_material_name(level, "material");
+				}
+			}
+		}
+		join_material_name(object, "material");
+		for entry in object.get_mut("drawableMaterials").and_then(Value::as_array_mut).into_iter().flatten() {
+			join_material_name(entry, "material");
+		}
+	}
+	(material_list, object_list)
 }
 
 //==============================================================================
@@ -640,7 +1206,20 @@ pub(crate) fn read_object_material_names(object: &Value) -> Vec<&str> {
 	if let Some(entries) = object.get("drawableMaterials").and_then(Value::as_array) {
 		name_list.extend(entries.iter().filter_map(|entry| entry.get("material").and_then(Value::as_str)));
 	}
+	if let Some(foliage) = object.get("foliage") {
+		name_list.extend(read_foliage_types(foliage).iter().flat_map(read_foliage_levels).filter_map(|level| level.get("material").and_then(Value::as_str)));
+	}
 	name_list
+}
+
+//==============================================================================
+/// 그리는 차례가 화면을 바꾸는 꼴인지. (재질이나 물체의 drawOptions, 스텐실, 깊이를 쓰지 않거나 견주는 법을 바꾼 것, 이런 물체는 같은 모형끼리 묶어 차례를 바꾸지 않는다)
+//==============================================================================
+pub(crate) fn is_draw_order_fixed(settings: &Value) -> bool {
+	settings.get("stencilState").is_some_and(Value::is_object)
+		|| settings.get("depthWrite") == Some(&Value::Bool(false))
+		|| settings.get("depthTest") == Some(&Value::Bool(false))
+		|| settings.get("depthCompare").and_then(Value::as_str).is_some_and(|depth_compare| depth_compare != "lessEqual")
 }
 
 //==============================================================================
@@ -767,7 +1346,7 @@ pub(crate) fn is_same_scene_value(value: Option<&Value>, other: Option<&Value>) 
 //==============================================================================
 /// 주소틀이 있거나 / 로 시작하는 경로인지. (씬 파일의 폴더에 잇지 않는다)
 //==============================================================================
-fn is_absolute_path(path: &str) -> bool {
+pub(crate) fn is_absolute_path(path: &str) -> bool {
 	path.starts_with('/') || read_url_scheme(path).is_some()
 }
 

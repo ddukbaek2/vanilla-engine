@@ -331,10 +331,25 @@ impl AssetLoadHandle {
 				let (is_decoded_by_worker, result) = image_decode_job.take_result();
 				let (width, height, pixels) = result?;
 				self.is_image_decoded_off_main_thread.set(is_decoded_by_worker);
-				return Ok(Image::create_from_premultiplied_pixels(width, height, pixels));
+				let image = Image::create_from_premultiplied_pixels(width, height, pixels);
+				self.share_image_source(&image);
+				return Ok(image);
 			}
 		}
-		Image::load_from_memory(bytes)
+		let image = Image::load_from_memory(bytes)?;
+		#[cfg(not(target_arch = "wasm32"))]
+		self.share_image_source(&image);
+		Ok(image)
+	}
+
+	//==============================================================================
+	/// 푼 그림이 이 손잡이의 바이트를 나눠 들게 하기. (그래픽 컨텍스트를 잃었다 되살릴 때 다시 풀어 올린다, 베끼지 않는다)
+	//==============================================================================
+	#[cfg(not(target_arch = "wasm32"))]
+	fn share_image_source(&self, image: &Image) {
+		if let AssetLoadState::Loaded(bytes) = &*self.load_state.borrow() {
+			image.set_source(crate::core::image::ImageSource::Bytes(bytes.clone(), false));
+		}
 	}
 
 	//==============================================================================

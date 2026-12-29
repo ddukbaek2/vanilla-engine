@@ -11,24 +11,38 @@
 //! - 7. 구운 것: 라이트맵 폴더와 라이트 프로브를 적은 방이 손으로 건 것과 같다. .hdr 환경 그림이 빛이 된다.
 //! - 8. 지우기: 엔진이 지은 텍스처, 버퍼, 렌더버퍼, 프레임버퍼, 프로그램이 하나도 남지 않는다. 지어지지 않은 씬도 남기지 않는다.
 //! - 10. 노드 뷰: 엔진 씬의 ToonView3D 에 붙인 것이 판에 바로 그린 것과 같고, 뷰의 카메라가 씬의 카메라를 따른다. (Engine::run 이 도는 숨긴 창, 찍기 모드 환경 변수)
+//! - 11. 여럿 고치기: 한꺼번에 더하고 고친 화면이 하나씩 한 것과 같고, 하나라도 틀리거나 읽지 못하면 아무것도 바뀌지 않는다.
+//! - 12. 묶어 그리기: 같은 도형과 같은 모형이 하나씩 그린 것과 바이트까지 같은 화면을 몇 번 안 되는 그리기로 낸다. 클립을 돌리는 물체는 따로 그린다.
+//! - 13. 이름과 차례: 이름을 바꾸면 부모와 카메라와 재질이 따라 바뀌고 화면은 그대로다. 읽지 못해 되돌린 값도 새 이름이다. 차례를 바꾸면 문서의 차례가 바뀐다.
+//! - 14. 표시: 태그와 사용자 데이터를 적고 고치고 찾고 저장한다.
+//! - 15. 프리팹: 놓은 화면이 손으로 적은 것과 바이트까지 같다. 경로와 재질과 이름과 상자, 저장, 이름과 차례 바꾸기, 원본 다시 읽기, 고리와 틀린 파일.
+//! - 16. 지형: 씬 파일의 지형이 Terrain3D 로 손수 지은 것과 바이트까지 같다. 값과 그림과 재질을 고친 화면이 처음부터 그렇게 적은 것과 같다. 붓으로 고친 것, 높이 읽기, 상자, 부모의 회전, 프리팹의 경로, 저장, 틀린 파일.
+//! - 18. 뿌리기: 씬 파일의 풀과 모형이 Foliage3D 로 손수 지은 것과 바이트까지 같다. 고친 화면이 처음부터 그렇게 적은 것과 같다. 게임 중에 심고 지운 것, 지형을 고친 뒤 붙이기, 모형과 도형 위에 심기, 이름 바꾸기, 프리팹, 저장, 틀린 파일.
+//! - 17. VRM 의 툰 재질: isMtoonFollowed 를 켠 화면이 MtoonMaterialSet 으로 손수 그린 것과 같다. 끈 화면은 적지 않은 것과 같고, 적은 재질이 먼저다.
+//! - 19. 물체에 단 빛과 달린 카메라와 반사 프로브: 부모를 따라간 화면이 월드 값으로 적은 것과 바이트까지 같다. 숨기기, 프리팹마다 하나씩, 이름 바꾸기, 빼기, 카메라 맞추기, 저장, 틀린 값.
+//! - 20. 광선 고르기: 원본과 함께 읽는 자료(tests/assets/sceneraycast.json, 원본 tests/graphics3d/sceneraycastchrome.test.mjs 가 짓는다)의 광선이 적힌 물체와 자리와 노멀을 맞힌다. 클립의 자세, 지형, 심은 것, 프리팹, 숨긴 것, 거르기.
+//! - 21. 클립의 되풀이 끄기: 끝 자세로 멈추고, 시각을 비우면 다시 돌고, 적지 않은 것은 되감아 돈다.
 //! - 받는 동안의 일과 9. 컨텍스트 잃음은 크레이트 안의 것을 써야 해서 src/graphics3d/scene3dtests.rs 다.
 //! - GL 컨텍스트를 짓지 못하면 실패한다. (말없이 건너뛰지 않는다)
 //! - 실행: cargo test --test scene3d
 //==============================================================================
 use serde_json::{json, Value};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use vanilla::core::graphic::GlFramebuffer;
+use vanilla::graphics3d::litmaterial::decode_image_bytes;
 use vanilla::{
-	create_box_geometry, create_sphere_geometry, Camera3D, ColorSpace, DrawQueue3D, Engine, EngineConfiguration, EnvironmentMap, EnvironmentMapOptions, GlContext, Graphic, GpuMemoryKind, LightmapBake, LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, NodeId, OutlineWidthUnit, Pivot, PostProcessStack, PostProcessStackOptions,
-	ProceduralSky, Quaternion, QualityItem, Rect, Scene, Scene3D, Scene3DOptions, SceneBase, SceneSection3D, ScreenOutline, ScreenOutlineOptions, ShadowAtlas, ShadowFilter, ShadowMap, SkinnedModel, ToneMapping, ToonDrawOptions, ToonGeometry, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer,
-	ToonRendererOptions, ToonShade, ToonView3D, Vector2, Vector3,
+	create_box_geometry, create_cross_plane_arrays, create_grass_tuft_arrays, create_sphere_geometry, Camera3D, ColorSpace, CrossPlaneOptions, DrawQueue3D, Engine, EngineConfiguration, EnvironmentMap, EnvironmentMapOptions, Foliage3D, FoliageBrush, FoliageData, FoliageLevel, FoliagePart, FoliageType, FoliageWind, GlContext, Graphic, GpuMemoryKind, GrassTuftOptions, LightmapBake, LitMaterial, LitMaterialOptions, Matrix4, MeshBuilder, MtoonMaterialSet, NodeId, OutlineWidthUnit, Pivot, PostProcessStack, PostProcessStackOptions,
+	ProceduralSky, Quaternion, QualityItem, Rect, Scene, Scene3D, Scene3DOptions, SceneBase, SceneObject3D, SceneRaycastOptions3D, SceneSection3D, ScreenOutline, ScreenOutlineOptions, ShadowAtlas, ShadowFilter, ShadowMap, SkinnedModel, Terrain3D, Terrain3DOptions, TerrainBrush, TerrainData, TerrainDataOptions, TerrainLayer, TerrainLayerImage, TerrainLayerSet, TerrainLayerSetOptions, TerrainMaterial, TerrainMaterialOptions, TerrainToonMaterial, TerrainToonMaterialOptions, ToneMapping, ToonDrawOptions, ToonGeometry, ToonMaterial, ToonMaterialChunks, ToonMesh, ToonPartOptions, ToonPointLight, ToonRenderer,
+	ToonMeshArrays, ToonRendererOptions, ToonShade, ToonView3D, Vector2, Vector3,
 };
 
 const WIDTH: usize = 320;
 const HEIGHT: usize = 200;
 const VIEWPORT: [i32; 4] = [0, 0, WIDTH as i32, HEIGHT as i32];
 const FOX_PATH: &str = "examples/assets/ancientmountain/fox.glb";
+const VRM_PATH: &str = "examples/assets/toonshading/VRM1_Constraint_Twist_Sample.vrm";
 
 //==============================================================================
 /// 검사 하나. (어기면 글과 함께 멈춘다)
@@ -160,7 +174,7 @@ fn check_assembled(target: &Target) {
 		"light": { "sunDirection": [-0.5, -1, -0.4], "sunColor": [1, 0.95, 0.9], "skyColor": [0.3, 0.35, 0.45], "groundColor": [0.2, 0.18, 0.15], "fillDirection": [0.8, -0.2, -0.5], "fillColor": [0.1, 0.12, 0.2], "pointLights": [{ "position": [1.5, 1.6, 1], "color": [1, 0.7, 0.4], "intensity": 3, "range": 6, "castsShadow": true }] },
 		"environment": { "sky": { "zenithColor": [0.2, 0.3, 0.6] }, "reflectionResolution": 32, "isSkyVisible": true, "exposure": 0.8, "backgroundColor": [0.1, 0.2, 0.3] },
 		"shadow": { "resolution": 512, "filter": "pcss16", "strength": 0.8, "depthBias": 1.5, "normalBias": 1, "focusPosition": [0, 0.5, 0], "extent": 4, "nearDistance": 0.5, "farDistance": 20, "atlas": { "resolution": 512, "tileResolution": 128 } },
-		"toon": { "shade": { "step": 0.45, "feather": 0.05, "color": [0.5, 0.4, 0.6] }, "rimLight": { "color": [0.3, 0.3, 0.4], "power": 4, "feather": 0.4 } },
+		"toon": { "shade": { "step": 0.45, "feather": 0.05, "color": [0.5, 0.4, 0.6] }, "rimLight": { "color": [0.3, 0.3, 0.4], "power": 4, "feather": 0.4, "lift": 0.1 } },
 		"postProcess": { "sampleCount": 4, "depthBits": 24, "exposure": 1.1, "toneMapping": "neutral", "bloom": { "isEnabled": true, "strength": 0.4, "thresholdStart": 0.8, "thresholdEnd": 1.4 }, "ambientOcclusion": { "isEnabled": true, "intensity": 0.6, "radius": 0.3 }, "vignetteStrength": 0.2, "colorGrade": { "saturation": 0.9, "contrast": 1.05 }, "fxaa": { "isEnabled": true, "sharpenStrength": 0.2 } },
 		"screenOutline": { "color": [0.2, 0.05, 0.05, 1], "width": 1.5, "crease": { "angle": 50, "width": 1, "opacity": 0.5 } },
 		"materials": [{ "name": "floor", "type": "lit", "baseColorFactor": [0.4, 0.45, 0.4], "roughnessFactor": 0.3, "metallicFactor": 0.1 }, { "name": "ball", "type": "toon", "tintColor": [0.9, 0.5, 0.3, 1], "specularScale": 0.5, "castsShadow": true }],
@@ -197,6 +211,7 @@ fn check_assembled(target: &Target) {
 	let light_response = light_set.get_light_response_mut();
 	light_response.set_shade(ToonShade { step: 0.45, feather: 0.05, color: [0.5, 0.4, 0.6], ..ToonShade::default() });
 	light_response.set_rim_light([0.3, 0.3, 0.4], 4.0, 0.4, light_response.get_rim_light().light_mask);
+	light_response.set_rim_lift(0.1);
 	let no_outline = ToonPartOptions { has_outline: false, ..ToonPartOptions::default() };
 	let floor_mesh = create_mesh(gl, &renderer, &create_box_geometry(6.0, 0.2, 6.0), no_outline);
 	let ball_mesh = create_mesh(gl, &renderer, &create_sphere_geometry(0.4, 32, 20, std::f64::consts::PI), no_outline);
@@ -735,6 +750,9 @@ fn check_released(target: &Target) {
 		slot["model"] = json!(FOX_PATH);
 		slot["animation"] = json!({ "clip": "Survey", "time": 1.2 });
 		object_list.push(json!({ "name": "panel", "mesh": { "type": "box" }, "material": "textured", "position": [1, 0.5, -1] }));
+		object_list.push(json!({ "name": "field", "position": [-20, -4, -12], "terrain": { "file": "tests/assets/terraindata.bin", "layers": [{ "baseColorTexture": "examples/assets/atlas/icons.png", "normalTexture": "examples/assets/atlas/icons.png" }], "textureSize": 32, "isTriplanar": name == "studio", "materialType": if name == "toon" { "toon" } else { "lit" } } }));
+		object_list.push(json!({ "name": "meadow", "foliage": { "file": "tests/assets/foliagedata.bin", "types": [{ "levels": [{ "mesh": { "type": "grassTuft" } }, { "mesh": { "type": "crossPlane" }, "material": "textured" }] }, { "levels": [{ "model": FOX_PATH }] }] } }));
+		object_list.push(json!({ "name": "actor", "position": [-1, 0, 0], "model": VRM_PATH, "isMtoonFollowed": true }));
 		let scene = create_scene(gl, &data);
 		target.draw_scene(&scene);
 		check(read_live_counts(gl)[0] > start_counts[0], "그린 씬은 텍스처를 쓴다");
@@ -745,10 +763,28 @@ fn check_released(target: &Target) {
 		check(!scene.is_ready() && scene.get_object_name_list().is_empty(), "지운 씬");
 		assert_eq!(read_live_counts(gl), start_counts, "{} 을 지운 뒤 남은 GL 객체 (텍스처, 버퍼, 렌더버퍼, 프레임버퍼, 프로그램)", name);
 	}
+	// 프리팹을 놓고, 원본을 갈고, 틀린 원본으로 되돌아온 씬.
+	let write_prefab = |object_list: Value, picture: &str| write_bytes(&json!({ "kind": "scene3d", "version": 1, "materials": [{ "name": "skin", "baseColorTexture": picture }], "objects": object_list }));
+	let (box_object, fox_object) = (json!({ "name": "box", "mesh": { "type": "box" }, "material": "skin" }), json!({ "name": "fox", "parent": "box", "model": format!("../{}", FOX_PATH), "scale": [0.01, 0.01, 0.01] }));
+	let scene = create_scene(gl, &json!({ "kind": "scene3d", "version": 1, "cameras": [{ "name": "main", "eyePosition": [0, 2, 6], "targetPosition": [0, 0, 0] }] }));
+	scene.set_file_bytes("parts/pair.scene3d.json", Some(write_prefab(json!([box_object, fox_object]), "../examples/assets/atlas/icons.png")));
+	scene.add_object_list(gl, vec![json!({ "name": "pair 1", "prefab": "parts/pair.scene3d.json" }), json!({ "name": "pair 2", "prefab": "parts/pair.scene3d.json", "position": [1, 0, 0] })]).expect("프리팹");
+	scene.reload_prefab(gl, "parts/pair.scene3d.json", Some(&write_prefab(json!([fox_object, box_object]), "../examples/assets/atlas/icons.png"))).expect("다시 읽기");
+	scene.reload_prefab(gl, "parts/pair.scene3d.json", Some(&write_prefab(json!([box_object, fox_object, { "name": "last", "model": "missing.glb" }]), "../examples/assets/atlas/icons.png"))).expect_err("없는 모형");
+	scene.reload_prefab(gl, "parts/pair.scene3d.json", Some(&write_prefab(json!([box_object]), "missing.png"))).expect_err("없는 텍스처");
+	target.draw_scene(&scene);
+	scene.destroy(gl);
+	assert_eq!(read_live_counts(gl), start_counts, "프리팹을 갈아 끼운 씬을 지운 뒤 남은 GL 객체");
 	// 파일이 없어 지어지지 않은 씬.
 	let failed_text = Scene3D::create_from_files(gl, &json!({ "kind": "scene3d", "version": 1, "objects": [{ "name": "ball", "mesh": { "type": "sphere" } }, { "name": "fox", "model": "missing.glb" }] }).to_string(), read_file).expect_err("없는 모형");
 	check(failed_text.contains("missing.glb"), &format!("없는 모형의 오류: {}", failed_text));
 	assert_eq!(read_live_counts(gl), start_counts, "지어지지 않은 씬이 남긴 GL 객체");
+	// 두 번째 재질의 그림이 깨진 모형.
+	let mut broken_description = vanilla::LitMaterial::create_default_description();
+	broken_description.base_color_image = Some(vanilla::ImageDescription { bytes: vec![0; 16].into(), ..Default::default() });
+	let mut model = vanilla::SkinnedModel::create_without_shader_program();
+	model.upload_meshes_and_materials(gl, Vec::new(), vec![vanilla::LitMaterial::create_default_description(), broken_description]).expect_err("깨진 그림");
+	assert_eq!(read_live_counts(gl), start_counts, "그림 하나를 풀지 못한 모형이 남긴 GL 객체");
 	assert_eq!(unsafe { gl.get_error() }, 0, "GL 오류");
 }
 
@@ -917,6 +953,1049 @@ fn check_attached(engine: &'static Engine) {
 }
 
 //==============================================================================
+/// 11. 여럿 고치기.
+//==============================================================================
+fn check_object_list(target: &Target) {
+	let gl = target.gl;
+	let data = json!({
+		"kind": "scene3d", "version": 1, "cameras": [{ "name": "main", "eyePosition": [0, 4, 8], "targetPosition": [0, 0, 0] }], "shadow": { "resolution": 512 },
+		"materials": [{ "name": "red", "baseColorFactor": [0.8, 0.2, 0.2] }], "objects": [{ "name": "ground", "mesh": { "type": "plane", "width": 12, "depth": 12 } }],
+	});
+	let mut settings_list = vec![json!({ "name": "leaf", "parent": "row", "mesh": { "type": "sphere", "radius": 0.3 }, "position": [0, 1, 0] }), json!({ "name": "row", "position": [0, 0, -1] })];
+	let mut change_list: Vec<Value> = Vec::new();
+	for index in 0..8 {
+		let mut settings = json!({ "name": format!("box {}", index), "parent": "row", "mesh": { "type": "box", "width": 0.6, "height": 0.6, "depth": 0.6 }, "position": [index as f64 - 3.5, 0.3, 0] });
+		if index % 2 == 0 {
+			settings["material"] = json!("red");
+		}
+		settings_list.push(settings);
+		change_list.push(json!({ "name": format!("box {}", index), "position": [index as f64 - 3.5, 0.3, index as f64 * 0.3], "drawOptions": { "castsShadow": index % 3 != 0 } }));
+	}
+	// 하나씩.
+	let single_scene = create_scene(gl, &data);
+	for index in [1, 0, 2, 3, 4, 5, 6, 7, 8, 9] {
+		single_scene.add_object(gl, settings_list[index].clone()).expect("물체");
+	}
+	let single_pixels = target.draw_scene(&single_scene);
+	for change in &change_list {
+		single_scene.find_object(change["name"].as_str().expect("이름")).expect("물체").set_settings(gl, change.clone()).expect("고침");
+	}
+	let single_changed_pixels = target.draw_scene(&single_scene);
+	single_scene.destroy(gl);
+	// 한꺼번에.
+	let scene = create_scene(gl, &data);
+	let object_list = scene.add_object_list(gl, settings_list).expect("물체");
+	assert_eq!(count_differences(&single_pixels, &target.draw_scene(&scene)), 0, "여럿 더한 화면과 하나씩 더한 화면의 다른 화소");
+	assert_eq!(object_list.iter().take(3).map(|object| object.get_name()).collect::<Vec<&str>>(), ["leaf", "row", "box 0"], "준 차례의 손잡이");
+	scene.set_object_settings_list(gl, change_list).expect("고침");
+	let changed_pixels = target.draw_scene(&scene);
+	assert_eq!(count_differences(&single_changed_pixels, &changed_pixels), 0, "여럿 고친 화면과 하나씩 고친 화면의 다른 화소");
+	let text = scene.to_json_text();
+	for (settings, message) in [
+		(json!([{ "name": "new" }, { "name": "new" }]), "\"new\" 이(가) 겹친다"),
+		(json!([{ "name": "new" }, { "name": "row" }]), "\"row\" 이(가) 겹친다"),
+		(json!([{ "name": "new", "parent": "newer" }, { "name": "newer", "parent": "new" }]), "돌고 돈다"),
+		(json!([{ "name": "new" }, { "name": "newer", "parent": "nothing" }]), "\"nothing\" 이(가) 없다"),
+		(json!([{ "name": "new" }, { "name": "newer", "material": "nothing" }]), "재질 \"nothing\""),
+		(json!([{ "name": "new", "mesh": { "type": "box" } }, { "name": "newer", "model": "nothing.glb" }]), "nothing.glb"),
+	] {
+		let error_message = scene.add_object_list(gl, settings.as_array().expect("목록").clone()).expect_err(message);
+		check(error_message.contains(message), &error_message);
+	}
+	for (settings, message) in [
+		(json!([{ "name": "row", "position": [1, 2, 3] }, { "name": "leaf", "position": "here" }]), "position"),
+		(json!([{ "name": "row", "position": [1, 2, 3] }, { "name": "nothing" }]), "\"nothing\" 이(가) 없다"),
+		(json!([{ "name": "leaf", "position": [1, 2, 3] }, { "name": "row", "parent": "leaf" }]), "돌고 돈다"),
+		(json!([{ "name": "row", "position": [5, 0, 0] }, { "name": "box 0", "mesh": null, "model": FOX_PATH }, { "name": "box 1", "mesh": null, "model": "nothing.glb" }]), "nothing.glb"),
+	] {
+		let error_message = scene.set_object_settings_list(gl, settings.as_array().expect("목록").clone()).expect_err(message);
+		check(error_message.contains(message), &error_message);
+	}
+	assert_eq!(scene.to_json_text(), text, "하나라도 틀리거나 읽지 못하면 아무것도 바뀌지 않는다");
+	assert_eq!(count_differences(&changed_pixels, &target.draw_scene(&scene)), 0, "되돌린 화면의 다른 화소");
+	// 부모 바꿔치기. (한 번에 하나씩이면 돌고 도는 부모가 되는 고침)
+	scene.set_object_settings_list(gl, vec![json!({ "name": "row", "parent": "leaf" }), json!({ "name": "leaf", "parent": null })]).expect("부모");
+	check((object_list[2].get_world_matrix().get_elements()[13] - 1.3).abs() < 1e-6, "부모를 바꾼 뒤의 자리");
+	scene.remove_object_list(gl, &["row", "nothing", "box 3"]);
+	assert_eq!(scene.get_object_name_list(), ["ground", "leaf"], "여럿 빼기 (딸린 것까지)");
+	check(object_list[1].set_settings(gl, json!({ "position": [0, 0, 0] })).expect_err("뺀 물체").contains("뺀 물체"), "뺀 물체의 손잡이");
+	check(scene.find_object("leaf").is_some() && scene.find_object("row").is_none(), "뺀 뒤의 찾기");
+	scene.destroy(gl);
+	assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR, "GL 오류");
+}
+
+//==============================================================================
+/// 묶어 그리기의 씬. (도형의 outlineWidth 가 0 아래면 껍데기가 없는 같은 도형이고, 빈 morphWeights 는 저만의 인스턴스로 그린다, is_separate 면 하나씩 그리는 견줄 씬)
+//==============================================================================
+fn create_batch_data(is_separate: bool) -> Value {
+	let mut object_list = vec![json!({ "name": "ground", "mesh": { "type": "plane", "width": 30, "depth": 30 } })];
+	for index in 0..24 {
+		let position = [(index % 6) as f64 * 2.0 - 5.0, 0.5, (index / 6) as f64 * -2.0];
+		let mut mesh_object = json!({ "name": format!("box {}", index), "mesh": { "type": "box" }, "position": position, "scale": [if index % 5 == 0 { -1 } else { 1 }, 1, 1], "material": if index % 2 == 0 { "red" } else { "toon" } });
+		let mut model_object = json!({ "name": format!("fox {}", index), "model": FOX_PATH, "position": [position[0] + 1.0, 0.0, position[2] + 1.0], "scale": [0.01, 0.01, 0.01] });
+		if is_separate {
+			mesh_object["mesh"]["outlineWidth"] = json!(-index);
+			model_object["morphWeights"] = json!({});
+		}
+		object_list.extend([mesh_object, model_object]);
+	}
+	json!({
+		"kind": "scene3d", "version": 1, "cameras": [{ "name": "main", "eyePosition": [0, 6, 9], "targetPosition": [0, 0, -2] }], "shadow": { "resolution": 512 }, "screenOutline": { "width": 1 },
+		"materials": [{ "name": "red", "baseColorFactor": [0.8, 0.2, 0.2] }, { "name": "toon", "type": "toon", "tintColor": [0.3, 0.6, 0.9, 1] }, { "name": "late", "type": "unlit", "depthWrite": false }], "objects": object_list,
+	})
+}
+
+//==============================================================================
+/// 12. 묶어 그리기.
+//==============================================================================
+fn check_batched(target: &Target) {
+	let gl = target.gl;
+	let scenes = [create_scene(gl, &create_batch_data(false)), create_scene(gl, &create_batch_data(true))];
+	let draw_both = || count_differences(&target.draw_scene(&scenes[0]), &target.draw_scene(&scenes[1]));
+	assert_eq!(draw_both(), 0, "묶어 그린 화면과 하나씩 그린 화면의 다른 화소");
+	let [batched_count, separate_count] = [&scenes[0], &scenes[1]].map(|scene| scene.get_renderer().expect("렌더러").borrow().get_frame_statistics().draw_call_count);
+	check(batched_count <= 14 && separate_count >= 40, &format!("그리기 수 {} {}", batched_count, separate_count));
+	// 클립을 돌리는 것, 깊이를 쓰지 않는 것, 숨긴 것, 뺀 것.
+	for scene in &scenes {
+		scene.set_object_settings_list(gl, vec![json!({ "name": "fox 3", "animation": { "clip": "Run", "time": 0.3 } }), json!({ "name": "box 4", "material": "late" }), json!({ "name": "box 5", "isVisible": false })]).expect("고침");
+		scene.remove_object_list(gl, &["box 0", "fox 0"]);
+	}
+	assert_eq!(draw_both(), 0, "고친 뒤 묶어 그린 화면과 하나씩 그린 화면의 다른 화소");
+	for scene in &scenes {
+		scene.destroy(gl);
+	}
+	assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR, "GL 오류");
+}
+
+//==============================================================================
+/// 13. 이름과 차례. (읽는 사이 이름을 바꾸는 것은 src/graphics3d/scene3dtests.rs)
+//==============================================================================
+fn check_renamed(target: &Target) {
+	let gl = target.gl;
+	let scene = create_scene(gl, &json!({
+		"kind": "scene3d", "version": 1, "cameras": [{ "name": "main", "eyePosition": [0, 2, 6], "targetPosition": [0, 0, 0], "fit": { "object": "table" } }],
+		"materials": [{ "name": "red", "baseColorFactor": [0.8, 0.2, 0.2] }, { "name": "blue", "baseColorFactor": [0.2, 0.3, 0.9] }],
+		"objects": [
+			{ "name": "table", "mesh": { "type": "box", "width": 2, "height": 0.2 }, "material": "blue" }, { "name": "cup", "parent": "table", "position": [0, 0.5, 0], "mesh": { "type": "cylinder" }, "material": "red" },
+			{ "name": "fox", "model": FOX_PATH, "scale": [0.01, 0.01, 0.01], "position": [1.5, 0, 0], "drawableMaterials": [{ "drawable": 0, "material": "red" }] },
+		],
+	}));
+	let pixels = target.draw_scene(&scene);
+	let table = scene.find_object("table").expect("물체");
+	let first_name = table.get_name();
+	scene.rename_object("table", "desk").expect("이름");
+	scene.rename_material("red", "scarlet").expect("이름");
+	assert_eq!([first_name, table.get_name()], ["table", "desk"], "손잡이의 이름");
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&scene)), 0, "이름을 바꾼 화면의 다른 화소");
+	let saved_scene = open_scene(gl, &scene.to_json_text());
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&saved_scene)), 0, "이름을 바꿔 저장한 화면의 다른 화소");
+	saved_scene.destroy(gl);
+	let cup = scene.find_object("cup").expect("물체").get_settings();
+	let fox = scene.find_object("fox").expect("물체").get_settings();
+	assert_eq!(json!([cup["parent"], cup["material"], fox["drawableMaterials"][0]["material"], scene.get_camera_settings("main").expect("카메라")["fit"]["object"]]), json!(["desk", "scarlet", "scarlet", "desk"]), "따라 바뀐 이름");
+	check(scene.find_object("table").is_none() && scene.get_material_name_list() == ["scarlet", "blue"], "앞의 이름");
+	for (result, message) in [
+		(scene.rename_object("nothing", "a"), "\"nothing\" 이(가) 없다"), (scene.rename_object("cup", ""), "name 이(가) 없다"), (scene.rename_object("cup", "fox"), "\"fox\" 이(가) 겹친다"),
+		(scene.rename_material("nothing", "a"), "\"nothing\" 이(가) 없다"), (scene.rename_material("blue", "scarlet"), "\"scarlet\" 이(가) 겹친다"),
+		(scene.reorder_object_list(&["nothing"], None), "\"nothing\" 이(가) 없다"), (scene.reorder_object_list(&["cup"], Some("cup")), "\"cup\" 앞에 놓지 못한다"),
+	] {
+		let error_message = result.expect_err(message);
+		check(error_message.contains(message), &error_message);
+	}
+	// 차례.
+	scene.reorder_object_list(&["fox", "desk"], None).expect("차례");
+	assert_eq!(scene.get_object_name_list(), ["cup", "fox", "desk"], "맨 뒤로");
+	scene.reorder_object_list(&["desk"], Some("cup")).expect("차례");
+	assert_eq!(scene.get_object_name_list(), ["desk", "cup", "fox"], "앞으로");
+	scene.reorder_object_list(&["fox", "cup", "desk"], None).expect("차례");
+	let document: Value = serde_json::from_str(&scene.to_json_text()).expect("글");
+	assert_eq!(document["objects"].as_array().expect("목록").iter().map(|object| object["name"].as_str().expect("이름")).collect::<Vec<&str>>(), ["fox", "cup", "desk"], "저장한 차례");
+	scene.destroy(gl);
+}
+
+//==============================================================================
+/// 14. 표시.
+//==============================================================================
+fn check_tagged(target: &Target) {
+	let gl = target.gl;
+	let read_names = |object_list: Vec<SceneObject3D>| object_list.iter().map(|object| String::from(object.get_name())).collect::<Vec<String>>().join("+");
+	let scene = create_scene(gl, &json!({ "kind": "scene3d", "version": 1, "objects": [
+		{ "name": "a", "tag": "coin", "userData": { "value": 5, "rule": { "kind": "gold", "list": [1, { "deep": true }] } } }, { "name": "b", "tag": "coin", "userData": { "value": 1 } }, { "name": "c", "tag": "Coin" }, { "name": "d" },
+	] }));
+	assert_eq!([read_names(scene.find_objects_by_tag("coin")), read_names(scene.find_objects_by_tag("none"))], ["a+b", ""], "태그");
+	assert_eq!([read_names(scene.find_objects_by_user_data("value", None)), read_names(scene.find_objects_by_user_data("value", Some(&json!(1.0)))), read_names(scene.find_objects_by_user_data("rule", Some(&json!({ "list": [1, { "deep": true }], "kind": "gold" }))))], ["a+b", "b", "a"], "사용자 데이터");
+	let [a, d] = ["a", "d"].map(|name| scene.find_object(name).expect("물체"));
+	scene.set_object_settings_list(gl, vec![json!({ "name": "a", "tag": null, "userData": { "value": null, "owner": "me" } }), json!({ "name": "d", "tag": "coin" })]).expect("고침");
+	assert_eq!([read_names(scene.find_objects_by_tag("coin")), a.get_tag(), d.get_tag()], ["b+d", "", "coin"], "고친 태그");
+	assert_eq!([a.get_user_data(), d.get_user_data()], [json!({ "rule": { "kind": "gold", "list": [1, { "deep": true }] }, "owner": "me" }), json!({})], "고친 사용자 데이터");
+	let text = scene.to_json_text();
+	let copy = open_scene(gl, &text);
+	assert_eq!(copy.to_json_text(), text, "표시의 왕복");
+	copy.destroy(gl);
+	for (settings, message) in [(json!({ "tag": 3 }), "tag 은(는) 글"), (json!({ "userData": [1] }), "userData 은(는) 객체"), (json!({ "userData": "gold" }), "userData 은(는) 객체")] {
+		let error_message = d.set_settings(gl, settings).expect_err(message);
+		check(error_message.contains(message), &error_message);
+	}
+	scene.destroy(gl);
+}
+
+//==============================================================================
+/// 문서를 파일의 바이트로.
+//==============================================================================
+fn write_bytes(data: &Value) -> Vec<u8> {
+	data.to_string().into_bytes()
+}
+
+//==============================================================================
+/// 15. 프리팹.
+//==============================================================================
+fn check_prefabbed(target: &Target) {
+	let gl = target.gl;
+	let mut leaf = json!({ "kind": "scene3d", "version": 1, "materials": [{ "name": "skin", "type": "toon", "tintColor": [0.4, 0.8, 0.3, 1] }], "objects": [{ "name": "ball", "mesh": { "type": "sphere", "radius": 0.4 }, "material": "skin", "tag": "leaf" }] });
+	let tree = json!({
+		"kind": "scene3d", "version": 1, "light": { "sunColor": [1, 0, 0] }, "cameras": [{ "name": "own", "eyePosition": [9, 9, 9] }], "environment": { "backgroundColor": [1, 0, 1] },
+		"materials": [{ "name": "skin", "baseColorTexture": "../pictures/icons.png" }],
+		"objects": [
+			{ "name": "trunk", "mesh": { "type": "box", "height": 2 }, "material": "skin", "isSlot": true }, { "name": "crown", "parent": "trunk", "prefab": "parts/leaf.scene3d.json", "position": [0, 1.4, 0], "userData": { "fruit": 3 } },
+			{ "name": "fox", "model": "../fox.glb", "scale": [0.01, 0.01, 0.01], "position": [1, 0, 0], "animation": { "clip": "Survey", "time": 1 } },
+		],
+	});
+	let file_table: Rc<RefCell<HashMap<String, Vec<u8>>>> = Rc::new(RefCell::new(HashMap::from([
+		(String::from("maps/tree.scene3d.json"), write_bytes(&tree)), (String::from("maps/parts/leaf.scene3d.json"), write_bytes(&leaf)),
+		(String::from("pictures/icons.png"), read_file("examples/assets/atlas/icons.png").expect("그림")), (String::from("fox.glb"), read_file(FOX_PATH).expect("여우")),
+	])));
+	let read_list: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+	let open_prefab_scene = |json_text: &str| {
+		let (file_table, read_list) = (file_table.clone(), read_list.clone());
+		let scene = Scene3D::create_from_files(gl, json_text, move |path| {
+			read_list.borrow_mut().push(String::from(path));
+			file_table.borrow().get(path).cloned().ok_or_else(|| format!("missing file {}", path))
+		}).expect("프리팹 씬");
+		scene.get_renderer().expect("렌더러").borrow_mut().set_async_program_build(false);
+		scene
+	};
+	let data = json!({
+		"kind": "scene3d", "version": 1, "cameras": [{ "name": "main", "eyePosition": [0, 3, 8], "targetPosition": [0, 0, 0] }], "shadow": { "resolution": 512 }, "materials": [{ "name": "skin", "baseColorFactor": [0.2, 0.2, 0.9] }],
+		"objects": [
+			{ "name": "ground", "mesh": { "type": "plane", "width": 12, "depth": 12 }, "material": "skin" }, { "name": "tree 1", "prefab": "maps/tree.scene3d.json", "position": [-2, 0, 0], "tag": "tree" },
+			{ "name": "tree 2", "prefab": "maps/tree.scene3d.json", "position": [2, 0, 0], "rotation": [0, 0.38268343, 0, 0.92387953], "scale": [1, 1.5, 1], "userData": { "age": 7 } }, { "name": "last", "mesh": { "type": "box" }, "position": [0, 0.5, 2] },
+		],
+	});
+	// 손으로 적은 같은 씬.
+	let mut written = data.clone();
+	written["materials"].as_array_mut().expect("materials").extend([json!({ "name": "bark", "baseColorTexture": "pictures/icons.png" }), json!({ "name": "green", "type": "toon", "tintColor": [0.4, 0.8, 0.3, 1] })]);
+	let written_object_list = written["objects"].as_array().expect("objects").iter().flat_map(|object| {
+		let mut object = object.clone();
+		if object.as_object_mut().expect("물체").shift_remove("prefab").is_none() {
+			return vec![object];
+		}
+		let name = String::from(object["name"].as_str().expect("이름"));
+		vec![
+			object, json!({ "name": format!("{}/trunk", name), "parent": name, "mesh": { "type": "box", "height": 2 }, "material": "bark" }), json!({ "name": format!("{}/crown", name), "parent": format!("{}/trunk", name), "position": [0, 1.4, 0] }),
+			json!({ "name": format!("{}/crown/ball", name), "parent": format!("{}/crown", name), "mesh": { "type": "sphere", "radius": 0.4 }, "material": "green" }),
+			json!({ "name": format!("{}/fox", name), "parent": name, "model": "fox.glb", "scale": [0.01, 0.01, 0.01], "position": [1, 0, 0], "animation": { "clip": "Survey", "time": 1 } }),
+		]
+	}).collect::<Vec<Value>>();
+	written["objects"] = Value::Array(written_object_list);
+	let written_scene = open_prefab_scene(&written.to_string());
+	let pixels = target.draw_scene(&written_scene);
+	read_list.borrow_mut().clear();
+	let scene = open_prefab_scene(&data.to_string());
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&scene)), 0, "프리팹 화면의 다른 화소");
+	let mut read_name_list = read_list.borrow().clone();
+	read_name_list.sort();
+	assert_eq!(read_name_list, ["fox.glb", "maps/parts/leaf.scene3d.json", "maps/tree.scene3d.json", "pictures/icons.png"], "읽은 파일");
+	assert_eq!(scene.get_bounds(), written_scene.get_bounds(), "프리팹의 상자");
+	written_scene.destroy(gl);
+	let read_names = |object_list: Vec<SceneObject3D>| object_list.iter().map(|object| String::from(object.get_name())).collect::<Vec<String>>().join("+");
+	let first = scene.find_object("tree 1").expect("물체");
+	check(first.get_bounds().expect("상자").maximum[1] > 1.79, "놓은 물체의 상자");
+	let ball = scene.find_object("tree 2/crown/ball").expect("안쪽 물체");
+	assert_eq!([scene.get_object_name_list().join("+"), read_names(first.get_prefab_object_list()), read_names(scene.find_objects_by_tag("leaf")), read_names(scene.find_objects_by_user_data("fruit", Some(&json!(3))))], ["ground+tree 1+tree 2+last", "tree 1/trunk+tree 1/crown+tree 1/crown/ball+tree 1/fox", "tree 1/crown/ball+tree 2/crown/ball", "tree 1/crown+tree 2/crown"], "프리팹의 이름");
+	assert_eq!(ball.get_prefab_root().expect("뿌리").get_name(), "tree 2");
+	check(first.get_prefab_root().is_none() && scene.find_slot().is_none(), "문서의 물체와 빈 자리");
+	assert_eq!(ball.get_settings()["material"], "maps/parts/leaf.scene3d.json#skin");
+	assert_eq!(scene.get_material_name_list(), ["skin"]);
+	assert_eq!(scene.get_material_settings("maps/tree.scene3d.json#skin").expect("재질")["baseColorTexture"], "pictures/icons.png");
+	assert_eq!(serde_json::from_str::<Value>(&scene.to_json_text()).expect("글")["objects"], data["objects"], "프리팹의 저장");
+	// 놓은 자리의 값, 이름, 차례, 더하고 빼기.
+	first.set_settings(gl, json!({ "position": [-3, 0, 0], "isVisible": false })).expect("옮기기");
+	assert_eq!(scene.find_object("tree 1/crown/ball").expect("안쪽 물체").get_world_matrix().get_elements()[12], -3.0, "옮긴 프리팹");
+	check(first.get_bounds().expect("상자").minimum[0] < -3.4, "숨긴 프리팹의 상자");
+	first.set_settings(gl, json!({ "position": [-2, 0, 0], "isVisible": null })).expect("되돌리기");
+	let first_ball = scene.find_object("tree 1/crown/ball").expect("안쪽 물체");
+	scene.rename_object("tree 1", "oak").expect("이름");
+	assert_eq!(first_ball.get_name(), "oak/crown/ball");
+	scene.reorder_object_list(&["last", "oak"], None).expect("차례");
+	assert_eq!([read_names(scene.find_objects_by_tag("leaf")), scene.get_object_name_list().join("+")], ["tree 2/crown/ball+oak/crown/ball", "ground+tree 2+last+oak"], "차례를 바꾼 프리팹");
+	assert_eq!(first_ball.get_settings()["parent"], "oak/crown");
+	check(scene.find_object("tree 1/trunk").is_none(), "앞의 이름");
+	scene.reorder_object_list(&["ground", "oak", "tree 2", "last"], None).expect("차례");
+	scene.add_object(gl, json!({ "name": "tree 3", "prefab": "maps/tree.scene3d.json" })).expect("더하기");
+	assert_eq!(scene.find_objects_by_tag("leaf").len(), 3);
+	scene.remove_object(gl, "tree 3");
+	check(scene.find_object("tree 3/trunk").is_none(), "뺀 프리팹");
+	// 안의 물체를 가리키던 칸도 따라 바뀐다. (이름의 앞이 같은 다른 물체는 그대로)
+	scene.set_camera_settings("inner", json!({ "fit": { "object": "oak/crown/ball" } })).expect("카메라");
+	scene.set_camera_settings("other", json!({ "fit": { "object": "tree 2/trunk" } })).expect("카메라");
+	scene.rename_object("oak", "elm").expect("이름");
+	assert_eq!(json!(["inner", "other"].map(|name| scene.get_camera_settings(name).expect("카메라")["fit"]["object"].clone())), json!(["elm/crown/ball", "tree 2/trunk"]), "따라 바뀐 안쪽 이름");
+	scene.rename_object("elm", "oak").expect("이름");
+	scene.remove_camera("inner");
+	scene.remove_camera("other");
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&scene)), 0, "되돌린 프리팹 화면의 다른 화소");
+	// 막는 것.
+	let check_error = |result: Result<(), String>, message: &str| {
+		let error_message = result.expect_err(message);
+		check(error_message.contains(message), &format!("{}: {}", message, error_message));
+	};
+	let add_object = |settings: Value| scene.add_object(gl, settings).map(|_| ());
+	check_error(ball.set_settings(gl, json!({ "position": [0, 0, 0] })).map(|_| ()), "프리팹 안의 물체 \"tree 2/crown/ball\"");
+	check_error(scene.rename_object("oak/trunk", "a"), "프리팹 안의 물체");
+	scene.remove_object(gl, "oak/trunk");
+	check_error(scene.reorder_object_list(&["oak/trunk"], None), "프리팹 안의 물체");
+	check_error(add_object(json!({ "name": "nest", "parent": "oak/trunk" })), "부모 \"oak/trunk\" 이(가) 없다");
+	check_error(add_object(json!({ "name": "both", "prefab": "maps/tree.scene3d.json", "mesh": { "type": "box" } })), "prefab 과 mesh 이(가) 같이 있다");
+	check_error(add_object(json!({ "name": "none", "prefab": "nothing.scene3d.json" })), "nothing.scene3d.json");
+	check_error(scene.set_material_settings(gl, "maps/tree.scene3d.json#skin", json!({ "roughnessFactor": 1 })).map(|_| ()), "프리팹 안의 재질");
+	for (path, object) in [("wrong.scene3d.json", json!({ "name": "a", "parent": "b" })), ("a.scene3d.json", json!({ "name": "b", "prefab": "b.scene3d.json" })), ("b.scene3d.json", json!({ "name": "a", "prefab": "./a.scene3d.json" }))] {
+		file_table.borrow_mut().insert(String::from(path), write_bytes(&json!({ "kind": "scene3d", "version": 1, "objects": [object] })));
+	}
+	check_error(add_object(json!({ "name": "wrong", "prefab": "wrong.scene3d.json" })), "wrong.scene3d.json 을(를) 읽지 못했다");
+	check_error(add_object(json!({ "name": "loop", "prefab": "a.scene3d.json" })), "(a.scene3d.json → b.scene3d.json → a.scene3d.json)");
+	scene.add_object(gl, json!({ "name": "tree 4/trunk" })).expect("더하기");
+	check_error(add_object(json!({ "name": "tree 4", "prefab": "maps/tree.scene3d.json" })), "\"tree 4/trunk\" 이(가) 겹친다");
+	scene.remove_object(gl, "tree 4/trunk");
+	assert_eq!(scene.get_object_name_list().join("+"), "ground+oak+tree 2+last");
+	// 원본 다시 읽기. (안의 프리팹을 고치면 그것을 품은 것이 모두 바뀐다, 틀린 파일이면 그대로)
+	let wrong_leaf = write_bytes(&json!({ "kind": "scene3d", "version": 1, "objects": [{ "name": "ball", "mesh": { "type": "sphere" }, "material": "nothing" }] }));
+	check_error(scene.reload_prefab(gl, "maps/parts/leaf.scene3d.json", Some(&wrong_leaf)).map(|_| ()), "leaf.scene3d.json 을(를) 읽지 못했다");
+	let mut wrong_tree = tree.clone();
+	wrong_tree["materials"] = json!([{ "name": "skin" }]);
+	wrong_tree["objects"].as_array_mut().expect("objects").push(json!({ "name": "extra", "model": "nothing.glb" }));
+	check_error(scene.reload_prefab(gl, "maps/tree.scene3d.json", Some(&write_bytes(&wrong_tree))).map(|_| ()), "nothing.glb");
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&scene)), 0, "읽지 못한 프리팹 화면의 다른 화소");
+	leaf["materials"][0]["tintColor"] = json!([0.9, 0.2, 0.2, 1]);
+	leaf["objects"].as_array_mut().expect("objects").push(json!({ "name": "worm", "tag": "worm" }));
+	scene.reload_prefab(gl, "maps/parts/leaf.scene3d.json", Some(&write_bytes(&leaf))).expect("다시 읽기");
+	let changed_pixels = target.draw_scene(&scene);
+	check(count_differences(&pixels, &changed_pixels) > 20, "원본을 고친 화면");
+	assert_eq!(read_names(scene.find_objects_by_tag("worm")), "oak/crown/worm+tree 2/crown/worm");
+	check(first.get_name() == "oak" && first.get_prefab_object_list().len() == 5 && ball.get_settings() == json!({}), "다시 읽은 뒤의 손잡이");
+	file_table.borrow_mut().insert(String::from("maps/parts/leaf.scene3d.json"), write_bytes(&leaf));
+	let reopened_scene = open_prefab_scene(&scene.to_json_text());
+	assert_eq!(count_differences(&changed_pixels, &target.draw_scene(&reopened_scene)), 0, "다시 연 화면의 다른 화소");
+	reopened_scene.destroy(gl);
+	// 프리팹을 떼고 모형 끼우기.
+	first.set_model(gl, Some("fox.glb"), None).expect("모형");
+	check(first.get_prefab_object_list().is_empty() && first.get_settings().get("prefab").is_none() && first.get_model().is_some(), "프리팹을 뗀 물체");
+	scene.destroy(gl);
+	assert_eq!(unsafe { gl.get_error() }, 0, "GL 오류");
+}
+
+//==============================================================================
+/// 손으로 그릴 판 비우기.
+//==============================================================================
+fn clear_target(target: &Target) {
+	let gl = target.gl;
+	unsafe {
+		gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.framebuffer));
+		gl.viewport(0, 0, WIDTH as i32, HEIGHT as i32);
+		gl.disable(glow::SCISSOR_TEST);
+		gl.depth_mask(true);
+		gl.color_mask(true, true, true, true);
+		gl.clear_color(0.0, 0.0, 0.0, 1.0);
+		gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
+	}
+}
+
+//==============================================================================
+/// 16. 지형.
+//==============================================================================
+fn check_terrained(target: &Target) {
+	let gl = target.gl;
+	let pattern_paths = ["examples/assets/atlas/icons.png", "examples/assets/timelineshowcase/gem.png"];
+	let mut data_options = TerrainDataOptions::default();
+	(data_options.resolution, data_options.width, data_options.depth, data_options.layer_count, data_options.weight_resolution) = (65, 24.0, 16.0, 3, Some(64));
+	let mut terrain_data = TerrainData::create(&data_options).expect("지형 자료");
+	let create_brush = |x: f64, z: f64, radius: f64, strength: f64| {
+		let mut brush = TerrainBrush::new(x, z, radius);
+		brush.strength = strength;
+		brush
+	};
+	terrain_data.raise_heights(&create_brush(12.0, 8.0, 6.0, 3.0));
+	terrain_data.add_height_noise(&create_brush(12.0, 8.0, 20.0, 0.4), 3.0, 5);
+	terrain_data.paint_layer(&create_brush(12.0, 8.0, 4.0, 0.8), 1);
+	terrain_data.paint_layer(&create_brush(5.0, 5.0, 3.0, 1.0), 2);
+	let original_bytes = terrain_data.write_bytes();
+	let file_table: Rc<RefCell<HashMap<String, Vec<u8>>>> = Rc::new(RefCell::new(HashMap::from([
+		(String::from("maps/ground.terrain"), original_bytes.clone()),
+		(String::from("maps/grass.png"), read_file(pattern_paths[0]).expect("그림")),
+		(String::from("maps/height.png"), read_file(pattern_paths[1]).expect("그림")),
+		(String::from("maps/normal.png"), read_file(pattern_paths[1]).expect("그림")),
+		(String::from("maps/rough.png"), read_file(pattern_paths[0]).expect("그림")),
+		(String::from("broken.terrain"), vec![86, 84, 69, 82, 1, 0]),
+	])));
+	let open_terrain_scene = |json_text: &str| {
+		let file_table = Rc::clone(&file_table);
+		let scene = Scene3D::create_from_files(gl, json_text, move |path| file_table.borrow().get(path).cloned().ok_or_else(|| format!("missing file {}", path))).expect("씬");
+		scene.get_renderer().expect("렌더러").borrow_mut().set_async_program_build(false);
+		scene
+	};
+	let terrain = json!({
+		"file": "maps/ground.terrain",
+		"layers": [
+			{ "name": "grass", "tileSize": 3, "roughness": 0.8, "normalScale": 0.7, "baseColorTexture": "maps/grass.png", "heightTexture": "maps/height.png", "normalTexture": "maps/normal.png", "occlusionRoughnessTexture": "maps/rough.png" },
+			{ "name": "dirt", "tileSize": 2, "color": [0.5, 0.35, 0.2] }, { "name": "rock", "color": [0.4, 0.4, 0.45], "metallic": 0.2, "roughness": 0.5 },
+		],
+		"textureSize": 32, "anisotropy": 2, "isTriplanar": true, "triplanarSharpness": 6, "isHeightBlended": true, "heightTransition": 0.35, "pixelError": 8, "patchSize": 16,
+	});
+	let ground_object = json!({ "name": "ground", "position": [-12, 0.5, -8], "terrain": terrain, "drawOptions": { "castsShadow": true } });
+	let create_data = |object_list: Value| json!({
+		"kind": "scene3d", "version": 1, "colorSpace": "linear",
+		"cameras": [{ "name": "main", "fieldOfView": 0.8, "farDistance": 100, "eyePosition": [0, 12, 20], "targetPosition": [0, 0, 0] }],
+		"light": { "sunDirection": [-0.5, -1, -0.4], "sunColor": [1, 0.95, 0.9], "skyColor": [0.3, 0.35, 0.45], "groundColor": [0.2, 0.18, 0.15] },
+		"shadow": { "resolution": 512, "filter": "pcss16", "strength": 0.8, "depthBias": 1.5, "normalBias": 1, "focusPosition": [0, 0, 0], "extent": 16, "nearDistance": 0.5, "farDistance": 60 },
+		"objects": object_list,
+	});
+	let change_ground = |name: &str, value: Value| {
+		let mut object = ground_object.clone();
+		object[name] = value;
+		object
+	};
+	let draw_fresh = |object_list: Value| {
+		let scene = open_terrain_scene(&create_data(object_list).to_string());
+		let pixels = target.draw_scene(&scene);
+		scene.destroy(gl);
+		pixels
+	};
+	let draw_by_hand = |is_toon: bool| {
+		let mut renderer = ToonRenderer::new_with_options(gl, ToonRendererOptions { color_space: ColorSpace::Linear }).expect("렌더러");
+		renderer.set_async_program_build(false);
+		renderer.get_light_set_mut().get_light_environment_mut().set_light([-0.5, -1.0, -0.4], [1.0, 0.95, 0.9], [0.3, 0.35, 0.45], [0.2, 0.18, 0.15]);
+		let mut camera = Camera3D::new();
+		camera.set_perspective(0.8, 0.1, 100.0);
+		camera.set_aspect_ratio(WIDTH as f64 / HEIGHT as f64);
+		camera.look_at(Vector3::create(0.0, 12.0, 20.0), Vector3::create(0.0, 0.0, 0.0), Vector3::up());
+		let mut layer_set_options = TerrainLayerSetOptions::default();
+		(layer_set_options.layer_count, layer_set_options.texture_size, layer_set_options.anisotropy) = (3, 32, 2);
+		let layer_set = Rc::new(TerrainLayerSet::new(gl, &renderer, &layer_set_options).expect("레이어"));
+		let default_layer = TerrainLayer::default();
+		let create_layer = |tile_size: f64, color: [f64; 3], roughness: f64, metallic: f64, normal_scale: f64| {
+			let mut layer = TerrainLayer::default();
+			(layer.tile_size, layer.color, layer.roughness, layer.metallic, layer.normal_scale) = (tile_size, color, roughness, metallic, normal_scale);
+			layer
+		};
+		layer_set.set_layer(0, &create_layer(3.0, [1.0; 3], 0.8, default_layer.metallic, 0.7));
+		layer_set.set_layer(1, &create_layer(2.0, [0.5, 0.35, 0.2], default_layer.roughness, default_layer.metallic, default_layer.normal_scale));
+		layer_set.set_layer(2, &create_layer(default_layer.tile_size, [0.4, 0.4, 0.45], 0.5, 0.2, default_layer.normal_scale));
+		let image_list = pattern_paths.map(|path| decode_image_bytes(&read_file(path).expect("그림")).expect("그림"));
+		let [icons, sprites] = [0, 1].map(|index| TerrainLayerImage { width: image_list[index].0 as usize, height: image_list[index].1 as usize, pixels: &image_list[index].2 });
+		layer_set.set_layer_color_images(gl, 0, Some(icons), Some(sprites));
+		layer_set.set_layer_detail_images(gl, 0, Some(sprites), Some(icons));
+		let mut terrain_options = Terrain3DOptions::default();
+		terrain_options.patch_size = 16;
+		let mut ground = Terrain3D::new(gl, &terrain_data, &terrain_options).expect("지형");
+		if is_toon {
+			let mut material_options = TerrainToonMaterialOptions::default();
+			(material_options.is_triplanar, material_options.is_height_blended, material_options.height_transition, material_options.triplanar_sharpness) = (true, true, 0.35, 6.0);
+			ground.set_material(Some(Rc::new(TerrainToonMaterial::new(&layer_set, material_options)).into()));
+		}
+		else {
+			let mut material_options = TerrainMaterialOptions::default();
+			(material_options.is_triplanar, material_options.is_height_blended, material_options.height_transition, material_options.triplanar_sharpness) = (true, true, 0.35, 6.0);
+			ground.set_material(Some(Rc::new(TerrainMaterial::new(&layer_set, material_options)).into()));
+		}
+		ground.set_position(-12.0, 0.5, -8.0);
+		ground.set_pixel_error(8.0);
+		let mut shadow_map = ShadowMap::new(gl, 512).expect("그림자 판");
+		shadow_map.set_bias(1.5, 1.0);
+		shadow_map.update_light_matrix(Vector3::create(0.0, 0.0, 0.0), Vector3::create(-0.5, -1.0, -0.4), 16.0, 0.5, 60.0);
+		renderer.set_shadow_filter(ShadowFilter::Pcss16);
+		renderer.set_shadow(Some(&shadow_map), 0.8);
+		{
+			let mut queue = DrawQueue3D::new();
+			ground.add_to_draw_queue(&mut queue, &camera, HEIGHT as f64, ToonDrawOptions { casts_shadow: true, ..ToonDrawOptions::default() });
+			queue.draw_shadows(gl, &mut renderer, &shadow_map);
+			clear_target(target);
+			queue.draw(gl, &mut renderer, &camera);
+		}
+		let pixels = target.read_pixels(WIDTH as i32, HEIGHT as i32);
+		ground.destroy(gl);
+		layer_set.destroy(gl);
+		pixels
+	};
+	let scene = open_terrain_scene(&create_data(json!([ground_object])).to_string());
+	let pixels = target.draw_scene(&scene);
+	let json_text = scene.to_json_text();
+	check(pixels.chunks(4).filter(|pixel| pixel[..3] != [0, 0, 0]).count() > 15000, "지형이 덮은 화소");
+	assert_eq!(count_differences(&pixels, &draw_by_hand(false)), 0, "손으로 지은 지형과 다른 화소");
+	let mut toon_terrain = terrain.clone();
+	toon_terrain["materialType"] = json!("toon");
+	assert_eq!(count_differences(&draw_fresh(json!([change_ground("terrain", toon_terrain)])), &draw_by_hand(true)), 0, "손으로 지은 툰 지형과 다른 화소");
+	let reopened_scene = open_terrain_scene(&json_text);
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&reopened_scene)), 0, "다시 연 지형의 다른 화소");
+	assert_eq!(reopened_scene.to_json_text(), json_text, "지형의 저장");
+	reopened_scene.destroy(gl);
+
+	// 고친 화면은 처음부터 그렇게 적은 화면이다.
+	let ground = scene.find_object("ground").expect("지형");
+	let mut first_layer = terrain["layers"][0].clone();
+	first_layer["tileSize"] = json!(5);
+	first_layer["baseColorTexture"] = json!("maps/height.png");
+	for changes in [
+		json!({ "materialType": "toon" }), json!({ "isTriplanar": null, "isHeightBlended": false }), json!({ "heightTransition": 0.6, "isHeightBlended": true, "materialType": "lit" }), json!({ "pixelError": 0, "patchSize": 32 }),
+		json!({ "layers": [first_layer, terrain["layers"][1]] }), json!({ "layers": null, "textureSize": null }), terrain.clone(),
+	] {
+		ground.set_settings(gl, json!({ "terrain": changes })).expect("고치기");
+		let current = ground.get_settings()["terrain"].clone();
+		assert_eq!(count_differences(&target.draw_scene(&scene), &draw_fresh(json!([change_ground("terrain", current)]))), 0, "고친 지형과 새로 연 지형의 다른 화소: {}", changes);
+	}
+	ground.set_settings(gl, json!({ "drawOptions": { "castsShadow": null, "receivesShadow": false } })).expect("그리기 꼴");
+	assert_eq!(count_differences(&target.draw_scene(&scene), &draw_fresh(json!([change_ground("drawOptions", json!({ "receivesShadow": false }))]))), 0, "그림자를 끈 지형");
+	ground.set_settings(gl, json!({ "drawOptions": { "castsShadow": true, "receivesShadow": null } })).expect("그리기 꼴");
+
+	// 붓으로 고치기. (나눠 쓰는 자료, 높이, 상자)
+	let copy = scene.add_object(gl, json!({ "name": "copy", "position": [30, 0, 0], "terrain": { "file": "maps/ground.terrain" } })).expect("더하기");
+	let shared_data = ground.get_terrain_data().expect("자료");
+	check(Rc::ptr_eq(&shared_data, &copy.get_terrain_data().expect("자료")), "같은 파일은 자료를 나눠 쓴다");
+	let bounds_before = ground.get_bounds().expect("상자").maximum[1];
+	let height_before = ground.read_terrain_height(-8.0, -4.0).expect("높이");
+	let height_region = shared_data.borrow_mut().raise_heights(&create_brush(4.0, 4.0, 3.0, 8.0)).expect("네모");
+	ground.update_terrain_heights_in(gl, height_region);
+	let weight_region = shared_data.borrow_mut().paint_layer(&create_brush(4.0, 4.0, 3.0, 1.0), 2).expect("네모");
+	ground.update_terrain_weights_in(gl, weight_region).expect("무게");
+	let height = ground.read_terrain_height(-8.0, -4.0).expect("높이");
+	check((height - height_before - 8.0).abs() < 1e-5, "붓으로 올린 높이");
+	check((copy.read_terrain_height(34.0, 4.0).expect("높이") - height + 0.5).abs() < 1e-5, "나눠 쓴 물체의 높이");
+	check(ground.get_bounds().expect("상자").maximum[1] - bounds_before > 1.0, "상자도 자란다");
+	assert_eq!(copy.get_bounds().expect("상자").minimum[0], 30.0, "지형의 상자의 왼쪽");
+	assert_eq!(ground.get_terrain().expect("지형").get_position().y, 0.5);
+	scene.remove_object(gl, "copy");
+	let edited_bytes = shared_data.borrow().write_bytes();
+	let edited_pixels = target.draw_scene(&scene);
+	file_table.borrow_mut().insert(String::from("maps/ground.terrain"), edited_bytes);
+	assert_eq!(count_differences(&edited_pixels, &draw_fresh(json!([ground_object]))), 0, "붓으로 고친 지형");
+	check(count_differences(&edited_pixels, &pixels) > 100, "붓으로 고친 화면은 다르다");
+	file_table.borrow_mut().insert(String::from("maps/ground.terrain"), original_bytes.clone());
+	// 고친 자료는 물체를 뺐다 넣어도 남고, 새 파일을 끼우면 그 파일이 된다.
+	scene.remove_object(gl, "ground");
+	let ground = scene.add_object(gl, ground_object.clone()).expect("더하기");
+	assert_eq!(count_differences(&edited_pixels, &target.draw_scene(&scene)), 0, "뺐다 넣은 지형");
+	scene.set_file_bytes("maps/ground.terrain", Some(original_bytes));
+	ground.set_settings(gl, json!({ "terrain": { "pixelError": 9 } })).expect("고치기");
+	ground.set_settings(gl, json!({ "terrain": { "pixelError": 8 } })).expect("고치기");
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&scene)), 0, "새 파일의 지형");
+
+	// 부모가 돌고 커도 곧게 선다.
+	let half = std::f64::consts::FRAC_1_SQRT_2;
+	let mut child = ground_object.clone();
+	child.as_object_mut().expect("객체").remove("position");
+	child["parent"] = json!("pivot");
+	assert_eq!(count_differences(&pixels, &draw_fresh(json!([{ "name": "pivot", "position": [-12, 0.5, -8], "rotation": [0, half, 0, half], "scale": [2, 2, 2] }, child]))), 0, "돌고 커진 부모의 지형");
+
+	// 프리팹은 제 폴더에서 경로를 푼다.
+	let relative_object: Value = serde_json::from_str(&change_ground("position", json!([0, 0, 0])).to_string().replace("maps/", "")).expect("글");
+	file_table.borrow_mut().insert(String::from("maps/island.scene3d.json"), write_bytes(&json!({ "kind": "scene3d", "version": 1, "colorSpace": "linear", "objects": [relative_object] })));
+	let nested_scene = open_terrain_scene(&create_data(json!([{ "name": "island", "prefab": "maps/island.scene3d.json", "position": [-12, 0.5, -8] }])).to_string());
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&nested_scene)), 0, "프리팹의 지형");
+	let nested_height = nested_scene.find_object("island/ground").and_then(|object| object.read_terrain_height(0.0, 0.0)).expect("높이");
+	check((nested_height - terrain_data.read_height(12.0, 8.0) - 0.5).abs() < 1e-5, "프리팹 지형의 높이");
+	nested_scene.destroy(gl);
+
+	// 틀린 것은 거절되고 그대로다.
+	for (changes, message) in [
+		(json!({ "terrain": { "file": "nothing.terrain" } }), "nothing.terrain"), (json!({ "terrain": { "file": "broken.terrain" } }), "지형 broken.terrain"), (json!({ "terrain": { "file": "maps/grass.png" } }), "지형 maps/grass.png"),
+		(json!({ "terrain": { "layers": [{ "baseColorTexture": "nothing.png" }] } }), "nothing.png"), (json!({ "terrain": { "layers": [{ "baseColorTexture": "broken.terrain" }] } }), "텍스처 broken.terrain"),
+		(json!({ "rotation": [0, half, 0, half] }), "rotation 이 돌아 있다"), (json!({ "scale": [2, 1, 2] }), "scale 이 1 이 아니다"), (json!({ "mesh": { "type": "box" } }), "terrain 과 mesh"),
+		(json!({ "terrain": { "layers": [{ "tileSize": 0 }] } }), "tileSize"), (json!({ "terrain": { "file": null } }), "terrain.file"),
+	] {
+		let error_message = ground.set_settings(gl, changes).map(|_| ()).expect_err(message);
+		check(error_message.contains(message), &format!("{}: {}", message, error_message));
+	}
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&scene)), 0, "거절한 뒤의 화면");
+	scene.destroy(gl);
+	check(ground.get_terrain_data().is_none() && ground.read_terrain_height(0.0, 0.0).is_none(), "지운 씬의 지형");
+	assert_eq!(unsafe { gl.get_error() }, 0, "GL 오류");
+}
+
+//==============================================================================
+/// 18. 뿌리기.
+//==============================================================================
+fn check_planted(target: &Target) {
+	let gl = target.gl;
+	let mut data_options = TerrainDataOptions::default();
+	(data_options.resolution, data_options.width, data_options.depth) = (65, 24.0, 16.0);
+	let mut terrain_data = TerrainData::create(&data_options).expect("지형 자료");
+	let create_terrain_brush = |x: f64, z: f64, radius: f64, strength: f64| {
+		let mut brush = TerrainBrush::new(x, z, radius);
+		brush.strength = strength;
+		brush
+	};
+	let create_brush = |x: f64, z: f64, radius: f64, seed: u32| {
+		let mut brush = FoliageBrush::new(x, z, radius);
+		brush.seed = seed;
+		brush
+	};
+	terrain_data.raise_heights(&create_terrain_brush(12.0, 8.0, 7.0, 2.0));
+	let mut foliage_data = FoliageData::create(8.0).expect("뿌리기 자료");
+	let mut grass = FoliageType::new("Grass");
+	grass.levels = vec![FoliageLevel::new("", 18.0), FoliageLevel::new("", 60.0)];
+	(grass.density, grass.minimum_scale, grass.maximum_scale, grass.wind_influence, grass.minimum_tint) = (3.0, 0.8, 1.4, 1.0, [0.8, 0.9, 0.7]);
+	let mut fox = FoliageType::new("Fox");
+	fox.levels = vec![FoliageLevel::new("", 80.0)];
+	(fox.density, fox.minimum_spacing, fox.minimum_scale, fox.maximum_scale, fox.surface_align) = (0.05, 2.0, 0.01, 0.015, 1.0);
+	foliage_data.add_type(&grass);
+	foliage_data.add_type(&fox);
+	foliage_data.scatter(0, &create_brush(12.0, 8.0, 7.0, 3), &terrain_data);
+	foliage_data.scatter(1, &create_brush(12.0, 8.0, 7.0, 5), &terrain_data);
+	let original_bytes = foliage_data.write_bytes();
+	let mut empty_type = FoliageType::new("");
+	empty_type.density = 4.0;
+	let mut empty_data = FoliageData::create(32.0).expect("빈 자료");
+	empty_data.add_type(&empty_type);
+	let file_table: Rc<RefCell<HashMap<String, Vec<u8>>>> = Rc::new(RefCell::new(HashMap::from([
+		(String::from("maps/ground.terrain"), terrain_data.write_bytes()),
+		(String::from("maps/field.foliage"), original_bytes.clone()),
+		(String::from("maps/empty.foliage"), empty_data.write_bytes()),
+		(String::from("broken.foliage"), original_bytes[..90].to_vec()),
+		(String::from("maps/fox.glb"), read_file(FOX_PATH).expect("모형")),
+		(String::from("broken.glb"), vec![1, 2, 3, 4]),
+	])));
+	let open_scene = |json_text: &str| {
+		let file_table = Rc::clone(&file_table);
+		let scene = Scene3D::create_from_files(gl, json_text, move |path| file_table.borrow().get(path).cloned().ok_or_else(|| format!("missing file {}", path))).expect("씬");
+		scene.get_renderer().expect("렌더러").borrow_mut().set_async_program_build(false);
+		scene.update(0.75);
+		scene
+	};
+	let foliage = json!({
+		"file": "maps/field.foliage", "surface": "ground", "wind": { "direction": 0.5, "strength": 0.4, "speed": 1.5 },
+		"types": [
+			{ "levels": [{ "mesh": { "type": "grassTuft", "bladeCount": 9, "height": 0.7, "bladeWidth": 0.06 } }, { "mesh": { "type": "crossPlane", "width": 0.5, "height": 0.6, "segmentCount": 2, "color": "#5a8038" }, "material": "leaf" }] },
+			{ "levels": [{ "model": "maps/fox.glb" }] },
+		],
+	});
+	let create_data = |values: Value, data: Value| {
+		let mut field = json!({ "name": "field", "position": [-12, 0.5, -8], "foliage": foliage });
+		values.as_object().into_iter().flatten().for_each(|(name, value)| field[name] = value.clone());
+		let mut scene_data = json!({
+			"kind": "scene3d", "version": 1, "colorSpace": "linear",
+			"cameras": [{ "name": "main", "fieldOfView": 0.8, "farDistance": 100, "eyePosition": [0, 9, 17], "targetPosition": [0, 1, 0] }],
+			"light": { "sunDirection": [-0.5, -1, -0.4], "sunColor": [1, 0.95, 0.9], "skyColor": [0.3, 0.35, 0.45], "groundColor": [0.2, 0.18, 0.15] },
+			"materials": [{ "name": "leaf", "type": "lit", "roughnessFactor": 0.9 }],
+			"objects": [{ "name": "ground", "position": [-12, 0.5, -8], "isVisible": false, "terrain": { "file": "maps/ground.terrain" } }, field],
+		});
+		data.as_object().into_iter().flatten().for_each(|(name, value)| scene_data[name] = value.clone());
+		scene_data
+	};
+	let draw_fresh = |data: Value| {
+		let scene = open_scene(&data.to_string());
+		let pixels = target.draw_scene(&scene);
+		scene.destroy(gl);
+		pixels
+	};
+	let draw_by_hand = || {
+		let mut renderer = ToonRenderer::new_with_options(gl, ToonRendererOptions { color_space: ColorSpace::Linear }).expect("렌더러");
+		renderer.set_async_program_build(false);
+		renderer.get_light_set_mut().get_light_environment_mut().set_light([-0.5, -1.0, -0.4], [1.0, 0.95, 0.9], [0.3, 0.35, 0.45], [0.2, 0.18, 0.15]);
+		let mut camera = Camera3D::new();
+		camera.set_perspective(0.8, 0.1, 100.0);
+		camera.set_aspect_ratio(WIDTH as f64 / HEIGHT as f64);
+		camera.look_at(Vector3::create(0.0, 9.0, 17.0), Vector3::create(0.0, 1.0, 0.0), Vector3::up());
+		let mut model = SkinnedModel::load_from_bytes_with_color_space(gl, &read_file(FOX_PATH).expect("모형"), None, ColorSpace::Linear).expect("모형");
+		model.apply_pose(&[]);
+		let mut grass_options = GrassTuftOptions::default();
+		(grass_options.blade_count, grass_options.height, grass_options.blade_width) = (9, 0.7, 0.06);
+		let mut plane_options = CrossPlaneOptions::default();
+		(plane_options.width, plane_options.height, plane_options.segment_count, plane_options.color) = (0.5, 0.6, 2, String::from("#5a8038"));
+		let create_part = |arrays: &ToonMeshArrays, material_options: LitMaterialOptions| {
+			let mut part = FoliagePart::new(Rc::new(renderer.create_mesh(gl, arrays).expect("메시")));
+			part.mesh_material = Some(Rc::new(LitMaterial::new_with_options(material_options)));
+			part
+		};
+		let grass_part = create_part(&create_grass_tuft_arrays(&grass_options), LitMaterialOptions::default());
+		let plane_part = create_part(&create_cross_plane_arrays(&plane_options), LitMaterialOptions { roughness_factor: 0.9, ..LitMaterialOptions::default() });
+		let mut field = Foliage3D::new();
+		field.set_type_levels(gl, 0, Some(vec![vec![grass_part], vec![plane_part]]));
+		field.set_type_levels(gl, 1, Some(vec![Foliage3D::create_model_parts(gl, &renderer, &model).expect("모형의 부분")]));
+		field.set_position(-12.0, 0.5, -8.0);
+		let mut wind = FoliageWind::default();
+		(wind.direction, wind.strength, wind.speed) = (0.5, 0.4, 1.5);
+		field.set_wind(Some(wind));
+		field.set_time(Some(0.75));
+		field.update(gl, &renderer, &foliage_data, &camera).expect("올리기");
+		{
+			let mut queue = DrawQueue3D::new();
+			field.add_to_draw_queue(&mut queue);
+			clear_target(target);
+			queue.draw(gl, &mut renderer, &camera);
+		}
+		let pixels = target.read_pixels(WIDTH as i32, HEIGHT as i32);
+		field.destroy(gl);
+		pixels
+	};
+	let scene = open_scene(&create_data(json!({}), json!({})).to_string());
+	let pixels = target.draw_scene(&scene);
+	let json_text = scene.to_json_text();
+	check(pixels.chunks(4).filter(|pixel| pixel[..3] != [0, 0, 0]).count() > 5000, "뿌리기가 덮은 화소");
+	assert_eq!(count_differences(&pixels, &draw_by_hand()), 0, "손으로 지은 뿌리기와 다른 화소");
+	let reopened_scene = open_scene(&json_text);
+	assert_eq!((count_differences(&pixels, &target.draw_scene(&reopened_scene)), reopened_scene.to_json_text()), (0, json_text.clone()), "뿌리기의 왕복");
+	reopened_scene.destroy(gl);
+
+	// 고친 화면은 처음부터 그렇게 적은 화면이다. (그림자를 드리우는 해까지)
+	let shadow = json!({ "resolution": 512, "strength": 0.8 });
+	let field = scene.find_object("field").expect("뿌리기");
+	scene.set_settings(gl, SceneSection3D::Shadow, shadow.clone()).expect("그림자");
+	let types = &foliage["types"];
+	for changes in [
+		json!({ "wind": null }), json!({ "wind": { "strength": 0.2 } }), json!({ "types": [types[1], types[0]] }), json!({ "types": [{ "levels": [{ "mesh": { "type": "crossPlane" } }] }] }), json!({ "types": null }), foliage.clone(),
+		json!({ "types": [{ "levels": [{ "model": "maps/fox.glb", "material": "leaf" }] }, { "levels": [types[0]["levels"][0]] }] }), foliage.clone(),
+	] {
+		field.set_settings(gl, json!({ "foliage": changes })).expect("고치기");
+		let current = field.get_settings()["foliage"].clone();
+		assert_eq!(count_differences(&target.draw_scene(&scene), &draw_fresh(create_data(json!({ "foliage": current }), json!({ "shadow": shadow })))), 0, "고친 뿌리기 {}", changes);
+	}
+	scene.set_material_settings(gl, "leaf", json!({ "baseColorFactor": [1, 0.2, 0.2] })).expect("재질");
+	let red_leaf = json!([{ "name": "leaf", "type": "lit", "roughnessFactor": 0.9, "baseColorFactor": [1, 0.2, 0.2] }]);
+	assert_eq!(count_differences(&target.draw_scene(&scene), &draw_fresh(create_data(json!({}), json!({ "shadow": shadow, "materials": red_leaf })))), 0, "고친 재질");
+	scene.set_material_settings(gl, "leaf", json!({ "baseColorFactor": null })).expect("재질");
+	field.set_settings(gl, json!({ "drawOptions": { "castsShadow": false } })).expect("그리기 꼴");
+	assert_eq!(count_differences(&target.draw_scene(&scene), &draw_fresh(create_data(json!({ "drawOptions": { "castsShadow": false } }), json!({ "shadow": shadow })))), 0, "그림자를 끈 뿌리기");
+	field.set_settings(gl, json!({ "drawOptions": null })).expect("그리기 꼴");
+	scene.set_settings(gl, SceneSection3D::Shadow, Value::Null).expect("그림자");
+	assert_eq!(count_differences(&target.draw_scene(&scene), &pixels), 0, "되돌린 뿌리기");
+
+	// 게임 중에 심고 지우고, 땅을 고친 뒤 붙이기.
+	let field_data = field.get_foliage_data().expect("자료");
+	let bounds_before = field.get_bounds().expect("상자");
+	check(field_data.borrow_mut().erase(&FoliageBrush::new(12.0, 8.0, 3.0), None).is_some(), "지우기");
+	let surface = field.create_foliage_surface(gl).expect("면");
+	field_data.borrow_mut().scatter(0, &create_brush(3.0, 3.0, 2.0, 9), &*surface);
+	field.update_foliage();
+	let edited_pixels = target.draw_scene(&scene);
+	check(count_differences(&edited_pixels, &pixels) > 100, "심고 지운 화면");
+	file_table.borrow_mut().insert(String::from("maps/field.foliage"), field_data.borrow().write_bytes());
+	assert_eq!(count_differences(&edited_pixels, &draw_fresh(create_data(json!({}), json!({})))), 0, "저장한 뿌리기");
+	file_table.borrow_mut().insert(String::from("maps/field.foliage"), original_bytes);
+	check(field.get_bounds().expect("상자").minimum[0] < bounds_before.minimum[0], "넓어진 상자");
+	let ground = scene.find_object("ground").expect("지형");
+	let read_gap = || {
+		let (data, surface) = (field_data.borrow(), field.create_foliage_surface(gl).expect("면"));
+		data.find_instances(12.0, 8.0, 30.0, None).into_iter().filter_map(|id| data.get_instance(id)).filter_map(|instance| surface.read_surface(instance.position.x, instance.position.z, None).map(|point| (instance.position.y - point.height).abs())).fold(0.0, f64::max)
+	};
+	let region = ground.get_terrain_data().expect("지형 자료").borrow_mut().raise_heights(&create_terrain_brush(9.0, 8.0, 4.0, 3.0)).expect("네모");
+	ground.update_terrain_heights_in(gl, region);
+	check(read_gap() > 1.0, "붙이기 전에는 떠 있다");
+	check(field.snap_foliage_in(gl, region).is_some() && read_gap() < 1e-4 && field.snap_foliage(gl).is_none(), "땅에 다시 붙이기");
+
+	// 옮긴 지형, 돌고 커진 도형, 모형 위에 심기.
+	for object in [
+		json!({ "name": "slope", "mesh": { "type": "box", "width": 4, "height": 1, "depth": 4 }, "position": [20, 2, 0], "rotation": [0, 0, 0.15f64.sin(), 0.15f64.cos()], "scale": [1, 2, 1] }),
+		json!({ "name": "onSlope", "position": [18, 1, 0], "foliage": { "file": "maps/empty.foliage", "surface": "slope", "types": [types[0]] } }),
+		json!({ "name": "shifted", "position": [-10, 4, -7], "foliage": { "file": "maps/field.foliage", "surface": "ground", "types": types } }),
+		json!({ "name": "statue", "model": "maps/fox.glb", "fit": { "size": 4 }, "position": [40, 0, 0] }),
+		json!({ "name": "onStatue", "foliage": { "file": "maps/empty.foliage", "surface": "statue" } }),
+		json!({ "name": "nowhere", "foliage": { "file": "maps/empty.foliage" } }),
+	] {
+		scene.add_object(gl, object).expect("물체");
+	}
+	let find_surface = |name: &str| scene.find_object(name).expect(name).create_foliage_surface(gl);
+	let is_near = |value: f64, expected: f64| (value - expected).abs() < 1e-4;
+	let slope_surface = find_surface("onSlope").expect("면");
+	let slope_point = slope_surface.read_surface(2.0, 0.0, None).expect("비탈");
+	check(is_near(slope_point.height, 1.0 + 1.0 / 0.3f64.cos()) && is_near(slope_point.normal.x, -0.3f64.sin()) && is_near(slope_point.normal.y, 0.3f64.cos()) && slope_surface.read_surface(6.0, 0.0, None).is_none(), "비탈 위의 면");
+	check(is_near(find_surface("shifted").expect("면").read_surface(4.0, 5.0, None).expect("지형").height, ground.read_terrain_height(-6.0, -2.0).expect("높이") - 4.0), "옮긴 지형 위의 면");
+	check(find_surface("onStatue").expect("면").read_surface(40.0, 0.0, None).is_some_and(|point| point.height > 0.5 && point.normal.y > 0.0), "모형 위의 면");
+	check(find_surface("nowhere").is_none(), "면을 적지 않은 뿌리기");
+	scene.rename_object("slope", "hill").expect("이름");
+	scene.rename_material("leaf", "blade").expect("재질 이름");
+	let renamed = scene.find_object("onSlope").expect("뿌리기").get_settings();
+	check(renamed["foliage"]["surface"] == json!("hill") && renamed["foliage"]["types"][0]["levels"][1]["material"] == json!("blade"), "이름을 바꾸면 심는 면과 단계의 재질도 따라간다");
+	scene.rename_material("blade", "leaf").expect("재질 이름");
+	for name in ["hill", "onSlope", "shifted", "statue", "onStatue", "nowhere"] {
+		scene.remove_object(gl, name);
+	}
+	check(field.get_foliage().expect("뿌리기").raycast(&field_data.borrow(), Vector3::create(0.0, 9.0, 17.0), Vector3::create(0.0, -8.0, -17.0), f64::INFINITY).is_some(), "광선으로 하나를 집는다");
+
+	// 프리팹은 제 폴더에서 경로를 풀고, 심는 면은 프리팹 안의 이름이다.
+	let mut island = create_data(json!({}), json!({}));
+	island["objects"].as_array_mut().expect("objects").iter_mut().for_each(|object| object["position"] = json!([0, 0, 0]));
+	file_table.borrow_mut().insert(String::from("maps/island.scene3d.json"), island.to_string().replace("maps/", "").into_bytes());
+	let nested_scene = open_scene(&create_data(json!({}), json!({ "objects": [{ "name": "island", "prefab": "maps/island.scene3d.json", "position": [-12, 0.5, -8] }] })).to_string());
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&nested_scene)), 0, "프리팹의 뿌리기");
+	check(nested_scene.find_object("island/field").expect("뿌리기").create_foliage_surface(gl).is_some(), "프리팹 안의 심는 면");
+	nested_scene.destroy(gl);
+
+	// 틀린 것은 거절되고 그대로다.
+	let before_error = target.draw_scene(&scene);
+	let half = std::f64::consts::FRAC_1_SQRT_2;
+	for (changes, message) in [
+		(json!({ "foliage": { "file": "nothing.foliage" } }), "nothing.foliage"), (json!({ "foliage": { "file": "broken.foliage" } }), "뿌리기 broken.foliage"), (json!({ "foliage": { "file": "maps/ground.terrain" } }), "뿌리기 maps/ground.terrain"),
+		(json!({ "foliage": { "types": [types[1], { "levels": [{ "model": "nothing.glb" }] }] } }), "nothing.glb"), (json!({ "foliage": { "types": [{ "levels": [{ "model": "broken.glb" }] }] } }), "broken.glb"),
+		(json!({ "rotation": [0, half, 0, half] }), "rotation 이 돌아 있다"), (json!({ "mesh": { "type": "box" } }), "foliage 와 mesh"), (json!({ "foliage": { "types": [{ "levels": [{ "model": "maps/fox.glb", "material": "none" }] }] } }), "none"),
+	] {
+		let error_message = field.set_settings(gl, changes).err().unwrap_or_default();
+		check(error_message.contains(message), &format!("{}: {}", message, error_message));
+	}
+	assert_eq!(count_differences(&before_error, &target.draw_scene(&scene)), 0, "거절한 뒤의 화면");
+	scene.destroy(gl);
+	check(field.get_foliage_data().is_none() && field.get_foliage().is_none(), "지운 씬의 뿌리기");
+	assert_eq!(unsafe { gl.get_error() }, 0);
+}
+
+//==============================================================================
+/// 17. VRM 의 툰 재질.
+//==============================================================================
+fn check_mtoon(target: &Target) {
+	let gl = target.gl;
+	let create_data = |changes: Value, sun_level: f64| {
+		let mut object = json!({ "name": "actor", "model": VRM_PATH });
+		for (name, value) in changes.as_object().expect("객체") {
+			object[name] = value.clone();
+		}
+		json!({
+			"kind": "scene3d", "version": 1, "colorSpace": "linear",
+			"cameras": [{ "name": "main", "fieldOfView": 0.5, "farDistance": 50, "eyePosition": [0, 1.3, -2.6], "targetPosition": [0, 1.1, 0] }],
+			"light": { "sunDirection": [-0.4, -0.6, 1], "sunColor": [sun_level, sun_level, sun_level], "skyColor": [0.3, 0.3, 0.35], "groundColor": [0.3, 0.3, 0.35] }, "environment": { "backgroundColor": [0, 0, 0] },
+			"materials": [{ "name": "skin", "type": "toon", "isMaterialFollowed": true }], "objects": [object],
+		})
+	};
+	let draw_fresh = |changes: Value, sun_level: f64| {
+		let scene = create_scene(gl, &create_data(changes, sun_level));
+		let pixels = target.draw_scene(&scene);
+		scene.destroy(gl);
+		pixels
+	};
+	let plain_pixels = draw_fresh(json!({}), 1.0);
+	let scene = create_scene(gl, &create_data(json!({ "isMtoonFollowed": true }), 1.0));
+	let pixels = target.draw_scene(&scene);
+	check(count_differences(&pixels, &plain_pixels) > 1000, "툰 재질의 화면은 다르다");
+	check(scene.to_json_text().contains("isMtoonFollowed"), "툰 재질의 저장");
+	let actor = scene.find_object("actor").expect("모형");
+	actor.set_settings(gl, json!({ "isMtoonFollowed": false })).expect("끄기");
+	assert_eq!(count_differences(&plain_pixels, &target.draw_scene(&scene)), 0, "툰 재질을 끈 화면");
+	actor.set_settings(gl, json!({ "isMtoonFollowed": true })).expect("켜기");
+	assert_eq!(count_differences(&pixels, &target.draw_scene(&scene)), 0, "툰 재질을 다시 켠 화면");
+	actor.set_settings(gl, json!({ "material": "skin" })).expect("재질");
+	let overridden_pixels = target.draw_scene(&scene);
+	assert_eq!(count_differences(&overridden_pixels, &draw_fresh(json!({ "isMtoonFollowed": true, "material": "skin" }), 1.0)), 0, "적은 재질이 먼저다");
+	check(count_differences(&overridden_pixels, &pixels) > 100, "적은 재질의 화면은 다르다");
+	actor.set_settings(gl, json!({ "material": null })).expect("재질 지우기");
+	scene.set_settings(gl, SceneSection3D::Light, json!({ "sunColor": [0.2, 0.2, 0.2] })).expect("빛");
+	assert_eq!(count_differences(&target.draw_scene(&scene), &draw_fresh(json!({ "isMtoonFollowed": true }), 0.2)), 0, "고친 빛을 따라간다");
+	scene.destroy(gl);
+	let fox_settings = |is_followed: bool| json!({ "model": FOX_PATH, "scale": [0.01, 0.01, 0.01], "isMtoonFollowed": is_followed });
+	assert_eq!(count_differences(&draw_fresh(fox_settings(false), 1.0), &draw_fresh(fox_settings(true), 1.0)), 0, "툰 재질이 없는 모형");
+
+	// 손으로 그리기.
+	let mut renderer = ToonRenderer::new_with_options(gl, ToonRendererOptions { color_space: ColorSpace::Linear }).expect("렌더러");
+	renderer.set_async_program_build(false);
+	renderer.get_light_set_mut().get_light_environment_mut().set_light([-0.4, -0.6, 1.0], [1.0; 3], [0.3, 0.3, 0.35], [0.3, 0.3, 0.35]);
+	let bytes = read_file(VRM_PATH).expect("모형");
+	let mut model = SkinnedModel::load_from_bytes_with_mtoon(gl, &bytes, None, ColorSpace::Linear).expect("모형");
+	let mut material_set = MtoonMaterialSet::load_for_skinned_model(gl, &renderer, &bytes).expect("재질");
+	model.apply_pose(&[]);
+	material_set.update(&renderer, 0.0);
+	let mut camera = Camera3D::new();
+	camera.set_perspective(0.5, 0.1, 50.0);
+	camera.set_aspect_ratio(WIDTH as f64 / HEIGHT as f64);
+	camera.look_at(Vector3::create(0.0, 1.3, -2.6), Vector3::create(0.0, 1.1, 0.0), Vector3::up());
+	{
+		let mut queue = DrawQueue3D::new();
+		queue.add_skinned_model(&model, &Matrix4::create_identity(), ToonDrawOptions::default(), &material_set.get_drawable_options_list());
+		clear_target(target);
+		queue.draw(gl, &mut renderer, &camera);
+	}
+	assert_eq!(count_differences(&pixels, &target.read_pixels(WIDTH as i32, HEIGHT as i32)), 0, "손으로 그린 툰 재질과 다른 화소");
+	material_set.destroy(gl, &renderer);
+	model.destroy(gl);
+	assert_eq!(unsafe { gl.get_error() }, 0, "GL 오류");
+}
+
+//==============================================================================
+/// 19. 물체에 단 빛과 달린 카메라와 반사 프로브. (빛과 카메라와 프로브의 월드 값은 손으로 셈했다)
+//==============================================================================
+fn check_lamped(target: &Target) {
+	let gl = target.gl;
+	let base_light = json!({ "sunColor": [0.1, 0.1, 0.1], "skyColor": [0.02, 0.02, 0.03], "groundColor": [0, 0, 0] });
+	let merge = |value: &Value, extra: Value| -> Value {
+		let mut merged = value.clone();
+		extra.as_object().expect("객체").iter().for_each(|(name, value)| merged[name] = value.clone());
+		merged
+	};
+	let create_data = |extra: Value, objects: Value| -> Value {
+		let mut object_list = vec![json!({ "name": "ground", "mesh": { "type": "plane", "width": 12, "depth": 12 } }), json!({ "name": "ball", "mesh": { "type": "sphere", "radius": 0.5 }, "material": "mirror", "position": [0, 0.5, 1] })];
+		object_list.extend(objects.as_array().expect("목록").iter().cloned());
+		merge(&json!({ "kind": "scene3d", "version": 1, "light": base_light, "shadow": { "atlas": { "resolution": 512 } }, "materials": [{ "name": "mirror", "metallicFactor": 1, "roughnessFactor": 0.1 }], "objects": object_list }), extra)
+	};
+	let lamp = json!({ "color": [1, 0.6, 0.2], "intensity": 3, "range": 6 });
+	let spot = json!({ "color": [0.3, 0.5, 1], "intensity": 8, "range": 8, "innerConeAngle": 0.2, "outerConeAngle": 0.6, "castsShadow": true });
+	let quarter = std::f64::consts::FRAC_1_SQRT_2;
+	let data = create_data(json!({
+		"cameras": [{ "name": "main", "parent": "cart", "eyePosition": [0, 1.5, -3], "targetPosition": [0, 0, 0] }],
+		"reflectionProbes": [{ "name": "room", "parent": "cart", "position": [0, 0.5, 0], "minimum": [-6, -1.5, -6], "maximum": [6, 4.5, 6] }],
+	}), json!([
+		{ "name": "cart", "rotation": [0, 1, 0, 0], "scale": [2, 2, 2] }, { "name": "lantern", "parent": "cart", "position": [1, 0.5, 0], "light": merge(&lamp, json!({ "type": "point" })) },
+		{ "name": "beam", "parent": "cart", "position": [0, 2, 0], "rotation": [-quarter, 0, 0, quarter], "light": merge(&spot, json!({ "type": "spot" })) },
+	]));
+	let create_written = |offset: f64| create_data(json!({
+		"light": merge(&base_light, json!({ "pointLights": [merge(&lamp, json!({ "position": [offset - 2.0, 1, 0] })), merge(&spot, json!({ "position": [offset, 4, 0], "direction": [0, -1, 0] }))] })),
+		"cameras": [{ "name": "main", "eyePosition": [offset, 3, 6], "targetPosition": [offset, 0, 0] }],
+		"reflectionProbes": [{ "name": "room", "position": [offset, 1, 0], "minimum": [offset - 6.0, -1, -6], "maximum": [offset + 6.0, 5, 6] }],
+	}), json!([]));
+	let draw_written = |data: &Value| {
+		let scene = create_scene(gl, data);
+		let pixels = target.draw_scene(&scene);
+		scene.destroy(gl);
+		pixels
+	};
+	let read_lights = |scene: &Scene3D| scene.get_renderer().expect("렌더러").borrow().get_light_set().get_light_environment().get_point_lights().to_vec();
+	let scene = create_scene(gl, &data);
+	let pixels = target.draw_scene(&scene);
+	check(count_differences(&pixels, &draw_written(&merge(&create_written(0.0), json!({ "light": base_light })))) > 5000, "물체에 단 빛이 비춘다");
+	assert_eq!(count_differences(&pixels, &draw_written(&create_written(0.0))), 0, "달린 것과 월드 값의 다른 화소");
+	let cart = scene.find_object("cart").expect("물체");
+	cart.set_settings(gl, json!({ "position": [1, 0, 0] })).expect("자리");
+	let moved_pixels = target.draw_scene(&scene);
+	assert_eq!(count_differences(&moved_pixels, &draw_written(&create_written(1.0))), 0, "부모를 옮긴 화면의 다른 화소");
+	let copy = open_scene(gl, &scene.to_json_text());
+	assert_eq!(count_differences(&moved_pixels, &target.draw_scene(&copy)), 0, "저장한 화면의 다른 화소");
+	copy.destroy(gl);
+	// 숨기면 꺼지고, light 구역을 고쳐도 남고, 값을 고치면 바로 걸린다.
+	let read_intensities = |scene: &Scene3D| read_lights(scene).iter().map(|light| light.intensity).collect::<Vec<f64>>();
+	cart.set_settings(gl, json!({ "isVisible": false })).expect("숨기기");
+	assert_eq!(read_intensities(&scene), [0.0; 0], "숨긴 빛");
+	cart.set_settings(gl, json!({ "isVisible": null })).expect("보이기");
+	scene.set_settings(gl, SceneSection3D::Light, json!({ "pointLights": [{ "position": [0, 9, 0], "intensity": 0 }] })).expect("빛");
+	assert_eq!(read_intensities(&scene), [0.0, 3.0, 8.0], "구역의 빛이 앞");
+	scene.set_settings(gl, SceneSection3D::Light, json!({ "pointLights": null })).expect("빛");
+	let lantern = scene.find_object("lantern").expect("물체");
+	lantern.set_settings(gl, json!({ "light": { "intensity": 5 } })).expect("세기");
+	assert_eq!(read_intensities(&scene), [5.0, 8.0], "고친 세기");
+	lantern.set_settings(gl, json!({ "light": { "intensity": 3 } })).expect("세기");
+	scene.rename_object("cart", "wagon").expect("이름");
+	assert_eq!(json!([scene.get_camera_settings("main").expect("카메라")["parent"], scene.get_settings(SceneSection3D::ReflectionProbes).expect("프로브")[0]["parent"], lantern.get_settings()["parent"]]), json!(["wagon", "wagon", "wagon"]), "따라 바뀐 이름");
+	assert_eq!(count_differences(&moved_pixels, &target.draw_scene(&scene)), 0, "되돌리고 이름을 바꾼 화면의 다른 화소");
+	// 카메라 맞추기는 부모의 좌표로 적는다.
+	scene.fit_camera(Some("ball"), 1.2).expect("맞추기");
+	target.draw_scene(&scene);
+	let target_position = scene.get_camera().get_target_position();
+	let written_position = scene.get_camera_settings("main").expect("카메라")["targetPosition"].clone();
+	for (value, expected) in [target_position.x, target_position.y, target_position.z].into_iter().chain(written_position.as_array().expect("자리").iter().filter_map(Value::as_f64)).zip([0.0, 0.5, 1.0, 0.5, 0.25, -0.5]) {
+		check((value - expected).abs() < 0.0001, &format!("맞춘 자리 {} (기대 {})", value, expected));
+	}
+	// 빼면 달린 것도 빠진다.
+	scene.remove_object(gl, "wagon");
+	check(scene.get_object_name_list() == ["ground", "ball"] && scene.get_camera_settings("main").is_none() && scene.get_settings(SceneSection3D::ReflectionProbes).is_none() && read_lights(&scene).is_empty(), "빠진 것");
+	scene.destroy(gl);
+	// 프리팹마다 하나씩.
+	let prefab_text = json!({ "kind": "scene3d", "version": 1, "objects": [{ "name": "pole", "mesh": { "type": "box" } }, { "name": "bulb", "parent": "pole", "position": [0, 1, 0], "light": lamp }] }).to_string();
+	let prefab_data = create_data(json!({}), json!([{ "name": "left", "prefab": "lamp.scene3d.json", "position": [-2, 0, 0] }, { "name": "right", "prefab": "lamp.scene3d.json", "position": [2, 0, 0] }]));
+	let prefab_scene = Scene3D::create_from_files(gl, &prefab_data.to_string(), move |_| Ok(prefab_text.clone().into_bytes())).expect("씬");
+	assert_eq!(read_lights(&prefab_scene).iter().map(|light| light.position).collect::<Vec<[f64; 3]>>(), [[-2.0, 1.0, 0.0], [2.0, 1.0, 0.0]], "프리팹마다의 빛");
+	assert_eq!(prefab_scene.find_object("right/bulb").expect("물체").get_settings()["light"]["intensity"], 3, "이름으로 찾은 빛");
+	for (result, message) in [
+		(prefab_scene.set_camera_settings("a", json!({ "parent": "nothing" })), "부모 \"nothing\""), (prefab_scene.set_camera_settings("a", json!({ "parent": "left/bulb" })), "부모 \"left/bulb\""),
+		(prefab_scene.set_settings(gl, SceneSection3D::ReflectionProbes, json!([{ "parent": "nothing" }])).map(|_| ()), "부모 \"nothing\""),
+		(prefab_scene.find_object("ball").expect("물체").set_settings(gl, json!({ "light": { "type": "area" } })).map(|_| ()), "light.type"),
+	] {
+		let error_message = result.expect_err(message);
+		check(error_message.contains(message), &error_message);
+	}
+	prefab_scene.destroy(gl);
+	assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR, "GL 오류");
+}
+
+//==============================================================================
+/// 20. 광선 고르기. (두 엔진 공통 자료)
+//==============================================================================
+fn check_raycast(target: &Target) {
+	let gl = target.gl;
+	let fixture: Value = serde_json::from_str(&read_text("tests/assets/sceneraycast.json")).expect("자료");
+	let mut scene_data = fixture["scene"].clone();
+	(scene_data["kind"], scene_data["version"]) = (json!("scene3d"), json!(1));
+	let prefab_text = fixture["prefab"].to_string();
+	let scene = Scene3D::create_from_files(gl, &scene_data.to_string(), move |path| match path {
+		"post.scene3d.json" => Ok(prefab_text.clone().into_bytes()),
+		"field.terrain" => read_file("tests/assets/terraindata.bin"),
+		"field.foliage" => read_file("tests/assets/foliagedata.bin"),
+		_ => read_file(FOX_PATH),
+	}).expect("씬");
+	let read_point = |value: &Value| -> [f64; 3] { std::array::from_fn(|axis| value[axis].as_f64().expect("수")) };
+	let rays = fixture["rays"].as_array().expect("광선");
+	let hits = fixture["hits"].as_array().expect("맞은 것");
+	check(rays.len() == hits.len() && hits.iter().filter(|hit| !hit.is_null()).count() > 150, "공통 자료의 수");
+	for (index, (ray, expected)) in rays.iter().zip(hits).enumerate() {
+		let ignored_name = ray["ignoredObject"].as_str().unwrap_or("").to_string();
+		let is_target = |object: &SceneObject3D, _: Option<&SceneObject3D>| object.get_name() != ignored_name;
+		let mut options = SceneRaycastOptions3D::default();
+		options.includes_hidden = ray["includesHidden"] == true;
+		options.filter = Some(&is_target);
+		let hit = scene.raycast(gl, Vector3::from(read_point(&ray["origin"])), Vector3::from(read_point(&ray["direction"])), ray["maximumDistance"].as_f64().unwrap_or(f64::INFINITY), &options);
+		let Some(hit) = hit else {
+			check(expected.is_null(), &format!("공통 자료 {} 가 맞지 않았다: {}", index, expected));
+			continue;
+		};
+		check(!expected.is_null(), &format!("공통 자료 {} 가 맞았다: {:?}", index, hit));
+		assert_eq!(json!([hit.object.get_name(), hit.prefab_object.as_ref().map(|object| object.get_name().to_string()), hit.foliage_instance_id]), json!([expected[0], expected[1], expected[5]]), "공통 자료 {}", index);
+		let values = [hit.distance, hit.position.x, hit.position.y, hit.position.z, hit.normal.x, hit.normal.y, hit.normal.z];
+		let expected_values = std::iter::once(expected[2].as_f64().expect("거리")).chain(read_point(&expected[3])).chain(read_point(&expected[4]));
+		for (value, expected_value) in values.into_iter().zip(expected_values) {
+			check((value - expected_value).abs() < 0.002, &format!("공통 자료 {}: {:?} (기대 {})", index, hit, expected));
+		}
+	}
+	check(scene.raycast(gl, Vector3::create(0.0, 50.0, 0.0), Vector3::default(), f64::INFINITY, &SceneRaycastOptions3D::default()).is_none(), "0 인 방향");
+	scene.destroy(gl);
+	// 물체 수천 개.
+	let mesh_list = [json!({ "type": "box" }), json!({ "type": "sphere", "radius": 0.5, "widthSegments": 48, "heightSegments": 32 }), json!({ "type": "torus" })];
+	let objects: Vec<Value> = (0..5000).map(|index| json!({ "name": format!("object{}", index), "mesh": mesh_list[index % 3], "position": [index % 71 * 2, index / 71 % 7 * 2, index / 497 * 2] })).collect();
+	let crowded_scene = create_scene(gl, &json!({ "kind": "scene3d", "version": 1, "objects": objects }));
+	let options = SceneRaycastOptions3D::default();
+	let cast = |index: usize| crowded_scene.raycast(gl, Vector3::create(-5.0, (index % 20) as f64, -5.0), Vector3::create(1.0, 0.0, index as f64 / 400.0), f64::INFINITY, &options).is_some();
+	cast(0);
+	let start = std::time::Instant::now();
+	let hit_count = (0..400).filter(|index| cast(*index)).count();
+	println!("물체 5000 개에 광선 하나: {:.3} ms (맞은 것 {} / 400)", start.elapsed().as_secs_f64() * 1000.0 / 400.0, hit_count);
+	assert_eq!(hit_count, 133, "원본과 같은 수");
+	crowded_scene.destroy(gl);
+}
+
+//==============================================================================
+/// 21. 클립의 되풀이 끄기.
+//==============================================================================
+fn check_animation_loop(target: &Target) {
+	let gl = target.gl;
+	let create_object = |name: &str, x: f64, animation: Value| json!({ "name": name, "model": FOX_PATH, "position": [x, 0, 0], "animation": animation });
+	let scene = create_scene(gl, &json!({ "kind": "scene3d", "version": 1, "objects": [
+		create_object("once", 0.0, json!({ "clip": "Run", "isLoop": false })),
+		create_object("looped", 200.0, json!({ "clip": "Run" })),
+		create_object("backward", 400.0, json!({ "clip": "Run", "isLoop": false, "timeScale": -1, "time": 0.3 })),
+	] }));
+	let [once, looped, backward] = ["once", "looped", "backward"].map(|name| scene.find_object(name).expect("물체"));
+	let duration = {
+		let bytes = read_file(FOX_PATH).expect("모형");
+		let (json, binary_buffer) = SkinnedModel::read_glb_chunks(&bytes).expect("GLB");
+		let mut model = SkinnedModel::create_without_shader_program();
+		model.interpret_content(&json, &binary_buffer).expect("모형");
+		let duration = model.get_animation_list().iter().find(|animation| animation.name == "Run").expect("클립").duration;
+		duration
+	};
+	scene.update(duration + 0.2);
+	check(once.get_animation_time() == duration, "되풀이를 끈 클립은 끝에서 멈춘다");
+	check((looped.get_animation_time() - duration - 0.2).abs() < 1e-9 && backward.get_animation_time() == 0.0, "적지 않으면 되감아 돌고, 거꾸로 도는 것은 처음에서 멈춘다");
+	once.set_settings(gl, json!({ "animation": { "time": null } })).expect("고치기");
+	check(once.get_animation_time() == 0.0, "시각을 비우면 처음부터");
+	scene.update(0.1);
+	check((once.get_animation_time() - 0.1).abs() < 1e-9, "다시 돈다");
+	once.set_settings(gl, json!({ "animation": { "isLoop": null } })).expect("고치기");
+	scene.update(duration);
+	check(once.get_animation_time() > duration, "다시 되풀이한다");
+	scene.destroy(gl);
+}
+
+//==============================================================================
 /// 시험 돌리기. (숨긴 창의 GL 컨텍스트는 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다)
 //==============================================================================
 fn main() {
@@ -942,6 +2021,17 @@ fn main() {
 		check_stated_effects(&target);
 		check_baked(&target);
 		check_camera_and_names(&target);
+		check_object_list(&target);
+		check_batched(&target);
+		check_renamed(&target);
+		check_tagged(&target);
+		check_prefabbed(&target);
+		check_terrained(&target);
+		check_planted(&target);
+		check_mtoon(&target);
+		check_lamped(&target);
+		check_raycast(&target);
+		check_animation_loop(&target);
 	}
 	check_attached(engine);
 	println!("3D 씬 시험 통과");

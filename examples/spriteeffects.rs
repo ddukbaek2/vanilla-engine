@@ -9,6 +9,7 @@
 // - 주인공 슬라임의 시트 애니메이션(대기 열 때, 점프 일곱 때)은 예제가 직접 돌린다. (SpriteAnimator 는 Sprite 컴포넌트만 찾고 ShaderSprite 안의 Sprite 는 못 찾는다)
 // - 실행: cargo run --release --example spriteeffects
 //   처음 모드 고르기: VANILLA_EXAMPLE_MODE=staging.hitStop cargo run --release --example spriteeffects
+//   모드 둘러보기: VANILLA_EXAMPLE_TOUR=12 면 12 프레임마다 다음 모드로 넘어간다. (배포할 셰이더를 적을 때 모두 지나가게, tools/bakedemoshaders.sh)
 //   화면 저장: VANILLA_CAPTURE_PATH=shots/spriteeffects.png VANILLA_CAPTURE_FRAMES=90 VANILLA_CAPTURE_EXIT=1
 //==============================================================================
 
@@ -495,6 +496,9 @@ struct SpriteFxScene {
 	hero_clip_time: f64,
 	spawned_particle_list: Vec<(NodeId, f64)>,
 	requested_mode: Rc<Cell<Option<usize>>>,
+	// 둘러보기: 이만큼의 프레임마다 다음 모드로. (환경 변수 VANILLA_EXAMPLE_TOUR, 없으면 넘기지 않는다)
+	tour_interval: Option<u64>,
+	tour_frame: u64,
 }
 
 impl SpriteFxScene {
@@ -530,6 +534,8 @@ impl SpriteFxScene {
 			hero_clip_time: 0.0,
 			spawned_particle_list: Vec::new(),
 			requested_mode: Rc::new(Cell::new(None)),
+			tour_interval: std::env::var("VANILLA_EXAMPLE_TOUR").ok().and_then(|text| text.parse::<u64>().ok()).filter(|interval| *interval > 0),
+			tour_frame: 0,
 		}
 	}
 
@@ -1850,6 +1856,12 @@ impl Scene for SpriteFxScene {
 		if let Some(requested_index) = self.requested_mode.replace(None) {
 			self.select_mode(requested_index);
 		}
+		if let Some(tour_interval) = self.tour_interval {
+			self.tour_frame += 1;
+			if self.tour_frame % tour_interval == 0 {
+				self.select_mode((self.mode_index + 1) % self.mode_list.len());
+			}
+		}
 		let unscaled_delta = engine.get_time_manager().get_unscale_delta_time();
 		self.elapsed += unscaled_delta;
 		let mode_kind = self.mode_list[self.mode_index].kind;
@@ -1918,6 +1930,7 @@ impl Scene for SpriteFxScene {
 // 시작.
 //==============================================================================
 fn main() {
+	vanilla_nativegraphics::install();
 	let mut engine_configuration = EngineConfiguration::new();
 	engine_configuration.title = String::from("스프라이트 이펙트 (바닐라엔진)");
 	engine_configuration.auto_resize_on_window_resize = true;

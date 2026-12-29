@@ -8,19 +8,25 @@
 //!   스킨 꼭짓점은 관절마다 옮긴 자리의 가중 평균이라 옮긴 구들을 두른 구 안에 늘 든다.
 //! - 그리기 꼴은 모형 전체의 꼴이나 드로어블마다의 꼴에 재질과 관절 행렬을 채운 것이다. (read_skinned_draw_options)
 //==============================================================================
+use crate::base::matrix4::Matrix4;
 use crate::core::colorspace::ColorSpace;
-use crate::core::graphic::GlBuffer;
-use crate::graphics3d::renderer3d::{float_slice_to_bytes, ToonMesh, ToonMorphTexture, NEXT_MESH_ID};
-use crate::graphics3d::skinnedmodel::{Drawable, MeshDescription, MorphTarget, SkinnedModel};
+use crate::core::graphic::{GlBuffer, GlTexture, GlVertexArray};
+use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, IndexFormat, VertexFormat, VertexInputBuilder};
+use crate::graphics3d::renderer3d::{float_slice_to_bytes, read_outline_vertex_data, ToonMesh, ToonMorphTexture, NEXT_MESH_ID};
+use crate::graphics3d::skinnedmodel::{add_drawable_body_attributes, add_drawable_outline_attributes, read_index_format, Drawable, MeshDescription, MorphTarget, SkinnedModel};
+use crate::graphics3d::toon::meshbuilder::MeshBuilder;
 use crate::graphics3d::toon::toonrenderer::ToonDrawOptions;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 //==============================================================================
 /// 값 하나짜리 버퍼의 꼴. (어트리뷰트 자리(ATTRIBUTE_LOCATIONS_3D), 값: vertexColor 흰색, vertexMaterial 빛남 없고 빛을 받음, vertexDetail 무늬 0, instanceMatrix0 ~ 3 단위 행렬, instanceTint 흰 틴트)
 //==============================================================================
 const CONSTANT_ATTRIBUTE_LIST: [(u32, &[f32]); 8] = [(2, &[1.0, 1.0, 1.0]), (3, &[0.0, 0.0]), (4, &[0.0, 0.0, 0.0, 0.0]), (7, &[1.0, 0.0, 0.0, 0.0]), (8, &[0.0, 1.0, 0.0, 0.0]), (9, &[0.0, 0.0, 1.0, 0.0]), (10, &[0.0, 0.0, 0.0, 1.0]), (11, &[1.0, 1.0, 1.0, 1.0])];
+/// 인스턴스 어트리뷰트(instanceMatrix0 ~ 3, instanceTint)의 첫 자리.
+const FIRST_INSTANCE_LOCATION: u32 = 7;
 /// 값 하나짜리 버퍼의 바이트 수.
 pub(crate) const CONSTANT_ATTRIBUTE_BYTE_COUNT: usize = 29 * 4;
 
@@ -98,31 +104,110 @@ pub(crate) struct JointBounds {
 }
 
 //==============================================================================
+/// 메시 서술에 딸린 바깥선 껍데기의 꼴. (MToon 을 따르며 읽은 바깥선 재질의 프리미티브만, 원본 메시 서술의 outlineShell)
+/// - 원본은 메시 서술의 칸이다. 러스트는 낸 판의 MeshDescription 을 칸을 다 적어 짓는 코드가 그대로 돌게 서술과 같은 차례의 목록으로 따로 둔다.
+//==============================================================================
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutlineShell {
+	/// 굵기. (matrix 를 곱한 뒤의 길이)
+	pub(crate) width: f64,
+	/// 굵기를 재는 좌표로 옮기는 행렬. (스킨 없는 메시는 노드의 쉬는 월드 행렬, 스킨 메시는 단위 행렬)
+	pub(crate) matrix: Matrix4,
+}
+
+//==============================================================================
+/// 드로어블의 바깥선 껍데기. (자산이 쥐고 인스턴스가 나눠 쓴다, 원본 드로어블의 outlineVertexArray, outlineBuffer, outlineIndexBuffer, outlineIndexCount, outlineMorphTexture)
+/// - 껍데기의 점은 몸의 꼭짓점과 같은 차례라 관절, 가중치, UV 는 몸의 버퍼를 같이 읽고 자리와 번호 버퍼만 더 올린다.
+//==============================================================================
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DrawableOutline {
+	/// 버텍스 어레이.
+	pub(crate) vertex_array: GlVertexArray,
+	/// 꼭짓점마다 [바탕 자리 3, 미는 쪽 3].
+	pub(crate) buffer: GlBuffer,
+	/// 번호 버퍼. (u32)
+	pub(crate) index_buffer: GlBuffer,
+	/// 번호 수.
+	pub(crate) index_count: usize,
+	/// 노멀 델타를 뺀 모프 텍스처. (노멀 델타가 없으면 None 이고 몸의 텍스처를 같이 읽는다, 나눠 쓰는지는 드로어블의 is_morph_texture_shared 와 같다)
+	pub(crate) morph_texture: Option<GlTexture>,
+}
+
+//==============================================================================
 /// 값 하나짜리 버퍼 짓기. (자산마다 하나, 드로어블이 모두 같이 쓴다)
 //==============================================================================
 pub(crate) fn create_constant_attribute_buffer(gl: &crate::GlContext) -> Result<GlBuffer, String> {
 	let values: Vec<f32> = CONSTANT_ATTRIBUTE_LIST.iter().flat_map(|(_, default_values)| default_values.iter().copied()).collect();
-	unsafe {
-		let buffer = crate::core::glstatecache::create_buffer(gl)?;
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
-		gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, float_slice_to_bytes(&values), glow::STATIC_DRAW);
-		Ok(buffer)
+	gl.create_device_buffer(&BufferDescriptor::new_filled("SkinnedConstantAttributes", BufferKind::Vertex, BufferUpdate::Rarely, float_slice_to_bytes(&values)))
+}
+
+//==============================================================================
+/// 값 하나짜리 버퍼를 지을 버텍스 어레이에 더하기. (인스턴스마다 하나씩 읽는 어트리뷰트라 보통 그리기의 모든 꼭짓점이 같은 값을 읽는다)
+/// - is_instanced 면 인스턴스 행렬과 틴트는 더하지 않는다. (묶음 자리의 인스턴스 버퍼가 채운다)
+/// - 꼭짓점 색 버퍼(encode_vertex_colors 의 바이트를 올린 것)가 있으면 색 어트리뷰트는 값 하나짜리 버퍼의 흰색 대신 그것을 꼭짓점마다 하나씩 읽는다.
+//==============================================================================
+pub(crate) fn add_constant_attributes(vertex_input: &mut VertexInputBuilder, buffer: GlBuffer, color_buffer: Option<GlBuffer>, is_instanced: bool) {
+	let (color_location, _) = CONSTANT_ATTRIBUTE_LIST[0];
+	let mut offset = 0;
+	let attribute_list = CONSTANT_ATTRIBUTE_LIST.map(|(location, default_values)| {
+		let attribute = (location, VertexFormat::new_float(default_values.len()), offset);
+		offset += default_values.len() * 4;
+		attribute
+	});
+	vertex_input.add_buffer(buffer, CONSTANT_ATTRIBUTE_BYTE_COUNT, true, attribute_list.into_iter().filter(|(location, _, _)| (color_buffer.is_none() || *location != color_location) && (!is_instanced || *location < FIRST_INSTANCE_LOCATION)));
+	if let Some(color_buffer) = color_buffer {
+		vertex_input.add_buffer(color_buffer, 4, false, [(color_location, VertexFormat::Unorm8x4, 0)]);
 	}
 }
 
 //==============================================================================
-/// 값 하나짜리 버퍼를 지금 묶인 버텍스 어레이에 붙이기. (인스턴스마다 하나씩 읽는 어트리뷰트라 보통 그리기의 모든 꼭짓점이 같은 값을 읽는다)
+/// 드로어블의 꼭짓점 입력. (자동 인스턴싱이 묶음 자리의 인스턴스 버퍼와 함께 버텍스 어레이를 다시 지을 때 읽는다, 원본 mesh 의 attachBody 와 attachOutline 이 쥔 것)
 //==============================================================================
-pub(crate) fn attach_constant_attributes(gl: &crate::GlContext, buffer: GlBuffer) {
-	let mut offset = 0;
-	unsafe {
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
-		for (location, default_values) in CONSTANT_ATTRIBUTE_LIST {
-			gl.enable_vertex_attrib_array(location);
-			gl.vertex_attrib_pointer_f32(location, default_values.len() as i32, glow::FLOAT, false, CONSTANT_ATTRIBUTE_BYTE_COUNT as i32, offset);
-			gl.vertex_attrib_divisor(location, 1);
-			offset += default_values.len() as i32 * 4;
+#[derive(Clone, Debug)]
+pub(crate) struct DrawableInput {
+	vertex_buffer_list: Vec<GlBuffer>,
+	uv_component_count: usize,
+	color_buffer: Option<GlBuffer>,
+	index: Option<(GlBuffer, IndexFormat)>,
+	outline: Option<(GlBuffer, GlBuffer)>,
+	constant_attribute_buffer: GlBuffer,
+	constant_row_count: Arc<AtomicUsize>,
+}
+
+impl DrawableInput {
+	//==============================================================================
+	/// 몸의 꼭짓점과 번호 버퍼를 지을 버텍스 어레이에 더하기. (원본 attachBody)
+	//==============================================================================
+	pub(crate) fn add_body(&self, vertex_input: &mut VertexInputBuilder) {
+		add_drawable_body_attributes(vertex_input, &self.vertex_buffer_list, self.uv_component_count);
+		add_constant_attributes(vertex_input, self.constant_attribute_buffer, self.color_buffer, true);
+		if let Some((index_buffer, index_format)) = self.index {
+			vertex_input.set_index(index_buffer, index_format);
 		}
+	}
+
+	//==============================================================================
+	/// 바깥선 껍데기를 지을 버텍스 어레이에 더하기. (껍데기가 없으면 아무것도, 원본 attachOutline)
+	//==============================================================================
+	pub(crate) fn add_outline(&self, vertex_input: &mut VertexInputBuilder) {
+		if let Some((outline_buffer, outline_index_buffer)) = self.outline {
+			add_drawable_outline_attributes(vertex_input, &self.vertex_buffer_list, self.uv_component_count, outline_buffer, outline_index_buffer);
+			add_constant_attributes(vertex_input, self.constant_attribute_buffer, None, true);
+		}
+	}
+
+	//==============================================================================
+	/// 값 하나짜리 버퍼를 인스턴스 수만큼 늘리기. (같은 값을 줄마다 되풀이해 담는다, 버퍼는 그대로라 지어 둔 버텍스 어레이도 그대로 쓴다, 원본 reserveConstantAttributes)
+	//==============================================================================
+	pub(crate) fn reserve_instances(&self, gl: &crate::GlContext, instance_count: usize) {
+		let row_count = self.constant_row_count.load(Ordering::Relaxed);
+		if instance_count <= row_count {
+			return;
+		}
+		let next_row_count = instance_count.max(row_count * 2);
+		let row: Vec<f32> = CONSTANT_ATTRIBUTE_LIST.iter().flat_map(|(_, default_values)| default_values.iter().copied()).collect();
+		gl.write_device_buffer(self.constant_attribute_buffer, 0, float_slice_to_bytes(&row.repeat(next_row_count)), true);
+		self.constant_row_count.store(next_row_count, Ordering::Relaxed);
 	}
 }
 
@@ -145,19 +230,6 @@ pub(crate) fn encode_vertex_colors(vertex_colors: &[f64], color_space: ColorSpac
 		}
 		(value * 255.0 + 0.5).floor() as u8
 	}).collect()
-}
-
-//==============================================================================
-/// 꼭짓점 색 버퍼를 지금 묶인 버텍스 어레이에 붙이기. (값 하나짜리 버퍼의 흰색 대신, 꼭짓점마다 하나씩 읽는다, buffer 는 encode_vertex_colors 의 바이트를 올린 것)
-//==============================================================================
-pub(crate) fn attach_vertex_colors(gl: &crate::GlContext, buffer: GlBuffer) {
-	let (location, _) = CONSTANT_ATTRIBUTE_LIST[0];
-	unsafe {
-		crate::core::glstatecache::bind_buffer(gl, glow::ARRAY_BUFFER, Some(buffer));
-		gl.enable_vertex_attrib_array(location);
-		gl.vertex_attrib_pointer_f32(location, 4, glow::UNSIGNED_BYTE, true, 0, 0);
-		gl.vertex_attrib_divisor(location, 0);
-	}
 }
 
 //==============================================================================
@@ -232,16 +304,60 @@ pub(crate) fn read_morph_reach(morph_target_list: &[MorphTarget], vertex_count: 
 }
 
 //==============================================================================
+/// 메시 서술의 몸으로 바깥선 껍데기의 자료 짓기. (read_glb_arrays 가 짓는 껍데기와 같은 셈 MeshBuilder::add_triangle_shell, 점은 몸의 꼭짓점과 같은 차례, 원본 createOutlineShellData)
+/// - 굵기는 outline_shell 의 matrix 를 곱한 뒤의 길이다. 미는 쪽은 메시 좌표로 되돌려 담는다.
+/// - 돌려주는 것은 꼭짓점마다 [바탕 자리 3, 미는 쪽 3] 과 껍데기 번호다. (남은 세모가 없으면 None)
+//==============================================================================
+pub(crate) fn create_outline_shell_data(mesh_description: &MeshDescription, normals: &[f64], outline_shell: &OutlineShell) -> Option<(Vec<f32>, Vec<u32>)> {
+	let positions = &mesh_description.positions;
+	let vertex_count = positions.len() / 3;
+	let indices: Vec<u32> = match mesh_description.indices.as_ref() {
+		Some(indices) => {
+			(0..indices.len()).map(|position| indices.get(position) as u32).collect()
+		}
+		None => {
+			(0..vertex_count as u32).collect()
+		}
+	};
+	let mut builder = MeshBuilder::new();
+	builder.add_triangle_shell(positions, normals, &indices, &outline_shell.matrix, outline_shell.width, None, None);
+	let arrays = builder.read_arrays();
+	if arrays.outline_index_data.is_empty() {
+		return None;
+	}
+	let mut vertex_data = read_outline_vertex_data(&arrays.outline_vertex_data, &arrays.outline_base_data);
+	let inverse_elements = Matrix4::create_inverse(&outline_shell.matrix).elements.map(|value| value as f64);
+	for (vertex_index, vertex) in vertex_data.chunks_exact_mut(6).enumerate() {
+		let push: [f64; 3] = std::array::from_fn(|axis| vertex[3 + axis] as f64);
+		for axis in 0..3 {
+			vertex[axis] = positions[vertex_index * 3 + axis] as f32;
+			vertex[3 + axis] = (inverse_elements[axis] * push[0] + inverse_elements[4 + axis] * push[1] + inverse_elements[8 + axis] * push[2]) as f32;
+		}
+	}
+	Some((vertex_data, arrays.outline_index_data))
+}
+
+//==============================================================================
 /// 드로어블의 공통 길 모형 짓기. (인스턴스마다, Renderer3D::create_mesh 의 결과와 같은 타입, 버퍼와 버텍스 어레이는 자산의 것이라 지우지 않는다)
 /// - sync_drawable_mesh 로 모프 칸을, write_pose_bounds 로 경계 구를 채운다.
 //==============================================================================
-pub(crate) fn create_drawable_mesh(drawable: &Drawable, constant_attribute_buffer: GlBuffer, uv_component_count: usize) -> ToonMesh {
+pub(crate) fn create_drawable_mesh(drawable: &Drawable, outline: Option<&DrawableOutline>, constant_attribute_buffer: GlBuffer, constant_row_count: &Arc<AtomicUsize>, uv_component_count: usize) -> ToonMesh {
+	let has_vertex_color = read_vertex_colors(&drawable.mesh_description).is_some();
+	let drawable_input = DrawableInput {
+		vertex_buffer_list: drawable.vertex_buffer_list.clone(),
+		uv_component_count,
+		color_buffer: drawable.vertex_buffer_list.last().copied().filter(|_| has_vertex_color),
+		index: drawable.index_buffer.map(|index_buffer| (index_buffer, read_index_format(drawable.index_component_type))),
+		outline: outline.map(|outline| (outline.buffer, outline.index_buffer)),
+		constant_attribute_buffer,
+		constant_row_count: Arc::clone(constant_row_count),
+	};
 	ToonMesh {
 		mesh_id: NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed),
 		body_vertex_array: drawable.vertex_array,
 		body_index_count: if drawable.is_indexed { drawable.index_count } else { drawable.vertex_count } as i32,
-		outline_vertex_array: None,
-		outline_index_count: 0,
+		outline_vertex_array: outline.map(|outline| outline.vertex_array),
+		outline_index_count: outline.map_or(0, |outline| outline.index_count) as i32,
 		instance_buffer: constant_attribute_buffer,
 		buffer_list: Vec::new(),
 		is_skinned: true,
@@ -268,8 +384,10 @@ pub(crate) fn create_drawable_mesh(drawable: &Drawable, constant_attribute_buffe
 		morph_weights: Vec::new(),
 		body_index_component_type: if drawable.is_indexed { drawable.index_component_type } else { 0 },
 		probe_bounds: None,
+		point_lights: RefCell::new(None),
 		is_skinned_drawable: true,
-		has_vertex_color: read_vertex_colors(&drawable.mesh_description).is_some(),
+		drawable_input: Some(drawable_input),
+		has_vertex_color,
 		is_pose_mirrored: false,
 	}
 }
@@ -277,18 +395,22 @@ pub(crate) fn create_drawable_mesh(drawable: &Drawable, constant_attribute_buffe
 //==============================================================================
 /// 공통 길 모형의 모프 칸을 드로어블에 맞추기. (모프 텍스처를 올렸거나 타깃을 더했거나 가중치를 바꾼 뒤)
 //==============================================================================
-pub(crate) fn sync_drawable_mesh(mesh: &mut ToonMesh, drawable: &Drawable) {
+pub(crate) fn sync_drawable_mesh(mesh: &mut ToonMesh, drawable: &Drawable, outline: Option<&DrawableOutline>) {
 	mesh.morph_weights.clear();
 	mesh.morph_weights.extend_from_slice(&drawable.morph_weights);
 	let Some(texture) = drawable.morph_texture else {
 		mesh.morph = None;
+		mesh.outline_morph = None;
 		return;
 	};
 	let target_count = drawable.morph_target_list.len();
 	if mesh.morph.as_ref().is_some_and(|morph| morph.texture == texture && morph.target_count == target_count) {
 		return;
 	}
-	mesh.morph = Some(ToonMorphTexture { texture, texture_width: drawable.morph_texture_width as usize, rows_per_target: drawable.morph_rows_per_target as usize, first_vertex: 0, vertex_count: drawable.vertex_count, target_count });
+	let morph = ToonMorphTexture { texture, texture_width: drawable.morph_texture_width as usize, rows_per_target: drawable.morph_rows_per_target as usize, first_vertex: 0, vertex_count: drawable.vertex_count, target_count };
+	mesh.morph = Some(morph);
+	// 껍데기의 점은 몸의 꼭짓점과 같은 차례다. (노멀 델타가 있으면 그것을 뺀 텍스처로, 껍데기의 노멀 칸은 미는 쪽이다)
+	mesh.outline_morph = outline.map(|outline| ToonMorphTexture { texture: outline.morph_texture.unwrap_or(texture), ..morph });
 	mesh.morph_target_names = drawable.morph_target_list.iter().map(|morph_target| morph_target.name.clone()).collect();
 }
 

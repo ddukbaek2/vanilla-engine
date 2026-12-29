@@ -47,6 +47,8 @@ impl Scene for MainScene {
 // 시작.
 //==============================================================================
 fn main() {
+	// 맥은 Metal, 윈도우는 DirectX 12, 리눅스는 Vulkan, 웹은 WebGL2 로 그린다. (셰이더를 굽는 도구가 없으면 OpenGL)
+	vanilla_nativegraphics::install();
 	let engine_configuration = EngineConfiguration {
 		title: String::from("vanilla-engine"),
 		auto_resize_on_window_resize: true,

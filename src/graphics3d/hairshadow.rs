@@ -5,7 +5,7 @@
 //==============================================================================
 use crate::core::graphic::GlTexture;
 use crate::core::qualitysettings::FrontHairShadowPath;
-use crate::graphics3d::shadowmap::create_depth_target_with_bits;
+use crate::graphics3d::shadowmap::{create_depth_target_with_bits, delete_depth_target};
 use crate::graphics3d::GlFramebuffer;
 
 /// 앞머리 그림자 색의 기본값. (sRGB, 가짜 그림자의 fake_shadow_color 와 같다)
@@ -154,11 +154,8 @@ impl HairShadowTarget {
 	/// 지우기.
 	//==============================================================================
 	pub(crate) fn destroy(&mut self, gl: &crate::GlContext) {
-		if let Some((framebuffer, depth_texture)) = self.depth_target.take() {
-			unsafe {
-				crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-				crate::core::glstatecache::delete_texture(gl, depth_texture);
-			}
+		if let Some(depth_target) = self.depth_target.take() {
+			delete_depth_target(gl, depth_target);
 		}
 	}
 }

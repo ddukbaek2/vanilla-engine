@@ -743,11 +743,12 @@ impl DevTools {
 		if is_touch_pressed {
 			self.handle_press(engine, node_tree, touch_x, touch_y);
 		}
-		else if is_touch_moved {
-			self.handle_move(touch_x, touch_y);
-		}
-		else if is_touch_released {
+		// 뗌. (한 프레임 안에 눌렀다 뗐으면 누름 뒤에 바로 뗀다. 씬의 터치와 같다)
+		if is_touch_released {
 			self.handle_release(touch_x, touch_y);
+		}
+		else if is_touch_moved && !is_touch_pressed {
+			self.handle_move(touch_x, touch_y);
 		}
 
 		// 누름이 부탁한 질문은 원본처럼 같은 프레임에 띄운다.
@@ -2882,6 +2883,47 @@ mod tests {
 		assert_eq!(dev_tools.left_width, MIN_LEFT_WIDTH);
 		dev_tools.handle_move(5000.0, 300.0);
 		assert_eq!(dev_tools.left_width, dev_tools.panel_width - MIN_LEFT_WIDTH);
+		let _ = std::fs::remove_dir_all(&storage_directory_path);
+	}
+
+	//==============================================================================
+	/// 한 프레임 안에 눌렀다 뗀 제목 줄은 끌기로 남지 않는다. (다음 프레임의 움직임에 판이 따라오지 않는다)
+	//==============================================================================
+	#[test]
+	fn press_and_release_in_one_frame_ends_the_drag() {
+		let storage_directory_path = use_temporary_storage_directory("quickclick");
+		let engine = create_test_engine();
+		let (mut node_tree, [root_id, ..]) = create_test_tree();
+		let mut dev_tools = DevTools::new();
+		dev_tools.set_root_nodes(vec![root_id]);
+		dev_tools.set_visible(engine, true);
+		dev_tools.panel_x = 100.0;
+		dev_tools.panel_y = 100.0;
+		let set_touch = |is_pressed: bool, is_released: bool, is_moved: bool, x: f64, y: f64| {
+			let mut input_manager = engine.get_input_manager_mut();
+			input_manager.set_touch_pressed(is_pressed);
+			input_manager.set_touch_released(is_released);
+			input_manager.set_touch_moved(is_moved);
+			input_manager.set_canvas_native_input_position(Vector2::create(x, y));
+		};
+		let title_x = 100.0 + dev_tools.panel_width * 0.5;
+		let title_y = 100.0 + TITLE_HEIGHT * 0.5;
+
+		// 누른 채면 끌린다.
+		set_touch(true, false, false, title_x, title_y);
+		dev_tools.tick_panel(engine, &mut node_tree);
+		assert!(dev_tools.is_dragging_panel);
+		set_touch(false, true, false, title_x, title_y);
+		dev_tools.tick_panel(engine, &mut node_tree);
+		assert!(!dev_tools.is_dragging_panel);
+
+		// 한 프레임 안에 누르고 뗀다.
+		set_touch(true, true, false, title_x, title_y);
+		dev_tools.tick_panel(engine, &mut node_tree);
+		assert!(!dev_tools.is_dragging_panel);
+		set_touch(false, false, true, title_x + 50.0, title_y + 50.0);
+		dev_tools.tick_panel(engine, &mut node_tree);
+		assert_eq!((dev_tools.panel_x, dev_tools.panel_y), (100.0, 100.0));
 		let _ = std::fs::remove_dir_all(&storage_directory_path);
 	}
 

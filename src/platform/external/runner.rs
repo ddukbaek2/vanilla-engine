@@ -1,8 +1,10 @@
 //==============================================================================
 //! 바깥 갈래의 몸. (cfg vanilla_external_platform 일 때 데스크탑 갈래 대신 들어간다)
 //! - 데스크탑, 웹과 같은 이름의 함수를 낸다. 몸은 끼워 둔 ExternalPlatform 하나에 묻는 것이 전부이고, 창에만 있는 일(커서, 제목, 창 크기, 클립보드)은 아무것도 하지 않는다.
+//! - 그래픽은 OpenGL 의 함수 주소나 플랫폼이 지은 그래픽 장치로 짓는다. (PlatformGraphicSource) 장치를 주면 프레임을 열 때 화면의 크기를 넘기고(begin_frame), 닫을 때(end_frame) 장치가 화면을 넘긴다. present_screen 은 그 뒤에 부른다.
+//! - 끼운 장치를 잃으면 create_screen 을 다시 불러 새 장치를 받는다. 그동안 게임이 받는 알림과 다시 해 보는 사이는 데스크탑과 같다. (NativeFrame::recover_device)
 //! - 루프: 최대 FPS 차례 기다리기 → 사건 받기 → 게임에 알리기 → 엔진 프레임 → 화면 넘기기. 크기 맞추기와 입력 넣기, 화면 늘이기는 데스크탑과 같은 코드다. (platform/nativeframe.rs)
-//! - 끝: 플랫폼 서비스를 끝내고(Engine::remove_platform_service) 내고 있던 소리를 끝내고(stop_audio) 플랫폼의 shutdown 을 부른다. 화면을 만들지 못해 끝날 때도 같다.
+//! - 끝: 끼운 그래픽 장치가 뒤에서 하던 일을 멈추고(GraphicsDevice::prepare_exit) 플랫폼 서비스를 끝내고(Engine::remove_platform_service) 내고 있던 소리를 끝내고(stop_audio) 플랫폼의 shutdown 을 부른다. 화면을 만들지 못해 끝날 때도 같다.
 //!
 //! # 예제
 //! 끼운 플랫폼에 화면을 묻기 (어느 갈래에서나 같은 이름이다)
@@ -16,8 +18,9 @@
 //==============================================================================
 use crate::base::vector2::Vector2;
 use crate::core::asset::AssetLoadHandle;
-use crate::core::engine::{Engine, EngineRunner, PageEvent, WindowMode};
+use crate::core::engine::{Engine, EngineRunner, MonitorMode, PageEvent, WindowMode};
 use crate::core::graphic::Graphic;
+use crate::core::graphicsdevice::GraphicsDevice;
 use crate::core::inputmanager::InputDevice;
 use crate::core::pointercursor::CursorValue;
 use crate::platform::external::{assetfile, audiooutput, ExternalPlatform, PlatformEvent, PlatformGraphicSource, PlatformScreenRequest, PlatformScreenState, PlatformTouchPhase};
@@ -107,9 +110,28 @@ pub(crate) fn prepare_graphic(engine: &Engine) -> Option<Graphic> {
 /// 플랫폼에 화면을 청해 그래픽 짓기.
 ///
 /// # 돌려줌
-/// 지은 그래픽. 끼운 플랫폼이 없거나, 플랫폼이 화면을 만들지 못했거나, OpenGL 3.3 코어가 아니면 Err(까닭 글).
+/// 지은 그래픽. 끼운 플랫폼이 없거나, 플랫폼이 화면을 만들지 못했거나, OpenGL 3.3 코어가 아니거나, 준 장치로 엔진의 기본 자원을 짓지 못하면 Err(까닭 글).
 //==============================================================================
 fn create_graphic(engine: &Engine) -> Result<Graphic, String> {
+	let engine_configuration = engine.get_engine_configuration();
+	match create_screen(engine)? {
+		PlatformGraphicSource::OpenGl(find_function) => {
+			let gl = unsafe {
+				glow::Context::from_loader_function_cstr(find_function)
+			};
+			nativeframe::create_graphic(gl, None, engine_configuration.preserve_drawing_buffer, engine_configuration.color_space)
+		}
+		PlatformGraphicSource::Device(device) => {
+			let screen_state = read_screen_state().unwrap_or_default();
+			nativeframe::create_device_graphic(device, [screen_state.width, screen_state.height], engine_configuration.preserve_drawing_buffer, engine_configuration.color_space)
+		}
+	}
+}
+
+//==============================================================================
+/// 플랫폼에 화면 청하기. (그래픽을 지을 때와, 잃은 그래픽 장치를 되살릴 때)
+//==============================================================================
+fn create_screen(engine: &Engine) -> Result<PlatformGraphicSource, String> {
 	let engine_configuration = engine.get_engine_configuration();
 	let window_size = engine_configuration.window_size;
 	let preferred_size = if window_size.x > 0.0 && window_size.y > 0.0 {
@@ -125,15 +147,21 @@ fn create_graphic(engine: &Engine) -> Result<Graphic, String> {
 		sample_count: nativeframe::read_screen_sample_count(engine),
 		use_vertical_sync: engine_configuration.use_vertical_sync,
 	};
-	let graphic_source = with_external_platform(|external_platform| {
+	with_external_platform(|external_platform| {
 		external_platform.create_screen(&screen_request).map_err(|error| format!("플랫폼 {} 이 화면을 만들지 못했다: {}", external_platform.get_name(), error))
-	}).ok_or_else(|| String::from("끼운 플랫폼이 없다. Engine::new 보다 먼저 같은 스레드에서 install_external_platform 을 부른다"))??;
-	match graphic_source {
-		PlatformGraphicSource::OpenGl(find_function) => {
-			let gl = unsafe {
-				glow::Context::from_loader_function_cstr(find_function)
-			};
-			nativeframe::create_graphic(gl, engine_configuration.preserve_drawing_buffer, engine_configuration.color_space)
+	}).ok_or_else(|| String::from("끼운 플랫폼이 없다. Engine::new 보다 먼저 같은 스레드에서 install_external_platform 을 부른다"))?
+}
+
+//==============================================================================
+/// 잃은 그래픽 장치 자리에 끼울 새 장치를 플랫폼에 청하기.
+//==============================================================================
+fn recreate_device(engine: &Engine) -> Result<Box<dyn GraphicsDevice>, String> {
+	match create_screen(engine)? {
+		PlatformGraphicSource::Device(device) => {
+			Ok(device)
+		}
+		PlatformGraphicSource::OpenGl(_) => {
+			Err(String::from("그래픽 장치를 준 플랫폼이 잃은 뒤에는 OpenGL 을 주었다. 같은 꼴의 새 장치를 준다"))
 		}
 	}
 }
@@ -170,6 +198,7 @@ fn run_frames(mut engine_runner: EngineRunner) -> Result<(), String> {
 		native_frame: NativeFrame::new(),
 		screen_state: PlatformScreenState::default(),
 		is_page_hidden: false,
+		fatal_error: None,
 	};
 	external_application.resize();
 	external_application.engine_runner.apply_pending_scenes();
@@ -185,7 +214,8 @@ fn run_frames(mut engine_runner: EngineRunner) -> Result<(), String> {
 		}
 		external_application.update_frame();
 	}
-	Ok(())
+	external_application.native_frame.prepare_device_exit(&external_application.engine_runner);
+	external_application.fatal_error.map_or(Ok(()), Err)
 }
 
 //==============================================================================
@@ -198,6 +228,8 @@ struct ExternalApplication {
 	screen_state: PlatformScreenState,
 	/// 엔진에 알린 페이지 가려짐.
 	is_page_hidden: bool,
+	/// 루프를 끝낼 까닭. (잃은 그래픽 장치를 끝내 되살리지 못했을 때)
+	fatal_error: Option<String>,
 }
 
 impl ExternalApplication {
@@ -231,8 +263,16 @@ impl ExternalApplication {
 		if self.native_frame.take_resize_request(self.engine_runner.engine) {
 			self.resize();
 		}
+		let engine = self.engine_runner.engine;
+		if let Err(error) = self.native_frame.recover_device(&self.engine_runner, || recreate_device(engine)) {
+			eprintln!("Engine: {}", error);
+			self.fatal_error = Some(error);
+			engine.exit_application();
+		}
+		self.native_frame.begin_device_frame(&self.engine_runner, self.screen_state.width, self.screen_state.height);
 		self.native_frame.update_engine(&mut self.engine_runner);
 		self.native_frame.present_render_scaled(&self.engine_runner, self.screen_state.width, self.screen_state.height);
+		self.native_frame.end_device_frame(&self.engine_runner);
 		if let Some(Err(error)) = with_external_platform(|external_platform| external_platform.present_screen()) {
 			eprintln!("Engine: 화면 넘기기 실패: {}", error);
 		}
@@ -418,6 +458,33 @@ pub fn set_window_mode(_platform_window: Option<&PlatformWindow>, _window_mode: 
 //==============================================================================
 pub fn get_window_mode(_platform_window: Option<&PlatformWindow>) -> Option<WindowMode> {
 	Some(WindowMode::Fullscreen)
+}
+
+//==============================================================================
+/// 배타 전체 화면 설정. (창이 없어 바꾸지 않는다, 늘 전체 화면이다)
+///
+/// # 인자
+/// - `_platform_window`: 창 손잡이 자리. (이 갈래에서는 늘 None)
+/// - `_monitor_mode`: 바꿀 해상도와 주사율.
+///
+/// # 돌려줌
+/// 부른 뒤의 실제 창 방식. (늘 전체 화면)
+//==============================================================================
+pub fn set_exclusive_fullscreen(_platform_window: Option<&PlatformWindow>, _monitor_mode: Option<MonitorMode>) -> Option<WindowMode> {
+	Some(WindowMode::Fullscreen)
+}
+
+//==============================================================================
+/// 모니터가 받는 해상도와 주사율. (배타 전체 화면이 없어 늘 빈 목록)
+///
+/// # 인자
+/// - `_platform_window`: 창 손잡이 자리. (이 갈래에서는 늘 None)
+///
+/// # 돌려줌
+/// 늘 빈 목록.
+//==============================================================================
+pub fn read_monitor_mode_list(_platform_window: Option<&PlatformWindow>) -> Vec<MonitorMode> {
+	Vec::new()
 }
 
 //==============================================================================

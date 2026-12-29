@@ -410,6 +410,7 @@ impl Scene for BlendModeScene {
 // 시작.
 //==============================================================================
 fn main() {
+	vanilla_nativegraphics::install();
 	let mut engine_configuration = EngineConfiguration::new();
 	engine_configuration.title = String::from("블렌드 모드");
 	engine_configuration.window_size = Vector2::create(VIEW_WIDTH, VIEW_HEIGHT);

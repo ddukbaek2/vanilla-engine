@@ -26,7 +26,7 @@
 //! ```
 //==============================================================================
 use crate::core::asset::AssetLoadHandle;
-use crate::core::engine::{EngineRunner, PageEvent, WindowMode};
+use crate::core::engine::{EngineRunner, MonitorMode, PageEvent, WindowMode};
 use crate::platform::eventqueue::EventQueue;
 use crate::platform::framelimiter::FrameLimiter;
 use crate::core::graphic::Graphic;
@@ -349,7 +349,8 @@ pub fn set_window_mode(platform_window: Option<&PlatformWindow>, window_mode: Wi
 		return get_window_mode(Some(canvas));
 	}
 	match window_mode {
-		WindowMode::Fullscreen => {
+		// 브라우저에는 배타 전체 화면이 없어 경계 없는 전체 화면으로 한다.
+		WindowMode::Fullscreen | WindowMode::ExclusiveFullscreen => {
 			if !is_fullscreen {
 				if let Some(document_element) = document.document_element() {
 					call_fullscreen_function(canvas, document_element.as_ref(), "requestFullscreen");
@@ -383,6 +384,33 @@ pub fn get_window_mode(platform_window: Option<&PlatformWindow>) -> Option<Windo
 			WindowMode::Windowed
 		}
 	})
+}
+
+//==============================================================================
+/// 배타 전체 화면 설정. (원본 Engine.setExclusiveFullscreen, 브라우저에는 없어 경계 없는 전체 화면으로 한다)
+///
+/// # 인자
+/// - `platform_window`: 캔버스. (None 이면 아무것도 하지 않는다)
+/// - `_monitor_mode`: 바꿀 해상도와 주사율. (보지 않는다)
+///
+/// # 돌려줌
+/// 부른 때의 실제 창 방식. (캔버스가 없으면 None)
+//==============================================================================
+pub fn set_exclusive_fullscreen(platform_window: Option<&PlatformWindow>, _monitor_mode: Option<MonitorMode>) -> Option<WindowMode> {
+	set_window_mode(platform_window, WindowMode::Fullscreen)
+}
+
+//==============================================================================
+/// 모니터가 받는 해상도와 주사율. (원본 Engine.readMonitorModeList, 페이지는 알 수 없어 늘 빈 목록)
+///
+/// # 인자
+/// - `_platform_window`: 캔버스. (보지 않는다)
+///
+/// # 돌려줌
+/// 늘 빈 목록.
+//==============================================================================
+pub fn read_monitor_mode_list(_platform_window: Option<&PlatformWindow>) -> Vec<MonitorMode> {
+	Vec::new()
 }
 
 //==============================================================================
@@ -579,31 +607,11 @@ pub(crate) fn is_gl_indexed_binding_present(parameter: u32, index: u32) -> bool 
 }
 
 //==============================================================================
-/// 렌더버퍼 포맷이 받는 멀티샘플 표본 수. (원본 getInternalformatParameter(RENDERBUFFER, 포맷, SAMPLES), 큰 것부터, 못 읽으면 빈 목록)
-/// - WebGL2 는 NUM_SAMPLE_COUNTS 를 받지 않고 SAMPLES 로 Int32Array 를 돌려준다. glow 는 길이를 먼저 알아야 해서 여기서 바로 읽는다.
+/// 엔진의 WebGL2 컨텍스트. (glow 가 감싼 것과 같은 컨텍스트, 아직 없으면 None)
+/// - glow 가 내주지 않는 것(길이를 미리 알 수 없는 getInternalformatParameter)을 OpenGL 장치가 바로 읽을 때 쓴다.
 //==============================================================================
-pub(crate) fn read_renderbuffer_sample_counts(internal_format: u32) -> Vec<i32> {
-	ENGINE_GL_CONTEXT.with(|engine_gl_context| {
-		let engine_gl_context = engine_gl_context.borrow();
-		let Some(context) = engine_gl_context.as_ref() else {
-			return Vec::new();
-		};
-		match context.get_internalformat_parameter(web_sys::WebGl2RenderingContext::RENDERBUFFER, internal_format, web_sys::WebGl2RenderingContext::SAMPLES) {
-			Ok(value) => {
-				match value.dyn_ref::<js_sys::Int32Array>() {
-					Some(sample_count_array) => {
-						sample_count_array.to_vec()
-					}
-					None => {
-						Vec::new()
-					}
-				}
-			}
-			Err(_) => {
-				Vec::new()
-			}
-		}
-	})
+pub(crate) fn read_engine_gl_context() -> Option<web_sys::WebGl2RenderingContext> {
+	ENGINE_GL_CONTEXT.with(|engine_gl_context| engine_gl_context.borrow().clone())
 }
 
 //==============================================================================
@@ -780,6 +788,23 @@ async fn decode_browser_image(bytes: &[u8], mime_type: &str) -> Option<std::rc::
 	let decode_result = wasm_bindgen_futures::JsFuture::from(image_element.decode()).await;
 	let _ = web_sys::Url::revoke_object_url(&object_url);
 	decode_result.ok()?;
+	let (image_width, image_height, pixels) = read_image_element_pixels(&image_element)?;
+	let image = crate::core::image::Image::create_from_pixels(image_width, image_height, pixels);
+	// 컨텍스트를 잃었다 되살리면 원본처럼 그림 요소에서 다시 올린다.
+	image.set_source(crate::core::image::ImageSource::Element(image_element));
+	Some(image)
+}
+
+//==============================================================================
+/// 다 푼 그림 요소의 픽셀 읽기. (캔버스에 그려 읽는다, 곧은 알파 RGBA, 못 읽으면 None)
+///
+/// # 인자
+/// - `image_element`: 그림 요소.
+///
+/// # 돌려줌
+/// (너비, 높이, 픽셀).
+//==============================================================================
+pub(crate) fn read_image_element_pixels(image_element: &web_sys::HtmlImageElement) -> Option<(u32, u32, Vec<u8>)> {
 	let mut image_width = image_element.natural_width();
 	let mut image_height = image_element.natural_height();
 	if image_width == 0 || image_height == 0 {
@@ -793,9 +818,9 @@ async fn decode_browser_image(bytes: &[u8], mime_type: &str) -> Option<std::rc::
 	let context_options = js_sys::Object::new();
 	js_sys::Reflect::set(&context_options, &JsValue::from_str("willReadFrequently"), &JsValue::TRUE).ok()?;
 	let context: web_sys::CanvasRenderingContext2d = canvas.get_context_with_context_options("2d", &context_options).ok()??.dyn_into().ok()?;
-	context.draw_image_with_html_image_element_and_dw_and_dh(&image_element, 0.0, 0.0, image_width as f64, image_height as f64).ok()?;
+	context.draw_image_with_html_image_element_and_dw_and_dh(image_element, 0.0, 0.0, image_width as f64, image_height as f64).ok()?;
 	let image_data = context.get_image_data(0.0, 0.0, image_width as f64, image_height as f64).ok()?;
-	Some(crate::core::image::Image::create_from_pixels(image_width, image_height, image_data.data().0))
+	Some((image_width, image_height, image_data.data().0))
 }
 
 //==============================================================================
@@ -1357,6 +1382,20 @@ fn add_page_listeners(web_application_cell: &Rc<RefCell<WebApplication>>) -> Res
 }
 
 //==============================================================================
+/// 되살린 컨텍스트에 처음 켤 때와 같은 WebGL 확장을 다시 켜기.
+/// - 컨텍스트를 잃으면 켠 확장도 꺼진다. 다시 켜지 않으면 실수 색 판(EXT_color_buffer_float)이 미완성이 되고, 맡긴 셰이더 짓기가 끝났는지 묻는 것(KHR_parallel_shader_compile)이 오류가 나 끝나지 않는다.
+/// - glow 의 컨텍스트를 짓는 것이 확장을 켜는 일이라, 처음과 같은 목록을 켜려고 하나 더 짓고 버린다. (버려도 켜진 채 남는다, 엔진이 쥔 컨텍스트와 지은 자원은 그대로다)
+//==============================================================================
+fn enable_context_extensions() {
+	ENGINE_GL_CONTEXT.with(|engine_gl_context| {
+		// 되살리자마자 다시 잃었으면 판을 묻는 답이 비어 glow 가 멈춘다. 다음 되살림이 켠다.
+		if let Some(context) = engine_gl_context.borrow().as_ref().filter(|context| !context.is_context_lost()) {
+			drop(glow::Context::from_webgl2_context(context.clone()));
+		}
+	});
+}
+
+//==============================================================================
 /// GL 컨텍스트를 잃거나 되살림. (원본 WebGLStateCache 처럼 캔버스의 webglcontextlost, webglcontextrestored 에서 GL 상태 기억을 잊는다)
 /// - 컨텍스트를 잃거나 되살리면 GL 의 묶음이 처음으로 돌아가므로 기억을 잊는다. 프레임 콜백 안에서 겹쳐 불리지 않게 try_borrow 로 본다.
 //==============================================================================
@@ -1372,9 +1411,10 @@ fn add_context_listeners(web_application_cell: &Rc<RefCell<WebApplication>>) -> 
 	});
 	canvas.add_event_listener_with_callback("webglcontextlost", context_lost_callback.as_ref().unchecked_ref()).map_err(describe_js_error)?;
 	context_lost_callback.forget();
-	// 되살림: 엔진이 기본 자원을 다시 짓고 리스너에 알린다. (원본 Graphic 의 webglcontextrestored)
+	// 되살림: 확장을 다시 켜고, 엔진이 기본 자원을 다시 짓고 리스너에 알린다. (원본 Graphic 의 webglcontextrestored)
 	let web_application_cell_for_restore = web_application_cell.clone();
 	let context_restored_callback: Closure<dyn FnMut()> = Closure::new(move || {
+		enable_context_extensions();
 		if let Ok(web_application) = web_application_cell_for_restore.try_borrow() {
 			web_application.engine_runner.handle_context_restored();
 		}

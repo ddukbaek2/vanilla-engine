@@ -4,6 +4,7 @@
 //! - 품질 항목을 따르는 칸은 파일에 적었을 때만 세터를 부른다. (세터를 부르면 품질을 따르지 않게 되므로)
 //==============================================================================
 use crate::base::math::pow;
+use crate::base::matrix4::Matrix4;
 use crate::core::colorspace::ColorSpace;
 use crate::core::graphic::GlTexture;
 use crate::core::qualitysettings::{AmbientOcclusionMethod, FrontHairShadowPath, QualityItem, ShadowFilter};
@@ -25,7 +26,7 @@ use crate::graphics3d::skinmaterial::{SkinMaterial, SkinMaterialOptions};
 use crate::graphics3d::stencilstate::{CompareFunction, StencilOperation, StencilState};
 use crate::graphics3d::subsurfacescatteringpass::SubsurfaceScatteringSettings;
 use crate::graphics3d::toon::glbmeshreader::create_surface_draw_options;
-use crate::graphics3d::toon::meshbuilder::{create_box_geometry, create_capsule_geometry, create_cylinder_geometry, create_rounded_box_geometry, create_sphere_geometry, create_torus_geometry, ToonGeometry};
+use crate::graphics3d::toon::meshbuilder::{create_box_geometry, create_capsule_geometry, create_cylinder_geometry, create_doorway_geometry, create_prism_geometry, create_pyramid_geometry, create_rounded_box_geometry, create_sphere_geometry, create_stairs_geometry, create_torus_geometry, create_wedge_geometry, ToonGeometry};
 use crate::graphics3d::toon::toonlightresponse::{ToonBacklight, ToonLightModel, ToonLightResponse, ToonRampTextureOptions, ToonRimShade, ToonShade, ToonSpecularRamp};
 use crate::graphics3d::toon::toonlightset::ToonLightSet;
 use crate::graphics3d::toon::toonmaterial::{ToonBlendMode, ToonDissolveMode, ToonHairTangentAxis, ToonMatcapBlend, ToonMaterial, ToonMaterialChunks, ToonOutlineBaseColorMode, ToonShadeColorBlend, ToonSunDirectionBlend, ToonSunDirectionSpace, ToonVertexDetailChannel};
@@ -327,15 +328,15 @@ pub(crate) fn read_scene_color_space(text: Option<&str>) -> ColorSpace {
 /// - `light_set`: 렌더러의 기본 빛 묶음.
 /// - `settings`: light 구역. (적지 않았으면 Null)
 /// - `fog`: fog 구역. (적지 않았으면 Null)
+/// - `object_light_list`: 물체에 단 점광과 스포트라이트. (create_object_light)
 //==============================================================================
-pub(crate) fn apply_light_settings(light_set: &mut ToonLightSet, settings: &Value, fog: &Value) {
+pub(crate) fn apply_light_settings(light_set: &mut ToonLightSet, settings: &Value, fog: &Value, object_light_list: &[ToonPointLight]) {
 	let defaults = LightEnvironment::new();
 	let light_environment = light_set.get_light_environment_mut();
 	light_environment.set_light(read_vector(settings, "sunDirection").unwrap_or(defaults.get_sun_direction()), read_vector(settings, "sunColor").unwrap_or(defaults.get_sun_color()), read_vector(settings, "skyColor").unwrap_or(defaults.get_sky_color()), read_vector(settings, "groundColor").unwrap_or(defaults.get_ground_color()));
 	let (default_fill_direction, default_fill_color) = defaults.get_fill_light();
 	light_environment.set_fill_light(read_vector(settings, "fillDirection").unwrap_or(default_fill_direction), read_vector(settings, "fillColor").unwrap_or(default_fill_color));
-	let point_light_list: Vec<ToonPointLight> = read_group(settings, "pointLights").as_array().map_or(Vec::new(), |items| items.iter().map(read_point_light).collect());
-	light_environment.set_point_lights(&point_light_list);
+	apply_point_lights(light_environment, settings, object_light_list);
 	light_environment.set_point_light_limit(read_number(settings, "pointLightLimit").map_or(LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS, |value| value.max(0.0) as usize));
 	light_environment.set_quality_following(QualityItem::PointLightLimit, read_given(settings, "pointLightLimit").is_none());
 	light_environment.set_sun_bake_mode(read_text(settings, "sunBakeMode").map_or(defaults.get_sun_bake_mode(), read_bake_mode));
@@ -351,6 +352,42 @@ pub(crate) fn apply_light_settings(light_set: &mut ToonLightSet, settings: &Valu
 		light_environment.clear_fog();
 	}
 	light_set.get_light_response_mut().set_light_model(ToonLightModel { is_energy_normalized: read_boolean(settings, "isEnergyNormalized") == Some(true) });
+}
+
+//==============================================================================
+/// 점광과 스포트라이트 걸기. (light 구역의 pointLights, 그 뒤에 물체에 단 것)
+///
+/// # 인자
+/// - `light_environment`: 장면 빛.
+/// - `settings`: light 구역. (적지 않았으면 Null)
+/// - `object_light_list`: 물체에 단 점광과 스포트라이트. (create_object_light)
+//==============================================================================
+pub(crate) fn apply_point_lights(light_environment: &mut LightEnvironment, settings: &Value, object_light_list: &[ToonPointLight]) {
+	let mut point_light_list: Vec<ToonPointLight> = read_group(settings, "pointLights").as_array().map_or(Vec::new(), |items| items.iter().map(read_point_light).collect());
+	point_light_list.extend_from_slice(object_light_list);
+	light_environment.set_point_lights(&point_light_list);
+}
+
+//==============================================================================
+/// 물체에 단 빛의 월드 값. (자리는 물체의 자리, 스포트라이트는 물체의 -Z 쪽, 물체의 크기는 범위를 바꾸지 않는다)
+///
+/// # 인자
+/// - `settings`: 물체의 light 칸.
+/// - `world_matrix`: 물체의 월드 행렬.
+//==============================================================================
+pub(crate) fn create_object_light(settings: &Value, world_matrix: &Matrix4) -> ToonPointLight {
+	let elements = world_matrix.get_elements();
+	let read_column = |column: usize| [elements[column * 4] as f64, elements[column * 4 + 1] as f64, elements[column * 4 + 2] as f64];
+	let is_spot = read_text(settings, "type") == Some("spot");
+	let defaults = ToonPointLight::default();
+	let point_light = read_point_light(settings);
+	ToonPointLight {
+		position: read_column(3),
+		direction: is_spot.then(|| read_column(2).map(|value| -value)),
+		inner_cone_angle: if is_spot { point_light.inner_cone_angle } else { defaults.inner_cone_angle },
+		outer_cone_angle: if is_spot { point_light.outer_cone_angle } else { defaults.outer_cone_angle },
+		..point_light
+	}
 }
 
 //==============================================================================
@@ -450,6 +487,7 @@ pub(crate) fn apply_toon_settings(renderer: &mut ToonRenderer, settings: &Value,
 	let rim_light = defaults.get_rim_light();
 	let rim_settings = read_group(settings, "rimLight");
 	light_response.set_rim_light(read_vector(rim_settings, "color").unwrap_or(rim_light.color), read_number(rim_settings, "power").unwrap_or(rim_light.power), read_number(rim_settings, "feather").unwrap_or(rim_light.feather), read_number(rim_settings, "lightMask").unwrap_or(rim_light.light_mask));
+	light_response.set_rim_lift(read_number(rim_settings, "lift").unwrap_or(defaults.get_rim_lift()));
 	let shade_rim_light = defaults.get_shade_rim_light();
 	let shade_rim_settings = read_group(settings, "shadeRimLight");
 	light_response.set_shade_rim_light(read_vector(shade_rim_settings, "color").unwrap_or(shade_rim_light.color), read_number(shade_rim_settings, "power").unwrap_or(shade_rim_light.power));
@@ -859,6 +897,21 @@ pub(crate) fn create_scene_geometry(settings: &Value) -> ToonGeometry {
 				uvs: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0],
 				uvs1: Vec::new(),
 			}
+		}
+		"wedge" => {
+			create_wedge_geometry(read_size("width", 1.0), read_size("height", 1.0), read_size("depth", 1.0))
+		}
+		"prism" => {
+			create_prism_geometry(read_size("width", 1.0), read_size("height", 1.0), read_size("depth", 1.0))
+		}
+		"pyramid" => {
+			create_pyramid_geometry(read_size("width", 1.0), read_size("height", 1.0), read_size("depth", 1.0))
+		}
+		"stairs" => {
+			create_stairs_geometry(read_size("width", 1.0), read_size("height", 1.0), read_size("depth", 1.0), read_count("stepCount", 5))
+		}
+		"doorway" => {
+			create_doorway_geometry(read_size("width", 2.0), read_size("height", 2.5), read_size("depth", 0.2), read_size("openingWidth", 1.0), read_size("openingHeight", 2.0), read_size("openingBottom", 0.0), read_size("archHeight", 0.0), read_count("archSegments", 12))
 		}
 		_ => {
 			create_box_geometry(read_size("width", 1.0), read_size("height", 1.0), read_size("depth", 1.0))

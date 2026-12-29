@@ -18,12 +18,14 @@
 //!     섞은 자세를 스킨 행렬로 짓기 전에 뼈마다 고치려면 pose_adjust 에 고리(ToonPoseAdjust::Hook)나 고침 표(ToonPoseAdjust::Bones, adjust_bones, BoneModifier)를 준다.
 //!   - 읽기 꼴(ToonGlbReadOptions)의 vertex_color_usage 가 ToonVertexColorUsage::Detail 이면 COLOR_0 의 RGBA 를 꼭짓점 무늬 칸(vertexDetail)에 담는다. (read_glb_arrays_with_options, 툰 렌더러의 꼭짓점 그늘 채널이 읽는다)
 //!     is_material_followed 를 켜면 재질 범위마다 draw_options 를 담는다. glTF 재질의 doubleSided, alphaMode, alphaCutoff, 바탕색의 알파를 스킨 모형의 재질과 같은 뜻으로 푼 그리기 꼴이다. (ToonRangeDrawOptions)
+//!   - VRM 의 툰 재질(MToon)은 read_glb_arrays_with_mtoon 이 재질 범위마다의 그리기 꼴과 서술(MtoonMaterialRange)로 옮긴다. (원본 읽기 꼴의 isMtoonFollowed, mtoonmaterial.rs, 텍스처와 빛 묶음은 MtoonMaterialSet 이 짓는다)
 //!   - 부품을 따로 숨기거나 칠하는 모형은 read_glb_node_arrays 로 노드마다 따로 읽는다. (노드 extras 와 비치는 정도를 함께)
 //!   - 한 덩이로 읽은 뼈대 모형의 노드 extras 와 부품의 자리, 따르는 본은 read_glb_node_infos 로 따로 읽는다.
 //!   - 꼭짓점 속성을 정수로 담은 GLB(KHR_mesh_quantization)도 읽는다. 정규화 정수는 glTF 명세의 공식으로 나누고, 텍스처 좌표는 재질 텍스처의 KHR_texture_transform 을 구워 넣는다.
 //!     이름 없는 메시 노드는 이름 있는 부모 노드의 부품에 든다. (양자화 도구가 되풀이 변환을 맡기는 잎 노드) extensionsRequired 에 읽지 못하는 확장(meshopt 압축 등)이 있거나 바이너리 덩어리 밖의 버퍼를 가리키면 Err.
 //! - 엔진의 SkinnedModel(텍스처 PBR)과는 따로다. 툰 그리기에 쓸 꼭짓점 배열만 뽑는다.
 //==============================================================================
+use crate::graphics3d::modelfilecheck::{check_accessor_byte_size, check_gltf_model, check_index_range};
 use crate::core::colorspace::{read_engine_color_space, ColorSpace};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +40,7 @@ use crate::graphics3d::renderer3d::read_matrix_determinant;
 use crate::graphics3d::skinnedmodel::MorphTarget;
 use crate::graphics3d::surfacedescription::{read_gltf_surface_description, resolve_surface_description};
 use crate::graphics3d::toon::meshbuilder::{MeshBuilder, ToonMaterialRange, ToonMeshArrays, ToonOutlineVertexData, ToonRangeDrawOptions};
+use crate::graphics3d::toon::mtoonmaterial::{create_mtoon_draw_options, is_mtoon_outlined, read_mtoon_description, read_mtoon_materials, MtoonMaterialRange, MtoonMeshArrays, MtoonPartArrays};
 use crate::graphics3d::toon::toonmaterial::ToonBlendMode;
 
 /// GLB 의 머리와 덩어리 종류.
@@ -187,10 +190,10 @@ impl ToonVertexColorChannel {
 }
 
 //==============================================================================
-/// 새로 짓는 껍데기 점의 값 읽기 꼴. (원본 addRebuiltOutline 의 shellReadOptions { colorSpace, depthChannel, depthScale })
+/// 새로 짓는 껍데기 점의 값 읽기 꼴. (원본 addRebuiltOutline 의 shellReadOptions { colorSpace, depthChannel, depthScale, isMaterialFollowed, primitives, uvTextureInfo, isModelWidth })
 //==============================================================================
 #[derive(Clone, Copy)]
-struct ShellReadOptions {
+struct ShellReadOptions<'a> {
 	/// 껍데기 점의 재질 색 곡선. (몸과 같은 색 공간)
 	color_space: ColorSpace,
 	/// 깊이 밀기로 읽을 COLOR_0 채널. (None 이면 담지 않는다)
@@ -199,21 +202,27 @@ struct ShellReadOptions {
 	depth_scale: f64,
 	/// 음수 크기의 노드의 감기를 뒤집을지.
 	is_material_followed: bool,
+	/// 껍데기를 지을 프리미티브. (None 이면 노드의 메시 모두)
+	primitives: Option<&'a [Value]>,
+	/// 텍스처 좌표의 옮김을 읽을 텍스처 정보. (None 이면 바탕 텍스처)
+	uv_texture_info: Option<&'a Value>,
+	/// 실수 위치 뼈대 메시의 굵기도 모형 좌표로 볼지.
+	is_model_width: bool,
 }
 
-impl ShellReadOptions {
+impl ShellReadOptions<'_> {
 	//==============================================================================
 	/// 바깥선 설정과 색 공간으로 짓기. (깊이 밀기 배가 유한한 수가 아니면 1)
 	//==============================================================================
-	fn from_outline_options(outline_options: &ToonOutlineOptions, color_space: ColorSpace, is_material_followed: bool) -> ShellReadOptions {
-		ShellReadOptions { color_space, depth_channel: outline_options.outline_depth_from_vertex_color, depth_scale: if outline_options.outline_depth_scale.is_finite() { outline_options.outline_depth_scale } else { 1.0 }, is_material_followed }
+	fn from_outline_options(outline_options: &ToonOutlineOptions, color_space: ColorSpace, is_material_followed: bool) -> ShellReadOptions<'static> {
+		ShellReadOptions { color_space, depth_channel: outline_options.outline_depth_from_vertex_color, depth_scale: if outline_options.outline_depth_scale.is_finite() { outline_options.outline_depth_scale } else { 1.0 }, is_material_followed, primitives: None, uv_texture_info: None, is_model_width: false }
 	}
 }
 
 //==============================================================================
 /// 재질의 선형 baseColorFactor 를 꼭짓점 sRGB 색으로. (감마 색 공간은 pow 1 / 2.2, 선형 색 공간은 sRGB 표준 곡선, 원본 readVertexBaseColor, add_primitive 의 몸 색과 같은 셈)
 //==============================================================================
-fn read_vertex_base_color(base_color: [f64; 4], color_space: ColorSpace) -> [f64; 3] {
+pub(crate) fn read_vertex_base_color(base_color: [f64; 4], color_space: ColorSpace) -> [f64; 3] {
 	let encode = |value: f64| -> f64 {
 		if color_space == ColorSpace::Linear {
 			let linear = value.clamp(0.0, 1.0);
@@ -703,7 +712,7 @@ fn read_glb_chunks(bytes: &[u8]) -> Result<GlbChunks, String> {
 		let chunk_length = read_u32(bytes, chunk_offset).unwrap_or(0) as usize;
 		let chunk_type = read_u32(bytes, chunk_offset + 4).unwrap_or(0);
 		let chunk_start = chunk_offset + 8;
-		let chunk_bytes = bytes.get(chunk_start..chunk_start + chunk_length).ok_or_else(|| String::from("GLB 의 덩어리가 잘렸다."))?;
+		let chunk_bytes = bytes.get(chunk_start..chunk_start.saturating_add(chunk_length)).ok_or_else(|| String::from("GLB 의 덩어리가 잘렸다."))?;
 		if chunk_type == CHUNK_TYPE_JSON {
 			json = Some(serde_json::from_slice(chunk_bytes).map_err(|error| format!("GLB 의 JSON 을 읽지 못했다: {}", error))?);
 		}
@@ -715,6 +724,7 @@ fn read_glb_chunks(bytes: &[u8]) -> Result<GlbChunks, String> {
 	match (json, binary) {
 		(Some(json), Some(binary)) => {
 			check_required_extensions(&json)?;
+			check_gltf_model(&json)?;
 			Ok(GlbChunks { json, binary })
 		}
 		_ => {
@@ -784,6 +794,7 @@ fn read_accessor(chunks: &GlbChunks, accessor_index: usize) -> Result<Vec<f64>, 
 		}
 	};
 	let count = accessor["count"].as_u64().unwrap_or(0) as usize;
+	check_accessor_byte_size(count, component_count * component_size, chunks.binary.len())?;
 	let buffer_view_index = match accessor["bufferView"].as_u64() {
 		Some(buffer_view_index) => {
 			buffer_view_index as usize
@@ -797,12 +808,12 @@ fn read_accessor(chunks: &GlbChunks, accessor_index: usize) -> Result<Vec<f64>, 
 	if buffer_index != 0 {
 		return Err(format!("GLB 의 바깥 버퍼(buffers[{}])는 읽지 못합니다. (바이너리 덩어리 buffers[0] 만 읽는다, EXT_meshopt_compression 의 fallback 버퍼도 여기 든다)", buffer_index));
 	}
-	let element_offset = buffer_view["byteOffset"].as_u64().unwrap_or(0) as usize + accessor["byteOffset"].as_u64().unwrap_or(0) as usize;
+	let element_offset = (buffer_view["byteOffset"].as_u64().unwrap_or(0) as usize).saturating_add(accessor["byteOffset"].as_u64().unwrap_or(0) as usize);
 	let tight_byte_size = component_count * component_size;
 	let byte_stride = buffer_view["byteStride"].as_u64().unwrap_or(0) as usize;
 	let stride = if byte_stride == 0 { tight_byte_size } else { byte_stride };
 	if count > 0 {
-		let end_offset = element_offset + (count - 1) * stride + tight_byte_size;
+		let end_offset = element_offset.saturating_add((count - 1).saturating_mul(stride)).saturating_add(tight_byte_size);
 		if end_offset > chunks.binary.len() {
 			return Err(format!("GLB 접근자 {} 가 바이너리 덩어리 밖을 읽습니다. (바이트 {} ~ {}, 바이너리 덩어리 {} 바이트)", accessor_index, element_offset, end_offset, chunks.binary.len()));
 		}
@@ -899,14 +910,14 @@ fn apply_sparse_accessor(chunks: &GlbChunks, accessor: &Value, mut values: Vec<f
 		if buffer_index != 0 {
 			return Err(format!("GLB 의 바깥 버퍼(buffers[{}])는 읽지 못합니다. (희소 접근자)", buffer_index));
 		}
-		let start = buffer_view["byteOffset"].as_u64().unwrap_or(0) as usize + view["byteOffset"].as_u64().unwrap_or(0) as usize;
-		if start + byte_length > chunks.binary.len() {
-			return Err(format!("GLB 희소 접근자가 바이너리 덩어리 밖을 읽습니다. (바이트 {} ~ {}, 바이너리 덩어리 {} 바이트)", start, start + byte_length, chunks.binary.len()));
+		let start = (buffer_view["byteOffset"].as_u64().unwrap_or(0) as usize).saturating_add(view["byteOffset"].as_u64().unwrap_or(0) as usize);
+		if start.saturating_add(byte_length) > chunks.binary.len() {
+			return Err(format!("GLB 희소 접근자가 바이너리 덩어리 밖을 읽습니다. (바이트 {} ~ {}, 바이너리 덩어리 {} 바이트)", start, start.saturating_add(byte_length), chunks.binary.len()));
 		}
 		Ok(&chunks.binary[start..start + byte_length])
 	};
-	let index_bytes = read_view(&sparse["indices"], sparse_count * index_component_size)?;
-	let value_bytes = read_view(&sparse["values"], sparse_count * component_count * value_component_size)?;
+	let index_bytes = read_view(&sparse["indices"], sparse_count.saturating_mul(index_component_size))?;
+	let value_bytes = read_view(&sparse["values"], sparse_count.saturating_mul(component_count * value_component_size))?;
 	for sparse_index in 0..sparse_count {
 		let element_index = read_component_value(&index_bytes[sparse_index * index_component_size..(sparse_index + 1) * index_component_size], index_component_type) as usize;
 		if element_index >= count {
@@ -978,7 +989,7 @@ fn read_weight_accessor(chunks: &GlbChunks, accessor_index: usize) -> Result<Vec
 //==============================================================================
 /// 재질 텍스처의 KHR_texture_transform 을 텍스처 좌표에 구워 넣기. (변환이 없으면 받은 좌표 그대로)
 /// - 명세의 차례대로 크기, 돌림(시계 반대, 라디안), 자리를 건다. uv' = offset + R(rotation) x (scale x uv)
-///   R 은 명세의 GLSL mat3(cos, sin, 0, -sin, cos, 0, 0, 0, 1) 이다. (열 차례)
+///   R 은 u' = cos u + sin v, v' = -sin u + cos v 다. (명세의 GLSL 예는 부호가 반대지만 크로노스의 시험 모형 TextureTransformTest 와 공식 뷰어, three.js 가 이 방향이다)
 /// - 프리미티브의 텍스처 좌표는 재질의 모든 텍스처가 함께 쓰므로, 바탕 텍스처(없으면 빛남 텍스처)의 변환을 건다. (gltfpack 같은 양자화 도구는 한 재질의 텍스처에 같은 변환을 준다)
 /// - texture_info 는 재질의 텍스처 정보({ index, texCoord, extensions }), tex_coord_index 는 uvs 가 몇 번 텍스처 좌표(TEXCOORD_n)인지다.
 /// - 변환을 건 값은 32비트 실수로 반올림해 둔다. (원본의 Float32Array 와 같은 값) 변환이 없거나 다른 좌표 묶음의 것이면 받은 uvs 그대로.
@@ -1003,8 +1014,8 @@ fn apply_texture_transform(uvs: Option<Vec<f64>>, texture_info: &Value, tex_coor
 	for value_index in (0..uvs.len().saturating_sub(1)).step_by(2) {
 		let scaled_u = uvs[value_index] * scale[0];
 		let scaled_v = uvs[value_index + 1] * scale[1];
-		result[value_index] = ((offset[0] + cosine * scaled_u - sine * scaled_v) as f32) as f64;
-		result[value_index + 1] = ((offset[1] + sine * scaled_u + cosine * scaled_v) as f32) as f64;
+		result[value_index] = ((offset[0] + cosine * scaled_u + sine * scaled_v) as f32) as f64;
+		result[value_index + 1] = ((offset[1] - sine * scaled_u + cosine * scaled_v) as f32) as f64;
 	}
 	Some(result)
 }
@@ -1117,7 +1128,9 @@ fn read_morph_default_weights(chunks: &GlbChunks, node: &Value) -> Option<Vec<f6
 fn read_indices(chunks: &GlbChunks, primitive: &Value, point_count: usize) -> Result<Vec<u32>, String> {
 	match primitive["indices"].as_u64() {
 		Some(indices_accessor) => {
-			Ok(read_accessor(chunks, indices_accessor as usize)?.iter().map(|value| *value as u32).collect())
+			let indices: Vec<u32> = read_accessor(chunks, indices_accessor as usize)?.iter().map(|value| *value as u32).collect();
+			check_index_range(indices.iter().copied(), point_count)?;
+			Ok(indices)
 		}
 		None => {
 			Ok((0..point_count as u32).collect())
@@ -1183,15 +1196,46 @@ fn read_material<'a>(chunks: &'a GlbChunks, primitive: &Value) -> &'a Value {
 }
 
 //==============================================================================
+/// MToon 을 따르는 읽기의 꼴과 읽은 재질 범위. (원본 mtoonOptions { isOutlineBuilt }, 원본은 재질 범위의 칸에 바로 담는다)
+//==============================================================================
+struct MtoonRead {
+	/// MToon 의 바깥선 껍데기를 지을지.
+	is_outline_built: bool,
+	/// 읽은 재질 범위. (배열의 material_ranges 와 같은 차례)
+	material_ranges: Vec<MtoonMaterialRange>,
+}
+
+//==============================================================================
+/// MToon 을 따르는 읽기의 준비. (원본 prepareMtoonRead, VRM 0.x 의 재질을 1.0 꼴로 바꿔 JSON 에 넣는다)
+/// - 바깥선 껍데기는 outline_options 의 width 가 0 일 때만 짓지 않는다.
+//==============================================================================
+fn prepare_mtoon_read(chunks: &mut GlbChunks, outline_options: Option<&ToonOutlineOptions>) -> MtoonRead {
+	let materials = read_mtoon_materials(&chunks.json);
+	if let Some(json) = chunks.json.as_object_mut() {
+		json.insert(String::from("materials"), Value::Array(materials));
+	}
+	MtoonRead { is_outline_built: outline_options.is_none_or(|outline_options| outline_options.width != 0.0), material_ranges: Vec::new() }
+}
+
+//==============================================================================
+/// 노드의 껍데기에 넣을 프리미티브. (원본 readUnfollowedPrimitives, MToon 은 제 껍데기를 따로 지어 뺀다)
+//==============================================================================
+fn read_unfollowed_primitives(chunks: &GlbChunks, node: &Value) -> Vec<Value> {
+	read_primitives(chunks, node).into_iter().filter(|primitive| read_mtoon_description(&chunks.json, read_material(chunks, primitive)).is_none()).collect()
+}
+
+//==============================================================================
 /// 프리미티브 하나 담기. (바깥선 껍데기는 바깥선 배열에, 나머지는 색과 빛남과 함께)
 /// - 뼈대로 움직이는 프리미티브는 노드 행렬을 쓰지 않는다. (glTF 의 약속, 자리는 본이 정한다)
 /// - part_node 는 재질 범위의 node_name 으로 쓸 부품 노드다. (visit_mesh_nodes 가 넘긴 것)
 /// - vertex_color_usage 가 Detail 이면 COLOR_0 의 RGBA 를 무늬 칸에 담는다. (평평한 노멀로 풀었으면 같은 번호로 푼다)
 /// - vertex_color_usage 가 BaseColor 면 COLOR_0 의 RGB 를 바탕색에 곱해 꼭짓점 몸 색으로 담는다. (COLOR_0 이 없으면 그대로)
 /// - is_material_followed 면 재질 범위에 draw_options 를 담고, 꼭짓점 색을 0 ~ 1 로 자르고, 음수 크기의 노드는 감기를 뒤집어 담는다.
+/// - mtoon_read 를 주면 MToon 을 따르고 재질 범위를 거기에도 담는다. (None 이면 MToon 을 읽지 않는다)
 /// - 바이너리 덩어리 밖의 버퍼를 가리키는 접근자가 있으면 Err.
 //==============================================================================
-fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, primitive: &Value, matrix: &Matrix4, is_outline_rebuilt: bool, part_node: &Value, color_space: ColorSpace, vertex_color_usage: ToonVertexColorUsage, is_material_followed: bool) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, primitive: &Value, matrix: &Matrix4, is_outline_rebuilt: bool, part_node: &Value, color_space: ColorSpace, vertex_color_usage: ToonVertexColorUsage, is_material_followed: bool, mtoon_read: &mut Option<MtoonRead>) -> Result<(), String> {
 	let mode = primitive["mode"].as_u64().unwrap_or(TRIANGLES_MODE);
 	let attributes = &primitive["attributes"];
 	let position_accessor = match attributes["POSITION"].as_u64() {
@@ -1230,8 +1274,10 @@ fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, pr
 			None
 		}
 	};
+	let mtoon = mtoon_read.as_ref().and_then(|_| read_mtoon_description(&chunks.json, material));
 	let base_color_texture = &material["pbrMetallicRoughness"]["baseColorTexture"];
-	let transformed_texture_info = if base_color_texture.is_null() { &material["emissiveTexture"] } else { base_color_texture };
+	let surface_texture_info = if base_color_texture.is_null() { &material["emissiveTexture"] } else { base_color_texture };
+	let transformed_texture_info = mtoon.as_ref().map(|mtoon| &mtoon.uv_texture_info).filter(|uv_texture_info| !uv_texture_info.is_null()).unwrap_or(surface_texture_info);
 	let source_uvs = match attributes["TEXCOORD_0"].as_u64() {
 		Some(uv_accessor) => {
 			Some(read_float_accessor(chunks, uv_accessor as usize, false)?)
@@ -1269,10 +1315,10 @@ fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, pr
 		value.max(0.0).powf(1.0 / 2.2)
 	};
 	let color = [encode(base_color[0]), encode(base_color[1]), encode(base_color[2])];
-	// 빛남은 바탕색에 곱하는 세기로 담는다. (셰이더는 바탕색 x 세기를 더한다)
+	// 빛남은 바탕색에 곱하는 세기로 담는다. (셰이더는 바탕색 x 세기를 더한다, MToon 은 그리기 꼴의 emissive_color 로 색까지 담는다)
 	let mut glow = 0.0;
 	let emissive_image = read_texture_image(chunks, &material["emissiveTexture"]);
-	if material["emissiveFactor"].is_array() && emissive_image.is_none() {
+	if material["emissiveFactor"].is_array() && emissive_image.is_none() && mtoon.is_none() {
 		let emissive = read_float_array(&material["emissiveFactor"], [0.0; 3]);
 		let emissive_maximum = emissive[0].max(emissive[1]).max(emissive[2]);
 		let base_maximum = base_color[0].max(base_color[1]).max(base_color[2]).max(0.001);
@@ -1296,8 +1342,8 @@ fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, pr
 			}
 		}
 	}
-	else if vertex_color_usage == ToonVertexColorUsage::BaseColor && attributes["COLOR_0"].is_u64() {
-		// 꼭짓점 색을 바탕색에 곱해 몸 색으로. (선형 값끼리 곱한 뒤 색 공간 곡선, 평평한 노멀로 풀었으면 같은 번호로 푼다)
+	else if vertex_color_usage == ToonVertexColorUsage::BaseColor && attributes["COLOR_0"].is_u64() && mtoon.is_none() {
+		// 꼭짓점 색을 바탕색에 곱해 몸 색으로. (MToon 은 명세대로 꼭짓점 색을 읽지 않는다, 선형 값끼리 곱한 뒤 색 공간 곡선, 평평한 노멀로 풀었으면 같은 번호로 푼다)
 		let source_vertex_count = chunks.json["accessors"][position_accessor]["count"].as_u64().unwrap_or(0) as usize;
 		let source_color_values = read_vertex_color_values(chunks, attributes["COLOR_0"].as_u64().map(|accessor_index| accessor_index as usize), source_vertex_count)?;
 		let color_values = match source_indices.as_deref() {
@@ -1323,7 +1369,34 @@ fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, pr
 		builder.add_morph_targets(first_vertex, &morph_targets, part_matrix, read_morph_default_weights(chunks, node).as_deref())?;
 	}
 	let index_count = builder.get_index_count() - index_start;
-	builder.add_material_range(ToonMaterialRange {
+	let draw_options = if is_material_followed { Some(create_surface_draw_options(material, index_start, index_count)) } else { None };
+	let material_range = ToonMaterialRange { draw_options, ..create_material_range(chunks, primitive, part_node, index_start, index_count, uvs.is_some()) };
+	if let Some(mtoon_read) = mtoon_read {
+		let mut mtoon_draw_options = create_mtoon_draw_options(draw_options.unwrap_or_default(), mtoon.as_ref(), &material_range.alpha_mode, color_space);
+		if let Some(mtoon) = mtoon.as_ref().filter(|mtoon| mtoon_read.is_outline_built && is_mtoon_outlined(mtoon)) {
+			// 바깥선은 재질마다 굵기와 색이 달라 이 프리미티브만의 껍데기를 짓는다.
+			let outline_index_start = builder.get_outline_index_count();
+			let shell_options = ShellReadOptions { color_space, depth_channel: None, depth_scale: 1.0, is_material_followed: true, primitives: Some(std::slice::from_ref(primitive)), uv_texture_info: Some(transformed_texture_info), is_model_width: true };
+			add_rebuilt_outline(builder, chunks, node, matrix, mtoon.outline_width_factor, false, shell_options)?;
+			let outline_index_count = builder.get_outline_index_count() - outline_index_start;
+			if outline_index_count > 0 {
+				mtoon_draw_options.surface_options.has_outline = true;
+				mtoon_draw_options.outline_index_start = outline_index_start;
+				mtoon_draw_options.outline_index_count = outline_index_count;
+			}
+		}
+		mtoon_read.material_ranges.push(MtoonMaterialRange { material_range: material_range.clone(), draw_options: mtoon_draw_options, mtoon });
+	}
+	builder.add_material_range(material_range);
+	Ok(())
+}
+
+//==============================================================================
+/// 프리미티브의 재질 범위. (원본 createMaterialRange, 그리기 꼴은 부르는 쪽이 얹는다)
+//==============================================================================
+fn create_material_range(chunks: &GlbChunks, primitive: &Value, part_node: &Value, index_start: usize, index_count: usize, has_uv: bool) -> ToonMaterialRange {
+	let material = read_material(chunks, primitive);
+	ToonMaterialRange {
 		name: String::from(material["name"].as_str().unwrap_or("")),
 		material_index: primitive["material"].as_u64().map(|material_index| material_index as usize),
 		node_name: read_node_name(part_node),
@@ -1332,14 +1405,36 @@ fn add_primitive(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, pr
 		extras: if material["extras"].is_object() { material["extras"].clone() } else { Value::Object(serde_json::Map::new()) },
 		alpha_mode: String::from(material["alphaMode"].as_str().unwrap_or("OPAQUE")),
 		alpha_cutoff: material["alphaCutoff"].as_f64().unwrap_or(0.5),
-		base_color_factor: base_color,
+		base_color_factor: read_float_array(&material["pbrMetallicRoughness"]["baseColorFactor"], [1.0; 4]),
 		emissive_factor: read_float_array(&material["emissiveFactor"], [0.0; 3]),
 		base_color_image: read_texture_image(chunks, &material["pbrMetallicRoughness"]["baseColorTexture"]),
-		emissive_image,
-		has_uv: uvs.is_some(),
-		draw_options: if is_material_followed { Some(create_surface_draw_options(material, index_start, index_count)) } else { None },
-	});
-	Ok(())
+		emissive_image: read_texture_image(chunks, &material["emissiveTexture"]),
+		has_uv,
+		draw_options: None,
+	}
+}
+
+//==============================================================================
+/// 뼈대 모형(SkinnedModel)의 드로어블마다의 재질 범위. (원본 readGlbDrawableRanges, MToon 을 따른다, 기하는 읽지 않는다)
+/// - 차례는 SkinnedModel 의 드로어블과 같은 노드 번호 차례다. (read_glb_arrays 의 재질 범위는 장면 나무를 도는 차례라 다를 수 있다)
+/// - 드로어블은 저마다 제 모형이라 그리기 꼴에 번호 범위가 없다. (index_start 와 index_count 는 0)
+//==============================================================================
+pub(crate) fn read_glb_drawable_ranges(bytes: &[u8], color_space: ColorSpace) -> Result<Vec<MtoonMaterialRange>, String> {
+	let mut chunks = read_glb_chunks(bytes)?;
+	prepare_mtoon_read(&mut chunks, None);
+	let mut material_ranges = Vec::new();
+	for node in chunks.json["nodes"].as_array().into_iter().flatten() {
+		for primitive in read_primitives(&chunks, node).iter() {
+			let material = read_material(&chunks, primitive);
+			let surface_options = create_surface_draw_options(material, 0, 0);
+			let material_range = ToonMaterialRange { draw_options: Some(surface_options), ..create_material_range(&chunks, primitive, node, 0, 0, primitive["attributes"]["TEXCOORD_0"].is_u64()) };
+			let mtoon = read_mtoon_description(&chunks.json, material);
+			let mut draw_options = create_mtoon_draw_options(surface_options, mtoon.as_ref(), &material_range.alpha_mode, color_space);
+			draw_options.surface_options.has_outline = mtoon.as_ref().is_some_and(is_mtoon_outlined);
+			material_ranges.push(MtoonMaterialRange { material_range, draw_options, mtoon });
+		}
+	}
+	Ok(material_ranges)
 }
 
 //==============================================================================
@@ -1439,7 +1534,7 @@ pub fn read_glb_images(bytes: &[u8]) -> Result<Vec<ToonGlbImage>, String> {
 				let buffer_view = &chunks.json["bufferViews"][buffer_view_index as usize];
 				let byte_offset = buffer_view["byteOffset"].as_u64().unwrap_or(0) as usize;
 				let byte_length = buffer_view["byteLength"].as_u64().unwrap_or(0) as usize;
-				chunks.binary.get(byte_offset..byte_offset + byte_length).map(|slice| slice.to_vec()).unwrap_or_default()
+				chunks.binary.get(byte_offset..byte_offset.saturating_add(byte_length)).map(|slice| slice.to_vec()).unwrap_or_default()
 			}
 			None => {
 				Vec::new()
@@ -1484,9 +1579,10 @@ fn read_rebuilt_outline_width(node: &Value, node_names: &HashSet<String>, outlin
 /// 뼈대 메시의 쉬는 자세 크기. (본마다 본의 쉬는 월드 행렬 x inverseBindMatrices 의 균일 크기, 그 가운데값, 셀 수 없으면 1)
 /// - 정수 위치(KHR_mesh_quantization)의 뼈대 메시는 되풀이 크기가 inverseBindMatrices 에 들어 있어, 메시 좌표 1 이 모형 좌표로 이만큼이다.
 /// - 쉬는 자세가 묶은 자세와 같은 보통 모형에서 실수 위치면 1 에 가깝다.
+/// - json 은 glTF 의 JSON, inverse_bind_matrices 는 skin 의 접근자를 읽은 값이다. (본마다 16, 없으면 None)
 //==============================================================================
-fn read_skin_bind_scale(chunks: &GlbChunks, skin: &Value) -> Result<f64, String> {
-	let nodes = chunks.json["nodes"].as_array().map(|nodes| nodes.as_slice()).unwrap_or(&[]);
+pub(crate) fn read_skin_bind_scale(json: &Value, skin: &Value, inverse_bind_matrices: Option<&[f64]>) -> f64 {
+	let nodes = json["nodes"].as_array().map(|nodes| nodes.as_slice()).unwrap_or(&[]);
 	let mut parent_indices: Vec<Option<usize>> = vec![None; nodes.len()];
 	for (node_index, node) in nodes.iter().enumerate() {
 		if let Some(children) = node["children"].as_array() {
@@ -1499,26 +1595,18 @@ fn read_skin_bind_scale(chunks: &GlbChunks, skin: &Value) -> Result<f64, String>
 			}
 		}
 	}
-	let inverse_bind_matrices = match skin["inverseBindMatrices"].as_u64() {
-		Some(accessor_index) => {
-			Some(read_float_accessor(chunks, accessor_index as usize, false)?)
-		}
-		None => {
-			None
-		}
-	};
 	let mut scales = Vec::new();
 	let joints = skin["joints"].as_array().map(|joints| joints.as_slice()).unwrap_or(&[]);
 	for (joint_index, joint) in joints.iter().enumerate() {
 		let mut world_matrix = Matrix4::default();
 		let mut node_index = joint.as_u64().map(|joint| joint as usize);
 		while let Some(current_index) = node_index {
-			let mut parent_matrix = read_node_matrix(&chunks.json["nodes"][current_index]);
+			let mut parent_matrix = read_node_matrix(&nodes[current_index]);
 			parent_matrix.multiply(&world_matrix);
 			world_matrix = parent_matrix;
 			node_index = parent_indices.get(current_index).copied().flatten();
 		}
-		if let Some(inverse_bind_values) = inverse_bind_matrices.as_ref().and_then(|values| values.get(joint_index * 16..joint_index * 16 + 16)) {
+		if let Some(inverse_bind_values) = inverse_bind_matrices.and_then(|values| values.get(joint_index * 16..joint_index * 16 + 16)) {
 			let mut inverse_bind_matrix = Matrix4::default();
 			for (element_index, value) in inverse_bind_values.iter().enumerate() {
 				inverse_bind_matrix.elements[element_index] = *value as f32;
@@ -1533,10 +1621,10 @@ fn read_skin_bind_scale(chunks: &GlbChunks, skin: &Value) -> Result<f64, String>
 		}
 	}
 	if scales.is_empty() {
-		return Ok(1.0);
+		return 1.0;
 	}
 	scales.sort_by(|first, second| first.partial_cmp(second).unwrap_or(std::cmp::Ordering::Equal));
-	Ok(scales[scales.len() / 2])
+	scales[scales.len() / 2]
 }
 
 //==============================================================================
@@ -1545,6 +1633,7 @@ fn read_skin_bind_scale(chunks: &GlbChunks, skin: &Value) -> Result<f64, String>
 /// - is_width_from_vertex_color 면 꼭짓점마다 COLOR_0 의 알파를 굵기 배로 넘긴다. (VEC3 이거나 COLOR_0 이 없는 프리미티브의 꼭짓점은 1, 정수 색은 glTF 명세대로 정규화로 읽음)
 /// - 점마다 그 프리미티브의 재질 색(sRGB, 몸과 같은 곡선)과 TEXCOORD_0(KHR_texture_transform 을 구운 것)을 넘긴다. (UV 가 없는 프리미티브의 점은 0)
 /// - shell_read_options 의 depth_channel 을 주면 점마다 COLOR_0 의 그 채널 x depth_scale 을 깊이 밀기로 넘긴다. (COLOR_0 이 없는 프리미티브의 점은 0)
+/// - shell_read_options 의 primitives 를 주면 그 프리미티브만, uv_texture_info 를 주면 그 텍스처 정보의 옮김으로 짓는다. is_model_width 면 실수 위치 뼈대 메시의 굵기도 모형 좌표로 본다.
 //==============================================================================
 #[allow(clippy::too_many_arguments)]
 fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Value, matrix: &Matrix4, outline_width: f64, is_width_from_vertex_color: bool, shell_read_options: ShellReadOptions) -> Result<(), String> {
@@ -1563,8 +1652,8 @@ fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Val
 	let mut morph_target_lists: Vec<MorphTarget> = Vec::new();
 	let mut has_integer_positions = false;
 	let mesh_index = node["mesh"].as_u64().unwrap_or(0) as usize;
-	let primitives = chunks.json["meshes"][mesh_index]["primitives"].as_array().cloned().unwrap_or_default();
-	for primitive in primitives.iter() {
+	let node_primitives = chunks.json["meshes"][mesh_index]["primitives"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+	for primitive in shell_read_options.primitives.unwrap_or(node_primitives).iter() {
 		let mode = primitive["mode"].as_u64().unwrap_or(TRIANGLES_MODE);
 		let attributes = &primitive["attributes"];
 		if mode != TRIANGLES_MODE || !attributes["POSITION"].is_u64() {
@@ -1594,7 +1683,8 @@ fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Val
 		let primitive_morph_targets = read_morph_targets(chunks, node, primitive, if primitive_normals.is_none() { Some(primitive_indices.as_slice()) } else { None })?;
 		// 껍데기 점의 텍스처 좌표와 깊이 밀기. (몸과 같은 TEXCOORD_0, 깊이 밀기는 COLOR_0 의 한 채널 x 배)
 		let base_color_texture = &material["pbrMetallicRoughness"]["baseColorTexture"];
-		let transformed_texture_info = if base_color_texture.is_null() { &material["emissiveTexture"] } else { base_color_texture };
+		let surface_texture_info = if base_color_texture.is_null() { &material["emissiveTexture"] } else { base_color_texture };
+		let transformed_texture_info = shell_read_options.uv_texture_info.unwrap_or(surface_texture_info);
 		let source_uvs = match attributes["TEXCOORD_0"].as_u64() {
 			Some(uv_accessor) => {
 				Some(read_float_accessor(chunks, uv_accessor as usize, false)?)
@@ -1684,7 +1774,14 @@ fn add_rebuilt_outline(builder: &mut MeshBuilder, chunks: &GlbChunks, node: &Val
 	let vertex_data = ToonOutlineVertexData { colors: Some(&colors), uvs: if has_uv { Some(&uvs) } else { None }, depth_offsets: depth_offsets.as_deref() };
 	if is_skinned {
 		// 정수 위치 뼈대 메시는 메시 좌표가 양자화 칸이라, 굵기를 쉬는 자세의 모형 좌표로 맞춘다. (실수 위치는 메시 좌표 그대로)
-		let shell_width = if has_integer_positions { outline_width / read_skin_bind_scale(chunks, &chunks.json["skins"][node["skin"].as_u64().unwrap_or(0) as usize])? } else { outline_width };
+		let shell_width = if has_integer_positions || shell_read_options.is_model_width {
+			let skin = &chunks.json["skins"][node["skin"].as_u64().unwrap_or(0) as usize];
+			let inverse_bind_matrices = skin["inverseBindMatrices"].as_u64().map(|accessor_index| read_float_accessor(chunks, accessor_index as usize, false)).transpose()?;
+			outline_width / read_skin_bind_scale(&chunks.json, skin, inverse_bind_matrices.as_deref())
+		}
+		else {
+			outline_width
+		};
 		builder.add_triangle_shell_with_vertex_data(&positions, &normals, &indices, part_matrix, shell_width, Some(&joints), Some(&weights), width_scales, Some(&vertex_data));
 	}
 	else {
@@ -1937,10 +2034,51 @@ pub fn read_glb_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOptions
 /// ```
 //==============================================================================
 pub fn read_glb_arrays_with_options(bytes: &[u8], outline_options: Option<&ToonOutlineOptions>, color_space: Option<ColorSpace>, read_options: Option<&ToonGlbReadOptions>) -> Result<ToonMeshArrays, String> {
+	Ok(read_mesh_arrays(bytes, outline_options, color_space, read_options, false)?.arrays)
+}
+
+//==============================================================================
+/// VRM 의 툰 재질(1.0 의 VRMC_materials_mtoon, 0.x 의 VRM/MToon)을 따라 읽는 read_glb_arrays. (원본 읽기 꼴의 isMtoonFollowed)
+/// - 재질 범위마다 툰 그리기 꼴과 서술(MtoonDescription, MToon 이 아니면 None)을 담는다. 옮기지 못한 칸의 이름은 서술의 unsupported_list 다.
+/// - 그늘 색과 띠, 림, 매트캡, 바탕빛 고르기는 텍스처와 빛 묶음으로 옮겨진다. 그것까지 담은 그리기 꼴은 MtoonMaterialSet::load 가 짓는다.
+/// - 바깥선이 있는 MToon 은 재질의 굵기로 제 껍데기를 지어 그리기 꼴의 outline_index_start, outline_index_count 로 그 자리만 그린다. (outline_options 로 짓는 노드 껍데기에는 들지 않는다)
+///
+/// # 인자
+/// - `bytes`: GLB 파일 전체. (read_glb_arrays 와 같음)
+/// - `outline_options`: 바깥선 껍데기를 새로 지을 설정. (read_glb_arrays 와 같음, width 가 0 이면 MToon 의 껍데기도 짓지 않는다)
+/// - `color_space`: 꼭짓점 색의 색 공간. (read_glb_arrays 와 같음, None 이면 엔진의 색 공간)
+/// - `read_options`: 읽기 꼴. (None 이면 기본 꼴, is_material_followed 는 늘 켠 것으로 본다)
+///
+/// # 돌려줌
+/// 꼭짓점 배열과, 배열의 material_ranges 와 같은 차례의 재질 범위. GLB 가 아니거나 덩어리가 잘렸거나 모자라거나 JSON 을 읽지 못하면 Err(까닭 글).
+///
+/// # 예제
+/// 바깥선이 있는 재질 세기
+/// ```rust
+/// use vanilla::read_glb_arrays_with_mtoon;
+///
+/// fn count_outlined(bytes: &[u8]) -> Result<usize, String> {
+/// 	let mesh_arrays = read_glb_arrays_with_mtoon(bytes, None, None, None)?;
+/// 	Ok(mesh_arrays.material_ranges.iter().filter(|material_range| material_range.draw_options.outline_index_count > 0).count())
+/// }
+///
+/// assert!(count_outlined(&[]).is_err());
+/// ```
+//==============================================================================
+pub fn read_glb_arrays_with_mtoon(bytes: &[u8], outline_options: Option<&ToonOutlineOptions>, color_space: Option<ColorSpace>, read_options: Option<&ToonGlbReadOptions>) -> Result<MtoonMeshArrays, String> {
+	let followed_options = ToonGlbReadOptions { is_material_followed: true, ..read_options.copied().unwrap_or_default() };
+	read_mesh_arrays(bytes, outline_options, color_space, Some(&followed_options), true)
+}
+
+//==============================================================================
+/// read_glb_arrays_with_options 와 read_glb_arrays_with_mtoon 의 몸통. (is_mtoon_followed 가 false 면 재질 범위 목록은 비어 있다)
+//==============================================================================
+fn read_mesh_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOptions>, color_space: Option<ColorSpace>, read_options: Option<&ToonGlbReadOptions>, is_mtoon_followed: bool) -> Result<MtoonMeshArrays, String> {
 	let vertex_color_space = color_space.unwrap_or_else(read_engine_color_space);
 	let vertex_color_usage = read_options.map(|read_options| read_options.read_vertex_color_usage()).unwrap_or_default();
 	let is_material_followed = read_options.is_some_and(|read_options| read_options.is_material_followed);
-	let chunks = read_glb_chunks(bytes)?;
+	let mut chunks = read_glb_chunks(bytes)?;
+	let mut mtoon_read = if is_mtoon_followed { Some(prepare_mtoon_read(&mut chunks, outline_options)) } else { None };
 	let mut builder = MeshBuilder::new();
 	let is_outline_rebuilt = outline_options.is_some();
 	let node_names = read_node_names(&chunks);
@@ -1952,13 +2090,15 @@ pub fn read_glb_arrays_with_options(bytes: &[u8], outline_options: Option<&ToonO
 	visit_mesh_nodes(&chunks, &mut |node: &Value, matrix: &Matrix4, part_node: &Value| {
 		let body_start = builder.get_index_count();
 		for primitive in read_primitives(&chunks, node).iter() {
-			add_primitive(&mut builder, &chunks, node, primitive, matrix, is_outline_rebuilt, part_node, vertex_color_space, vertex_color_usage, is_material_followed)?;
+			add_primitive(&mut builder, &chunks, node, primitive, matrix, is_outline_rebuilt, part_node, vertex_color_space, vertex_color_usage, is_material_followed, &mut mtoon_read)?;
 		}
 		if !is_outline_rebuilt {
 			return Ok(());
 		}
 		if let Some(outline_width) = read_rebuilt_outline_width(part_node, &node_names, options) {
-			add_rebuilt_outline(&mut builder, &chunks, node, matrix, outline_width, options.outline_width_from_vertex_color, shell_read_options)?;
+			let unfollowed_primitives = if is_mtoon_followed { Some(read_unfollowed_primitives(&chunks, node)) } else { None };
+			let node_shell_options = ShellReadOptions { primitives: unfollowed_primitives.as_deref(), ..shell_read_options };
+			add_rebuilt_outline(&mut builder, &chunks, node, matrix, outline_width, options.outline_width_from_vertex_color, node_shell_options)?;
 		}
 		let node_name = read_node_name(part_node);
 		if options.inner_parts.contains(&node_name) {
@@ -1986,7 +2126,7 @@ pub fn read_glb_arrays_with_options(bytes: &[u8], outline_options: Option<&ToonO
 	arrays.skeleton = read_skeleton(&chunks)?;
 	arrays.inner_outline_ranges = inner_outline_ranges;
 	arrays.inner_body_ranges = if inner_nodes.is_empty() { Vec::new() } else { inner_body_ranges };
-	Ok(arrays)
+	Ok(MtoonMeshArrays { arrays, material_ranges: mtoon_read.map(|mtoon_read| mtoon_read.material_ranges).unwrap_or_default() })
 }
 
 //==============================================================================
@@ -2030,13 +2170,53 @@ pub fn read_glb_node_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOp
 /// ```
 //==============================================================================
 pub fn read_glb_node_arrays_with_options(bytes: &[u8], outline_options: Option<&ToonOutlineOptions>, color_space: Option<ColorSpace>, read_options: Option<&ToonGlbReadOptions>) -> Result<HashMap<String, ToonPartArrays>, String> {
+	Ok(read_part_arrays(bytes, outline_options, color_space, read_options, false)?.into_iter().map(|(part_name, part)| (part_name, part.part_arrays)).collect())
+}
+
+//==============================================================================
+/// VRM 의 툰 재질을 따라 읽는 read_glb_node_arrays. (원본 읽기 꼴의 isMtoonFollowed, 옮기는 꼴은 read_glb_arrays_with_mtoon 과 같음)
+///
+/// # 인자
+/// - `bytes`: GLB 파일 전체. (read_glb_arrays 와 같음)
+/// - `outline_options`: 바깥선 껍데기를 새로 지을 설정. (read_glb_arrays 와 같음, width 가 0 이면 MToon 의 껍데기도 짓지 않는다)
+/// - `color_space`: 꼭짓점 색의 색 공간. (read_glb_arrays 와 같음, None 이면 엔진의 색 공간)
+/// - `read_options`: 읽기 꼴. (None 이면 기본 꼴, is_material_followed 는 늘 켠 것으로 본다)
+///
+/// # 돌려줌
+/// 노드 이름마다 부품의 배열과 재질 범위. GLB 가 아니거나 덩어리가 잘렸거나 모자라거나 JSON 을 읽지 못하면 Err(까닭 글).
+///
+/// # 예제
+/// 부품마다 툰 재질의 이름 모으기
+/// ```rust
+/// use vanilla::read_glb_node_arrays_with_mtoon;
+///
+/// fn read_toon_material_names(bytes: &[u8], part_name: &str) -> Result<Vec<String>, String> {
+/// 	let part_table = read_glb_node_arrays_with_mtoon(bytes, None, None, None)?;
+/// 	let material_ranges = part_table.get(part_name).map(|part| part.material_ranges.as_slice()).unwrap_or_default();
+/// 	Ok(material_ranges.iter().filter(|range| range.mtoon.is_some()).map(|range| range.material_range.name.clone()).collect())
+/// }
+///
+/// assert!(read_toon_material_names(&[], "body").is_err());
+/// ```
+//==============================================================================
+pub fn read_glb_node_arrays_with_mtoon(bytes: &[u8], outline_options: Option<&ToonOutlineOptions>, color_space: Option<ColorSpace>, read_options: Option<&ToonGlbReadOptions>) -> Result<HashMap<String, MtoonPartArrays>, String> {
+	let followed_options = ToonGlbReadOptions { is_material_followed: true, ..read_options.copied().unwrap_or_default() };
+	read_part_arrays(bytes, outline_options, color_space, Some(&followed_options), true)
+}
+
+//==============================================================================
+/// read_glb_node_arrays_with_options 와 read_glb_node_arrays_with_mtoon 의 몸통. (is_mtoon_followed 가 false 면 재질 범위 목록은 비어 있다)
+//==============================================================================
+fn read_part_arrays(bytes: &[u8], outline_options: Option<&ToonOutlineOptions>, color_space: Option<ColorSpace>, read_options: Option<&ToonGlbReadOptions>, is_mtoon_followed: bool) -> Result<HashMap<String, MtoonPartArrays>, String> {
 	let vertex_color_space = color_space.unwrap_or_else(read_engine_color_space);
 	let vertex_color_usage = read_options.map(|read_options| read_options.read_vertex_color_usage()).unwrap_or_default();
 	let is_material_followed = read_options.is_some_and(|read_options| read_options.is_material_followed);
-	let chunks = read_glb_chunks(bytes)?;
+	let mut chunks = read_glb_chunks(bytes)?;
+	let mut mtoon_read = if is_mtoon_followed { Some(prepare_mtoon_read(&mut chunks, outline_options)) } else { None };
 	let mut builders: HashMap<String, MeshBuilder> = HashMap::new();
 	let mut part_extras: HashMap<String, Value> = HashMap::new();
 	let mut part_alphas: HashMap<String, f64> = HashMap::new();
+	let mut part_material_ranges: HashMap<String, Vec<MtoonMaterialRange>> = HashMap::new();
 	let is_outline_rebuilt = outline_options.is_some();
 	let node_names = read_node_names(&chunks);
 	visit_mesh_nodes(&chunks, &mut |node: &Value, matrix: &Matrix4, part_node: &Value| {
@@ -2047,7 +2227,7 @@ pub fn read_glb_node_arrays_with_options(bytes: &[u8], outline_options: Option<&
 			part_extras.insert(part_name.clone(), part_node["extras"].clone());
 		}
 		for primitive in read_primitives(&chunks, node).iter() {
-			add_primitive(builder, &chunks, node, primitive, matrix, is_outline_rebuilt, part_node, vertex_color_space, vertex_color_usage, is_material_followed)?;
+			add_primitive(builder, &chunks, node, primitive, matrix, is_outline_rebuilt, part_node, vertex_color_space, vertex_color_usage, is_material_followed, &mut mtoon_read)?;
 			let material = read_material(&chunks, primitive);
 			if material["alphaMode"].as_str() == Some("BLEND") {
 				let base_color = read_float_array(&material["pbrMetallicRoughness"]["baseColorFactor"], [1.0; 4]);
@@ -2055,9 +2235,14 @@ pub fn read_glb_node_arrays_with_options(bytes: &[u8], outline_options: Option<&
 				part_alphas.insert(part_name.clone(), previous_alpha.min(base_color[3]));
 			}
 		}
+		if let Some(mtoon_read) = mtoon_read.as_mut() {
+			part_material_ranges.entry(part_name).or_default().append(&mut mtoon_read.material_ranges);
+		}
 		if let Some(outline_options) = outline_options {
 			if let Some(outline_width) = read_rebuilt_outline_width(part_node, &node_names, outline_options) {
-				add_rebuilt_outline(builder, &chunks, node, matrix, outline_width, outline_options.outline_width_from_vertex_color, ShellReadOptions::from_outline_options(outline_options, vertex_color_space, is_material_followed))?;
+				let unfollowed_primitives = if is_mtoon_followed { Some(read_unfollowed_primitives(&chunks, node)) } else { None };
+				let node_shell_options = ShellReadOptions { primitives: unfollowed_primitives.as_deref(), ..ShellReadOptions::from_outline_options(outline_options, vertex_color_space, is_material_followed) };
+				add_rebuilt_outline(builder, &chunks, node, matrix, outline_width, outline_options.outline_width_from_vertex_color, node_shell_options)?;
 			}
 		}
 		Ok(())
@@ -2066,7 +2251,8 @@ pub fn read_glb_node_arrays_with_options(bytes: &[u8], outline_options: Option<&
 	for (part_name, builder) in builders.into_iter() {
 		let extras = part_extras.remove(&part_name).unwrap_or_else(|| Value::Object(serde_json::Map::new()));
 		let alpha = part_alphas.get(&part_name).copied().unwrap_or(1.0);
-		part_arrays.insert(part_name, ToonPartArrays { arrays: builder.read_arrays(), extras, alpha });
+		let material_ranges = part_material_ranges.remove(&part_name).unwrap_or_default();
+		part_arrays.insert(part_name, MtoonPartArrays { part_arrays: ToonPartArrays { arrays: builder.read_arrays(), extras, alpha }, material_ranges });
 	}
 	Ok(part_arrays)
 }

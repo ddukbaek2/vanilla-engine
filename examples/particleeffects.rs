@@ -5,6 +5,7 @@
 // - 색종이, 폭발, 불꽃놀이, 번개, 화산은 일정 간격으로 자동 분출하고, 마법 궤적, 은하, 군집은 매 틱 노드나 끌개를 움직인다.
 // - 실행: cargo run --release --example particleeffects
 //   처음 모드 고르기: VANILLA_EXAMPLE_MODE=galaxy cargo run --release --example particleeffects
+//   모드 둘러보기: VANILLA_EXAMPLE_TOUR=60 이면 60 프레임마다 다음 모드로 넘어간다. (배포할 셰이더를 적을 때 모두 지나가게, tools/bakedemoshaders.sh)
 //   화면 저장: VANILLA_CAPTURE_PATH=shots/particleeffects.png VANILLA_CAPTURE_FRAMES=150 VANILLA_CAPTURE_EXIT=1
 //==============================================================================
 
@@ -384,6 +385,9 @@ struct ParticleEffectsScene {
 	average_delta: f64,
 	// 단추 눌림은 여기로 알린다. (선택한 모드, 복사 눌림)
 	requested_mode: Rc<Cell<Option<usize>>>,
+	// 둘러보기: 이만큼의 프레임마다 다음 모드로. (환경 변수 VANILLA_EXAMPLE_TOUR, 없으면 넘기지 않는다)
+	tour_interval: Option<u64>,
+	tour_frame: u64,
 	is_copy_requested: Rc<Cell<bool>>,
 }
 
@@ -418,6 +422,8 @@ impl ParticleEffectsScene {
 			elapsed_seconds: 0.0,
 			average_delta: 0.0,
 			requested_mode: Rc::new(Cell::new(None)),
+			tour_interval: std::env::var("VANILLA_EXAMPLE_TOUR").ok().and_then(|text| text.parse::<u64>().ok()).filter(|interval| *interval > 0),
+			tour_frame: 0,
 			is_copy_requested: Rc::new(Cell::new(false)),
 		}
 	}
@@ -1477,6 +1483,12 @@ impl Scene for ParticleEffectsScene {
 		if let Some(requested_index) = self.requested_mode.replace(None) {
 			self.select_mode(requested_index);
 		}
+		if let Some(tour_interval) = self.tour_interval {
+			self.tour_frame += 1;
+			if self.tour_frame % tour_interval == 0 {
+				self.select_mode((self.mode_index + 1) % MODE_DEFINITIONS.len());
+			}
+		}
 		self.run_automation(time_delta);
 		self.scene_base.get_node_tree_mut().tick(engine, time_delta);
 		self.update_overlay(engine, time_delta);
@@ -1495,6 +1507,7 @@ impl Scene for ParticleEffectsScene {
 // 시작.
 //==============================================================================
 fn main() {
+	vanilla_nativegraphics::install();
 	let mut engine_configuration = EngineConfiguration::new();
 	engine_configuration.title = String::from("파티클 이펙트 (바닐라엔진)");
 	engine_configuration.auto_resize_on_window_resize = true;

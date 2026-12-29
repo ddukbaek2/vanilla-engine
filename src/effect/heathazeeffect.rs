@@ -10,11 +10,12 @@
 //!     컴포넌트가 버려질 때(Drop, 노드를 지우거나 씬을 내릴 때)도 스스로 지운다. (ScreenEffect 와 같다)
 //!   - 줄이 한 번에 그릴 수 있는 정점 수(Graphic 한도)를 넘으면 나눠 그린다. 원본은 배열을 늘려 한 번에 그린다.
 //==============================================================================
-use crate::core::glcontext::GlContext;
+use crate::core::glcontext::{GlContext, ReadSource};
 use crate::base::rect::Rect;
 use crate::base::vector2::Vector2;
 use crate::core::component::{Component, ComponentBase};
 use crate::core::graphic::{GlTexture, Graphic, PARTICLE_FLOATS_PER_VERTEX};
+use crate::core::graphicsdevice::{MipmapFilter, SamplerDescriptor, TextureDescriptor, TextureFormat, TextureRegion, TextureUsage, WrapMode};
 use crate::effect::particlesystem::draw_colored_quads_in_chunks;
 use crate::core::node::nodetree::ComponentContext;
 use crate::core::node::worldnode::NodeTransform;
@@ -56,7 +57,9 @@ pub struct HeatHazeEffect {
 	capture_texture_width: i32,
 	capture_texture_height: i32,
 	/// 떠 온 텍스처를 만든 컨텍스트의 약한 손잡이. (destroy 와 Drop 이 쓴다)
-	gl_context: Weak<glow::Context>,
+	gl_context: Weak<GlContext>,
+	/// 텍스처를 만든 때까지 컨텍스트를 잃은 수. (달라졌으면 텍스처가 사라진 것이라 새로 만든다)
+	context_loss_count: u32,
 }
 
 #[crate::reflect]
@@ -78,6 +81,7 @@ impl HeatHazeEffect {
 			capture_texture_width: 0,
 			capture_texture_height: 0,
 			gl_context: Weak::new(),
+			context_loss_count: 0,
 		}
 	}
 
@@ -175,9 +179,7 @@ impl HeatHazeEffect {
 	pub fn destroy(&mut self) {
 		if let Some(capture_texture) = self.capture_texture.take() {
 			if let Some(gl) = self.gl_context.upgrade() {
-				unsafe {
-					crate::core::glstatecache::delete_texture(&gl, capture_texture);
-				}
+				gl.delete_device_texture(capture_texture);
 			}
 		}
 		self.capture_texture_width = 0;
@@ -188,32 +190,31 @@ impl HeatHazeEffect {
 	/// 떠 올 텍스처 준비. (크기가 바뀌면 다시 잡는다. 실패하면 None)
 	//==============================================================================
 	fn ensure_capture_texture(&mut self, gl: &GlContext, width: i32, height: i32) -> Option<GlTexture> {
+		let context_loss_count = crate::core::glcontext::read_context_loss().1;
+		if self.context_loss_count != context_loss_count {
+			self.context_loss_count = context_loss_count;
+			self.capture_texture = None;
+		}
 		if let Some(capture_texture) = self.capture_texture {
 			if self.capture_texture_width == width && self.capture_texture_height == height {
 				return Some(capture_texture);
 			}
-			unsafe {
-				crate::core::glstatecache::delete_texture(gl, capture_texture);
-			}
+			gl.delete_device_texture(capture_texture);
 			self.capture_texture = None;
 		}
-		let capture_texture = unsafe {
-			let capture_texture = match crate::core::glstatecache::create_texture(gl) {
-				Ok(capture_texture) => {
-					capture_texture
-				}
-				Err(error) => {
-					eprintln!("HeatHazeEffect: {}", error);
-					return None;
-				}
-			};
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(capture_texture));
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGB8 as i32, width, height, 0, glow::RGB, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			capture_texture
+		let sampler = SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge);
+		let descriptor = TextureDescriptor {
+			usage: TextureUsage { is_sampled: true, is_render_target: false, is_copied: true, is_mipmap_generated: false },
+			..TextureDescriptor::new_plane("HeatHaze", TextureFormat::Rgb8Unorm, [width as u32, height as u32], sampler)
+		};
+		let capture_texture = match gl.create_device_texture(&descriptor) {
+			Ok(capture_texture) => {
+				capture_texture
+			}
+			Err(error) => {
+				eprintln!("HeatHazeEffect: {}", error);
+				return None;
+			}
 		};
 		self.capture_texture = Some(capture_texture);
 		self.capture_texture_width = width;
@@ -332,7 +333,7 @@ impl Component for HeatHazeEffect {
 			return;
 		}
 
-		// 떠 오기. (GL 은 아래가 0 이라 텍스처 0 줄이 영역 아래쪽이다)
+		// 떠 오기. (GL 은 아래가 0 이라 텍스처 0 줄이 영역 아래쪽이다, 지금 그리는 판이 읽기에도 묶여 있다. 판을 말하면 상태 캐시가 읽기 묶음을 모르는 첫 프레임에 한 번 더 묶는다)
 		let capture_texture = match self.ensure_capture_texture(graphic.get_tracked_gl(), region_width, region_height) {
 			Some(capture_texture) => {
 				capture_texture
@@ -344,8 +345,7 @@ impl Component for HeatHazeEffect {
 		unsafe {
 			let gl = graphic.get_tracked_gl();
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(capture_texture));
-			gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, region_x, buffer_height - region_bottom, region_width, region_height);
+			gl.copy_device_target_to_texture(ReadSource::Current, [region_x, buffer_height - region_bottom], capture_texture, &TextureRegion { level: 0, layer: 0, origin: [0, 0], size: [region_width as u32, region_height as u32] });
 		}
 
 		// 줄마다 쿼드. (x, y, u, v, r, g, b, a)
@@ -414,16 +414,16 @@ mod tests {
 		let gl = fake_gl::create_context();
 		crate::core::imagetexturecache::register_pixel_read_context(&gl);
 		let mut heat_haze_effect = HeatHazeEffect::new();
-		assert!(heat_haze_effect.ensure_capture_texture(GlContext::from_context(&gl), 32, 16).is_some());
-		assert!(heat_haze_effect.ensure_capture_texture(GlContext::from_context(&gl), 64, 16).is_some());
+		assert!(heat_haze_effect.ensure_capture_texture(&gl, 32, 16).is_some());
+		assert!(heat_haze_effect.ensure_capture_texture(&gl, 64, 16).is_some());
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Texture), 1);
 		heat_haze_effect.destroy();
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Texture), 0);
-		assert!(heat_haze_effect.ensure_capture_texture(GlContext::from_context(&gl), 32, 16).is_some());
+		assert!(heat_haze_effect.ensure_capture_texture(&gl, 32, 16).is_some());
 		drop(heat_haze_effect);
 		assert_eq!(fake_gl::get_live_count(FakeGlObject::Texture), 0);
 		let mut orphan_effect = HeatHazeEffect::new();
-		assert!(orphan_effect.ensure_capture_texture(GlContext::from_context(&gl), 8, 8).is_some());
+		assert!(orphan_effect.ensure_capture_texture(&gl, 8, 8).is_some());
 		drop(gl);
 		drop(orphan_effect);
 	}

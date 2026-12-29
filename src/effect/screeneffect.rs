@@ -21,18 +21,18 @@
 //!     그때 GL 컨텍스트의 약한 손잡이를 쥐어, destroy() 는 원본처럼 인자 없이 풀고, 버려질 때(Drop, 씬을 내릴 때)도 스스로 푼다.
 //!   - 효과는 문자열 대신 ScreenEffectType 열거형이다. (원본 문자열 이름은 get_name / from_name)
 //==============================================================================
-use crate::core::glcontext::GlContext;
+use crate::core::glcontext::{GlContext, ReadSource};
 use crate::animation::timeline::TimelineValue;
 use crate::base::color::Color;
 use crate::core::fullscreenpass::FullscreenPass;
 use crate::core::graphic::{GlTexture, Graphic};
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, SurfaceDescriptor, SurfaceHandle, TextureDescriptor, TextureFormat, TextureRegion, TextureUsage, WrapMode};
 use crate::core::gluniform::GlUniformF64;
 use std::collections::HashMap;
 use std::rc::Weak;
 
 /// GL 객체 타입. (데스크탑은 glow::Native*, 웹은 WebGL 객체)
 type GlFramebuffer = <glow::Context as glow::HasContext>::Framebuffer;
-type GlRenderbuffer = <glow::Context as glow::HasContext>::Renderbuffer;
 
 //==============================================================================
 /// 화면 효과 종류. (선언 차례가 적용 차례다)
@@ -1025,7 +1025,7 @@ pub struct ScreenEffectRegion {
 struct RenderTarget {
 	framebuffer: GlFramebuffer,
 	texture: GlTexture,
-	stencil_renderbuffer: Option<GlRenderbuffer>,
+	stencil_renderbuffer: Option<SurfaceHandle>,
 	width: i32,
 	height: i32,
 }
@@ -1103,21 +1103,12 @@ fn create_pass_step(pass_name: &'static str, effect_state: Option<&ScreenEffectS
 /// 색 텍스처 생성. (RGBA8, 화면 사본은 RGB8: 기본 프레임버퍼(알파 없음)에서 copyTexSubImage2D 로 떠 오려면 성분이 같아야 한다)
 //==============================================================================
 fn create_color_texture(gl: &GlContext, width: i32, height: i32, is_opaque: bool) -> Result<GlTexture, String> {
-	unsafe {
-		let texture = crate::core::glstatecache::create_texture(gl)?;
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-		if is_opaque {
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGB8 as i32, width, height, 0, glow::RGB, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-		}
-		else {
-			gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, width, height, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-		}
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-		Ok(texture)
-	}
+	let format = if is_opaque { TextureFormat::Rgb8Unorm } else { TextureFormat::Rgba8Unorm };
+	let sampler = SamplerDescriptor::new(true, MipmapFilter::None, WrapMode::ClampToEdge);
+	gl.create_device_texture(&TextureDescriptor {
+		usage: TextureUsage { is_sampled: true, is_render_target: true, is_copied: is_opaque, is_mipmap_generated: false },
+		..TextureDescriptor::new_plane("ScreenEffect", format, [width as u32, height as u32], sampler)
+	})
 }
 
 //==============================================================================
@@ -1125,44 +1116,38 @@ fn create_color_texture(gl: &GlContext, width: i32, height: i32, is_opaque: bool
 //==============================================================================
 fn create_render_target(gl: &GlContext, width: i32, height: i32, use_stencil: bool, is_opaque: bool) -> Result<RenderTarget, String> {
 	let texture = create_color_texture(gl, width, height, is_opaque)?;
-	unsafe {
-		let framebuffer = match crate::core::glstatecache::create_framebuffer(gl) {
-			Ok(framebuffer) => {
-				framebuffer
+	let mut stencil_renderbuffer = None;
+	if use_stencil {
+		match gl.create_device_surface(&SurfaceDescriptor { label: "ScreenEffectStencil", format: TextureFormat::Depth24Stencil8, size: [width as u32, height as u32], sample_count: 1 }) {
+			Ok(surface) => {
+				stencil_renderbuffer = Some(surface);
 			}
 			Err(error) => {
-				crate::core::glstatecache::delete_texture(gl, texture);
+				gl.delete_device_texture(texture);
 				return Err(error);
 			}
-		};
-		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
-		gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
-		let mut stencil_renderbuffer = None;
-		if use_stencil {
-			let renderbuffer = match gl.create_renderbuffer() {
-				Ok(renderbuffer) => {
-					renderbuffer
-				}
-				Err(error) => {
-					crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, None);
-					crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-					crate::core::glstatecache::delete_texture(gl, texture);
-					return Err(error);
-				}
-			};
-			gl.bind_renderbuffer(glow::RENDERBUFFER, Some(renderbuffer));
-			gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH24_STENCIL8, width, height);
-			gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::DEPTH_STENCIL_ATTACHMENT, glow::RENDERBUFFER, Some(renderbuffer));
-			stencil_renderbuffer = Some(renderbuffer);
 		}
-		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, None);
-		Ok(RenderTarget {
-			framebuffer,
-			texture,
-			stencil_renderbuffer,
-			width,
-			height,
-		})
+	}
+	match gl.create_device_render_target(&RenderTargetDescriptor { label: "ScreenEffect", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: stencil_renderbuffer.map(RenderTargetAttachment::Surface), resolve_source: None }) {
+		Ok(framebuffer) => {
+			unsafe {
+				crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, None);
+			}
+			Ok(RenderTarget {
+				framebuffer,
+				texture,
+				stencil_renderbuffer,
+				width,
+				height,
+			})
+		}
+		Err(error) => {
+			gl.delete_device_texture(texture);
+			if let Some(stencil_renderbuffer) = stencil_renderbuffer {
+				gl.delete_device_surface(stencil_renderbuffer);
+			}
+			Err(error)
+		}
 	}
 }
 
@@ -1170,12 +1155,10 @@ fn create_render_target(gl: &GlContext, width: i32, height: i32, use_stencil: bo
 /// 렌더 대상 파괴.
 //==============================================================================
 fn destroy_render_target(gl: &GlContext, render_target: &RenderTarget) {
-	unsafe {
-		crate::core::glstatecache::delete_framebuffer(gl, render_target.framebuffer);
-		crate::core::glstatecache::delete_texture(gl, render_target.texture);
-		if let Some(stencil_renderbuffer) = render_target.stencil_renderbuffer {
-			gl.delete_renderbuffer(stencil_renderbuffer);
-		}
+	gl.delete_device_render_target(render_target.framebuffer);
+	gl.delete_device_texture(render_target.texture);
+	if let Some(stencil_renderbuffer) = render_target.stencil_renderbuffer {
+		gl.delete_device_surface(stencil_renderbuffer);
 	}
 }
 
@@ -1273,7 +1256,9 @@ pub struct ScreenEffect {
 	is_bound: bool,
 	region: Option<ScreenEffectRegion>,
 	/// GL 자원을 만든 컨텍스트의 약한 손잡이. (destroy 와 Drop 이 쓴다)
-	gl_context: Weak<glow::Context>,
+	gl_context: Weak<GlContext>,
+	/// GL 자원을 만든 때까지 컨텍스트를 잃은 수. (달라졌으면 자원이 사라진 것이라 새로 만든다)
+	context_loss_count: u32,
 }
 
 impl ScreenEffect {
@@ -1293,6 +1278,7 @@ impl ScreenEffect {
 			is_bound: false,
 			region: None,
 			gl_context: Weak::new(),
+			context_loss_count: 0,
 		};
 		screen_effect.reset_all();
 		screen_effect
@@ -1422,6 +1408,13 @@ impl ScreenEffect {
 		if let Some(gl_context) = crate::core::imagetexturecache::find_gl_context_handle(gl) {
 			self.gl_context = gl_context;
 		}
+		// 컨텍스트를 잃었다 되살아났으면 앞의 자원은 이미 사라졌다. 잊고 새로 짓는다.
+		let context_loss_count = crate::core::glcontext::read_context_loss().1;
+		if self.context_loss_count != context_loss_count {
+			self.context_loss_count = context_loss_count;
+			self.render_target_set = None;
+			self.pass_table.clear();
+		}
 		if let Err(error) = self.ensure_targets(gl, width, height) {
 			eprintln!("ScreenEffect: render target failed: {}", error);
 			return;
@@ -1497,8 +1490,7 @@ impl ScreenEffect {
 		unsafe {
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, None);
 			crate::core::glstatecache::active_texture(gl, glow::TEXTURE0);
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(render_target_set.scene_target.texture));
-			gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, region_x, gl_region_y, width, height);
+			gl.copy_device_target_to_texture(ReadSource::Target(None), [region_x, gl_region_y], render_target_set.scene_target.texture, &TextureRegion { level: 0, layer: 0, origin: [0, 0], size: [width as u32, height as u32] });
 			crate::core::glstatecache::disable(gl, glow::BLEND);
 			crate::core::glstatecache::disable(gl, glow::STENCIL_TEST);
 		}
@@ -1610,7 +1602,7 @@ impl ScreenEffect {
 		unsafe {
 			crate::core::glstatecache::disable(gl, glow::SCISSOR_TEST);
 			crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, None);
-			crate::core::glstatecache::bind_vertex_array(gl, None);
+			gl.set_device_vertex_input(None);
 		}
 		graphic.restore_render_state();
 	}
@@ -1676,7 +1668,7 @@ impl ScreenEffect {
 		}
 		let effect_body = find_effect_body(pass_name).unwrap_or("");
 		let fragment_shader_source = format!("{}{}{}", FRAGMENTSHADER_HEADER, effect_body, FRAGMENTSHADER_FOOTER);
-		let pass = match FullscreenPass::new(gl, &fragment_shader_source) {
+		let pass = match FullscreenPass::create_named(gl, &format!("ScreenEffect/{}", pass_name), &fragment_shader_source) {
 			Ok(pass) => {
 				Some(pass)
 			}
@@ -1925,10 +1917,10 @@ impl ScreenEffect {
 			}
 		};
 		if let Some(render_target_set) = render_target_set {
-			destroy_render_target_set(GlContext::from_context(&gl), &render_target_set);
+			destroy_render_target_set(&gl, &render_target_set);
 		}
 		for pass in pass_list {
-			pass.destroy(GlContext::from_context(&gl));
+			pass.destroy(&gl);
 		}
 	}
 }
@@ -1981,22 +1973,23 @@ mod tests {
 			[FakeGlObject::Texture, FakeGlObject::Framebuffer, FakeGlObject::Program, FakeGlObject::VertexArray].iter().map(|object| fake_gl::get_live_count(*object)).sum()
 		};
 		let mut screen_effect = ScreenEffect::new();
-		screen_effect.gl_context = crate::core::imagetexturecache::find_gl_context_handle(GlContext::from_context(&gl)).expect("handle");
-		screen_effect.ensure_targets(GlContext::from_context(&gl), 64, 32).expect("targets");
-		screen_effect.ensure_pass(GlContext::from_context(&gl), "copy");
+		screen_effect.gl_context = crate::core::imagetexturecache::find_gl_context_handle(&gl).expect("handle");
+		screen_effect.ensure_targets(&gl, 64, 32).expect("targets");
+		screen_effect.ensure_pass(&gl, "copy");
 		assert_eq!(live_object_count(), 12);
 		screen_effect.destroy();
 		assert_eq!(live_object_count(), 0);
-		screen_effect.ensure_targets(GlContext::from_context(&gl), 64, 32).expect("targets");
-		screen_effect.ensure_pass(GlContext::from_context(&gl), "vignette");
+		screen_effect.ensure_targets(&gl, 64, 32).expect("targets");
+		screen_effect.ensure_pass(&gl, "vignette");
 		drop(screen_effect);
 		assert_eq!(live_object_count(), 0);
 		let mut failing_effect = ScreenEffect::new();
-		fake_gl::fail_after(FakeGlObject::Framebuffer, 3);
-		assert!(failing_effect.ensure_targets(GlContext::from_context(&gl), 64, 32).is_err());
+		// 판마다 프레임버퍼를 둘 짓는다. (막 지은 텍스처를 비우고 지우는 임시 판, 제 판)
+		fake_gl::fail_after(FakeGlObject::Framebuffer, 7);
+		assert!(failing_effect.ensure_targets(&gl, 64, 32).is_err());
 		assert_eq!(live_object_count(), 0);
-		fake_gl::fail_after(FakeGlObject::Framebuffer, 5);
-		failing_effect.ensure_targets(GlContext::from_context(&gl), 64, 32).expect("targets");
+		fake_gl::fail_after(FakeGlObject::Framebuffer, 10);
+		failing_effect.ensure_targets(&gl, 64, 32).expect("targets");
 		assert_eq!(live_object_count(), 10);
 	}
 

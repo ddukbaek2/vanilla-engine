@@ -47,6 +47,7 @@
 //! ```
 //==============================================================================
 use crate::core::gamepadmanager::Gamepad;
+use crate::core::graphicsdevice::GraphicsDevice;
 use crate::core::inputmanager::MouseButton;
 use crate::platform::audio::mixer::MixerRenderer;
 use crate::platform::LocalTime;
@@ -130,7 +131,9 @@ pub trait ExternalPlatform {
 
 	//==============================================================================
 	/// 화면 만들기. (Engine::new 가 부른다. 실패하면 Engine::run 이 한 번 더 부르고, 그때도 실패하면 run 이 그 까닭으로 끝난다)
-	/// - 돌아왔을 때 그리기 컨텍스트가 이 스레드에 걸려 있어야 한다.
+	/// - PlatformGraphicSource::Device 로 준 장치를 잃으면(DeviceError::DeviceLost) 엔진이 그 장치를 버리고 이 함수를 다시 부른다. 같은 화면에 새 장치를 지어 준다. 아직 지을 수 없으면 Err 를 주고, 엔진이 1 초마다 다시 부른다.
+	///   게임은 웹에서처럼 GraphicContextEvent::Lost 와 Restored 를 듣는다. 2 분 남짓 되지 않으면 run 이 그 까닭으로 끝난다.
+	/// - OpenGL 이면 돌아왔을 때 그리기 컨텍스트가 이 스레드에 걸려 있어야 한다. OpenGL 이 없는 기기는 PlatformGraphicSource::Device 로 제 장치를 준다.
 	/// - 엔진은 0 번 프레임버퍼가 화면이라고 보고 그린다. (깊이 24 비트, 스텐실 8 비트) 그렇지 않은 기기는 함수 주소를 줄 때
 	///   glBindFramebuffer, glGetIntegerv, glGetFramebufferAttachmentParameteriv 를 감싸 0 번을 자기 프레임버퍼로 돌린다. (tests/externalplatform.rs 가 그렇게 한다)
 	///
@@ -160,6 +163,7 @@ pub trait ExternalPlatform {
 
 	//==============================================================================
 	/// 다 그린 화면 넘기기. (수직 동기는 여기서 기다린다)
+	/// - PlatformGraphicSource::Device 를 준 플랫폼은 장치가 GraphicsDevice::end_frame 에서 이미 넘겼다. 그래도 프레임마다 불리니, 할 일이 없으면 Ok 를 돌려준다.
 	///
 	/// # 돌려줌
 	/// 넘겼으면 Ok. 실패하면 Err(까닭 글)이고, 엔진은 기록만 남기고 다음 프레임을 그린다.
@@ -336,11 +340,26 @@ pub struct PlatformScreenRequest {
 /// let graphic_source = PlatformGraphicSource::OpenGl(Box::new(find_function));
 /// assert!(matches!(graphic_source, PlatformGraphicSource::OpenGl(_)));
 /// ```
+///
+/// OpenGL 이 없는 기기에서 제 그래픽 장치 넘기기
+/// ```rust
+/// use vanilla::graphicsdevice::{GraphicsDevice, NullDevice};
+/// use vanilla::PlatformGraphicSource;
+///
+/// let device: Box<dyn GraphicsDevice> = Box::new(NullDevice::new(4));
+/// let graphic_source = PlatformGraphicSource::Device(device);
+/// assert!(matches!(graphic_source, PlatformGraphicSource::Device(device) if device.get_name() == "null"));
+/// ```
 //==============================================================================
 #[non_exhaustive]
 pub enum PlatformGraphicSource {
 	/// OpenGL 3.3 코어. 함수 이름을 주면 주소를 돌려준다. (없는 함수는 널, 엔진이 그래픽을 지을 때 한 번만 묻는다)
 	OpenGl(Box<dyn FnMut(&CStr) -> *const c_void>),
+	/// 플랫폼이 지은 그래픽 장치. (OpenGL 이 없는 기기, 화면 판을 이미 붙여 둔 것)
+	/// - 화면의 크기는 read_screen_state 가 준 것을 begin_frame 이 프레임마다 받는다. 크기가 바뀌었으면 장치가 화면 판을 다시 짓는다.
+	/// - 화면은 장치가 end_frame 에서 넘긴다. 그 뒤에 present_screen 도 그대로 불리므로, 넘길 것이 없으면 Ok 만 돌려준다.
+	/// - 장치를 잃으면(DeviceError::DeviceLost) 엔진이 이 장치를 버리고 create_screen 을 다시 부른다. 장치를 버리면 화면 판이 떨어져, 새 장치가 같은 화면에 붙을 수 있어야 한다.
+	Device(Box<dyn GraphicsDevice>),
 }
 
 //==============================================================================

@@ -11,17 +11,24 @@
 #   러너에 깔린 크롬은 기계마다 판이 달랐다. (2026-11-26 인텔 맥 151, 리눅스 157, 윈도우 158) 151 은 decodeAudioData 가 158 과 달라
 #   (AAC 끝 remainder 를 안 자르고 HE-AAC, webm Opus 길이와 5.1 Opus 채널 차례가 다르다) 기대값이 맞지 않았다. 판은 기대값을 찍은 크롬과 같게 올린다.
 # - 소리: 소리 장치가 없는 기계라 가상 장치를 깐다. (LABSN/sound-ci-helpers: 리눅스 PulseAudio, 윈도우 VB-CABLE, 맥 Background Music)
+# - 창 방식: 모니터의 해상도를 정말로 바꾸는 배타 전체 화면의 시험(tests/exclusivefullscreen.rs). 윈도우는 러너의 화면, 리눅스는 해상도를 여러 개 받는 Xorg dummy 드라이버와 openbox 에서 돌린다.
 # - 웹: wasm32 로 예제를 빌드한다.
 name: 플랫폼 확인
 
 on:
   workflow_dispatch:
+    inputs:
+      work:
+        description: all 은 모두, tests 는 시험까지만 (예제 찍기와 두 엔진 견주기를 하지 않는다), display 는 창 방식만
+        type: choice
+        options: [all, tests, display]
+        default: all
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.work }}
   cancel-in-progress: true
 
 env:
@@ -30,10 +37,13 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
   RUST_BACKTRACE: 1
+  # 이 확인은 OpenGL 로 그린 그림을 본다. (운영체제의 그래픽 API 는 directx.yml 이 본다)
+  VANILLA_GRAPHICS_DEVICE: opengl
 
 jobs:
   desktop:
     name: 데스크탑 ${{ matrix.tag }}
+    if: inputs.work != 'display'
     strategy:
       fail-fast: false
       matrix:
@@ -171,20 +181,28 @@ jobs:
           mkdir -p "$OUT/textdump"
           SCREEN_DUMP_DIRECTORY="$OUT/textdump" cargo test --workspace --no-fail-fast 2>&1 | tee "$OUT/logs/${{ matrix.tag }}_test.log"
 
-      - name: 초안 두 엔진 견주기 (원본의 물리, 애니메이션, 내비게이션 장면이 러스트 comparison.txt 와 같은지, 원본 초안 시험과 3D 자산 캐시 시험)
+      - name: 시험 기록 먼저 올리기 (작업이 끝나기 전에도 받아 볼 수 있다. 강제로 멈춘 작업은 기록이 남지 않는다)
         if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tests-${{ matrix.tag }}
+          path: out/logs/
+          if-no-files-found: ignore
+
+      - name: 초안 두 엔진 견주기 (원본의 물리, 애니메이션, 내비게이션 장면이 러스트 comparison.txt 와 같은지, 원본 초안 시험과 3D 자산 캐시 시험)
+        if: inputs.work != 'tests' && always()
         working-directory: vanilla.js
         shell: bash
         run: |
-          node tools/physics2dcompare.mjs --check ../vanilla-engine/src/experimental/physics2d/comparison.txt
-          node tools/physics3dcompare.mjs --check ../vanilla-engine/src/experimental/physics3d/comparison.txt
+          node tools/physics2dcompare.mjs --check ../vanilla-engine/src/physics2d/comparison.txt
+          node tools/physics3dcompare.mjs --check ../vanilla-engine/src/physics3d/comparison.txt
           node tools/animation3dcompare.mjs --check ../vanilla-engine/src/experimental/animation3d/comparison.txt
-          node tools/navigation3dcompare.mjs --check ../vanilla-engine/src/experimental/navigation3d/comparison.txt
+          node tools/navigation3dcompare.mjs --check ../vanilla-engine/src/navigation3d/comparison.txt
           node tests/run.mjs
           diff -r ../vanilla-engine/src/ui/testdata/uidocument tests/ui/testdata/uidocument
 
       - name: 리눅스 라이브러리 시험이 죽으면 gdb 로 다시 돌려 죽은 스레드 보기
-        if: runner.os == 'Linux' && steps.tests.outcome == 'failure'
+        if: inputs.work != 'tests' && (runner.os == 'Linux' && steps.tests.outcome == 'failure')
         run: |
           test_binary=$(cargo test --lib --no-run --message-format=json 2>/dev/null | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and (.target.kind | index("lib"))) | .executable' | head -n 1)
           echo "시험 실행 파일: $test_binary"
@@ -199,17 +217,17 @@ jobs:
           done
 
       - name: 예제 빌드
-        if: success() || failure()
+        if: inputs.work != 'tests' && (success() || failure())
         run: cargo build --examples
 
       - name: 데스크탑 플랫폼 시험 (시스템 글꼴, 대체 글꼴, 클립보드, 크롬 measureText)
-        if: success() || failure()
+        if: inputs.work != 'tests' && (success() || failure())
         run: |
           node tests/assets/systemfont/chromemeasure.cjs "$OUT/chrome/${{ matrix.tag }}_chrome_measure.json"
           VANILLA_CHROME_MEASURE_PATH="$OUT/chrome/${{ matrix.tag }}_chrome_measure.json" cargo test --test desktopplatform -- --ignored --nocapture --test-threads=1 2>&1 | tee "$OUT/logs/${{ matrix.tag }}_desktopplatform.log"
 
       - name: 예제 찍기
-        if: success() || failure()
+        if: inputs.work != 'tests' && (success() || failure())
         run: |
           tag=${{ matrix.tag }}
           if [ "$RUNNER_OS" = "Linux" ]; then
@@ -218,7 +236,7 @@ jobs:
           node .github/scripts/captureexamples.cjs "$OUT/shots" "$tag"
 
       - name: 웨이랜드 예제 찍기 (weston headless)
-        if: runner.os == 'Linux' && (success() || failure())
+        if: inputs.work != 'tests' && (runner.os == 'Linux' && (success() || failure()))
         run: |
           if [ -z "$XDG_RUNTIME_DIR" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
             export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
@@ -241,7 +259,7 @@ jobs:
           exit $status
 
       - name: 소리와 게임패드 (audiotone, gamepadlist)
-        if: success() || failure()
+        if: inputs.work != 'tests' && (success() || failure())
         run: |
           suffix=""
           if [ "$RUNNER_OS" = "Windows" ]; then
@@ -253,7 +271,7 @@ jobs:
           grep -qF "재생 중 true (0.1초 뒤)" "$OUT/logs/${{ matrix.tag }}_audiotone.log"
 
       - name: 원본 예제 크롬 견주기 (화소 차이)
-        if: success() || failure()
+        if: inputs.work != 'tests' && (success() || failure())
         run: |
           tag=${{ matrix.tag }}
           if [ "$RUNNER_OS" = "Linux" ]; then
@@ -262,7 +280,7 @@ jobs:
           node .github/scripts/chromecompare.cjs ../vanilla.js "$OUT/shots" "$tag"
 
       - name: 글리프 래스터 크롬 견주기 (글자 구역 화소 차이)
-        if: success() || failure()
+        if: inputs.work != 'tests' && (success() || failure())
         run: |
           tag=${{ matrix.tag }}
           if [ "$RUNNER_OS" = "Linux" ]; then
@@ -278,8 +296,70 @@ jobs:
           path: out/
           if-no-files-found: warn
 
+  display:
+    name: 창 방식 ${{ matrix.tag }}
+    if: inputs.work != 'tests'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: linux
+            os: ubuntu-latest
+          - tag: windows
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: vanilla-engine
+    steps:
+      - name: 엔진 받기
+        uses: actions/checkout@v7
+        with:
+          path: vanilla-engine
+
+      - name: 러스트
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 빌드 캐시
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: vanilla-engine
+          cache-on-failure: true
+
+      - name: 리눅스 가상 모니터 (Xorg dummy 드라이버와 창 관리자)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev \
+            libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxrandr2 libxi6 libgl1-mesa-dri libegl1 libegl-mesa0 libglx-mesa0 \
+            xserver-xorg-core xserver-xorg-video-dummy openbox x11-xserver-utils fonts-dejavu-core
+          sudo Xorg :98 -config "$PWD/.github/scripts/dummydisplay.conf" -noreset -ac > /dev/null 2>&1 &
+          sleep 5
+          DISPLAY=:98 openbox > /dev/null 2>&1 &
+          sleep 1
+          echo "DISPLAY=:98" >> "$GITHUB_ENV"
+          echo "WINIT_X11_SCALE_FACTOR=1" >> "$GITHUB_ENV"
+          DISPLAY=:98 xrandr | head -8
+
+      - name: 윈도우 소프트웨어 GL (메사 llvmpipe 의 opengl32.dll 을 시험 실행 파일 옆에 둔다)
+        if: runner.os == 'Windows'
+        run: |
+          temporary_path=$(cygpath -m "$RUNNER_TEMP")
+          curl -sSfL -o "$temporary_path/mesa-llvmpipe.7z" https://github.com/mmozeiko/build-mesa/releases/download/26.2.6/mesa-llvmpipe-x64-26.2.6.7z
+          7z x -y -o"$temporary_path/mesa-llvmpipe" "$temporary_path/mesa-llvmpipe.7z" opengl32.dll > /dev/null
+          cargo test --test exclusivefullscreen --no-run
+          for directory in $(find target/debug -name "exclusivefullscreen*.exe" -exec dirname {} \; | sort -u); do
+            cp "$temporary_path/mesa-llvmpipe/opengl32.dll" "$directory/"
+          done
+
+      - name: 창 방식 시험
+        run: VANILLA_DISPLAY_TEST=1 cargo test --test exclusivefullscreen
+
   web:
     name: 웹 (wasm32 빌드)
+    if: inputs.work != 'display'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     defaults:

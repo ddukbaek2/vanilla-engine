@@ -1,0 +1,43 @@
+[package]
+name = "vanilla-engine-vulkan"
+version = "0.4.5"
+description = "vanilla-engine 의 Vulkan 그래픽 장치. 엔진의 GraphicsDevice 트레이트를 Vulkan 1.1 로 구현한다. 리눅스와 윈도우와 맥(시험용)이 아닌 표적에서는 빈 크레이트다"
+edition = "2021"
+# 저작권자. (LICENSE 의 Copyright 줄과 같다)
+authors = ["vanillapunch"]
+license = "MIT"
+publish = false
+include = ["/src/**/*", "/shaders/*", "/LICENSE"]
+
+[lib]
+name = "vanilla_vulkan"
+
+# 바깥 플랫폼의 cfg. (엔진의 Cargo.toml 과 같다)
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(vanilla_external_platform)'] }
+
+# 로더가 있는 데스크탑에서만 의존이 있다. (다른 표적에서는 빈 크레이트)
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+# 트레이트와 타입, 구운 셰이더 꾸러미. (엔진 라이브러리는 이 크레이트를 모른다. 엔진의 기능은 게임이 고르므로 기본 기능을 켜지 않는다)
+vanilla-engine = { path = "../..", default-features = false }
+# 백엔드들이 같이 쓰는 코드. (뒤에서 짓는 일꾼, 자원의 표, 유니폼, 짓는 차례)
+vanilla-engine-backendshared = { path = "../shared" }
+# Vulkan 의 타입과 함수. (실행 중에 로더를 연다. 링크하지 않으므로 Vulkan 이 없는 기계에서도 실행 파일이 켜진다)
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dev-dependencies]
+# 백엔드들이 같이 쓰는 시험의 장면과 기준 그림.
+vanilla-engine-testscenes = { path = "../testscenes" }
+# 엔진의 예제를 베껴 짓는 것(backends/runexamples.sh)이 쓴다. glow 는 맥에서 견줄 OpenGL 의 상태를 맞추는 데도 쓴다. (엔진이 이미 쓰는 판)
+glow = "0.18"
+serde_json = "1"
+web-time = "1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# 시험이 X11 의 창을 밖에서 만지는 것. (엔진이 이미 쓰는 판이라 더 받는 크레이트가 없다)
+x11-dl = "2.21"
+
+# 창에 내기. (창은 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다)
+[[test]]
+name = "window"
+harness = false

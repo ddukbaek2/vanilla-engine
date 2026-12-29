@@ -7,7 +7,7 @@
 use super::pose3d::Pose3D;
 use super::posemath3d::{multiply_conjugate_quaternion, normalize_quaternion, read_quaternion, slerp_quaternion, write_values};
 use super::skeleton3d::{Skeleton3D, POSE3D_JOINT_VALUE_COUNT};
-use crate::experimental::jsmath::{js_max, js_min};
+use crate::base::jsmath::{js_max, js_min};
 use crate::graphics3d::cubicspline::{sample_cubic_spline, CUBIC_SPLINE_GROUP_COUNT};
 use crate::graphics3d::skinnedmodel::{AnimationChannel, AnimationInterpolation, AnimationPath, SkinnedModel};
 use std::cell::OnceCell;

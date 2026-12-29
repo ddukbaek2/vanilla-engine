@@ -38,8 +38,7 @@ const SCENE_NAME_LIST: [&str; 11] = ["그대로", "전역 알파와 틴트", "�
 /// 창 없는 컨텍스트에 Graphic 을 짓고 64 x 64 판을 묶는다. (못 지으면 None)
 //==============================================================================
 fn create_test_graphic() -> Option<Graphic> {
-	let gl = crate::core::glstatecache::tests::create_surfaceless_context()?;
-	let gl = Rc::try_unwrap(gl).ok()?;
+	let gl = crate::core::glstatecache::tests::create_surfaceless_opengl()?;
 	let mut graphic = Graphic::new(gl, false, crate::core::colorspace::ColorSpace::Gamma).ok()?;
 	unsafe {
 		let gl = graphic.get_gl();

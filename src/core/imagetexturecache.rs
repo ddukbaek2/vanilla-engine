@@ -8,9 +8,11 @@
 //! - 렌더 타깃 그림(Image::is_render_target_image)은 올리지 않고 타깃의 지금 텍스처를 그대로 준다. (아래 줄이 0 행이라 그리는 쪽이 V 를 뒤집는다, 밉맵은 쓰지 않고, 텍스처는 타깃의 것이라 지우지 않는다)
 //! - 압축 그림(Image::is_compressed_image)은 압축 꼴 그대로 파일에 든 밉맵 단계까지 올린다. (밉맵을 짓지 않는다) 기기가 받지 않으면 한 번 알리고 None 이다.
 //==============================================================================
-use crate::core::glcontext::GlContext;
+use crate::core::glcontext::{GlContext, ReadSource};
 use crate::core::graphic::GlTexture;
+use crate::core::graphicsdevice::{MipmapFilter, RenderTargetAttachment, RenderTargetDescriptor, SamplerDescriptor, TextureData, TextureDescriptor, TextureFormat, TextureUsage, WrapMode};
 use crate::core::image::Image;
+use crate::graphics3d::texturequality::read_texture_level_count;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -18,16 +20,24 @@ use std::rc::{Rc, Weak};
 thread_local! {
 	/// 그림 텍스처를 되읽을 GL 컨텍스트. (Graphic 이 만들 때 건다, Graphic 이 사라지면 비어 있다)
 	/// - GL 자원을 든 쪽이 Drop 에서 지울 손잡이로도 쓴다. (find_gl_context_handle)
-	static PIXEL_READ_CONTEXT: RefCell<Weak<glow::Context>> = RefCell::new(Weak::new());
+	static PIXEL_READ_CONTEXT: RefCell<Weak<GlContext>> = RefCell::new(Weak::new());
 }
 
 //==============================================================================
 /// 그림 텍스처를 되읽을 GL 컨텍스트 걸기. (Graphic::new)
 //==============================================================================
-pub(crate) fn register_pixel_read_context(gl: &Rc<glow::Context>) {
+pub(crate) fn register_pixel_read_context(gl: &Rc<GlContext>) {
 	PIXEL_READ_CONTEXT.with(|context_cell| {
 		*context_cell.borrow_mut() = Rc::downgrade(gl);
 	});
+}
+
+//==============================================================================
+/// 지금 Graphic 의 컨텍스트를 잃을 수 있는지. (읽어 들인 그림의 바이트를 남겨 둘지 정한다, Graphic 이 없으면 거짓)
+//==============================================================================
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn can_lose_registered_context() -> bool {
+	PIXEL_READ_CONTEXT.with(|context_cell| context_cell.borrow().upgrade()).is_some_and(|gl| gl.can_lose_context())
 }
 
 //==============================================================================
@@ -38,11 +48,11 @@ pub(crate) fn register_pixel_read_context(gl: &Rc<glow::Context>) {
 /// # 돌려줌
 /// `gl` 이 Graphic 이 건 컨텍스트와 같으면 그 손잡이. 걸린 컨텍스트가 없거나 다른 컨텍스트면 None.
 //==============================================================================
-pub(crate) fn find_gl_context_handle(gl: &GlContext) -> Option<Weak<glow::Context>> {
+pub(crate) fn find_gl_context_handle(gl: &GlContext) -> Option<Weak<GlContext>> {
 	PIXEL_READ_CONTEXT.with(|context_cell| {
 		let context_handle = context_cell.borrow().clone();
 		let registered_gl = context_handle.upgrade()?;
-		if std::ptr::eq(Rc::as_ptr(&registered_gl), gl.get_glow_context_unchecked()) {
+		if std::ptr::eq(Rc::as_ptr(&registered_gl), gl) {
 			Some(context_handle)
 		}
 		else {
@@ -57,58 +67,39 @@ pub(crate) fn find_gl_context_handle(gl: &GlContext) -> Option<Weak<glow::Contex
 //==============================================================================
 pub(crate) fn read_texture_pixels(gl: &GlContext, texture: GlTexture, width: u32, height: u32) -> Option<Vec<u8>> {
 	let mut pixels = vec![0u8; width as usize * height as usize * 4];
+	let previous_framebuffer = crate::core::graphic::read_framebuffer_binding(gl);
+	let framebuffer = gl.create_device_render_target(&RenderTargetDescriptor { label: "TextureRead", colors: &[Some(RenderTargetAttachment::new_plane(texture))], depth_stencil: None, resolve_source: None }).ok()?;
+	let is_complete = gl.check_device_render_target(framebuffer).is_ok();
+	let mut is_read = false;
 	unsafe {
-		let previous_framebuffer = crate::core::graphic::read_framebuffer_binding(gl);
-		let framebuffer = crate::core::glstatecache::create_framebuffer(gl).ok()?;
-		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, Some(framebuffer));
-		gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(texture), 0);
-		let is_complete = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
 		if is_complete {
+			crate::core::glstatecache::bind_framebuffer(gl, glow::READ_FRAMEBUFFER, Some(framebuffer));
 			crate::core::glstatecache::pixel_store_i32(gl, glow::PACK_ALIGNMENT, 1);
-			gl.read_pixels(0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
+			is_read = gl.read_device_target(ReadSource::Target(Some(framebuffer)), 0, [0, 0, width as i32, height as i32], TextureFormat::Rgba8Unorm, &mut pixels).is_ok();
 		}
 		crate::core::glstatecache::bind_framebuffer(gl, glow::FRAMEBUFFER, previous_framebuffer);
-		crate::core::glstatecache::delete_framebuffer(gl, framebuffer);
-		if !is_complete {
-			return None;
-		}
 	}
-	Some(pixels)
+	gl.delete_device_render_target(framebuffer);
+	is_read.then_some(pixels)
 }
 
 //==============================================================================
 /// GPU 에 올리며 놓은 그림의 CPU 픽셀을 그림이 기억한 텍스처에서 되읽어 되돌린다. (픽셀이 있으면 그대로 true)
+/// - 컨텍스트를 잃어 텍스처가 사라졌으면 그림이 기억한 곳(파일, 바이트, 남긴 픽셀)에서 다시 얻는다. (Image::reload_pixels)
 /// - 올린 적이 없거나, Graphic 이 없거나, 읽지 못하면 false. 되돌린 픽셀은 그림이 계속 든다. (다음에 또 되읽지 않는다)
 //==============================================================================
 pub(crate) fn restore_image_pixels_from_texture(image: &Image) -> bool {
 	if image.has_pixels() {
 		return true;
 	}
-	let texture = match image.get_uploaded_texture() {
-		Some(texture) => {
-			texture
-		}
-		None => {
-			return false;
-		}
-	};
-	let gl = match PIXEL_READ_CONTEXT.with(|context_cell| context_cell.borrow().upgrade()) {
-		Some(gl) => {
-			gl
-		}
-		None => {
-			return false;
-		}
-	};
-	match read_texture_pixels(GlContext::from_context(&gl), texture, image.get_width(), image.get_height()) {
-		Some(pixels) => {
+	let gl = PIXEL_READ_CONTEXT.with(|context_cell| context_cell.borrow().upgrade());
+	if let (Some(texture), Some(gl)) = (image.get_uploaded_texture(), gl) {
+		if let Some(pixels) = read_texture_pixels(&gl, texture, image.get_width(), image.get_height()) {
 			image.restore_pixels(pixels);
-			true
-		}
-		None => {
-			false
+			return true;
 		}
 	}
+	image.reload_pixels()
 }
 
 struct ImageTextureEntry {
@@ -132,8 +123,8 @@ struct RenderTargetImageEntry {
 struct CompressedImageEntry {
 	image: Weak<Image>,
 	texture: Option<GlTexture>,
-	/// 파일에 밉맵이 들었는지.
-	has_mipmap: bool,
+	/// 파일에 든 밉 단계 수.
+	level_count: usize,
 	is_smoothing: bool,
 	is_mipmap: bool,
 }
@@ -248,10 +239,7 @@ impl ImageTextureCache {
 		let instance_id = image.get_instance_id();
 		if let Some(entry) = self.entry_table.get_mut(&instance_id) {
 			if entry.is_smoothing != is_smoothing || entry.is_mipmap != is_mipmap {
-				unsafe {
-					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(entry.texture));
-					apply_filter(gl, is_smoothing, is_mipmap);
-				}
+				gl.set_device_texture_sampler(entry.texture, &create_image_sampler(is_smoothing, is_mipmap));
 				entry.is_smoothing = is_smoothing;
 				entry.is_mipmap = is_mipmap;
 			}
@@ -265,30 +253,21 @@ impl ImageTextureCache {
 			eprintln!("ImageTextureCache: pixel length {} does not match {}x{} RGBA", image.get_pixels().len(), image.get_width(), image.get_height());
 			return None;
 		}
-		let texture = unsafe {
-			let texture = crate::core::glstatecache::create_texture(gl).ok()?;
-			crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-			let pixels = image.get_pixels();
+		let size = [image.get_width(), image.get_height()];
+		let pixels = image.get_pixels();
+		unsafe {
 			crate::core::glstatecache::pixel_store_i32(gl, glow::UNPACK_ALIGNMENT, 1);
-			gl.tex_image_2d(
-				glow::TEXTURE_2D,
-				0,
-				glow::RGBA8 as i32,
-				image.get_width() as i32,
-				image.get_height() as i32,
-				0,
-				glow::RGBA,
-				glow::UNSIGNED_BYTE,
-				glow::PixelUnpackData::Slice(Some(&pixels)),
-			);
-			drop(pixels);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-			gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-			gl.generate_mipmap(glow::TEXTURE_2D);
-			apply_filter(gl, is_smoothing, is_mipmap);
-			texture
-		};
-		image.release_pixels(texture);
+		}
+		let texture = gl.create_device_texture(&TextureDescriptor {
+			level_count: read_texture_level_count(size[0], size[1]),
+			// 놓은 픽셀을 텍스처에서 되읽을 수 있다. (read_texture_pixels)
+			usage: TextureUsage { is_sampled: true, is_copied: true, is_mipmap_generated: true, ..TextureUsage::default() },
+			initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&pixels] }),
+			..TextureDescriptor::new_plane("Image", TextureFormat::Rgba8Unorm, size, create_image_sampler(is_smoothing, is_mipmap))
+		}).ok()?;
+		drop(pixels);
+		gl.generate_device_texture_mipmap(texture);
+		image.release_pixels(texture, gl.can_lose_context());
 		self.entry_table.insert(instance_id, ImageTextureEntry {
 			image: Rc::downgrade(image),
 			texture,
@@ -308,7 +287,8 @@ impl ImageTextureCache {
 		if let std::collections::hash_map::Entry::Vacant(vacant_entry) = self.compressed_entry_table.entry(instance_id) {
 			// 다른 저장소가 올리며 놓았으면 올릴 것이 없다.
 			let compressed_texture = image.get_compressed_texture()?;
-			let texture = match unsafe { upload_compressed_texture(gl, &compressed_texture) } {
+			let level_count = compressed_texture.get_level_count();
+			let texture = match compressed_texture.create_texture(gl, false, create_image_sampler(is_smoothing, is_smoothing && is_mipmap && level_count > 1)) {
 				Ok(texture) => {
 					Some(texture)
 				}
@@ -317,17 +297,14 @@ impl ImageTextureCache {
 					None
 				}
 			};
-			image.release_compressed_texture();
-			// 거르기는 아래에서 건다.
-			vacant_entry.insert(CompressedImageEntry { image: Rc::downgrade(image), texture, has_mipmap: compressed_texture.get_level_count() > 1, is_smoothing: !is_smoothing, is_mipmap });
+			image.release_compressed_texture(gl.can_lose_context());
+			vacant_entry.insert(CompressedImageEntry { image: Rc::downgrade(image), texture, level_count, is_smoothing, is_mipmap });
 		}
 		let entry = self.compressed_entry_table.get_mut(&instance_id)?;
 		if entry.is_smoothing != is_smoothing || entry.is_mipmap != is_mipmap {
 			if let Some(texture) = entry.texture {
-				unsafe {
-					crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-					apply_filter(gl, is_smoothing, is_smoothing && is_mipmap && entry.has_mipmap);
-				}
+				let last_level = (entry.level_count - 1) as u8;
+				gl.set_device_texture_sampler(texture, &SamplerDescriptor { level_range: [0, last_level], ..create_image_sampler(is_smoothing, is_smoothing && is_mipmap && last_level > 0) });
 			}
 			entry.is_smoothing = is_smoothing;
 			entry.is_mipmap = is_mipmap;
@@ -340,7 +317,6 @@ impl ImageTextureCache {
 	/// - 지운 타깃, 컨텍스트를 잃기 전에 지은 타깃이면 None.
 	//==============================================================================
 	fn get_render_target_texture(&mut self, gl: &GlContext, image: &Rc<Image>, is_smoothing: bool) -> Option<crate::core::graphic::GlTexture> {
-		use glow::HasContext;
 		let texture = image.get_render_target_texture()?;
 		let serial = image.get_render_target_serial();
 		let entry = self.render_target_entry_table.entry(image.get_instance_id()).or_insert_with(|| RenderTargetImageEntry {
@@ -352,17 +328,14 @@ impl ImageTextureCache {
 		if entry.serial != serial {
 			// 렌더 타깃의 텍스처는 LINEAR 로 짓는다. 쓸 수 있는 텍스처인지는 처음 한 번만 묻는다.
 			entry.serial = serial;
-			entry.is_usable = unsafe { gl.get_glow_context_unchecked().is_texture(texture) };
+			entry.is_usable = unsafe { gl.is_texture(texture) };
 			entry.is_smoothing = true;
 		}
 		if !entry.is_usable {
 			return None;
 		}
 		if entry.is_smoothing != is_smoothing {
-			unsafe {
-				crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-				apply_filter(gl, is_smoothing, false);
-			}
+			gl.set_device_texture_sampler(texture, &create_image_sampler(is_smoothing, false));
 			entry.is_smoothing = is_smoothing;
 		}
 		Some(texture)
@@ -379,18 +352,14 @@ impl ImageTextureCache {
 		self.compressed_entry_table.retain(|_, entry| {
 			let is_alive = entry.image.strong_count() > 0;
 			if let (false, Some(texture)) = (is_alive, entry.texture) {
-				unsafe {
-					crate::core::glstatecache::delete_texture(gl, texture);
-				}
+				gl.delete_device_texture(texture);
 			}
 			is_alive
 		});
 		self.entry_table.retain(|_, entry| {
 			let is_alive = entry.image.strong_count() > 0;
 			if !is_alive {
-				unsafe {
-					crate::core::glstatecache::delete_texture(gl, entry.texture);
-				}
+				gl.delete_device_texture(entry.texture);
 			}
 			is_alive
 		});
@@ -424,45 +393,15 @@ fn has_complete_pixels(image: &Image) -> bool {
 }
 
 //==============================================================================
-/// 압축 텍스처를 새 GL 텍스처에 올리기. (2D, 가장자리 붙임, 못 올리면 텍스처를 지우고 까닭)
+/// 2D 그림의 샘플러. (가장자리 붙임, 스무딩을 끄면 도트가 또렷한 가까운 텍셀, 밉 단계는 스무딩이면 섞고 아니면 하나만)
 //==============================================================================
-unsafe fn upload_compressed_texture(gl: &GlContext, compressed_texture: &crate::core::compressedtexture::CompressedTexture) -> Result<GlTexture, String> {
-	unsafe {
-		let texture = crate::core::glstatecache::create_texture(gl)?;
-		crate::core::glstatecache::bind_texture(gl, glow::TEXTURE_2D, Some(texture));
-		if let Err(error_message) = compressed_texture.upload_to_bound_texture(gl, false) {
-			crate::core::glstatecache::delete_texture(gl, texture);
-			return Err(error_message);
-		}
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-		gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-		Ok(texture)
-	}
-}
-
-//==============================================================================
-/// 텍스처 필터 적용. (스무딩 끄면 도트가 또렷한 NEAREST)
-//==============================================================================
-unsafe fn apply_filter(gl: &GlContext, is_smoothing: bool, is_mipmap: bool) {
-	let magnify_filter = if is_smoothing {
-		glow::LINEAR
-	}
-	else {
-		glow::NEAREST
+fn create_image_sampler(is_smoothing: bool, is_mipmap: bool) -> SamplerDescriptor {
+	let mipmap = match (is_mipmap, is_smoothing) {
+		(false, _) => MipmapFilter::None,
+		(true, false) => MipmapFilter::Nearest,
+		(true, true) => MipmapFilter::Linear,
 	};
-	let minify_filter = if is_mipmap {
-		if is_smoothing {
-			glow::LINEAR_MIPMAP_LINEAR
-		}
-		else {
-			glow::NEAREST_MIPMAP_NEAREST
-		}
-	}
-	else {
-		magnify_filter
-	};
-	gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, minify_filter as i32);
-	gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, magnify_filter as i32);
+	SamplerDescriptor::new(is_smoothing, mipmap, WrapMode::ClampToEdge)
 }
 
 //==============================================================================
@@ -472,6 +411,7 @@ unsafe fn apply_filter(gl: &GlContext, is_smoothing: bool, is_mipmap: bool) {
 //==============================================================================
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod fake_gl {
+	use crate::core::glcontext::GlContext;
 	use std::cell::RefCell;
 	use std::collections::HashMap;
 	use std::ffi::{c_char, c_void, CStr};
@@ -499,6 +439,10 @@ pub(crate) mod fake_gl {
 		invalidated_attachment_list: Vec<(u32, Vec<u32>)>,
 		/// glClearBufferfv 로 비운 판. (대상, 판 번호, 값 넷)
 		cleared_float_buffer_list: Vec<(u32, i32, [f32; 4])>,
+		/// 맡긴 링크가 아직 끝나지 않았다고 답할지. (COMPLETION_STATUS)
+		is_link_running: bool,
+		/// 링크가 끝났는지 물은 수.
+		completion_query_count: u32,
 	}
 
 	thread_local! {
@@ -508,14 +452,14 @@ pub(crate) mod fake_gl {
 	//==============================================================================
 	/// 가짜 GL 컨텍스트 생성. (센 것과 실패 설정을 비운다)
 	//==============================================================================
-	pub(crate) fn create_context() -> Rc<glow::Context> {
+	pub(crate) fn create_context() -> Rc<GlContext> {
 		FAKE_GL_STATE.with(|state_cell| {
 			*state_cell.borrow_mut() = FakeGlState::default();
 		});
 		let gl = unsafe {
 			glow::Context::from_loader_function_cstr(|symbol_name| find_function(symbol_name))
 		};
-		Rc::new(gl)
+		Rc::new(GlContext::new(gl))
 	}
 
 	//==============================================================================
@@ -549,9 +493,26 @@ pub(crate) mod fake_gl {
 	}
 
 	//==============================================================================
-	/// 비운 판 적기.
+	/// 맡긴 링크가 아직 끝나지 않았다고 답할지 정하기.
+	//==============================================================================
+	pub(crate) fn set_link_running(is_link_running: bool) {
+		FAKE_GL_STATE.with(|state_cell| state_cell.borrow_mut().is_link_running = is_link_running);
+	}
+
+	//==============================================================================
+	/// 링크가 끝났는지 물은 수를 꺼내기. (꺼낸 뒤 0 이 된다)
+	//==============================================================================
+	pub(crate) fn take_completion_query_count() -> u32 {
+		FAKE_GL_STATE.with(|state_cell| std::mem::take(&mut state_cell.borrow_mut().completion_query_count))
+	}
+
+	//==============================================================================
+	/// 비운 판 적기. (깊이는 값이 하나라 적지 않는다)
 	//==============================================================================
 	extern "system" fn clear_buffer_f32_slice(target: u32, draw_buffer: i32, values: *const f32) {
+		if target != glow::COLOR {
+			return;
+		}
 		let value_list = unsafe { std::slice::from_raw_parts(values, 4) };
 		FAKE_GL_STATE.with(|state_cell| {
 			state_cell.borrow_mut().cleared_float_buffer_list.push((target, draw_buffer, [value_list[0], value_list[1], value_list[2], value_list[3]]));
@@ -798,11 +759,19 @@ pub(crate) mod fake_gl {
 	}
 
 	//==============================================================================
-	/// glGetShaderiv, glGetProgramiv 자리. (늘 1, 컴파일과 링크가 됐다고 본다)
+	/// glGetShaderiv, glGetProgramiv 자리. (늘 1, 컴파일과 링크가 됐다고 본다, 링크가 끝났는지만 set_link_running 을 따른다)
 	//==============================================================================
-	extern "system" fn get_object_parameter(_name: u32, _parameter: u32, value: *mut i32) {
+	extern "system" fn get_object_parameter(_name: u32, parameter: u32, value: *mut i32) {
+		let mut answer = 1;
+		if parameter == glow::COMPLETION_STATUS {
+			FAKE_GL_STATE.with(|state_cell| {
+				let mut state = state_cell.borrow_mut();
+				state.completion_query_count += 1;
+				answer = !state.is_link_running as i32;
+			});
+		}
 		unsafe {
-			*value = 1;
+			*value = answer;
 		}
 	}
 
@@ -877,10 +846,31 @@ pub(crate) mod fake_gl {
 	/// glGetIntegerv 자리. (늘 0)
 	//==============================================================================
 	extern "system" fn get_integer(parameter: u32, value: *mut i32) {
-		// 멀티샘플 렌더 타겟을 지을 수 있게 MAX_SAMPLES 만 4, 나머지는 0.
+		// 멀티샘플 렌더 타겟을 지을 수 있게 MAX_SAMPLES 만 4, 스텐실 쓰기 가리개는 처음 값(모두 쓰기), 나머지는 0.
 		unsafe {
-			*value = if parameter == glow::MAX_SAMPLES { 4 } else { 0 };
+			*value = match parameter {
+				glow::MAX_SAMPLES => 4,
+				glow::STENCIL_WRITEMASK => -1,
+				_ => 0,
+			};
 		}
+	}
+
+	//==============================================================================
+	/// glGetBooleanv 자리. (늘 참, 색 쓰기 가리개만 넷이다)
+	//==============================================================================
+	extern "system" fn get_boolean(parameter: u32, values: *mut u8) {
+		let value_count = if parameter == glow::COLOR_WRITEMASK { 4 } else { 1 };
+		unsafe {
+			std::slice::from_raw_parts_mut(values, value_count).fill(1);
+		}
+	}
+
+	//==============================================================================
+	/// glIsEnabled 자리. (늘 꺼짐)
+	//==============================================================================
+	extern "system" fn is_enabled(_feature: u32) -> u8 {
+		0
 	}
 
 	//==============================================================================
@@ -941,11 +931,13 @@ pub(crate) mod fake_gl {
 			b"glBindTexture" | b"glBindFramebuffer" | b"glBindRenderbuffer" | b"glAttachShader" | b"glDetachShader" | b"glBindBuffer" | b"glVertexAttribDivisor" => set_name_pair as *const c_void,
 			b"glCompileShader" | b"glLinkProgram" | b"glGenerateMipmap" | b"glBindVertexArray" | b"glEnableVertexAttribArray" => set_name as *const c_void,
 			b"glGetIntegerv" => get_integer as *const c_void,
+			b"glGetBooleanv" => get_boolean as *const c_void,
+			b"glIsEnabled" => is_enabled as *const c_void,
 			b"glGetRenderbufferParameteriv" => get_renderbuffer_parameter as *const c_void,
 			b"glGetUniformBlockIndex" => get_uniform_block_index as *const c_void,
 			b"glReadPixels" => read_pixels as *const c_void,
 			b"glInvalidateFramebuffer" => invalidate_framebuffer as *const c_void,
-			b"glDisable" | b"glEnable" | b"glActiveTexture" | b"glUseProgram" | b"glBlendFunc" | b"glBlendFuncSeparate" | b"glViewport" | b"glDrawArrays" | b"glUniform1i" | b"glUniform1f" | b"glUniform2f" | b"glUniform2i" | b"glUniform3f" | b"glUniform4f" | b"glScissor" | b"glColorMask" | b"glDepthMask" | b"glBlendEquation" | b"glBlendEquationSeparate" | b"glGetUniformLocation" => do_nothing as *const c_void,
+			b"glDisable" | b"glEnable" | b"glActiveTexture" | b"glUseProgram" | b"glBlendFunc" | b"glBlendFuncSeparate" | b"glViewport" | b"glDrawArrays" | b"glUniform1i" | b"glUniform1f" | b"glUniform2f" | b"glUniform2i" | b"glUniform3f" | b"glUniform4f" | b"glScissor" | b"glColorMask" | b"glDepthMask" | b"glBlendEquation" | b"glBlendEquationSeparate" | b"glGetUniformLocation" | b"glBindAttribLocation" | b"glClearBufferfi" | b"glClearBufferuiv" => do_nothing as *const c_void,
 			b"glClearBufferfv" => clear_buffer_f32_slice as *const c_void,
 			b"glBlitFramebuffer" => blit_framebuffer as *const c_void,
 			b"glRenderbufferStorageMultisample" => renderbuffer_storage_multisample as *const c_void,
@@ -967,7 +959,7 @@ mod tests {
 	fn released_pixels_are_not_complete() {
 		let image = Image::create_from_pixels(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
 		assert!(has_complete_pixels(&image));
-		image.release_pixels(glow::NativeTexture(std::num::NonZeroU32::new(1).expect("texture name")));
+		image.release_pixels(glow::NativeTexture(std::num::NonZeroU32::new(1).expect("texture name")), false);
 		assert!(!has_complete_pixels(&image));
 		assert!(!restore_image_pixels_from_texture(&image));
 		assert!(!has_complete_pixels(&image));
@@ -985,18 +977,18 @@ mod tests {
 		let gl = fake_gl::create_context();
 		let image = Image::create_from_pixels(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]);
 		let mut first_cache = ImageTextureCache::new();
-		assert!(first_cache.get_texture(GlContext::from_context(&gl), &image, true, false).is_some());
+		assert!(first_cache.get_texture(&gl, &image, true, false).is_some());
 		assert!(!image.has_pixels());
 		let mut second_cache = ImageTextureCache::new();
-		assert!(second_cache.get_texture(GlContext::from_context(&gl), &image, true, false).is_none());
+		assert!(second_cache.get_texture(&gl, &image, true, false).is_none());
 		assert_eq!(fake_gl::get_live_count(fake_gl::FakeGlObject::Texture), 1);
 		register_pixel_read_context(&gl);
-		assert!(second_cache.get_texture(GlContext::from_context(&gl), &image, true, false).is_some());
+		assert!(second_cache.get_texture(&gl, &image, true, false).is_some());
 		assert_eq!(fake_gl::get_live_count(fake_gl::FakeGlObject::Texture), 2);
 		assert_eq!(fake_gl::get_live_count(fake_gl::FakeGlObject::Framebuffer), 0);
 		drop(image);
-		first_cache.sweep(GlContext::from_context(&gl));
-		second_cache.sweep(GlContext::from_context(&gl));
+		first_cache.sweep(&gl);
+		second_cache.sweep(&gl);
 		assert_eq!(fake_gl::get_live_count(fake_gl::FakeGlObject::Texture), 0);
 	}
 
@@ -1006,13 +998,13 @@ mod tests {
 	#[test]
 	fn gl_context_handle_matches_registered_context() {
 		let gl = fake_gl::create_context();
-		assert!(find_gl_context_handle(GlContext::from_context(&gl)).is_none());
+		assert!(find_gl_context_handle(&gl).is_none());
 		register_pixel_read_context(&gl);
-		let context_handle = find_gl_context_handle(GlContext::from_context(&gl)).expect("handle");
+		let context_handle = find_gl_context_handle(&gl).expect("handle");
 		let other_gl = fake_gl::create_context();
-		assert!(find_gl_context_handle(GlContext::from_context(&other_gl)).is_none());
+		assert!(find_gl_context_handle(&other_gl).is_none());
 		drop(gl);
 		assert!(context_handle.upgrade().is_none());
-		assert!(find_gl_context_handle(GlContext::from_context(&other_gl)).is_none());
+		assert!(find_gl_context_handle(&other_gl).is_none());
 	}
 }

@@ -421,9 +421,7 @@ impl HumanSkinRenderer {
 				draw_drawable_triangles(gl, drawable);
 			}
 		}
-		unsafe {
-			crate::core::glstatecache::bind_vertex_array(gl, None);
-		}
+		gl.set_device_vertex_input(None);
 	}
 
 	//==============================================================================
@@ -994,7 +992,7 @@ impl ShaderProgramPrewarmSource for HumanSkinRenderer {
 //==============================================================================
 fn draw_drawable_triangles(gl: &GlContext, drawable: &Drawable) {
 	unsafe {
-		crate::core::glstatecache::bind_vertex_array(gl, Some(drawable.vertex_array));
+		gl.set_device_vertex_input(Some(drawable.vertex_array));
 		if drawable.is_indexed {
 			crate::core::glstatecache::draw_elements(gl, glow::TRIANGLES, drawable.index_count as i32, drawable.index_component_type, drawable.index_byte_offset);
 		}

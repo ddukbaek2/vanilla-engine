@@ -18,7 +18,6 @@ use crate::base::vector2::Vector2;
 use crate::core::graphic::BlendMode;
 use crate::core::image::Image;
 use crate::core::task::Promise;
-use crate::experimental::physics2d::PhysicsVector2;
 use crate::misc::localstorage::parse_number;
 use crate::experimental::tilemap::tilemap::{Tilemap, TilemapOrientation, TilemapRenderOrder, TilemapStaggerAxis, TilemapStaggerIndex};
 use crate::experimental::tilemap::tilemaplayer::TilemapLayer;
@@ -115,7 +114,7 @@ pub struct TiledObjectLayer {
 	/// 불투명도. (묶음 층의 불투명도를 곱한 것)
 	pub opacity: f64,
 	/// 자리 오프셋. (픽셀, 묶음 층의 오프셋을 더한 것)
-	pub offset: PhysicsVector2,
+	pub offset: Vector2,
 	/// 속성.
 	pub properties: Map<String, Value>,
 	/// 물체 목록. (파일 차례)
@@ -134,7 +133,7 @@ impl TiledObjectLayer {
 			name: String::new(),
 			is_visible: true,
 			opacity: 1.0,
-			offset: PhysicsVector2::zero(),
+			offset: Vector2::zero(),
 			properties: Map::new(),
 			objects: Vec::new(),
 		}
@@ -402,7 +401,7 @@ impl TiledMapReader {
 						layer.set_visible(is_visible);
 						layer.set_opacity(opacity);
 						layer.set_color(color);
-						layer.set_offset(PhysicsVector2::create(offset_x, offset_y));
+						layer.set_offset(Vector2::create(offset_x, offset_y));
 						let mode_name = TiledMapReader::read_string(layer_entry, "mode", "normal");
 						let blend_mode_name = match mode_name {
 							"normal" => {
@@ -446,7 +445,7 @@ impl TiledMapReader {
 						object_layer.name = String::from(name);
 						object_layer.is_visible = is_visible;
 						object_layer.opacity = opacity;
-						object_layer.offset = PhysicsVector2::create(offset_x, offset_y);
+						object_layer.offset = Vector2::create(offset_x, offset_y);
 						object_layer.properties = properties;
 						if let Some(object_entry_list) = layer_entry.get("objects").and_then(Value::as_array) {
 							for object_entry in object_entry_list.iter() {
@@ -616,7 +615,7 @@ impl TiledMapReader {
 		};
 		if let Some(point_entry_list) = point_entry_list {
 			for point_entry in point_entry_list.iter() {
-				shape.points.push(PhysicsVector2::create(TiledMapReader::read_number(point_entry, "x", 0.0), TiledMapReader::read_number(point_entry, "y", 0.0)));
+				shape.points.push(Vector2::create(TiledMapReader::read_number(point_entry, "x", 0.0), TiledMapReader::read_number(point_entry, "y", 0.0)));
 			}
 		}
 		tiled_object.shape = shape;

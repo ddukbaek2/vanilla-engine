@@ -26,7 +26,10 @@ pub(crate) mod cubemapfilter;
 pub(crate) mod cubicspline;
 pub(crate) mod environmentlight;
 pub mod environmentmap;
+mod fbxblendshape;
 pub mod fbxloader;
+mod fbxpivot;
+mod fbxproperty;
 pub mod hairshadow;
 pub mod hdrimage;
 pub mod jointblock;
@@ -41,6 +44,8 @@ pub mod litmaterial;
 pub mod material;
 pub mod materialbase;
 pub(crate) mod meshshaders;
+pub(crate) mod modelfilecheck;
+pub(crate) mod pointlightlist;
 pub mod postprocessstack;
 pub mod lightprobegroup;
 pub mod probecapture;
@@ -51,7 +56,12 @@ pub mod rendertarget;
 pub mod scene3d;
 pub mod scene3dbounds;
 pub mod scene3ddocument;
-mod scene3dsettings;
+mod scene3dfbx;
+mod scene3dfoliage;
+mod scene3draycast;
+mod scene3dterrain;
+pub mod sceneerror3d;
+pub(crate) mod scene3dsettings;
 pub mod screenoutline;
 pub(crate) mod screenreflection;
 pub mod shader;
@@ -90,6 +100,13 @@ pub mod camera3d;
 pub mod camerashake;
 pub mod humanskinrenderer;
 pub mod lodgroup;
+pub mod foliage3d;
+pub mod foliagedata;
+pub mod foliagegeometry;
+pub mod terrain3d;
+pub mod terraindata;
+pub mod terrainlayerset;
+pub mod terrainmaterial;
 
 // 지금 묶인 GL 객체 읽기. (앞의 것을 돌려 놓을 때, 원본 getParameter(..._BINDING). 웹에서 null 을 먼저 가리는 까닭은 core::graphic::is_gl_binding_present 머리말)
 pub(crate) use crate::core::graphic::{read_framebuffer_binding, read_program_binding, read_texture_binding, read_vertex_array_binding};
@@ -100,6 +117,8 @@ mod ambientocclusioncolortests;
 mod depthrimtests;
 #[cfg(all(test, target_os = "macos"))]
 mod linesurfacetests;
+#[cfg(test)]
+mod pointlightlisttests;
 #[cfg(all(test, target_os = "macos"))]
 mod programsourcehashtests;
 #[cfg(all(test, target_os = "macos"))]
