@@ -16,6 +16,12 @@ name: 플랫폼 확인
 
 on:
   workflow_dispatch:
+    inputs:
+      work:
+        description: all 은 모두, tests 는 시험까지만 (예제 찍기와 두 엔진 견주기를 하지 않는다)
+        type: choice
+        options: [all, tests]
+        default: all
 
 permissions:
   contents: read
@@ -173,8 +179,16 @@ jobs:
           mkdir -p "$OUT/textdump"
           SCREEN_DUMP_DIRECTORY="$OUT/textdump" cargo test --workspace --no-fail-fast 2>&1 | tee "$OUT/logs/${{ matrix.tag }}_test.log"
 
-      - name: 초안 두 엔진 견주기 (원본의 물리, 애니메이션, 내비게이션 장면이 러스트 comparison.txt 와 같은지, 원본 초안 시험과 3D 자산 캐시 시험)
+      - name: 시험 기록 먼저 올리기 (작업이 끝나기 전에도 받아 볼 수 있다. 강제로 멈춘 작업은 기록이 남지 않는다)
         if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tests-${{ matrix.tag }}
+          path: out/logs/
+          if-no-files-found: ignore
+
+      - name: 초안 두 엔진 견주기 (원본의 물리, 애니메이션, 내비게이션 장면이 러스트 comparison.txt 와 같은지, 원본 초안 시험과 3D 자산 캐시 시험)
+        if: inputs.work != 'tests' && always()
         working-directory: vanilla.js
         shell: bash
         run: |
@@ -186,7 +200,7 @@ jobs:
           diff -r ../vanilla-engine/src/ui/testdata/uidocument tests/ui/testdata/uidocument
 
       - name: 리눅스 라이브러리 시험이 죽으면 gdb 로 다시 돌려 죽은 스레드 보기
-        if: runner.os == 'Linux' && steps.tests.outcome == 'failure'
+        if: inputs.work != 'tests' && (runner.os == 'Linux' && steps.tests.outcome == 'failure')
         run: |
           test_binary=$(cargo test --lib --no-run --message-format=json 2>/dev/null | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and (.target.kind | index("lib"))) | .executable' | head -n 1)
           echo "시험 실행 파일: $test_binary"
@@ -201,17 +215,17 @@ jobs:
           done
 
       - name: 예제 빌드
-        if: success() || failure()
+        if: inputs.work != 'tests' && (success() || failure())
         run: cargo build --examples
 
       - name: 데스크탑 플랫폼 시험 (시스템 글꼴, 대체 글꼴, 클립보드, 크롬 measureText)
-        if: success() || failure()
+        if: inputs.work != 'tests' && (success() || failure())
         run: |
           node tests/assets/systemfont/chromemeasure.cjs "$OUT/chrome/${{ matrix.tag }}_chrome_measure.json"
           VANILLA_CHROME_MEASURE_PATH="$OUT/chrome/${{ matrix.tag }}_chrome_measure.json" cargo test --test desktopplatform -- --ignored --nocapture --test-threads=1 2>&1 | tee "$OUT/logs/${{ matrix.tag }}_desktopplatform.log"
 
       - name: 예제 찍기
-        if: success() || failure()
+        if: inputs.work != 'tests' && (success() || failure())
         run: |
           tag=${{ matrix.tag }}
           if [ "$RUNNER_OS" = "Linux" ]; then
@@ -220,7 +234,7 @@ jobs:
           node .github/scripts/captureexamples.cjs "$OUT/shots" "$tag"
 
       - name: 웨이랜드 예제 찍기 (weston headless)
-        if: runner.os == 'Linux' && (success() || failure())
+        if: inputs.work != 'tests' && (runner.os == 'Linux' && (success() || failure()))
         run: |
           if [ -z "$XDG_RUNTIME_DIR" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
             export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
@@ -243,7 +257,7 @@ jobs:
           exit $status
 
       - name: 소리와 게임패드 (audiotone, gamepadlist)
-        if: success() || failure()
+        if: inputs.work != 'tests' && (success() || failure())
         run: |
           suffix=""
           if [ "$RUNNER_OS" = "Windows" ]; then
@@ -255,7 +269,7 @@ jobs:
           grep -qF "재생 중 true (0.1초 뒤)" "$OUT/logs/${{ matrix.tag }}_audiotone.log"
 
       - name: 원본 예제 크롬 견주기 (화소 차이)
-        if: success() || failure()
+        if: inputs.work != 'tests' && (success() || failure())
         run: |
           tag=${{ matrix.tag }}
           if [ "$RUNNER_OS" = "Linux" ]; then
@@ -264,7 +278,7 @@ jobs:
           node .github/scripts/chromecompare.cjs ../vanilla.js "$OUT/shots" "$tag"
 
       - name: 글리프 래스터 크롬 견주기 (글자 구역 화소 차이)
-        if: success() || failure()
+        if: inputs.work != 'tests' && (success() || failure())
         run: |
           tag=${{ matrix.tag }}
           if [ "$RUNNER_OS" = "Linux" ]; then
