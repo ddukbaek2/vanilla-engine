@@ -334,7 +334,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev \
             libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxrandr2 libxi6 libgl1-mesa-dri libegl1 libegl-mesa0 libglx-mesa0 \
-            xserver-xorg-core xserver-xorg-video-dummy openbox x11-xserver-utils fonts-dejavu-core
+            xserver-xorg-core xserver-xorg-video-dummy openbox x11-xserver-utils fonts-dejavu-core weston
           sudo Xorg :98 -config "$PWD/.github/scripts/dummydisplay.conf" -noreset -ac > /dev/null 2>&1 &
           sleep 5
           DISPLAY=:98 openbox > /dev/null 2>&1 &
@@ -356,6 +356,15 @@ jobs:
 
       - name: 창 방식 시험
         run: VANILLA_DISPLAY_TEST=1 cargo test --test exclusivefullscreen
+
+      - name: 창 방식 시험 (웨이랜드, 화면 없는 weston)
+        if: runner.os == 'Linux'
+        run: |
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/wayland"
+          mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          weston --backend=headless --renderer=pixman --socket=wayland-ci --width=1920 --height=1080 --idle-time=0 > "$RUNNER_TEMP/weston.log" 2>&1 &
+          sleep 3
+          env -u DISPLAY WAYLAND_DISPLAY=wayland-ci LIBGL_ALWAYS_SOFTWARE=1 VANILLA_DISPLAY_TEST=1 cargo test --test exclusivefullscreen || { cat "$RUNNER_TEMP/weston.log"; exit 1; }
 
   web:
     name: 웹 (wasm32 빌드)

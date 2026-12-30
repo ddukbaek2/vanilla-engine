@@ -32,7 +32,8 @@
 //!   입력 좌표는 창의 배율로 논리 좌표로 바꾸므로 렌더 크기와 상관없다.
 //! - 캔버스 비 상한(EngineConfiguration.max_canvas_aspect_ratio): 창이 그보다 길쭉하면 캔버스(그리는 영역)를 원본처럼 줄여 창 가운데에 두고 나머지는 검다.
 //!   하한(min_canvas_aspect_ratio)도 같은 길로, 창이 그보다 세로로 길면 세로를 줄인다. (platform::fit_canvas_aspect_ratio)
-//! - 창 방식(Engine::set_window_mode): 전체 화면은 경계 없는 전체 화면(winit Fullscreen::Borderless), 운영체제가 바꾼 것은 창 크기가 바뀔 때 읽어 알린다. 배타 전체 화면(Engine::set_exclusive_fullscreen)은 winit Fullscreen::Exclusive 이고, 윈도우에서 다른 창으로 넘어가면 모니터를 돌려놓고 접어 둔다.
+//! - 창 방식(Engine::set_window_mode): 전체 화면은 경계 없는 전체 화면(winit Fullscreen::Borderless), 운영체제가 바꾼 것은 창 크기가 바뀔 때 읽어 알린다. 배타 전체 화면(Engine::set_exclusive_fullscreen)은 윈도우와 X11 은 winit Fullscreen::Exclusive 이고 다른 창으로 넘어가면 모니터를 돌려놓고 접어 둔다.
+//!   맥은 모니터를 잡지 않고 해상도만 바꾼다. (desktop/macexclusivefullscreen.rs) 웨이랜드는 프로그램이 모니터의 해상도를 바꿀 수 없어, 고른 해상도로 그린 화면을 전체 화면 창에 비를 지켜 채운다. (SDL 과 같은 길)
 //!   입력 좌표에서 캔버스의 왼쪽 위를 빼고, read_canvas_client_position 이 그 자리를 돌려준다.
 //! - 페이지 주소의 쿼리 값(read_page_query_value)은 환경 변수 VANILLA_ 뒤에 이름을 대문자 뱀꼴로 붙인 것으로 읽는다. (safeArea → VANILLA_SAFE_AREA)
 //! - 찍기 모드(VANILLA_CAPTURE_PATH)는 창을 숨기고 돈다. 숨긴 창은 다시 그리기 요청과 수직 동기가 없어 about_to_wait 에서 프레임을 바로 돌고 주사율로 빠르기를 맞춘다.
@@ -106,6 +107,8 @@ mod waylandframecallback;
 pub use graphicsdevicerequest::{install_graphics_device, GraphicsDeviceRequest, NativeWindowHandle};
 pub use textinput::{read_clipboard_text, read_clipboard_text_with_callback, read_optional_clipboard_text_with_callback, write_clipboard_text};
 pub(crate) mod gamepadreader;
+#[cfg(target_os = "macos")]
+mod macexclusivefullscreen;
 #[cfg(target_os = "macos")]
 pub mod gamepadhaptics;
 pub mod systemfont;
@@ -497,6 +500,7 @@ pub fn run(engine_runner: EngineRunner) -> Result<(), String> {
 		is_page_hidden: false,
 		is_window_hidden,
 		virtual_keyboard_inset: 0.0,
+		applied_screen_size: [0, 0],
 		#[cfg(target_os = "windows")]
 		virtual_keyboard_controller: None,
 		#[cfg(target_os = "windows")]
@@ -1483,13 +1487,17 @@ pub fn set_window_mode(platform_window: Option<&PlatformWindow>, window_mode: Wi
 		WindowMode::Fullscreen => {
 			if present_window_mode != Some(WindowMode::Fullscreen) && !is_capture_window_hidden() {
 				leave_exclusive_fullscreen(window);
-				set_window_fullscreen(window, Some(winit::window::Fullscreen::Borderless(None)));
+				if window.fullscreen().is_none() {
+					set_window_fullscreen(window, Some(winit::window::Fullscreen::Borderless(None)));
+				}
 			}
 		}
 		WindowMode::Windowed => {
 			if present_window_mode != Some(WindowMode::Windowed) {
 				leave_exclusive_fullscreen(window);
-				set_window_fullscreen(window, None);
+				if window.fullscreen().is_some() || is_wayland_window(window) {
+					set_window_fullscreen(window, None);
+				}
 			}
 		}
 	}
@@ -1508,6 +1516,13 @@ pub fn set_window_mode(platform_window: Option<&PlatformWindow>, window_mode: Wi
 //==============================================================================
 pub fn get_window_mode(platform_window: Option<&PlatformWindow>) -> Option<WindowMode> {
 	platform_window.map(|window| {
+		#[cfg(target_os = "macos")]
+		if macexclusivefullscreen::is_active() {
+			return WindowMode::ExclusiveFullscreen;
+		}
+		if read_emulated_monitor_mode().is_some() {
+			return WindowMode::ExclusiveFullscreen;
+		}
 		match window.fullscreen() {
 			Some(winit::window::Fullscreen::Exclusive(_)) => {
 				WindowMode::ExclusiveFullscreen
@@ -1526,22 +1541,102 @@ pub fn get_window_mode(platform_window: Option<&PlatformWindow>) -> Option<Windo
 }
 
 thread_local! {
-	/// 다른 창으로 넘어가 모니터를 돌려놓은 동안 기억하는 배타 전체 화면. (돌아오면 다시 건다, 윈도우)
+	/// 다른 창으로 넘어가 모니터를 돌려놓은 동안 기억하는 배타 전체 화면. (돌아오면 다시 건다, 윈도우와 X11)
 	static SUSPENDED_EXCLUSIVE_FULLSCREEN: RefCell<Option<winit::monitor::VideoModeHandle>> = const { RefCell::new(None) };
+	/// 흉내 내는 배타 전체 화면. (웨이랜드)
+	static EMULATED_EXCLUSIVE_FULLSCREEN: std::cell::Cell<Option<EmulatedExclusiveFullscreen>> = const { std::cell::Cell::new(None) };
+}
+
+//==============================================================================
+/// 흉내 내는 배타 전체 화면. (모니터의 해상도를 바꾸지 않고, 고른 해상도로 그려 전체 화면 창에 채운다)
+//==============================================================================
+#[derive(Clone, Copy)]
+struct EmulatedExclusiveFullscreen {
+	/// 고른 해상도.
+	monitor_mode: MonitorMode,
+	/// 창이 전체 화면이 된 것을 보았는지. (웨이랜드는 부탁한 뒤에 된다. 본 뒤에 풀렸으면 화면 서버가 푼 것이다)
+	is_entered: bool,
+}
+
+/// 흉내 낼 때 모니터의 크기에 더해 고를 수 있게 하는 흔한 해상도. (웨이랜드의 화면 서버는 지금 해상도만 알려 주는 일이 많다. 지금보다 큰 것은 빼고 준다)
+const COMMON_MONITOR_SIZE_LIST: &[(u32, u32)] = &[
+	(5120, 2880), (5120, 1440), (3840, 2160), (3840, 1600), (3440, 1440), (3200, 1800), (2880, 1620), (2560, 1600), (2560, 1440), (2560, 1080), (1920, 1200), (1920, 1080), (1680, 1050),
+	(1600, 1200), (1600, 900), (1440, 900), (1366, 768), (1280, 960), (1280, 800), (1280, 720), (1024, 768), (800, 600), (640, 480),
+];
+
+//==============================================================================
+/// 흉내 내는 해상도. (흉내 내지 않으면 None)
+//==============================================================================
+fn read_emulated_monitor_mode() -> Option<MonitorMode> {
+	EMULATED_EXCLUSIVE_FULLSCREEN.with(|emulated| emulated.get()).map(|emulated| emulated.monitor_mode)
+}
+
+//==============================================================================
+/// 흉내 낼 수 있는 해상도의 목록. (너비, 높이, 주사율 밀리헤르츠, 색 깊이)
+/// - 모니터가 알려 준 것과 흔한 것 가운데 지금보다 크지 않은 것이다. 주사율은 바꿀 수 없어 모두 지금의 것이다.
+///
+/// # 인자
+/// - `current_mode`: 모니터의 지금 크기와 주사율.
+/// - `monitor_size_list`: 모니터가 알려 준 크기들.
+//==============================================================================
+fn create_emulated_mode_list(current_mode: (u32, u32, u32), monitor_size_list: impl Iterator<Item = (u32, u32)>) -> Vec<(u32, u32, u32, u16)> {
+	let (current_width, current_height, refresh_rate) = current_mode;
+	let size_list = monitor_size_list.chain(COMMON_MONITOR_SIZE_LIST.iter().copied()).filter(|(width, height)| *width <= current_width && *height <= current_height);
+	std::iter::once((current_width, current_height)).chain(size_list).filter(|(width, height)| *width > 0 && *height > 0).map(|(width, height)| (width, height, refresh_rate, 32)).collect()
+}
+
+//==============================================================================
+/// 창이 있는 모니터가 받는 해상도의 목록. (너비, 높이, 주사율 밀리헤르츠, 색 깊이. 웨이랜드는 흉내 낼 수 있는 것)
+//==============================================================================
+fn read_video_mode_list(window: &Window) -> Vec<(u32, u32, u32, u16)> {
+	let Some(monitor) = read_window_monitor(window) else {
+		return Vec::new();
+	};
+	if is_wayland_window(window) {
+		let size = monitor.size();
+		return create_emulated_mode_list((size.width, size.height, monitor.refresh_rate_millihertz().unwrap_or(0)), monitor.video_modes().map(|video_mode| (video_mode.size().width, video_mode.size().height)));
+	}
+	monitor.video_modes().map(|video_mode| read_video_mode(&video_mode)).collect()
+}
+
+//==============================================================================
+/// 엔진의 화면 크기. (물리 픽셀, 창 안쪽 크기이고 해상도를 흉내 내는 동안은 고른 해상도. 창보다 크게는 그리지 않는다)
+//==============================================================================
+fn read_screen_size(window: &Window) -> [u32; 2] {
+	let window_size = window.inner_size();
+	match read_emulated_monitor_mode() {
+		Some(monitor_mode) => {
+			[monitor_mode.width.min(window_size.width), monitor_mode.height.min(window_size.height)]
+		}
+		None => {
+			[window_size.width, window_size.height]
+		}
+	}
+}
+
+//==============================================================================
+/// 창이 있는 모니터. (웨이랜드는 창이 화면에 나온 뒤에야 어느 모니터인지 알려 준다. 그 앞에는 첫째 모니터로 본다)
+//==============================================================================
+fn read_window_monitor(window: &Window) -> Option<winit::monitor::MonitorHandle> {
+	window.current_monitor().or_else(|| window.available_monitors().next())
 }
 
 //==============================================================================
 /// 창이 있는 모니터의 지금 크기와 주사율 읽기. (물리 픽셀, 밀리헤르츠. 주사율을 모르면 0)
 /// - winit 의 X11 갈래는 모니터를 한 번 읽어 두고 해상도가 바뀌어도 그대로 준다. 그래서 배타 전체 화면이면 건 해상도를 읽는다.
+/// - 해상도를 흉내 내는 동안은 고른 해상도다.
 //==============================================================================
 fn read_current_monitor_mode(window: &Window) -> Option<(u32, u32, u32)> {
+	if let Some(monitor_mode) = read_emulated_monitor_mode() {
+		return Some((monitor_mode.width, monitor_mode.height, (monitor_mode.refresh_rate * 1000.0).round() as u32));
+	}
 	if cfg!(all(unix, not(target_vendor = "apple"))) {
 		if let Some(winit::window::Fullscreen::Exclusive(video_mode)) = window.fullscreen() {
 			let size = video_mode.size();
 			return Some((size.width, size.height, video_mode.refresh_rate_millihertz()));
 		}
 	}
-	let monitor = window.current_monitor()?;
+	let monitor = read_window_monitor(window)?;
 	let size = monitor.size();
 	Some((size.width, size.height, monitor.refresh_rate_millihertz().unwrap_or(0)))
 }
@@ -1567,17 +1662,21 @@ fn is_exclusive_fullscreen_suspended() -> bool {
 }
 
 //==============================================================================
-/// 배타 전체 화면을 받는 창인지. (웨이랜드에는 없다, winit 이 아무것도 하지 않는다)
+/// 웨이랜드의 창인지. (모니터의 해상도를 바꾸는 길이 없어 배타 전체 화면을 흉내 낸다)
 //==============================================================================
-fn is_exclusive_fullscreen_supported(window: &Window) -> bool {
-	!matches!(window.window_handle().map(|handle| handle.as_raw()), Ok(raw_window_handle::RawWindowHandle::Wayland(_)))
+fn is_wayland_window(window: &Window) -> bool {
+	matches!(window.window_handle().map(|handle| handle.as_raw()), Ok(raw_window_handle::RawWindowHandle::Wayland(_)))
 }
 
 //==============================================================================
 /// 배타 전체 화면에서 나와 모니터를 원래 해상도로 돌리기. (배타 전체 화면이 아니면 아무것도 하지 않는다)
+/// - 흉내 내던 것이면 흉내만 그치고 창은 전체 화면으로 남는다. 맥에서 경계 없는 전체 화면에서 들어온 것도 그리로 나온다.
 /// - 경계 없는 전체 화면으로 갈 때도 창을 거친다. 바로 건너가면 winit 의 윈도우 갈래가 돌아올 창 자리를 모니터 크기로 덮어쓴다.
 //==============================================================================
 fn leave_exclusive_fullscreen(window: &Window) {
+	#[cfg(target_os = "macos")]
+	macexclusivefullscreen::leave(window);
+	EMULATED_EXCLUSIVE_FULLSCREEN.with(|emulated| emulated.set(None));
 	SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| suspended.borrow_mut().take());
 	if matches!(window.fullscreen(), Some(winit::window::Fullscreen::Exclusive(_))) {
 		set_window_fullscreen(window, None);
@@ -1621,8 +1720,9 @@ fn is_video_mode_accepted(_video_mode: &winit::monitor::VideoModeHandle) -> bool
 /// - `monitor_mode`: 고른 해상도와 주사율. (주사율이 0 이면 가장 높은 것)
 ///
 /// # 돌려줌
-/// 목록에서의 자리. 없으면 None.
+/// 목록에서의 자리. 없으면 None. (맥은 macexclusivefullscreen.rs 가 스스로 찾는다)
 //==============================================================================
+#[cfg(any(test, not(target_os = "macos")))]
 fn find_monitor_mode(mode_list: &[(u32, u32, u32, u16)], monitor_mode: MonitorMode) -> Option<usize> {
 	let wanted_refresh_rate = if monitor_mode.refresh_rate > 0.0 {
 		(monitor_mode.refresh_rate * 1000.0).round() as i64
@@ -1638,7 +1738,7 @@ fn find_monitor_mode(mode_list: &[(u32, u32, u32, u16)], monitor_mode: MonitorMo
 
 //==============================================================================
 /// 배타 전체 화면 설정. (원본 Engine.setExclusiveFullscreen, 창이 있는 모니터의 해상도를 바꾼다, winit Fullscreen::Exclusive)
-/// - 배타 전체 화면이 없는 창(웨이랜드)은 경계 없는 전체 화면으로 한다. 맞는 해상도가 없거나 검증용 숨긴 창이면 아무것도 하지 않는다.
+/// - 맥은 desktop/macexclusivefullscreen.rs 의 길로, 웨이랜드는 전체 화면 창에 고른 해상도로 그려 채우는 길로 한다. 맞는 해상도가 없거나 검증용 숨긴 창이면 아무것도 하지 않는다.
 ///
 /// # 인자
 /// - `platform_window`: 창 손잡이. (None 이면 아무것도 하지 않는다)
@@ -1652,12 +1752,39 @@ pub fn set_exclusive_fullscreen(platform_window: Option<&PlatformWindow>, monito
 	if is_capture_window_hidden() {
 		return get_window_mode(Some(window));
 	}
-	if !is_exclusive_fullscreen_supported(window) {
-		return set_window_mode(Some(window), WindowMode::Fullscreen);
-	}
-	let monitor = window.current_monitor()?;
+	let monitor = read_window_monitor(window)?;
 	let (width, height, refresh_rate) = read_current_monitor_mode(window)?;
 	let monitor_mode = monitor_mode.unwrap_or(MonitorMode { width, height, refresh_rate: f64::from(refresh_rate) / 1000.0 });
+	enter_exclusive_fullscreen(window, &monitor, monitor_mode);
+	get_window_mode(Some(window))
+}
+
+//==============================================================================
+/// 고른 해상도로 배타 전체 화면에 들어가기. (맥, 맞는 해상도가 없으면 아무것도 하지 않는다)
+//==============================================================================
+#[cfg(target_os = "macos")]
+fn enter_exclusive_fullscreen(window: &Window, _monitor: &winit::monitor::MonitorHandle, monitor_mode: MonitorMode) {
+	macexclusivefullscreen::enter(window, monitor_mode);
+}
+
+//==============================================================================
+/// 고른 해상도로 배타 전체 화면에 들어가기. (윈도우와 X11 은 winit, 웨이랜드는 흉내, 맞는 해상도가 없으면 아무것도 하지 않는다)
+//==============================================================================
+#[cfg(not(target_os = "macos"))]
+fn enter_exclusive_fullscreen(window: &Window, monitor: &winit::monitor::MonitorHandle, monitor_mode: MonitorMode) {
+	if is_wayland_window(window) {
+		let mode_list = read_video_mode_list(window);
+		let Some(index) = find_monitor_mode(&mode_list, monitor_mode) else {
+			return;
+		};
+		let (width, height, refresh_rate, _) = mode_list[index];
+		let is_entered = window.fullscreen().is_some();
+		EMULATED_EXCLUSIVE_FULLSCREEN.with(|emulated| emulated.set(Some(EmulatedExclusiveFullscreen { monitor_mode: MonitorMode { width, height, refresh_rate: f64::from(refresh_rate) / 1000.0 }, is_entered })));
+		if !is_entered {
+			set_window_fullscreen(window, Some(winit::window::Fullscreen::Borderless(None)));
+		}
+		return;
+	}
 	let video_mode_list: Vec<_> = monitor.video_modes().collect();
 	let mode_list: Vec<_> = video_mode_list.iter().map(read_video_mode).collect();
 	let video_mode = find_monitor_mode(&mode_list, monitor_mode).map(|index| &video_mode_list[index]).filter(|video_mode| is_video_mode_accepted(video_mode));
@@ -1669,7 +1796,6 @@ pub fn set_exclusive_fullscreen(platform_window: Option<&PlatformWindow>, monito
 		}
 		set_window_fullscreen(window, Some(winit::window::Fullscreen::Exclusive(video_mode.clone())));
 	}
-	get_window_mode(Some(window))
 }
 
 //==============================================================================
@@ -1687,11 +1813,10 @@ fn read_video_mode(video_mode: &winit::monitor::VideoModeHandle) -> (u32, u32, u
 /// - `platform_window`: 창 손잡이.
 ///
 /// # 돌려줌
-/// 큰 해상도부터, 같은 해상도는 높은 주사율부터. 창이 없거나 배타 전체 화면이 없는 창(웨이랜드)이면 빈 목록.
+/// 큰 해상도부터, 같은 해상도는 높은 주사율부터. 창이 없으면 빈 목록.
 //==============================================================================
 pub fn read_monitor_mode_list(platform_window: Option<&PlatformWindow>) -> Vec<MonitorMode> {
-	let monitor = platform_window.filter(|window| is_exclusive_fullscreen_supported(window)).and_then(|window| window.current_monitor());
-	sort_monitor_modes(monitor.map(|monitor| monitor.video_modes().map(|video_mode| read_video_mode(&video_mode)).collect()).unwrap_or_default())
+	sort_monitor_modes(platform_window.map(|window| read_video_mode_list(window)).unwrap_or_default())
 }
 
 //==============================================================================
@@ -1705,10 +1830,9 @@ fn sort_monitor_modes(mode_list: Vec<(u32, u32, u32, u16)>) -> Vec<MonitorMode> 
 }
 
 //==============================================================================
-/// 다른 창으로 넘어가면 배타 전체 화면을 잠시 돌려놓기. (윈도우, 모니터를 원래 해상도로 돌리고 창을 접는다)
+/// 다른 창으로 넘어가면 배타 전체 화면을 잠시 돌려놓기. (윈도우와 X11, 모니터를 원래 해상도로 돌리고 창을 접는다)
 /// - winit 의 배타 전체 화면 창은 늘 맨 위라, 두지 않으면 넘어간 창이 가려지고 바꾼 해상도도 그대로 남는다.
 //==============================================================================
-#[cfg(target_os = "windows")]
 fn suspend_exclusive_fullscreen(window: &Window) {
 	if let Some(winit::window::Fullscreen::Exclusive(video_mode)) = window.fullscreen() {
 		SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| *suspended.borrow_mut() = Some(video_mode));
@@ -1718,9 +1842,8 @@ fn suspend_exclusive_fullscreen(window: &Window) {
 }
 
 //==============================================================================
-/// 돌아오면 배타 전체 화면을 다시 걸기. (윈도우, 창이 펴지고 포커스가 있을 때만. 그사이 모니터가 그 해상도를 받지 않게 됐으면 창으로 둔다)
+/// 돌아오면 배타 전체 화면을 다시 걸기. (윈도우와 X11, 창이 펴지고 포커스가 있을 때만. 그사이 모니터가 그 해상도를 받지 않게 됐으면 창으로 둔다)
 //==============================================================================
-#[cfg(target_os = "windows")]
 fn resume_exclusive_fullscreen(window: &Window) {
 	if !is_exclusive_fullscreen_suspended() || !window.has_focus() || window.is_minimized().unwrap_or(false) {
 		return;
@@ -1729,6 +1852,23 @@ fn resume_exclusive_fullscreen(window: &Window) {
 	if let Some(video_mode) = video_mode.filter(is_video_mode_accepted) {
 		set_window_fullscreen(window, Some(winit::window::Fullscreen::Exclusive(video_mode)));
 	}
+}
+
+//==============================================================================
+/// 배타 전체 화면을 지금의 창에 맞추기. (프레임 사이마다)
+/// - 다른 창에서 돌아온 창은 다시 건다. 포커스와 접힘은 따로 알려져서 둘이 다 맞을 때까지 본다.
+/// - 맥의 창은 바뀐 모니터의 크기에 맞춘다. 흉내 내던 창을 화면 서버가 전체 화면에서 풀었으면 흉내도 그친다.
+//==============================================================================
+fn follow_exclusive_fullscreen(window: &Window) {
+	#[cfg(target_os = "macos")]
+	macexclusivefullscreen::follow(window);
+	resume_exclusive_fullscreen(window);
+	EMULATED_EXCLUSIVE_FULLSCREEN.with(|present| {
+		if let Some(emulated) = present.get() {
+			let is_fullscreen = window.fullscreen().is_some();
+			present.set((is_fullscreen || !emulated.is_entered).then_some(EmulatedExclusiveFullscreen { is_entered: emulated.is_entered || is_fullscreen, ..emulated }));
+		}
+	});
 }
 
 //==============================================================================
@@ -1752,7 +1892,7 @@ pub fn set_window_size(platform_window: Option<&PlatformWindow>, width: u32, hei
 			return false;
 		}
 	};
-	if width == 0 || height == 0 || window.fullscreen().is_some() {
+	if width == 0 || height == 0 || window.fullscreen().is_some() || get_window_mode(Some(window)) != Some(WindowMode::Windowed) {
 		return false;
 	}
 	let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
@@ -1850,6 +1990,8 @@ struct DesktopApplication {
 	is_page_hidden: bool,
 	/// 화면 키보드가 가린 창 아래. (논리 좌표, visualViewport 아래 인셋, 윈도우 터치 키보드만 0 이 아니다)
 	virtual_keyboard_inset: f64,
+	/// 마지막 resize 에 넘긴 엔진의 화면 크기. (물리 픽셀)
+	applied_screen_size: [u32; 2],
 	/// 윈도우 터치 키보드 제어. (창을 만들 때 만든다)
 	#[cfg(target_os = "windows")]
 	virtual_keyboard_controller: Option<windowsinputpane::VirtualKeyboardController>,
@@ -1934,7 +2076,10 @@ impl DesktopApplication {
 		if let (WindowOutput::OpenGl { surface, context }, Some(width), Some(height)) = (&window_state.output, NonZeroU32::new(physical_size.width), NonZeroU32::new(physical_size.height)) {
 			surface.resize(context, width, height);
 		}
-		self.native_frame.resize(&mut self.engine_runner, physical_size.width, physical_size.height, scale_factor, self.virtual_keyboard_inset);
+		let screen_size = read_screen_size(&window_state.window);
+		nativeframe::place_screen(screen_size, [physical_size.width, physical_size.height]);
+		self.applied_screen_size = screen_size;
+		self.native_frame.resize(&mut self.engine_runner, screen_size[0], screen_size[1], scale_factor, self.virtual_keyboard_inset);
 	}
 
 	//==============================================================================
@@ -2124,6 +2269,10 @@ impl DesktopApplication {
 			self.virtual_keyboard_inset = virtual_keyboard_inset;
 			self.engine_runner.engine.is_resize_requested.set(true);
 		}
+		// 해상도를 흉내 내기 시작하거나 그치면 창의 크기는 그대로인 채 엔진의 화면 크기만 바뀐다.
+		if self.window_state.as_ref().is_some_and(|window_state| read_screen_size(&window_state.window) != self.applied_screen_size) {
+			self.engine_runner.engine.is_resize_requested.set(true);
+		}
 		// 뷰 매니저가 따르는 품질 항목이나 렌더 배율 상한, 화면 키보드가 바뀌었으면 프레임 머리에서 다시 맞춘다.
 		if self.native_frame.take_resize_request(self.engine_runner.engine) {
 			self.resize();
@@ -2289,9 +2438,8 @@ impl ApplicationHandler for DesktopApplication {
 				self.is_minimized = physical_size.width == 0 || physical_size.height == 0 || is_window_minimized;
 				self.update_page_visibility();
 				self.resize();
-				#[cfg(target_os = "windows")]
 				if let Some(window_state) = &self.window_state {
-					resume_exclusive_fullscreen(&window_state.window);
+					follow_exclusive_fullscreen(&window_state.window);
 				}
 				// 전체 화면이 바뀌면 창 크기도 바뀌어 여기로 온다. (맥 초록 단추처럼 운영체제가 바꾼 것도) 실제 상태를 읽어 바뀌었으면 알린다.
 				if let Some(window_mode) = get_window_mode(self.window_state.as_ref().map(|window_state| &window_state.window)) {
@@ -2308,7 +2456,8 @@ impl ApplicationHandler for DesktopApplication {
 					// 브라우저처럼 포인터 잠금도 푼다. (포커스가 돌아와도 저절로 다시 잠그지 않는다)
 					self.release_pointer_lock();
 				}
-				#[cfg(target_os = "windows")]
+				#[cfg(target_os = "macos")]
+				macexclusivefullscreen::handle_focus(is_focused);
 				if let Some(window_state) = &self.window_state {
 					if is_focused {
 						resume_exclusive_fullscreen(&window_state.window);
@@ -2470,6 +2619,7 @@ impl ApplicationHandler for DesktopApplication {
 				return;
 			}
 		};
+		follow_exclusive_fullscreen(&window_state.window);
 		// 숨긴 창은 다시 그리기 요청이 오지 않고 수직 동기로 기다리지도 않는다.
 		// 그래서 여기서 바로 프레임을 돌고, 최대 FPS 가 없으면 모니터 주사율(모르면 60)로 보일 때와 같은 빠르기를 맞춘다.
 		let mut maximum_frame_per_second = self.engine_runner.engine.get_engine_configuration().maximum_frame_per_second;
@@ -2661,6 +2811,13 @@ mod tests {
 		assert_eq!(find(1920, 1080, 0.0), Some(3));
 		assert_eq!(find(1920, 1080, 120.0), Some(3));
 		assert_eq!(find(1600, 900, 60.0), None);
+		// 흉내 내는 목록: 모니터가 알려 준 것과 흔한 것 가운데 지금보다 크지 않은 것, 주사율은 지금의 것.
+		let emulated_list = sort_monitor_modes(create_emulated_mode_list((1920, 1200, 59950), [(1920, 1200), (2560, 1600), (1500, 1000)].into_iter()));
+		assert!(emulated_list.iter().all(|monitor_mode| monitor_mode.width <= 1920 && monitor_mode.height <= 1200 && monitor_mode.refresh_rate == 59.95));
+		assert_eq!((emulated_list[0].width, emulated_list[0].height), (1920, 1200));
+		for size in [(1920, 1080), (1500, 1000), (1280, 720)] {
+			assert_eq!(emulated_list.iter().filter(|monitor_mode| (monitor_mode.width, monitor_mode.height) == size).count(), 1);
+		}
 	}
 
 	//==============================================================================

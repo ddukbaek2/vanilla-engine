@@ -2,9 +2,10 @@
 //! 창 방식 시험. (창, 경계 없는 전체 화면, 배타 전체 화면을 실제 창과 모니터로 오간다)
 //! - 모니터의 해상도를 정말로 바꾸므로 환경 변수 VANILLA_DISPLAY_TEST=1 을 줄 때만 돈다. 주지 않으면 까닭을 적고 끝난다.
 //! - 실행: VANILLA_DISPLAY_TEST=1 cargo test --test exclusivefullscreen
-//! - CI 는 platforms 워크플로(.github/workflows/platforms.yml)의 '창 방식' 작업이 윈도우와 리눅스(X11, dummy 드라이버)에서 돌린다.
+//! - CI 는 platforms 워크플로(.github/workflows/platforms.yml)의 '창 방식' 작업이 윈도우와 리눅스(X11 은 dummy 드라이버, 웨이랜드는 weston)에서 돌린다.
 //! - 보는 것: 들어가면 모니터와 창이 고른 해상도가 되는지, 나오면 둘 다 처음으로 돌아오는지, 페이지 이벤트가 한 번씩 오는지, 도는 도중에 끝나도 모니터가 돌아오는지,
-//!   윈도우에서 다른 창으로 넘어가면 모니터를 돌려놓고 접었다가 돌아오면 다시 들어가는지.
+//!   다른 창으로 넘어가면 모니터를 돌려놓았다가 돌아오면 다시 들어가는지. (웨이랜드는 모니터를 바꾸지 않아 넘어갈 때 할 일이 없다)
+//! - 웨이랜드는 고른 해상도로 그려 전체 화면 창에 채운다. 그래서 창은 모니터의 크기이고 엔진의 화면이 고른 해상도다.
 //==============================================================================
 
 #[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
@@ -56,25 +57,41 @@ mod checks {
 	}
 
 	//==============================================================================
-	/// 모니터와 창이 고른 해상도인지.
+	/// 웨이랜드의 창인지.
+	//==============================================================================
+	fn is_wayland(engine: &Engine) -> bool {
+		use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+		matches!(engine.get_canvas().expect("창").window_handle().expect("손잡이").as_raw(), RawWindowHandle::Wayland(_))
+	}
+
+	//==============================================================================
+	/// 엔진의 화면 크기. (그리는 픽셀)
+	//==============================================================================
+	fn read_screen_size(engine: &Engine) -> (u32, u32) {
+		let size = engine.get_view_manager().get_canvas_pixel_size();
+		(size.x as u32, size.y as u32)
+	}
+
+	//==============================================================================
+	/// 모니터와 창이 고른 해상도인지. (엔진의 화면도, 웨이랜드의 창은 모니터의 원래 크기)
 	//==============================================================================
 	fn is_exclusive(engine: &Engine, shared: &Shared) -> bool {
 		let wanted_size = (shared.monitor_mode.width, shared.monitor_mode.height);
-		engine.get_window_mode() == WindowMode::ExclusiveFullscreen && engine.read_monitor_size() == Some(wanted_size) && read_window_size(engine) == wanted_size
+		engine.get_window_mode() == WindowMode::ExclusiveFullscreen && engine.read_monitor_size() == Some(wanted_size) && read_screen_size(engine) == wanted_size && read_window_size(engine) == if is_wayland(engine) { shared.monitor_size } else { wanted_size }
 	}
 
 	//==============================================================================
 	/// 처음의 창으로 돌아왔는지.
 	//==============================================================================
 	fn is_windowed(engine: &Engine, shared: &Shared) -> bool {
-		engine.get_window_mode() == WindowMode::Windowed && engine.read_monitor_size() == Some(shared.monitor_size) && read_window_size(engine) == shared.window_size
+		engine.get_window_mode() == WindowMode::Windowed && engine.read_monitor_size() == Some(shared.monitor_size) && read_window_size(engine) == shared.window_size && read_screen_size(engine) == shared.window_size
 	}
 
 	//==============================================================================
 	/// 경계 없는 전체 화면인지.
 	//==============================================================================
 	fn is_borderless(engine: &Engine, shared: &Shared) -> bool {
-		engine.get_window_mode() == WindowMode::Fullscreen && engine.read_monitor_size() == Some(shared.monitor_size) && read_window_size(engine) == shared.monitor_size
+		engine.get_window_mode() == WindowMode::Fullscreen && engine.read_monitor_size() == Some(shared.monitor_size) && read_window_size(engine) == shared.monitor_size && read_screen_size(engine) == shared.monitor_size
 	}
 
 	/// 걸음의 차례.
@@ -85,16 +102,15 @@ mod checks {
 			is_done: is_windowed,
 		},
 		Step { name: "창에서 배타 전체 화면", start: |engine, shared| assert!(engine.set_exclusive_fullscreen(Some(shared.monitor_mode))), is_done: is_exclusive },
-		#[cfg(target_os = "windows")]
 		Step {
 			name: "다른 창으로 넘어감",
-			start: |_, _| focus::take(),
+			start: |engine, _| focus::take(engine),
 			is_done: |engine, shared| {
-				let is_minimized = engine.get_canvas().expect("창").is_minimized() == Some(true);
-				is_minimized && engine.get_window_mode() == WindowMode::ExclusiveFullscreen && engine.read_monitor_size() == Some(shared.monitor_size)
+				let is_restored = engine.get_window_mode() == WindowMode::ExclusiveFullscreen && engine.read_monitor_size() == Some(shared.monitor_size);
+				// 맥은 창을 접지 않는다. 앱을 바꿔 돌아와도 접은 창은 펴지지 않기 때문이다.
+				is_wayland(engine) || (is_restored && (cfg!(target_os = "macos") || engine.get_canvas().expect("창").is_minimized() == Some(true)))
 			},
 		},
-		#[cfg(target_os = "windows")]
 		Step { name: "돌아옴", start: |engine, _| focus::give_back(engine), is_done: is_exclusive },
 		Step { name: "배타에서 경계 없는 전체 화면", start: |engine, _| engine.set_window_mode(WindowMode::Fullscreen), is_done: is_borderless },
 		Step { name: "경계 없는 전체 화면에서 배타", start: |engine, shared| assert!(engine.set_exclusive_fullscreen(Some(shared.monitor_mode))), is_done: is_exclusive },
@@ -178,6 +194,99 @@ mod checks {
 		Shared { monitor_size, window_size: read_window_size(engine), monitor_mode, event_list: event_list.clone() }
 	}
 
+	/// 다른 앱으로 넘어갔다 돌아오기. (맥)
+	#[cfg(target_os = "macos")]
+	mod focus {
+		use vanilla::Engine;
+
+		//==============================================================================
+		/// 파인더로 넘어가기.
+		//==============================================================================
+		pub fn take(_engine: &Engine) {
+			assert!(std::process::Command::new("open").args(["-a", "Finder"]).status().expect("open").success());
+		}
+
+		//==============================================================================
+		/// 돌아오기. (앱을 앞으로 가져온다)
+		//==============================================================================
+		pub fn give_back(engine: &Engine) {
+			engine.get_canvas().expect("창").focus_window();
+		}
+	}
+
+	/// 다른 창으로 넘어갔다 돌아오기. (X11, 웨이랜드에서는 아무것도 하지 않는다)
+	#[cfg(all(unix, not(target_os = "macos")))]
+	mod focus {
+		use std::os::raw::{c_long, c_ulong};
+		use vanilla::Engine;
+		use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+		use x11_dl::xlib;
+
+		//==============================================================================
+		/// 엔진의 X11 창 번호. (웨이랜드면 None)
+		//==============================================================================
+		fn read_window(engine: &Engine) -> Option<c_ulong> {
+			match engine.get_canvas().expect("창").window_handle().expect("손잡이").as_raw() {
+				RawWindowHandle::Xlib(handle) => Some(handle.window),
+				RawWindowHandle::Xcb(handle) => Some(c_ulong::from(handle.window.get())),
+				_ => None,
+			}
+		}
+
+		//==============================================================================
+		/// 창 관리자에게 창을 앞으로 가져와 달라고 하기. (_NET_ACTIVE_WINDOW, 작업 표시줄에서 누른 것과 같다)
+		//==============================================================================
+		fn activate(library: &xlib::Xlib, display: *mut xlib::Display, window: c_ulong) {
+			const FROM_PAGER: c_long = 2;
+			// SAFETY: 살아 있는 화면 연결과 창 번호이고, 사건은 XSendEvent 가 베껴 간다.
+			unsafe {
+				let root_window = (library.XDefaultRootWindow)(display);
+				let message_type = (library.XInternAtom)(display, c"_NET_ACTIVE_WINDOW".as_ptr(), xlib::False);
+				let mut data = xlib::ClientMessageData::new();
+				data.set_long(0, FROM_PAGER);
+				let mut event = xlib::XEvent { client_message: xlib::XClientMessageEvent { type_: xlib::ClientMessage, serial: 0, send_event: xlib::True, display, window, message_type, format: 32, data } };
+				(library.XSendEvent)(display, root_window, xlib::False, xlib::SubstructureRedirectMask | xlib::SubstructureNotifyMask, &mut event);
+				(library.XFlush)(display);
+			}
+		}
+
+		//==============================================================================
+		/// 새 창을 열고 넘어가기. (연결을 닫지 않아 시험이 끝날 때까지 남는다)
+		//==============================================================================
+		pub fn take(engine: &Engine) {
+			if read_window(engine).is_none() {
+				return;
+			}
+			let library = xlib::Xlib::open().expect("libX11");
+			// SAFETY: 방금 연 연결로 창을 지어 보인다.
+			unsafe {
+				let display = (library.XOpenDisplay)(std::ptr::null());
+				assert!(!display.is_null(), "X11 화면");
+				let window = (library.XCreateSimpleWindow)(display, (library.XDefaultRootWindow)(display), 0, 0, 200, 150, 0, 0, 0);
+				(library.XMapRaised)(display, window);
+				(library.XSync)(display, xlib::False);
+				std::thread::sleep(std::time::Duration::from_millis(300));
+				activate(&library, display, window);
+			}
+		}
+
+		//==============================================================================
+		/// 접힌 창을 펴고 돌아오기.
+		//==============================================================================
+		pub fn give_back(engine: &Engine) {
+			let Some(window) = read_window(engine) else {
+				return;
+			};
+			let library = xlib::Xlib::open().expect("libX11");
+			// SAFETY: 방금 연 연결이고 살아 있는 엔진의 창이다.
+			unsafe {
+				let display = (library.XOpenDisplay)(std::ptr::null());
+				assert!(!display.is_null(), "X11 화면");
+				activate(&library, display, window);
+			}
+		}
+	}
+
 	/// 다른 창으로 넘어갔다 돌아오기.
 	#[cfg(target_os = "windows")]
 	mod focus {
@@ -195,7 +304,7 @@ mod checks {
 		//==============================================================================
 		/// 바탕 화면으로 넘어가기.
 		//==============================================================================
-		pub fn take() {
+		pub fn take(_engine: &Engine) {
 			// SAFETY: 운영체제가 준 창의 번호를 그대로 돌려준다.
 			unsafe {
 				let shell_window = GetShellWindow();

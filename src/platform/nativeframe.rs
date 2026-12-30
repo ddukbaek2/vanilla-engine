@@ -8,6 +8,8 @@
 //! - 입력을 입력 관리자 꼴로 넣기: 위치, 손가락, 마우스 단추, 휠, 키, 포커스 잃음. 갈래마다 자기 사건을 여기 값으로 바꿔 부른다. 좌표는 화면의 물리 픽셀이다.
 //! - 화면을 만들고 넘기는 일, 사건을 받는 일, 커서와 클립보드는 갈래마다 다르다. (platform/desktop.rs, platform/external/runner.rs)
 //==============================================================================
+#[cfg(not(vanilla_external_platform))]
+use crate::base::rect::Rect;
 use crate::base::vector2::Vector2;
 use crate::core::engine::{Engine, EngineRunner};
 use crate::core::glcontext::GlContext;
@@ -34,6 +36,82 @@ const LOST_FRAME_DURATION: Duration = if cfg!(test) { Duration::ZERO } else { Du
 thread_local! {
 	/// 화면 안에서 캔버스의 왼쪽 위. (논리 좌표, 캔버스 비 상한으로 가운데에 둘 때만 0 이 아니다)
 	static CANVAS_CLIENT_POSITION: std::cell::Cell<Vector2> = const { std::cell::Cell::new(Vector2::create(0.0, 0.0)) };
+	/// 엔진의 화면이 창에 놓인 자리. (해상도를 흉내 내는 배타 전체 화면이 아니면 창 그대로다)
+	static SCREEN_PLACEMENT: std::cell::Cell<ScreenPlacement> = const { std::cell::Cell::new(ScreenPlacement::WHOLE_WINDOW) };
+}
+
+//==============================================================================
+/// 엔진의 화면이 창에 놓인 자리.
+/// - 모니터의 해상도를 바꿀 수 없는 화면 서버(웨이랜드)의 배타 전체 화면에서, 고른 해상도로 그린 화면을 비를 지켜 창의 가운데에 채운다. (모니터가 낮은 해상도를 늘여 보이는 것과 같다)
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScreenPlacement {
+	/// 화면의 왼쪽 위. (창의 물리 픽셀)
+	position: [f64; 2],
+	/// 화면의 한 픽셀이 창에서 차지하는 크기.
+	scale: f64,
+}
+
+impl ScreenPlacement {
+	/// 화면이 창 그대로인 것.
+	const WHOLE_WINDOW: ScreenPlacement = ScreenPlacement { position: [0.0, 0.0], scale: 1.0 };
+
+	//==============================================================================
+	/// 비를 지켜 창의 가운데에 가득 채우기. (크기가 같거나 0 이면 창 그대로)
+	//==============================================================================
+	fn fit(screen_size: [u32; 2], window_size: [u32; 2]) -> ScreenPlacement {
+		if screen_size == window_size || screen_size.contains(&0) || window_size.contains(&0) {
+			return ScreenPlacement::WHOLE_WINDOW;
+		}
+		let [screen_width, screen_height] = screen_size.map(f64::from);
+		let [window_width, window_height] = window_size.map(f64::from);
+		let scale = (window_width / screen_width).min(window_height / screen_height);
+		ScreenPlacement { position: [((window_width - screen_width * scale) * 0.5).round(), ((window_height - screen_height * scale) * 0.5).round()], scale }
+	}
+
+	//==============================================================================
+	/// 창의 자리를 화면의 자리로. (물리 픽셀)
+	//==============================================================================
+	fn convert_to_screen(&self, x: f64, y: f64) -> (f64, f64) {
+		((x - self.position[0]) / self.scale, (y - self.position[1]) / self.scale)
+	}
+
+	//==============================================================================
+	/// 화면의 사각형([왼쪽, 위, 가로, 세로])을 창의 사각형으로. (물리 픽셀, 이웃한 사각형이 벌어지지 않게 모서리를 반올림한다)
+	//==============================================================================
+	fn convert_rect_to_window(&self, rect: [i32; 4]) -> [i32; 4] {
+		let convert = |axis: usize, value: i32| (self.position[axis] + f64::from(value) * self.scale).round() as i32;
+		let (left, top) = (convert(0, rect[0]), convert(1, rect[1]));
+		[left, top, convert(0, rect[0] + rect[2]) - left, convert(1, rect[1] + rect[3]) - top]
+	}
+}
+
+//==============================================================================
+/// 엔진의 화면을 창에 놓기. (resize 앞에 부른다, 크기가 같으면 창 그대로)
+///
+/// # 인자
+/// - `screen_size`: 엔진의 화면 크기. (물리 픽셀)
+/// - `window_size`: 창 안쪽 크기. (물리 픽셀)
+//==============================================================================
+#[cfg(not(vanilla_external_platform))]
+pub(crate) fn place_screen(screen_size: [u32; 2], window_size: [u32; 2]) {
+	SCREEN_PLACEMENT.with(|screen_placement| screen_placement.set(ScreenPlacement::fit(screen_size, window_size)));
+}
+
+//==============================================================================
+/// 화면의 논리 사각형을 창의 논리 사각형으로. (입력기의 후보 창 자리)
+///
+/// # 인자
+/// - `rect`: 화면의 논리 사각형.
+/// - `scale_factor`: 화면의 배율.
+//==============================================================================
+#[cfg(not(vanilla_external_platform))]
+pub(crate) fn convert_to_window_rect(rect: Rect, scale_factor: f64) -> Rect {
+	let placement = SCREEN_PLACEMENT.with(|screen_placement| screen_placement.get());
+	Rect {
+		position: Vector2::create(rect.position.x * placement.scale + placement.position[0] / scale_factor, rect.position.y * placement.scale + placement.position[1] / scale_factor),
+		size: Vector2::create(rect.size.x * placement.scale, rect.size.y * placement.scale),
+	}
 }
 
 //==============================================================================
@@ -463,7 +541,7 @@ impl NativeFrame {
 			return;
 		}
 		// GL 은 왼쪽 아래 원점이라 위에서 잰 캔버스 자리를 뒤집는다.
-		let canvas_physical_rect = self.canvas_physical_rect;
+		let canvas_physical_rect = SCREEN_PLACEMENT.with(|screen_placement| screen_placement.get()).convert_rect_to_window(self.canvas_physical_rect);
 		let destination_rect = [canvas_physical_rect[0], screen_height - canvas_physical_rect[1] - canvas_physical_rect[3], canvas_physical_rect[2], canvas_physical_rect[3]];
 		let graphic = match engine_runner.get_graphic() {
 			Some(graphic) => {
@@ -501,6 +579,7 @@ impl NativeFrame {
 	/// 화면 물리 좌표 → 캔버스 논리 좌표.
 	//==============================================================================
 	fn convert_to_canvas_position(&self, physical_x: f64, physical_y: f64) -> Vector2 {
+		let (physical_x, physical_y) = SCREEN_PLACEMENT.with(|screen_placement| screen_placement.get()).convert_to_screen(physical_x, physical_y);
 		let canvas_client_position = read_canvas_client_position();
 		Vector2::create(physical_x / self.screen_scale_factor - canvas_client_position.x, physical_y / self.screen_scale_factor - canvas_client_position.y)
 	}
@@ -664,6 +743,23 @@ mod tests {
 	fn query_name_becomes_variable_name() {
 		assert_eq!(convert_query_name_to_variable_name("safeArea"), "VANILLA_SAFE_AREA");
 		assert_eq!(convert_query_name_to_variable_name("quality"), "VANILLA_QUALITY");
+	}
+
+	//==============================================================================
+	/// 창과 크기가 다른 화면은 비를 지켜 가운데에 놓이고, 창의 자리는 화면의 자리로 바뀐다. 크기가 같으면 창 그대로다.
+	//==============================================================================
+	#[test]
+	fn screen_is_placed_in_window() {
+		assert_eq!(ScreenPlacement::fit([1920, 1080], [1920, 1080]), ScreenPlacement::WHOLE_WINDOW);
+		assert_eq!(ScreenPlacement::fit([1280, 720], [0, 0]), ScreenPlacement::WHOLE_WINDOW);
+		let wide = ScreenPlacement::fit([1280, 720], [1920, 1080]);
+		assert_eq!(wide, ScreenPlacement { position: [0.0, 0.0], scale: 1.5 });
+		assert_eq!(wide.convert_to_screen(960.0, 540.0), (640.0, 360.0));
+		assert_eq!(wide.convert_rect_to_window([0, 0, 1280, 720]), [0, 0, 1920, 1080]);
+		let narrow = ScreenPlacement::fit([800, 600], [1920, 1080]);
+		assert_eq!(narrow.convert_rect_to_window([0, 0, 800, 600]), [240, 0, 1440, 1080]);
+		assert_eq!(narrow.convert_to_screen(240.0, 0.0), (0.0, 0.0));
+		assert_eq!(narrow.convert_to_screen(1680.0, 1080.0), (800.0, 600.0));
 	}
 
 	//==============================================================================

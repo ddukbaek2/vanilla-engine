@@ -156,7 +156,7 @@ impl DesktopTextInputState {
 		// 후보 창 자리. (커서 자리, 창 안쪽 논리 좌표)
 		let caret_rect = match active_field_state {
 			Some(field_state) => {
-				field_state.caret_rect
+				crate::platform::nativeframe::convert_to_window_rect(field_state.caret_rect, window.scale_factor())
 			}
 			None => {
 				return;
