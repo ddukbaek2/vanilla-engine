@@ -1545,6 +1545,30 @@ thread_local! {
 	static SUSPENDED_EXCLUSIVE_FULLSCREEN: RefCell<Option<winit::monitor::VideoModeHandle>> = const { RefCell::new(None) };
 	/// 흉내 내는 배타 전체 화면. (웨이랜드)
 	static EMULATED_EXCLUSIVE_FULLSCREEN: std::cell::Cell<Option<EmulatedExclusiveFullscreen>> = const { std::cell::Cell::new(None) };
+	/// 전체 화면에서 나올 때 돌아올 창 자리. (X11, 창으로 돌아와 자리가 잡히면 비운다)
+	#[cfg(all(unix, not(target_os = "macos")))]
+	static X11_WINDOW_POSITION: std::cell::Cell<Option<X11WindowPosition>> = const { std::cell::Cell::new(None) };
+}
+
+/// 돌아온 창이 제자리에 이만큼 머무르면 잡힌 것으로 본다. (초)
+#[cfg(all(unix, not(target_os = "macos")))]
+const X11_POSITION_SETTLE_SECONDS: f64 = 0.25;
+/// 돌아온 창의 자리를 맞춰 보는 시간의 끝. (초, 창 관리자가 자리를 받지 않을 때 끝없이 다투지 않게)
+#[cfg(all(unix, not(target_os = "macos")))]
+const X11_POSITION_LIMIT_SECONDS: f64 = 2.0;
+
+//==============================================================================
+/// 전체 화면에서 나올 때 돌아올 창 자리. (X11)
+//==============================================================================
+#[cfg(all(unix, not(target_os = "macos")))]
+#[derive(Clone, Copy)]
+struct X11WindowPosition {
+	/// 들어가기 앞의 자리. (물리 픽셀)
+	position: winit::dpi::PhysicalPosition<i32>,
+	/// 창으로 돌아온 때.
+	restored_time: Option<Instant>,
+	/// 제자리에 있는 것을 처음 본 때.
+	settled_time: Option<Instant>,
 }
 
 //==============================================================================
@@ -1651,7 +1675,52 @@ fn set_window_fullscreen(window: &Window, fullscreen: Option<winit::window::Full
 	if window.is_minimized() == Some(false) {
 		window.set_minimized(false);
 	}
+	#[cfg(all(unix, not(target_os = "macos")))]
+	if fullscreen.is_some() {
+		remember_x11_window_position(window);
+	}
 	window.set_fullscreen(fullscreen);
+}
+
+//==============================================================================
+/// 전체 화면으로 들어가기 앞의 창 자리를 기억하기. (X11)
+/// - winit 의 X11 갈래도 기억하지만 들어갈 때마다 그 순간의 자리로 덮어쓴다. 창 관리자는 뒤늦게 옮기므로, 해상도를 이어 바꾸면 전체 화면이나 옮기던 도중의 자리가 남는다.
+/// - 아직 돌아오는 중이면 먼저 기억한 자리를 그대로 둔다.
+//==============================================================================
+#[cfg(all(unix, not(target_os = "macos")))]
+fn remember_x11_window_position(window: &Window) {
+	if is_wayland_window(window) || window.fullscreen().is_some() {
+		return;
+	}
+	X11_WINDOW_POSITION.with(|present| {
+		let position = present.get().map(|remembered| remembered.position).or_else(|| window.outer_position().ok());
+		present.set(position.map(|position| X11WindowPosition { position, restored_time: None, settled_time: None }));
+	});
+}
+
+//==============================================================================
+/// 창으로 돌아온 창을 기억한 자리에 두기. (X11, 프레임 사이마다. 창 관리자가 뒤늦게 옮기므로 잠시 제자리에 머무를 때까지 본다)
+//==============================================================================
+#[cfg(all(unix, not(target_os = "macos")))]
+fn restore_x11_window_position(window: &Window) {
+	let Some(mut remembered) = X11_WINDOW_POSITION.with(std::cell::Cell::get) else {
+		return;
+	};
+	if window.fullscreen().is_some() || window.is_minimized().unwrap_or(false) || is_exclusive_fullscreen_suspended() {
+		return;
+	}
+	let now_time = Instant::now();
+	let restored_time = *remembered.restored_time.get_or_insert(now_time);
+	if window.outer_position().is_ok_and(|position| position == remembered.position) {
+		remembered.settled_time.get_or_insert(now_time);
+	}
+	else {
+		remembered.settled_time = None;
+		window.set_outer_position(remembered.position);
+	}
+	let is_settled = remembered.settled_time.is_some_and(|settled_time| (now_time - settled_time).as_secs_f64() >= X11_POSITION_SETTLE_SECONDS);
+	let is_finished = is_settled || (now_time - restored_time).as_secs_f64() >= X11_POSITION_LIMIT_SECONDS;
+	X11_WINDOW_POSITION.with(|present| present.set((!is_finished).then_some(remembered)));
 }
 
 //==============================================================================
@@ -1671,7 +1740,7 @@ fn is_wayland_window(window: &Window) -> bool {
 //==============================================================================
 /// 배타 전체 화면에서 나와 모니터를 원래 해상도로 돌리기. (배타 전체 화면이 아니면 아무것도 하지 않는다)
 /// - 흉내 내던 것이면 흉내만 그치고 창은 전체 화면으로 남는다. 맥에서 경계 없는 전체 화면에서 들어온 것도 그리로 나온다.
-/// - 경계 없는 전체 화면으로 갈 때도 창을 거친다. 바로 건너가면 winit 의 윈도우 갈래가 돌아올 창 자리를 모니터 크기로 덮어쓴다.
+/// - 경계 없는 전체 화면으로 갈 때도 창을 거친다. 바로 건너가면 winit 이 돌아올 창 자리를 전체 화면의 것으로 덮어쓴다. (윈도우는 자리와 크기, X11 은 자리)
 //==============================================================================
 fn leave_exclusive_fullscreen(window: &Window) {
 	#[cfg(target_os = "macos")]
@@ -1790,11 +1859,14 @@ fn enter_exclusive_fullscreen(window: &Window, monitor: &winit::monitor::Monitor
 	let video_mode = find_monitor_mode(&mode_list, monitor_mode).map(|index| &video_mode_list[index]).filter(|video_mode| is_video_mode_accepted(video_mode));
 	if let Some(video_mode) = video_mode {
 		SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| suspended.borrow_mut().take());
-		// 경계 없는 전체 화면에서 바로 건너가면 돌아올 창 자리를 잃는다. (leave_exclusive_fullscreen 과 같은 까닭)
-		if matches!(window.fullscreen(), Some(winit::window::Fullscreen::Borderless(_))) && cfg!(target_os = "windows") {
+		let fullscreen = Some(winit::window::Fullscreen::Exclusive(video_mode.clone()));
+		let present_fullscreen = window.fullscreen();
+		// 경계 없는 전체 화면이나 다른 해상도의 배타 전체 화면에서 바로 건너가면 돌아올 창 자리를 잃는다. (leave_exclusive_fullscreen 과 같은 까닭)
+		// X11 은 엔진이 자리를 기억하므로(X11_WINDOW_POSITION) 바로 건너가 모니터를 한 번만 바꾼다.
+		if cfg!(target_os = "windows") && present_fullscreen.is_some() && present_fullscreen != fullscreen {
 			set_window_fullscreen(window, None);
 		}
-		set_window_fullscreen(window, Some(winit::window::Fullscreen::Exclusive(video_mode.clone())));
+		set_window_fullscreen(window, fullscreen);
 	}
 }
 
@@ -1832,8 +1904,12 @@ fn sort_monitor_modes(mode_list: Vec<(u32, u32, u32, u16)>) -> Vec<MonitorMode> 
 //==============================================================================
 /// 다른 창으로 넘어가면 배타 전체 화면을 잠시 돌려놓기. (윈도우와 X11, 모니터를 원래 해상도로 돌리고 창을 접는다)
 /// - winit 의 배타 전체 화면 창은 늘 맨 위라, 두지 않으면 넘어간 창이 가려지고 바꾼 해상도도 그대로 남는다.
+/// - 포커스를 잃은 알림은 밀렸다가 온다. 해상도를 바꾸는 동안 잠깐 잃었다가 그사이 되찾은 창이면 넘어간 것이 아니라서 그대로 둔다.
 //==============================================================================
 fn suspend_exclusive_fullscreen(window: &Window) {
+	if window.has_focus() {
+		return;
+	}
 	if let Some(winit::window::Fullscreen::Exclusive(video_mode)) = window.fullscreen() {
 		SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| *suspended.borrow_mut() = Some(video_mode));
 		set_window_fullscreen(window, None);
@@ -1857,12 +1933,14 @@ fn resume_exclusive_fullscreen(window: &Window) {
 //==============================================================================
 /// 배타 전체 화면을 지금의 창에 맞추기. (프레임 사이마다)
 /// - 다른 창에서 돌아온 창은 다시 건다. 포커스와 접힘은 따로 알려져서 둘이 다 맞을 때까지 본다.
-/// - 맥의 창은 바뀐 모니터의 크기에 맞춘다. 흉내 내던 창을 화면 서버가 전체 화면에서 풀었으면 흉내도 그친다.
+/// - 맥의 창은 바뀐 모니터의 크기에 맞추고, X11 에서 창으로 돌아온 창은 들어가기 앞의 자리에 둔다. 흉내 내던 창을 화면 서버가 전체 화면에서 풀었으면 흉내도 그친다.
 //==============================================================================
 fn follow_exclusive_fullscreen(window: &Window) {
 	#[cfg(target_os = "macos")]
 	macexclusivefullscreen::follow(window);
 	resume_exclusive_fullscreen(window);
+	#[cfg(all(unix, not(target_os = "macos")))]
+	restore_x11_window_position(window);
 	EMULATED_EXCLUSIVE_FULLSCREEN.with(|present| {
 		if let Some(emulated) = present.get() {
 			let is_fullscreen = window.fullscreen().is_some();

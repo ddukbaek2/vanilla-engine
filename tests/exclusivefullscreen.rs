@@ -18,6 +18,8 @@ mod checks {
 
 	/// 걸음이 이 시간 안에 되지 않으면 실패다. (초)
 	const STEP_SECONDS: f64 = 15.0;
+	/// 걸음이 된 채로 이만큼 이어지면 된 것으로 본다. (초, 창 관리자가 뒤늦게 옮기는 것까지 본다)
+	const SETTLE_SECONDS: f64 = 0.5;
 	/// 창의 처음 크기.
 	const WINDOW_SIZE: [u32; 2] = [480, 320];
 
@@ -34,8 +36,12 @@ mod checks {
 		monitor_size: (u32, u32),
 		/// 처음 창 크기.
 		window_size: (u32, u32),
+		/// 처음 창 자리. (웨이랜드는 알려 주지 않아 None)
+		window_position: Option<(i32, i32)>,
 		/// 골라 들어갈 해상도.
 		monitor_mode: MonitorMode,
+		/// 배타 전체 화면인 채로 바꿀 해상도.
+		next_monitor_mode: MonitorMode,
 		event_list: Rc<RefCell<Vec<PageEvent>>>,
 	}
 
@@ -57,6 +63,13 @@ mod checks {
 	}
 
 	//==============================================================================
+	/// 창의 자리. (웨이랜드는 알려 주지 않아 None)
+	//==============================================================================
+	fn read_window_position(engine: &Engine) -> Option<(i32, i32)> {
+		engine.get_canvas().expect("창").outer_position().ok().map(|position| (position.x, position.y))
+	}
+
+	//==============================================================================
 	/// 웨이랜드의 창인지.
 	//==============================================================================
 	fn is_wayland(engine: &Engine) -> bool {
@@ -73,18 +86,25 @@ mod checks {
 	}
 
 	//==============================================================================
-	/// 모니터와 창이 고른 해상도인지. (엔진의 화면도, 웨이랜드의 창은 모니터의 원래 크기)
+	/// 모니터와 창이 고른 해상도인지.
 	//==============================================================================
 	fn is_exclusive(engine: &Engine, shared: &Shared) -> bool {
-		let wanted_size = (shared.monitor_mode.width, shared.monitor_mode.height);
+		is_exclusive_at(engine, shared, shared.monitor_mode)
+	}
+
+	//==============================================================================
+	/// 모니터와 창이 준 해상도인지. (엔진의 화면도, 웨이랜드의 창은 모니터의 원래 크기)
+	//==============================================================================
+	fn is_exclusive_at(engine: &Engine, shared: &Shared, monitor_mode: MonitorMode) -> bool {
+		let wanted_size = (monitor_mode.width, monitor_mode.height);
 		engine.get_window_mode() == WindowMode::ExclusiveFullscreen && engine.read_monitor_size() == Some(wanted_size) && read_screen_size(engine) == wanted_size && read_window_size(engine) == if is_wayland(engine) { shared.monitor_size } else { wanted_size }
 	}
 
 	//==============================================================================
-	/// 처음의 창으로 돌아왔는지.
+	/// 처음의 창으로 돌아왔는지. (크기와 자리)
 	//==============================================================================
 	fn is_windowed(engine: &Engine, shared: &Shared) -> bool {
-		engine.get_window_mode() == WindowMode::Windowed && engine.read_monitor_size() == Some(shared.monitor_size) && read_window_size(engine) == shared.window_size && read_screen_size(engine) == shared.window_size
+		engine.get_window_mode() == WindowMode::Windowed && engine.read_monitor_size() == Some(shared.monitor_size) && read_window_size(engine) == shared.window_size && read_screen_size(engine) == shared.window_size && read_window_position(engine) == shared.window_position
 	}
 
 	//==============================================================================
@@ -112,6 +132,13 @@ mod checks {
 			},
 		},
 		Step { name: "돌아옴", start: |engine, _| focus::give_back(engine), is_done: is_exclusive },
+		Step {
+			name: "배타에서 다른 해상도의 배타",
+			start: |engine, shared| assert!(engine.set_exclusive_fullscreen(Some(shared.next_monitor_mode))),
+			is_done: |engine, shared| is_exclusive_at(engine, shared, shared.next_monitor_mode),
+		},
+		Step { name: "해상도를 바꾼 뒤 창", start: |engine, _| engine.set_window_mode(WindowMode::Windowed), is_done: is_windowed },
+		Step { name: "다시 배타", start: |engine, shared| assert!(engine.set_exclusive_fullscreen(Some(shared.monitor_mode))), is_done: is_exclusive },
 		Step { name: "배타에서 경계 없는 전체 화면", start: |engine, _| engine.set_window_mode(WindowMode::Fullscreen), is_done: is_borderless },
 		Step { name: "경계 없는 전체 화면에서 배타", start: |engine, shared| assert!(engine.set_exclusive_fullscreen(Some(shared.monitor_mode))), is_done: is_exclusive },
 		Step { name: "배타에서 창", start: |engine, _| engine.set_window_mode(WindowMode::Windowed), is_done: is_windowed },
@@ -131,8 +158,8 @@ mod checks {
 		shared: Option<Shared>,
 		step_index: usize,
 		is_started: bool,
-		/// 걸음이 된 채로 지난 프레임. (넘어가는 도중의 값에 속지 않게 열 번 이어져야 한다)
-		done_count: u32,
+		/// 걸음이 된 것을 처음 본 때. (넘어가는 도중의 값에 속지 않게 SETTLE_SECONDS 동안 이어져야 한다)
+		done_time: Option<std::time::Instant>,
 		start_time: std::time::Instant,
 		/// 처음 배타 전체 화면이 되면 패닉으로 끝낼지.
 		is_panicking: bool,
@@ -162,20 +189,20 @@ mod checks {
 			};
 			if !self.is_started {
 				self.is_started = true;
-				self.done_count = 0;
+				self.done_time = None;
 				self.start_time = std::time::Instant::now();
 				(step.start)(engine, shared);
 				return;
 			}
-			self.done_count = if (step.is_done)(engine, shared) { self.done_count + 1 } else { 0 };
-			let state_text = format!("{:?}, 모니터 {:?}, 창 {:?}", engine.get_window_mode(), engine.read_monitor_size(), read_window_size(engine));
-			if self.done_count == 10 {
+			self.done_time = (step.is_done)(engine, shared).then(|| self.done_time.unwrap_or_else(std::time::Instant::now));
+			let state_text = format!("{:?}, 모니터 {:?}, 창 {:?}, 자리 {:?}", engine.get_window_mode(), engine.read_monitor_size(), read_window_size(engine), read_window_position(engine));
+			if self.done_time.is_some_and(|done_time| done_time.elapsed().as_secs_f64() >= SETTLE_SECONDS) {
 				println!("{}: 통과 ({:.2} 초, {})", step.name, elapsed_seconds, state_text);
 				assert!(!self.is_panicking || engine.get_window_mode() != WindowMode::ExclusiveFullscreen, "일부러 낸 패닉");
 				self.step_index += 1;
 				self.is_started = false;
 				if self.step_index == STEP_LIST.len() {
-					assert_eq!(shared.read_events(), [true, false, true, false, true], "전체 화면 이벤트");
+					assert_eq!(shared.read_events(), [true, false, true, false, true, false, true], "전체 화면 이벤트");
 				}
 			}
 			assert!(elapsed_seconds < STEP_SECONDS, "{}: 되지 않았다. {}", step.name, state_text);
@@ -190,8 +217,11 @@ mod checks {
 		let monitor_mode_list = engine.read_monitor_mode_list();
 		println!("모니터 {:?}, 받는 해상도 {} 개: {:?}", monitor_size, monitor_mode_list.len(), monitor_mode_list.iter().map(|mode| format!("{}x{}@{:.2}", mode.width, mode.height, mode.refresh_rate)).collect::<Vec<_>>());
 		assert!(monitor_mode_list.windows(2).all(|pair| (pair[0].width, pair[0].height, pair[0].refresh_rate) > (pair[1].width, pair[1].height, pair[1].refresh_rate)), "차례");
-		let monitor_mode = monitor_mode_list.into_iter().find(|mode| (mode.width, mode.height) != monitor_size && mode.width >= 640 && mode.width <= monitor_size.0 && mode.height <= monitor_size.1).expect("지금과 다른 해상도");
-		Shared { monitor_size, window_size: read_window_size(engine), monitor_mode, event_list: event_list.clone() }
+		let mut smaller_mode_list = monitor_mode_list.into_iter().filter(|mode| (mode.width, mode.height) != monitor_size && mode.width >= 640 && mode.width <= monitor_size.0 && mode.height <= monitor_size.1);
+		let monitor_mode = smaller_mode_list.next().expect("지금과 다른 해상도");
+		// 다른 크기가 하나뿐인 모니터에서는 처음의 해상도로 바꾼다.
+		let next_monitor_mode = smaller_mode_list.find(|mode| (mode.width, mode.height) != (monitor_mode.width, monitor_mode.height)).unwrap_or(MonitorMode { width: monitor_size.0, height: monitor_size.1, refresh_rate: 0.0 });
+		Shared { monitor_size, window_size: read_window_size(engine), window_position: read_window_position(engine), monitor_mode, next_monitor_mode, event_list: event_list.clone() }
 	}
 
 	/// 다른 앱으로 넘어갔다 돌아오기. (맥)
@@ -366,7 +396,7 @@ mod checks {
 				let shared_event_list = event_list.clone();
 				let listener: PageEventListener = Rc::new(RefCell::new(move |page_event| shared_event_list.borrow_mut().push(page_event)));
 				engine.add_page_event_listener(&listener);
-				engine.run(Box::new(TestScene { scene_base: SceneBase::new(), event_list, shared: None, step_index: 0, is_started: false, done_count: 0, start_time: std::time::Instant::now(), is_panicking: argument == "panic" })).expect("엔진");
+				engine.run(Box::new(TestScene { scene_base: SceneBase::new(), event_list, shared: None, step_index: 0, is_started: false, done_time: None, start_time: std::time::Instant::now(), is_panicking: argument == "panic" })).expect("엔진");
 			}
 			_ => {
 				let monitor_text = read_monitor_text();
