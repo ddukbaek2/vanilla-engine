@@ -330,8 +330,8 @@ fn timers_measure_the_commands_between() {
 			painter.paint_in_pass(&Paint { state: RenderState { blend: Some(blend), ..create_state() }, vertex_list: create_quad(0.0, [1.0 / 255.0; 4]), ..painter.describe(target, [1024, 1024]) });
 		}
 	};
-	// 시각은 벽시계라 그 사이에 GPU 가 쉬거나 다른 프로그램의 일이 끼면 길어진다. 여러 프레임에서 저마다 가장 짧은 것끼리 견준다.
-	let mut time_list = [u64::MAX; 3];
+	// 시각은 벽시계라 그 사이에 GPU 가 쉬거나 다른 프로그램의 일이 끼면 길어진다. 바쁜 기계에서는 예순 번도 몇 마이크로초로 재인 프레임이 드물게 있다. 여러 프레임의 가운뎃값끼리 견준다.
+	let mut time_table: [Vec<u64>; 3] = Default::default();
 	let mut last_timers = None;
 	for _ in 0..12 {
 		device.begin_frame([4, 4]).expect("프레임");
@@ -354,16 +354,20 @@ fn timers_measure_the_commands_between() {
 		assert_eq!(bytes, [70; 4], "재는 동안에도 그림이 이어진다");
 		device.end_frame().expect("프레임");
 		device.wait_idle();
-		for (time, timer) in time_list.iter_mut().zip([light, heavy, empty]) {
-			*time = (*time).min(device.read_timer(timer).expect("끝난 재기"));
+		for (time, timer) in time_table.iter_mut().zip([light, heavy, empty]) {
+			time.push(device.read_timer(timer).expect("끝난 재기"));
 		}
 		if let Some(timer_list) = last_timers.replace([light, heavy, empty]) {
 			timer_list.into_iter().for_each(|timer| device.delete_timer(timer));
 		}
 	}
 	let [light, heavy, _] = last_timers.expect("재기");
+	let time_list = time_table.each_mut().map(|time| {
+		time.sort_unstable();
+		time[time.len() / 2]
+	});
 	println!("GPU 시간 (나노초): 한 번 {}, 예순 번 {}, 빈 것 {}", time_list[0], time_list[1], time_list[2]);
-	assert!(time_list[1] > 0 && time_list[1] < 5_000_000_000 && time_list[1] >= time_list[0] && time_list[2] <= time_list[1], "{:?}", time_list);
+	assert!(time_list[1] > 0 && time_list[1] < 5_000_000_000 && time_list[1] >= time_list[0] && time_list[2] <= time_list[1], "{:?}", time_table);
 	// 다시 쓰는 재기와 지우기. 아무 명령도 더 내지 않아도 물으면 언젠가 나온다.
 	assert_eq!(device.begin_timer(Some(light)), Some(light));
 	device.end_timer();
