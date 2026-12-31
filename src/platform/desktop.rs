@@ -1500,6 +1500,9 @@ pub fn set_window_mode(platform_window: Option<&PlatformWindow>, window_mode: Wi
 				if window.fullscreen().is_some() || is_wayland_window(window) {
 					set_window_fullscreen(window, None);
 				}
+				if window.fullscreen().is_some() {
+					FULLSCREEN_LEAVING.with(|leaving| leaving.set(Some(leaving.get().flatten())));
+				}
 			}
 		}
 	}
@@ -1547,6 +1550,8 @@ thread_local! {
 	static SUSPENDED_EXCLUSIVE_FULLSCREEN: RefCell<Option<winit::monitor::VideoModeHandle>> = const { RefCell::new(None) };
 	/// 흉내 내는 배타 전체 화면. (웨이랜드)
 	static EMULATED_EXCLUSIVE_FULLSCREEN: std::cell::Cell<Option<EmulatedExclusiveFullscreen>> = const { std::cell::Cell::new(None) };
+	/// 창으로 바꾸기를 부탁했지만 아직 전체 화면인 동안, 풀리면 줄 창 안쪽 크기. (바깥 None 은 푸는 중이 아님, 웨이랜드는 화면 서버가 답한 뒤에 풀린다)
+	static FULLSCREEN_LEAVING: std::cell::Cell<Option<Option<winit::dpi::PhysicalSize<u32>>>> = const { std::cell::Cell::new(None) };
 	/// 전체 화면에서 나올 때 돌아올 창 자리. (X11, 창으로 돌아와 자리가 잡히면 비운다)
 	#[cfg(all(unix, not(target_os = "macos")))]
 	static X11_WINDOW_POSITION: std::cell::Cell<Option<X11WindowPosition>> = const { std::cell::Cell::new(None) };
@@ -1673,6 +1678,9 @@ fn read_current_monitor_mode(window: &Window) -> Option<(u32, u32, u32)> {
 ///   set_minimized 는 표시를 실제 상태로 맞춘 뒤 바꾸므로, 펴진 창에 false 를 주면 표시만 맞는다.
 //==============================================================================
 fn set_window_fullscreen(window: &Window, fullscreen: Option<winit::window::Fullscreen>) {
+	if fullscreen.is_some() {
+		FULLSCREEN_LEAVING.with(|leaving| leaving.set(None));
+	}
 	#[cfg(target_os = "windows")]
 	if window.is_minimized() == Some(false) {
 		window.set_minimized(false);
@@ -1943,6 +1951,11 @@ fn follow_exclusive_fullscreen(window: &Window) {
 	#[cfg(target_os = "macos")]
 	macexclusivefullscreen::follow(window);
 	resume_exclusive_fullscreen(window);
+	if window.fullscreen().is_none() {
+		if let Some(Some(window_size)) = FULLSCREEN_LEAVING.with(std::cell::Cell::take) {
+			let _ = window.request_inner_size(window_size);
+		}
+	}
 	#[cfg(all(unix, not(target_os = "macos")))]
 	restore_x11_window_position(window);
 	#[cfg(target_os = "windows")]
@@ -1960,6 +1973,7 @@ fn follow_exclusive_fullscreen(window: &Window) {
 //==============================================================================
 /// 창 안쪽 크기 설정. (원본 Engine.setWindowSize, 물리 픽셀, winit request_inner_size)
 /// - 전체 화면 중이거나 너비나 높이가 0 이면 바꾸지 않는다. 바뀐 크기는 WindowEvent::Resized 로 들어온다.
+/// - 창으로 바꾸기를 부탁했는데 아직 풀리지 않았으면(웨이랜드) 풀린 뒤에 바꾼다.
 ///
 /// # 인자
 /// - `platform_window`: 창 손잡이. (None 이면 false)
@@ -1978,7 +1992,14 @@ pub fn set_window_size(platform_window: Option<&PlatformWindow>, width: u32, hei
 			return false;
 		}
 	};
-	if width == 0 || height == 0 || window.fullscreen().is_some() || get_window_mode(Some(window)) != Some(WindowMode::Windowed) {
+	if width == 0 || height == 0 {
+		return false;
+	}
+	if window.fullscreen().is_some() && FULLSCREEN_LEAVING.with(|leaving| leaving.get().is_some()) {
+		FULLSCREEN_LEAVING.with(|leaving| leaving.set(Some(Some(winit::dpi::PhysicalSize::new(width, height)))));
+		return true;
+	}
+	if window.fullscreen().is_some() || get_window_mode(Some(window)) != Some(WindowMode::Windowed) {
 		return false;
 	}
 	#[cfg(target_os = "windows")]
