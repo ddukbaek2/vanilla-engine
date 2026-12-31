@@ -32,15 +32,15 @@
 - 인스턴스 버퍼(create_instance_buffer)가 점광과 스포트라이트를 구역마다 고른다. Renderer3D::set_instance_buffer_point_light_cell_size 로 구역의 크기를 정하면, 넓게 퍼진 버퍼 하나를 한 번에 그려도 등불마다 그 둘레를 비춘다. 정하지 않은 버퍼는 전처럼 버퍼 전체가 빛 8 개까지 받는다.
 - 풀 밀도가 품질 단계를 따른다. 품질 항목 FoliageDensityScale 을 더했고, 낮음 단계에서는 밀도 배율을 받는 종류(is_density_scaled)를 반만 그린다. 다른 단계와 받지 않는 종류는 전과 같다. Engine::set_foliage_density_scale 을 부르면 게임이 정한 값을 쓰고, Engine::set_quality_following 으로 다시 단계에 맡긴다.
 - 길 찾기 무리의 에이전트가 길을 비켜 준다. NavigationAgent3D::set_yield_enabled 를 켜면, 좁은 복도에 멈춰 선 에이전트가 막힌 에이전트에게 넓은 데로 비켜 섰다가 지나간 뒤 있던 자리로 돌아온다. is_yielding 으로 비키는 중인지 안다. 처음은 꺼져 있다.
-- 2D 물리에 모터 이음매와 마우스 이음매를 더했다.
-  - 모터 이음매(MotorJointDefinition2D, PhysicsWorld2D::create_motor_joint)는 두 몸의 상대 속도와 상대 자리를 정한 힘 안에서 맞춘다. 위에서 내려다보는 게임의 바닥 마찰, 도는 발판 위의 몸, 앞의 몸을 용수철처럼 따라가는 몸에 쓴다.
-  - 마우스 이음매(MouseJointDefinition2D, PhysicsWorld2D::create_mouse_joint)는 몸의 잡은 점을 월드의 목표 자리로 끈다. 끄는 동안 Joint2D::set_target 으로 목표를 옮긴다. 힘으로 끌어서 벽에 걸리고 다른 몸을 민다.
-  - JointType2D 에 Motor 와 Mouse 가 늘었다. 종류를 match 로 모두 적어 둔 코드는 두 갈래를 더한다.
+- 2D 물리와 3D 물리에 모터 이음매와 마우스 이음매를 더했다.
+  - 모터 이음매(MotorJointDefinition2D 와 3D, create_motor_joint)는 두 몸의 상대 속도와 상대 자리를 정한 힘 안에서 맞춘다. 위에서 내려다보는 게임의 바닥 마찰, 도는 발판 위의 몸, 앞의 몸을 용수철처럼 따라가는 몸, 손에 든 물건에 쓴다.
+  - 마우스 이음매(MouseJointDefinition2D 와 3D, create_mouse_joint)는 몸의 잡은 점을 월드의 목표 자리로 끈다. 끄는 동안 이음매의 set_target 으로 목표를 옮긴다. 힘으로 끌어서 벽에 걸리고 다른 몸을 민다.
+  - JointType2D 와 JointType3D 에 Motor 와 Mouse 가 늘었다. 종류를 match 로 모두 적어 둔 코드는 두 갈래를 더한다.
 
 ## 나아진 것
 
 - 길 찾기 무리에서 밀려난 에이전트가 타일이 만나는 자리로 되돌아가 빙 돌던 것을 고쳤다. 다음다음 꺾이는 점이 바로 보이면 곧게 간다. 비용이 비싼 구역은 전처럼 돌아간다.
-- 2D 물리에서 한 축과 돌기가 잠긴 몸을 경첩이나 고정 이음매로 이으면 남은 축까지 풀리지 않던 것을 고쳤다.
+- 2D 물리와 3D 물리에서 자리 축과 돌기가 잠긴 몸을 경첩이나 고정 이음매로 이으면 남은 축까지 풀리지 않던 것을 고쳤다.
 
 # 0.4.5 (2026-12-29)
 

@@ -1,7 +1,7 @@
 //==============================================================================
 //! 3D 물리 월드.
 //! - 원본 src/physics3d/physicsworld3d.js 와 같은 API, 같은 셈이다.
-//! - 강체(정적, 운동학, 동적), 모양(공, 캡슐, 상자, 볼록 다면체, 삼각형 메시, 높이판), 이음매(거리, 공, 경첩, 미닫이, 고정, 바퀴)를 들고 걸음을 돌린다. 메시와 높이판은 동적 몸에 붙이지 못한다.
+//! - 강체(정적, 운동학, 동적), 모양(공, 캡슐, 상자, 볼록 다면체, 삼각형 메시, 높이판), 이음매(거리, 공, 경첩, 미닫이, 고정, 바퀴, 모터, 마우스)를 들고 걸음을 돌린다. 메시와 높이판은 동적 몸에 붙이지 못한다.
 //!   기능은 유니티 Rigidbody 와 Collider, 언리얼 Chaos 강체, 고도 RigidBody3D 의 바닥을 기준으로 했다.
 //! - 넓은 단계는 동적 AABB 나무(DynamicTree3D), 좁은 단계는 거리(GJK)와 분리축, 면 자르기, 풀이기는 2D 물리와 같은 부드러운 걸음이다.
 //!   붙어 있는 몸끼리 섬으로 묶어 가만히 있으면 섬째 재운다. 빠른 몸은 정적 모양을 뚫지 않게 맞닿는 때를 찾아 멈춘다.
@@ -13,7 +13,7 @@
 // 옮긴 원문: 걸음의 차례와 기본값은 Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
 use super::body3d::{apply_motion_locks, set_body_rotation, update_body_transform, Body3D, BodyDefinition3D, BodyType3D};
 use super::geometry3d::{ShapeGeometry3D, ShapeType3D};
-use super::joint3d::{compute_anchor_distance, compute_axis_translation, compute_hinge_angle, compute_steering_angle, compute_twist_angle, measure_joint, prepare_joint, solve_joint, BallJointDefinition3D, DistanceJointDefinition3D, HingeJointDefinition3D, Joint3D, JointType3D, SliderJointDefinition3D, WeldJointDefinition3D, WheelJointDefinition3D, JOINT_MODE_RELAX, JOINT_MODE_SOLVE, JOINT_MODE_WARM_START};
+use super::joint3d::{compute_anchor_distance, compute_axis_translation, compute_hinge_angle, compute_steering_angle, compute_twist_angle, measure_joint, prepare_joint, solve_joint, BallJointDefinition3D, DistanceJointDefinition3D, HingeJointDefinition3D, Joint3D, JointType3D, MotorJointDefinition3D, MouseJointDefinition3D, SliderJointDefinition3D, WeldJointDefinition3D, WheelJointDefinition3D, JOINT_MODE_RELAX, JOINT_MODE_SOLVE, JOINT_MODE_WARM_START};
 use super::narrowphase3d::{collide_convex_shapes, reduce_contact_points, CollisionWork3D, CONTACT_POINT_STRIDE};
 use super::physicsid3d::{BodyId3D, JointId3D, ShapeId3D};
 use super::physicsmath3d::{choose_number, choose_usable_number, invert_symmetric, is_usable_number, is_usable_rotation, is_usable_vector, write_rotation_matrix};
@@ -1218,6 +1218,58 @@ impl PhysicsWorld3D {
 			data.steering_angle = choose_usable_number(definition.steering_angle, 0.0);
 			data.angular_hertz = js_max(0.0, choose_usable_number(definition.steering_hertz, 0.0));
 			data.angular_damping_ratio = js_max(0.0, choose_usable_number(definition.steering_damping_ratio, 0.0));
+		})
+	}
+
+	//==============================================================================
+	/// 모터 이음매 만들기.
+	///
+	/// # 인자
+	/// - `definition`: 모터 이음매 정의.
+	///
+	/// # 돌려줌
+	/// 새 이음매 아이디. (몸이 없으면 None)
+	//==============================================================================
+	pub fn create_motor_joint(&mut self, definition: &MotorJointDefinition3D) -> Option<JointId3D> {
+		self.create_joint_internal(JointType3D::Motor, (definition.body_id_a, definition.body_id_b), (definition.local_anchor_a, definition.local_anchor_b), (definition.local_rotation_a, definition.local_rotation_b), definition.collide_connected, &definition.user_data, |data| {
+			data.motor_velocity_x = choose_usable_number(definition.linear_velocity.x, 0.0);
+			data.motor_velocity_y = choose_usable_number(definition.linear_velocity.y, 0.0);
+			data.motor_velocity_z = choose_usable_number(definition.linear_velocity.z, 0.0);
+			data.max_motor_force = js_max(0.0, choose_number(definition.max_motor_force, 0.0));
+			data.motor_angular_velocity_x = choose_usable_number(definition.angular_velocity.x, 0.0);
+			data.motor_angular_velocity_y = choose_usable_number(definition.angular_velocity.y, 0.0);
+			data.motor_angular_velocity_z = choose_usable_number(definition.angular_velocity.z, 0.0);
+			data.max_motor_torque = js_max(0.0, choose_number(definition.max_motor_torque, 0.0));
+			data.linear_hertz = js_max(0.0, choose_usable_number(definition.linear_hertz, 0.0));
+			data.linear_damping_ratio = js_max(0.0, choose_usable_number(definition.linear_damping_ratio, 0.0));
+			data.max_spring_force = js_max(0.0, choose_number(definition.max_spring_force, 0.0));
+			data.angular_hertz = js_max(0.0, choose_usable_number(definition.angular_hertz, 0.0));
+			data.angular_damping_ratio = js_max(0.0, choose_usable_number(definition.angular_damping_ratio, 0.0));
+			data.max_spring_torque = js_max(0.0, choose_number(definition.max_spring_torque, 0.0));
+		})
+	}
+
+	//==============================================================================
+	/// 마우스 이음매 만들기.
+	///
+	/// # 인자
+	/// - `definition`: 마우스 이음매 정의.
+	///
+	/// # 돌려줌
+	/// 새 이음매 아이디. (몸이 없으면 None)
+	//==============================================================================
+	pub fn create_mouse_joint(&mut self, definition: &MouseJointDefinition3D) -> Option<JointId3D> {
+		if !is_usable_vector(definition.target) {
+			return None;
+		}
+		let rotations = (Quaternion::identity(), Quaternion::identity());
+		self.create_joint_internal(JointType3D::Mouse, (definition.body_id_a, definition.body_id_b), (Vector3::zero(), definition.local_anchor_b), rotations, definition.collide_connected, &definition.user_data, |data| {
+			data.target_x = definition.target.x;
+			data.target_y = definition.target.y;
+			data.target_z = definition.target.z;
+			data.linear_hertz = js_max(0.0, choose_usable_number(definition.hertz, 0.0));
+			data.linear_damping_ratio = js_max(0.0, choose_usable_number(definition.damping_ratio, 0.0));
+			data.max_spring_force = js_max(0.0, choose_number(definition.max_force, 0.0));
 		})
 	}
 

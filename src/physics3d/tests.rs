@@ -425,6 +425,7 @@ fn run_comparison_scene() -> String {
 	line_list.push(format!("tree {} {} {}", tree.get_proxy_count(), tree.get_height(), to_bits(tree.get_area_ratio())));
 	run_rolling_scene(&mut line_list);
 	run_broken_scene(&mut line_list);
+	run_drive_scene(&mut line_list);
 	line_list.join("\n") + "\n"
 }
 
@@ -504,6 +505,157 @@ fn comparison3d_matches_vanilla_js() {
 		assert_eq!(actual_line, expected_line, "{} 줄", line_index + 1);
 	}
 	assert_eq!(actual_text.lines().count(), expected_text.lines().count());
+}
+
+//==============================================================================
+/// 끄는 이음매 장면. (모터 이음매의 마찰, 도는 발판, 용수철, 두 동적 몸, 마우스 이음매로 상자 더미 헤집기, 깨진 값)
+//==============================================================================
+fn run_drive_scene(line_list: &mut Vec<String>) {
+	let identity = Quaternion::identity();
+	let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	let plain = ShapeDefinition3D::new();
+	let ground_id = world.create_body(&BodyDefinition3D::new());
+	world.create_shape(ground_id, &plain, Box3D::make_offset_box(40.0, 0.5, 40.0, Vector3::create(0.0, -0.5, 0.0), identity));
+	let mut body_id_list = Vec::new();
+
+	// 도는 발판과 그 위의 몸. (중력 없는 몸)
+	let mut turntable_definition = BodyDefinition3D::new();
+	turntable_definition.body_type = BodyType3D::Kinematic;
+	turntable_definition.position = Vector3::create(-20.0, 10.0, 0.0);
+	turntable_definition.angular_velocity = Vector3::create(0.2, 0.8, 0.0);
+	let turntable_id = world.create_body(&turntable_definition);
+	let rider_id = create_dynamic_body(&mut world, Vector3::create(-18.0, 10.5, 0.5), identity, &plain, Box3D::make_box(0.3, 0.2, 0.25));
+	world[rider_id].set_gravity_scale(0.0);
+	let mut ride_definition = MotorJointDefinition3D::new();
+	ride_definition.body_id_a = Some(turntable_id);
+	ride_definition.body_id_b = Some(rider_id);
+	ride_definition.local_anchor_b = Vector3::create(0.1, 0.05, -0.02);
+	ride_definition.max_motor_force = 0.6;
+	ride_definition.max_motor_torque = 0.02;
+	let ride_joint_id = world.create_motor_joint(&ride_definition).expect("이음매");
+
+	// 용수철로 이은 두 동적 몸.
+	let lead_id = create_dynamic_body(&mut world, Vector3::create(10.0, 6.0, 0.0), identity, &plain, Box3D::make_box(0.6, 0.3, 0.4));
+	let follow_id = create_dynamic_body(&mut world, Vector3::create(12.0, 7.0, 1.0), identity, &plain, Sphere3D::create(Vector3::create(0.1, 0.0, 0.0), 0.3));
+	let mut follow_definition = MotorJointDefinition3D::new();
+	follow_definition.body_id_a = Some(lead_id);
+	follow_definition.body_id_b = Some(follow_id);
+	follow_definition.set_world_frame(&world, Vector3::create(11.5, 6.5, 0.5));
+	follow_definition.linear_hertz = 3.0;
+	follow_definition.linear_damping_ratio = 0.4;
+	follow_definition.max_spring_force = 25.0;
+	follow_definition.angular_hertz = 2.0;
+	follow_definition.angular_damping_ratio = 0.5;
+	follow_definition.max_spring_torque = 3.0;
+	follow_definition.angular_velocity = Vector3::create(0.5, 0.0, 0.25);
+	follow_definition.max_motor_torque = 0.1;
+	let follow_joint_id = world.create_motor_joint(&follow_definition).expect("이음매");
+
+	// 상자 더미와 마우스 이음매.
+	for index in 0..12 {
+		body_id_list.push(create_dynamic_body(&mut world, Vector3::create(-2.0 + (index % 4) as f64 * 1.05, 0.5 + (index / 4) as f64 * 1.02, 0.0), identity, &plain, Box3D::make_box(0.5, 0.5, 0.5)));
+	}
+	let mut mouse_definition = MouseJointDefinition3D::new();
+	mouse_definition.body_id_a = Some(ground_id);
+	mouse_definition.body_id_b = Some(body_id_list[5]);
+	mouse_definition.set_world_frame(&world, Vector3::create(-0.7, 1.7, 0.4));
+	let mut mouse_joint_id = None;
+
+	// 한 축과 돌기가 잠긴 몸.
+	let mut rail_definition = BodyDefinition3D::new();
+	rail_definition.body_type = BodyType3D::Dynamic;
+	rail_definition.position = Vector3::create(20.0, 5.0, 0.0);
+	rail_definition.motion_locks = MotionLock3D::POSITION_X | MotionLock3D::ROTATION;
+	let rail_id = world.create_body(&rail_definition);
+	world.create_shape(rail_id, &plain, Box3D::make_box(0.4, 0.4, 0.4));
+	let mut rail_joint_definition = MouseJointDefinition3D::new();
+	rail_joint_definition.body_id_a = Some(ground_id);
+	rail_joint_definition.body_id_b = Some(rail_id);
+	rail_joint_definition.target = Vector3::create(23.0, 8.0, 2.0);
+	rail_joint_definition.hertz = 2.0;
+	rail_joint_definition.damping_ratio = 0.3;
+	rail_joint_definition.max_force = 40.0;
+	let rail_joint_id = world.create_mouse_joint(&rail_joint_definition).expect("이음매");
+
+	// 꼭 반 바퀴 돌아간 몸을 되돌리는 용수철.
+	let mut flip_list = Vec::new();
+	for (index, rotation) in [Quaternion::create(1.0, 0.0, 0.0, 0.0), Quaternion::create(0.0, 1.0, 0.0, 0.0), Quaternion::create(0.0, 0.0, 1.0, 0.0), Quaternion::create(0.6, 0.0, 0.8, 0.0)].into_iter().enumerate() {
+		let flip_id = create_dynamic_body(&mut world, Vector3::create(-10.0 + index as f64 * 3.0, 10.0, -10.0), rotation, &plain, Box3D::make_box(0.3, 0.2, 0.4));
+		let mut flip_definition = MotorJointDefinition3D::new();
+		flip_definition.body_id_a = Some(ground_id);
+		flip_definition.body_id_b = Some(flip_id);
+		flip_definition.local_anchor_a = Vector3::create(-10.0 + index as f64 * 3.0, 10.0, -10.0);
+		flip_definition.linear_hertz = 2.0;
+		flip_definition.angular_hertz = 1.5;
+		flip_definition.angular_damping_ratio = 0.7;
+		world.create_motor_joint(&flip_definition);
+		flip_list.push(flip_id);
+	}
+	body_id_list.extend([turntable_id, rider_id, lead_id, follow_id, rail_id]);
+	body_id_list.extend(flip_list);
+
+	for step_index in 0..360 {
+		if step_index == 40 {
+			mouse_joint_id = world.create_mouse_joint(&mouse_definition);
+		}
+		if step_index > 40 && step_index < 240 {
+			let phase = (step_index as f64 - 40.0) / 200.0;
+			world[mouse_joint_id.expect("이음매")].set_target(Vector3::create(-0.7 + 6.0 * phase, 1.7 + 16.0 * phase * (1.0 - phase), 0.4 - 3.0 * phase));
+		}
+		if step_index == 150 {
+			world[mouse_joint_id.expect("이음매")].set_max_spring_force(15.0);
+			world[ride_joint_id].set_linear_velocity(Vector3::create(0.5, -0.25, 0.1));
+			world[ride_joint_id].set_angular_velocity(Vector3::create(0.0, -1.0, 0.3));
+			world[follow_joint_id].set_angular_spring(0.0, 0.0);
+			world[rail_joint_id].set_linear_spring(5.0, 1.0);
+		}
+		if step_index == 240 {
+			world.destroy_joint(mouse_joint_id.expect("이음매"));
+			world[ride_joint_id].set_max_motor_force(0.0);
+			world[follow_joint_id].set_max_spring_torque(0.0);
+			world[follow_joint_id].set_linear_spring(0.0, 1.0);
+			for value in [f64::NAN, f64::INFINITY, 1e300] {
+				world[rail_joint_id].set_target(Vector3::create(value, f64::NAN, 0.0));
+				world[rail_joint_id].set_max_spring_force(value);
+				world[ride_joint_id].set_linear_velocity(Vector3::create(f64::INFINITY, f64::NAN, value));
+			}
+		}
+		world.step(1.0 / 60.0, 4);
+		if step_index % 30 != 29 {
+			continue;
+		}
+		for body_id in &body_id_list {
+			let body = &world[*body_id];
+			let rotation = body.get_rotation();
+			line_list.push(format!("drive {} body {} {} {} {} {} {}", step_index, body_id.get_index(), vector_bits(body.get_position()), [rotation.x, rotation.y, rotation.z, rotation.w].map(to_bits).join(" "), vector_bits(body.get_linear_velocity()), vector_bits(body.get_angular_velocity()), body.is_awake() as u8));
+		}
+		line_list.push(format!("drive {} joints {} {} {}", step_index, vector_bits(world[rail_joint_id].get_target()), vector_bits(world[ride_joint_id].get_linear_velocity()), to_bits(world[ride_joint_id].get_motor_torque(240.0))));
+	}
+	for value in [f64::NAN, f64::INFINITY, 1e300] {
+		let mut broken_definition = MotorJointDefinition3D::new();
+		broken_definition.body_id_a = Some(body_id_list[0]);
+		broken_definition.body_id_b = Some(body_id_list[1]);
+		broken_definition.linear_velocity = Vector3::create(value, 1.0, 0.0);
+		broken_definition.angular_velocity = Vector3::create(0.0, value, 1.0);
+		broken_definition.max_motor_force = value;
+		broken_definition.linear_hertz = value;
+		broken_definition.angular_hertz = value;
+		broken_definition.max_spring_torque = value;
+		let is_motor_made = world.create_motor_joint(&broken_definition).is_some();
+		let mut broken_mouse_definition = MouseJointDefinition3D::new();
+		broken_mouse_definition.body_id_a = Some(ground_id);
+		broken_mouse_definition.body_id_b = Some(body_id_list[2]);
+		broken_mouse_definition.target = Vector3::create(value, 0.0, 0.0);
+		let is_mouse_made = world.create_mouse_joint(&broken_mouse_definition).is_some();
+		line_list.push(format!("drive broken {} {}", is_motor_made as u8, is_mouse_made as u8));
+	}
+	for _ in 0..20 {
+		world.step(1.0 / 60.0, 4);
+	}
+	for body_id in &body_id_list {
+		let body = &world[*body_id];
+		line_list.push(format!("drive broken body {} {} {} {} {}", body_id.get_index(), vector_bits(body.get_position()), vector_bits(body.get_linear_velocity()), vector_bits(body.get_angular_velocity()), body.is_awake() as u8));
+	}
 }
 
 //==============================================================================
@@ -1971,6 +2123,194 @@ fn physics3d_vehicle() {
 	assert_eq!(world.get_joint_count(), 0);
 	run_steps(&mut world, 120);
 	check_near(&[world[chassis].get_position().y], &[0.2], 0.01, "내려앉음");
+}
+
+//==============================================================================
+/// 모터 이음매: 정한 힘까지만 속도를 맞추고, 용수철이 자리와 돌림을 반 바퀴 떨어진 데서도 따라가게 한다.
+//==============================================================================
+#[test]
+fn physics3d_motor_joint() {
+	let mut world = create_awake_world(Vector3::zero());
+	let (floor_id, _) = create_body(&mut world, BodyType3D::Static, Vector3::zero(), Sphere3D::create(Vector3::zero(), 0.1), &Options::default());
+	let (puck_id, _) = create_body(&mut world, BodyType3D::Dynamic, vector(5.0, 0.0, 1.0), Box3D::make_box(0.5, 0.5, 0.5), &Options { linear_velocity: vector(3.0, 0.0, 4.0), angular_velocity: vector(1.0, 2.0, 2.0), ..Default::default() });
+	let mut definition = MotorJointDefinition3D::new();
+	assert!(world.create_motor_joint(&definition).is_none(), "몸이 없는 정의");
+	definition.body_id_a = Some(floor_id);
+	definition.body_id_b = Some(puck_id);
+	definition.max_motor_force = 2.0 * world[puck_id].get_mass();
+	definition.max_motor_torque = 1000.0;
+	let joint_id = world.create_motor_joint(&definition).expect("이음매");
+	assert_eq!(world[joint_id].get_type(), JointType3D::Motor, "종류");
+	run_steps(&mut world, 60);
+	// 속도 5 에서 초당 2 씩 줄고 방향은 그대로다.
+	check_near(&to_array(world[puck_id].get_linear_velocity()), &[1.8, 0.0, 2.4], 1e-6, "마찰이 줄인 속도");
+	check_near(&to_array(world[puck_id].get_angular_velocity()), &[0.0, 0.0, 0.0], 1e-9, "마찰이 멈춘 돌기");
+	run_steps(&mut world, 120);
+	check_near(&to_array(world[puck_id].get_linear_velocity()), &[0.0, 0.0, 0.0], 1e-9, "멈춤");
+	world[joint_id].set_linear_velocity(vector(0.0, -1.0, 0.5));
+	world[joint_id].set_angular_velocity(vector(0.0, 2.0, 0.0));
+	run_steps(&mut world, 120);
+	check_near(&to_array(world[puck_id].get_linear_velocity()), &[0.0, -1.0, 0.5], 1e-6, "정한 속도");
+	check_near(&to_array(world[puck_id].get_angular_velocity()), &[0.0, 2.0, 0.0], 1e-6, "정한 각속도");
+	check_near(&to_array(world[joint_id].get_linear_velocity()), &[0.0, -1.0, 0.5], 0.0, "속도 반환");
+	check_near(&to_array(world[joint_id].get_angular_velocity()), &[0.0, 2.0, 0.0], 0.0, "각속도 반환");
+
+	// 속도 쪽을 끄고 용수철로 바닥의 원점에 데려온다. 끈 쪽의 힘은 남지 않는다.
+	world[joint_id].set_max_motor_force(0.0);
+	world[joint_id].set_max_motor_torque(0.0);
+	run_steps(&mut world, 1);
+	let coasting = world[puck_id].get_linear_velocity();
+	run_steps(&mut world, 30);
+	check_near(&to_array(world[puck_id].get_linear_velocity()), &to_array(coasting), 1e-12, "끈 뒤에는 밀지 않음");
+	world[joint_id].set_linear_spring(2.0, 1.0);
+	world[joint_id].set_angular_spring(2.0, 1.0);
+	run_steps(&mut world, 240);
+	check_near(&to_array(world[puck_id].get_position()), &[0.0, 0.0, 0.0], 1e-4, "용수철이 데려온 자리");
+	check_near(&[world[puck_id].get_rotation().w.abs()], &[1.0], 1e-6, "용수철이 맞춘 돌림");
+
+	// 꼭 반 바퀴, 거의 반 바퀴 돌아간 데서도 제 돌림으로 돌아온다.
+	for (axis, angle) in [(vector(1.0, 0.0, 0.0), PI), (vector(0.0, 1.0, 0.0), PI), (vector(0.0, 0.0, 1.0), PI), (vector(0.6, 0.0, 0.8), PI), (vector(0.6, 0.8, 0.0), 3.1), (vector(0.0, 0.6, -0.8), 2.0)] {
+		let (sine, cosine) = f64::sin_cos(angle / 2.0);
+		world[puck_id].set_transform(Vector3::zero(), Quaternion::create(axis.x * sine, axis.y * sine, axis.z * sine, cosine));
+		world[puck_id].set_linear_velocity(Vector3::zero());
+		world[puck_id].set_angular_velocity(Vector3::zero());
+		run_steps(&mut world, 240);
+		check_near(&[world[puck_id].get_rotation().w.abs()], &[1.0], 1e-6, &format!("반 바퀴에서 돌아옴 {:?} {}", axis, angle));
+	}
+
+	// 용수철의 힘 한도: 중력보다 약하면 떨어지고, 세면 처지기만 한다.
+	let mut lift = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	let (anchor_id, _) = create_body(&mut lift, BodyType3D::Static, Vector3::zero(), Sphere3D::create(Vector3::zero(), 0.1), &Options::default());
+	let (weight_id, _) = create_body(&mut lift, BodyType3D::Dynamic, Vector3::zero(), Box3D::make_box(0.5, 0.5, 0.5), &Options::default());
+	let mut spring_definition = MotorJointDefinition3D::new();
+	spring_definition.body_id_a = Some(anchor_id);
+	spring_definition.body_id_b = Some(weight_id);
+	spring_definition.set_world_frame(&lift, Vector3::zero());
+	spring_definition.linear_hertz = 3.0;
+	spring_definition.max_spring_force = 5.0 * lift[weight_id].get_mass();
+	let spring_id = lift.create_motor_joint(&spring_definition).expect("이음매");
+	run_steps(&mut lift, 60);
+	check_near(&[lift[weight_id].get_linear_velocity().y], &[-5.0], 0.2, "힘이 모자라 떨어짐");
+	lift[spring_id].set_max_spring_force(f64::INFINITY);
+	run_steps(&mut lift, 240);
+	check_near(&[lift[weight_id].get_position().y], &[-10.0 / (2.0 * PI * 3.0).powi(2)], 1e-3, "처진 자리");
+
+	// 두 동적 몸이면 서로 반대로 밀려 운동량이 그대로고, 저절로 돌지 않는다.
+	let mut space = create_awake_world(Vector3::zero());
+	let (left_id, _) = create_body(&mut space, BodyType3D::Dynamic, vector(-2.0, 0.0, 0.0), Sphere3D::create(Vector3::zero(), 0.5), &Options::default());
+	let (right_id, _) = create_body(&mut space, BodyType3D::Dynamic, vector(2.0, 1.0, 1.0), Sphere3D::create(Vector3::zero(), 1.0), &Options::default());
+	let mut pair_definition = MotorJointDefinition3D::new();
+	pair_definition.body_id_a = Some(left_id);
+	pair_definition.body_id_b = Some(right_id);
+	pair_definition.local_anchor_a = vector(3.0, 0.0, 0.0);
+	pair_definition.linear_hertz = 1.0;
+	space.create_motor_joint(&pair_definition);
+	run_steps(&mut space, 600);
+	check_near(&to_array(space[left_id].get_world_point(vector(3.0, 0.0, 0.0))), &to_array(space[right_id].get_position()), 1e-3, "맞춘 상대 자리");
+	check_near(&[space[left_id].get_linear_velocity().x * space[left_id].get_mass() + space[right_id].get_linear_velocity().x * space[right_id].get_mass()], &[0.0], 1e-9, "운동량");
+	check_near(&to_array(space[left_id].get_angular_velocity()), &[0.0, 0.0, 0.0], 1e-6, "저절로 돌지 않음");
+
+	// 도는 발판 위의 몸은 발판이 끄는 대로 돈다.
+	let (turntable_id, _) = create_body(&mut space, BodyType3D::Kinematic, vector(100.0, 0.0, 0.0), Sphere3D::create(Vector3::zero(), 1.0), &Options { angular_velocity: vector(0.0, 0.5, 0.0), ..Default::default() });
+	let (rider_id, _) = create_body(&mut space, BodyType3D::Dynamic, vector(103.0, 0.0, 0.0), Sphere3D::create(Vector3::zero(), 0.5), &Options::default());
+	let mut ride_definition = MotorJointDefinition3D::new();
+	ride_definition.body_id_a = Some(turntable_id);
+	ride_definition.body_id_b = Some(rider_id);
+	ride_definition.max_motor_force = 10.0 * space[rider_id].get_mass();
+	ride_definition.max_motor_torque = 100.0;
+	space.create_motor_joint(&ride_definition);
+	run_steps(&mut space, 120);
+	check_near(&[space[rider_id].get_linear_velocity().length()], &[1.5], 0.02, "발판을 따라 도는 속력");
+	check_near(&to_array(space[rider_id].get_angular_velocity()), &[0.0, 0.5, 0.0], 1e-6, "발판을 따라 도는 각속도");
+}
+
+//==============================================================================
+/// 마우스 이음매: 잡은 점이 목표로 가고, 벽에 걸리고, 힘 한도를 지키고, 자던 몸을 깨운다.
+//==============================================================================
+#[test]
+fn physics3d_mouse_joint() {
+	let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	create_ground(&mut world);
+	let ground_id = world.get_body_ids()[0];
+	let (box_id, _) = create_body(&mut world, BodyType3D::Dynamic, vector(0.0, 0.5, 0.0), Box3D::make_box(0.5, 0.5, 0.5), &Options::default());
+	run_steps(&mut world, 180);
+	assert!(!world[box_id].is_awake(), "잠든 상자");
+	let mut definition = MouseJointDefinition3D::new();
+	definition.body_id_a = Some(ground_id);
+	definition.body_id_b = Some(box_id);
+	definition.set_world_frame(&world, vector(0.4, 0.9, 0.3));
+	check_near(&to_array(definition.local_anchor_b), &[0.4, 0.4, 0.3], 2e-3, "잡은 자리");
+	let joint_id = world.create_mouse_joint(&definition).expect("이음매");
+	assert_eq!(world[joint_id].get_type(), JointType3D::Mouse, "종류");
+	assert_eq!(world[joint_id].get_target().x, 0.4, "처음 목표");
+	world[joint_id].set_target(vector(3.0, 4.0, -2.0));
+	run_steps(&mut world, 300);
+	assert_eq!(world[joint_id].get_target().z, -2.0, "옮긴 목표");
+	let sag = 10.0 / (2.0 * PI * 4.0).powi(2);
+	check_near(&to_array(world[box_id].get_world_point(definition.local_anchor_b)), &[3.0, 4.0 - sag, -2.0], 0.02, "목표에 온 잡은 점");
+
+	// 땅 밑을 가리켜도 뚫지 않는다. (땅은 이음매의 A 지만 부딪힌다)
+	world[joint_id].set_target(vector(3.0, -1.0, -2.0));
+	run_steps(&mut world, 240);
+	assert!(world[box_id].get_position().y > 0.4, "땅을 뚫지 않음 {}", world[box_id].get_position().y);
+
+	// 힘이 무게보다 작으면 못 든다. 깨진 목표는 받지 않는다.
+	world[joint_id].set_target(vector(3.0, 5.0, -2.0));
+	world[joint_id].set_target(vector(f64::NAN, 0.0, 0.0));
+	world[joint_id].set_target(vector(0.0, 0.0, f64::INFINITY));
+	let weak_force = 5.0 * world[box_id].get_mass();
+	world[joint_id].set_max_spring_force(weak_force);
+	run_steps(&mut world, 120);
+	assert!(world[box_id].get_position().y < 1.3, "못 듦 {}", world[box_id].get_position().y);
+	assert_eq!(world[joint_id].get_target().x, 3.0, "깨진 목표를 받지 않음");
+	world.destroy_joint(joint_id);
+	run_steps(&mut world, 180);
+	check_near(&[world[box_id].get_position().y], &[0.5], 0.02, "놓은 뒤");
+	definition.target = vector(0.0, 0.0, f64::NAN);
+	assert!(world.create_mouse_joint(&definition).is_none(), "깨진 정의");
+
+	// 움직이는 몸을 A 로 주어도 A 는 밀리지 않는다.
+	let mut space = create_awake_world(Vector3::zero());
+	let (holder_id, _) = create_body(&mut space, BodyType3D::Dynamic, Vector3::zero(), Sphere3D::create(Vector3::zero(), 0.5), &Options::default());
+	let (pulled_id, _) = create_body(&mut space, BodyType3D::Dynamic, vector(5.0, 0.0, 0.0), Sphere3D::create(Vector3::zero(), 0.5), &Options::default());
+	let mut pull_definition = MouseJointDefinition3D::new();
+	pull_definition.body_id_a = Some(holder_id);
+	pull_definition.body_id_b = Some(pulled_id);
+	pull_definition.set_world_frame(&space, vector(5.0, 0.0, 0.0));
+	pull_definition.target = vector(5.0, 3.0, 1.0);
+	space.create_mouse_joint(&pull_definition);
+	run_steps(&mut space, 120);
+	check_near(&to_array(space[pulled_id].get_position()), &[5.0, 3.0, 1.0], 1e-3, "끌린 몸");
+	check_near(&to_array(space[holder_id].get_position()), &[0.0, 0.0, 0.0], 0.0, "밀리지 않은 A");
+
+	// 축이 잠기고 돌지 않는 몸은 남은 축으로만 끌린다.
+	let locks = MotionLock3D::POSITION_X | MotionLock3D::ROTATION;
+	let (railed_id, _) = create_body(&mut space, BodyType3D::Dynamic, vector(20.0, 0.0, 0.0), Sphere3D::create(Vector3::zero(), 0.5), &Options { motion_locks: locks, ..Default::default() });
+	pull_definition.body_id_b = Some(railed_id);
+	pull_definition.set_world_frame(&space, vector(20.0, 0.0, 0.0));
+	pull_definition.target = vector(25.0, 3.0, 1.0);
+	space.create_mouse_joint(&pull_definition);
+	run_steps(&mut space, 120);
+	check_near(&to_array(space[railed_id].get_position()), &[20.0, 3.0, 1.0], 1e-3, "남은 축으로 끌린 몸");
+
+	// 같은 몸을 고정, 공 이음매로 매달면 남은 축이 떨어지지 않게 잡는다.
+	let mut hanging = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	let (ceiling_id, _) = create_body(&mut hanging, BodyType3D::Static, Vector3::zero(), Sphere3D::create(Vector3::zero(), 0.1), &Options::default());
+	let (lamp_id, _) = create_body(&mut hanging, BodyType3D::Dynamic, vector(0.0, -2.0, 0.0), Sphere3D::create(Vector3::zero(), 0.5), &Options { motion_locks: locks, ..Default::default() });
+	let mut weld_definition = WeldJointDefinition3D::new();
+	weld_definition.body_id_a = Some(ceiling_id);
+	weld_definition.body_id_b = Some(lamp_id);
+	weld_definition.set_world_frame(&hanging, vector(0.0, -2.0, 0.0), vector(1.0, 0.0, 0.0), None);
+	hanging.create_weld_joint(&weld_definition).expect("이음매");
+	let (bell_id, _) = create_body(&mut hanging, BodyType3D::Dynamic, vector(4.0, -2.0, 0.0), Sphere3D::create(Vector3::zero(), 0.5), &Options { motion_locks: locks | MotionLock3D::POSITION_Z, ..Default::default() });
+	let mut ball_definition = BallJointDefinition3D::new();
+	ball_definition.body_id_a = Some(ceiling_id);
+	ball_definition.body_id_b = Some(bell_id);
+	ball_definition.set_world_frame(&hanging, vector(4.0, -2.0, 0.0), vector(1.0, 0.0, 0.0), None);
+	hanging.create_ball_joint(&ball_definition).expect("이음매");
+	run_steps(&mut hanging, 120);
+	check_near(&to_array(hanging[lamp_id].get_position()), &[0.0, -2.0, 0.0], 0.01, "잠긴 몸을 매단 자리");
+	check_near(&to_array(hanging[bell_id].get_position()), &[4.0, -2.0, 0.0], 0.01, "두 축이 잠긴 몸을 매단 자리");
 }
 
 //==============================================================================

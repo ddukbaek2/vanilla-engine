@@ -300,7 +300,7 @@ pub use crate::physics2d::shape2d::{ChainDefinition2D, CollisionFilter2D, QueryF
 pub use crate::physics3d::body3d::{Body3D, BodyDefinition3D, BodyType3D, MotionLock3D};
 pub use crate::physics3d::charactercontroller3d::{CharacterCollision3D, CharacterController3D, CharacterHit3D};
 pub use crate::physics3d::geometry3d::{Box3D, Capsule3D, ConvexHull3D, HeightField3D, ShapeGeometry3D, ShapeType3D, Sphere3D, TriangleMesh3D, PHYSICS3D_MAXIMUM_HULL_VERTICES};
-pub use crate::physics3d::joint3d::{BallJointDefinition3D, DistanceJointDefinition3D, HingeJointDefinition3D, Joint3D, JointType3D, SliderJointDefinition3D, WeldJointDefinition3D, WheelJointDefinition3D};
+pub use crate::physics3d::joint3d::{BallJointDefinition3D, DistanceJointDefinition3D, HingeJointDefinition3D, Joint3D, JointType3D, MotorJointDefinition3D, MouseJointDefinition3D, SliderJointDefinition3D, WeldJointDefinition3D, WheelJointDefinition3D};
 pub use crate::physics3d::physicsdebugdraw3d::{PhysicsDebugContact3D, PhysicsDebugDraw3D, PhysicsDebugLine3D};
 pub use crate::physics3d::physicsid3d::{BodyId3D, JointId3D, ShapeId3D};
 pub use crate::physics3d::physicsmath3d::{InertiaTensor3D, PhysicsMath3D};

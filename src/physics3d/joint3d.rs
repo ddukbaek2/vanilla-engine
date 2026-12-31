@@ -1,5 +1,5 @@
 //==============================================================================
-//! 3D 물리의 이음매. (거리, 공, 경첩, 미닫이, 고정, 바퀴)
+//! 3D 물리의 이음매. (거리, 공, 경첩, 미닫이, 고정, 바퀴, 모터, 마우스)
 //! - 원본 src/physics3d/joint3d.js 와 같은 API, 같은 셈이다.
 //! - 이음매마다 두 몸에 틀(닻과 돌림)을 하나씩 둔다. 두 틀이 겹친 것이 각도 0, 자리 0 이고, 도는 축과 옮겨 가는 축은 틀의 x 축이다. (유니티 이음매의 기본 축과 같다)
 //!   정의의 set_world_frame 이 월드의 닻과 축에서 두 틀을 셈해 준다.
@@ -31,6 +31,9 @@ const WORK_ARM_B: usize = 12;
 const WORK_AXIS_B: usize = 15;
 const WORK_SEPARATION: usize = 24;
 const WORK_ROW: usize = 27;
+/// 마우스 이음매가 도는 것을 누그러뜨리는 진동수와 감쇠비. (목표 돌림 없이 속도만 줄인다)
+const MOUSE_ANGULAR_HERTZ: f64 = 0.5;
+const MOUSE_ANGULAR_DAMPING_RATIO: f64 = 0.1;
 
 //==============================================================================
 /// 이음매의 종류.
@@ -49,6 +52,10 @@ pub enum JointType3D {
 	Weld = 4,
 	/// 바퀴.
 	Wheel = 5,
+	/// 모터. (두 몸의 상대 속도와 상대 자리를 정한 힘 안에서 맞춘다)
+	Motor = 6,
+	/// 마우스. (몸의 한 점을 월드의 목표 자리로 부드럽게 끈다)
+	Mouse = 7,
 }
 
 //==============================================================================
@@ -748,6 +755,232 @@ impl WheelJointDefinition3D {
 }
 
 //==============================================================================
+/// 모터 이음매 정의.
+/// - A 에 대한 B 의 상대 속도(linear_velocity, angular_velocity)와 상대 자리, 돌림(용수철)을 정한 힘 안에서 맞춘다. 힘이 모자라면 밀린다.
+/// - 속도 쪽은 max_motor_force, max_motor_torque 가 0 보다 클 때, 용수철 쪽은 linear_hertz, angular_hertz 가 0 보다 클 때 든다. 둘을 같이 쓸 수 있다.
+/// - 용수철만 켜면 A 를 따라다니는 몸이 된다. 손에 든 물건처럼 돌림까지 따라가게 하려면 A 를 운동학 몸으로 두고 옮긴다.
+///
+/// # 예제
+/// 손을 따라다니는 상자
+/// ```rust
+/// use vanilla::Vector3;
+/// use vanilla::physics3d::{BodyDefinition3D, BodyType3D, Box3D, MotorJointDefinition3D, PhysicsWorld3D, ShapeDefinition3D, WorldDefinition3D};
+///
+/// let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+/// let mut hand_definition = BodyDefinition3D::new();
+/// hand_definition.body_type = BodyType3D::Kinematic;
+/// hand_definition.position = Vector3::create(0.0, 2.0, 0.0);
+/// let hand_id = world.create_body(&hand_definition);
+/// let mut box_definition = BodyDefinition3D::new();
+/// box_definition.body_type = BodyType3D::Dynamic;
+/// box_definition.position = Vector3::create(1.0, 0.0, 0.0);
+/// let box_id = world.create_body(&box_definition);
+/// world.create_shape(box_id, &ShapeDefinition3D::new(), Box3D::make_box(0.2, 0.2, 0.2));
+/// let mut joint_definition = MotorJointDefinition3D::new();
+/// joint_definition.body_id_a = Some(hand_id);
+/// joint_definition.body_id_b = Some(box_id);
+/// joint_definition.linear_hertz = 6.0;
+/// joint_definition.angular_hertz = 6.0;
+/// world.create_motor_joint(&joint_definition);
+/// for _ in 0..120 {
+/// 	world.step(1.0 / 60.0, 4);
+/// }
+/// let position = world[box_id].get_position();
+/// assert!(position.x.abs() < 0.01 && (position.y - 2.0).abs() < 0.05);
+/// ```
+//==============================================================================
+#[derive(Clone, Debug, PartialEq)]
+pub struct MotorJointDefinition3D {
+	/// 첫 몸. (기준)
+	pub body_id_a: Option<BodyId3D>,
+	/// 둘째 몸. (움직일 몸)
+	pub body_id_b: Option<BodyId3D>,
+	/// 첫 몸 기준 닻. (용수철이 끄는 자리)
+	pub local_anchor_a: Vector3,
+	/// 둘째 몸 기준 닻. (힘을 받는 자리)
+	pub local_anchor_b: Vector3,
+	/// 첫 몸 기준 틀의 돌림. (용수철이 두 틀을 겹친다)
+	pub local_rotation_a: Quaternion,
+	/// 둘째 몸 기준 틀의 돌림.
+	pub local_rotation_b: Quaternion,
+	/// A 에 대한 B 의 속도. (월드 방향, A 가 돌면 A 의 그 자리가 움직이는 속도에서 잰다)
+	pub linear_velocity: Vector3,
+	/// 속도를 맞추는 가장 큰 힘. (0 이면 맞추지 않음)
+	pub max_motor_force: f64,
+	/// A 에 대한 B 의 각속도. (월드 방향, 초당 라디안)
+	pub angular_velocity: Vector3,
+	/// 각속도를 맞추는 가장 큰 돌림힘. (0 이면 맞추지 않음)
+	pub max_motor_torque: f64,
+	/// 자리 용수철 진동수. (0 이면 용수철 없음)
+	pub linear_hertz: f64,
+	/// 자리 용수철 감쇠비.
+	pub linear_damping_ratio: f64,
+	/// 자리 용수철의 가장 큰 힘. (기본은 끝없음)
+	pub max_spring_force: f64,
+	/// 돌림 용수철 진동수. (0 이면 용수철 없음)
+	pub angular_hertz: f64,
+	/// 돌림 용수철 감쇠비.
+	pub angular_damping_ratio: f64,
+	/// 돌림 용수철의 가장 큰 돌림힘. (기본은 끝없음)
+	pub max_spring_torque: f64,
+	/// 두 몸끼리 부딪힐지. (기본 false)
+	pub collide_connected: bool,
+	/// 사용자 값.
+	pub user_data: PhysicsUserData3D,
+}
+
+impl Default for MotorJointDefinition3D {
+	//==============================================================================
+	/// 기본값. (new 와 같다)
+	//==============================================================================
+	fn default() -> MotorJointDefinition3D {
+		MotorJointDefinition3D::new()
+	}
+}
+
+impl MotorJointDefinition3D {
+	//==============================================================================
+	/// 생성.
+	///
+	/// # 돌려줌
+	/// 새 정의.
+	//==============================================================================
+	pub fn new() -> MotorJointDefinition3D {
+		MotorJointDefinition3D {
+			body_id_a: None,
+			body_id_b: None,
+			local_anchor_a: Vector3::zero(),
+			local_anchor_b: Vector3::zero(),
+			local_rotation_a: Quaternion::identity(),
+			local_rotation_b: Quaternion::identity(),
+			linear_velocity: Vector3::zero(),
+			max_motor_force: 0.0,
+			angular_velocity: Vector3::zero(),
+			max_motor_torque: 0.0,
+			linear_hertz: 0.0,
+			linear_damping_ratio: 1.0,
+			max_spring_force: f64::INFINITY,
+			angular_hertz: 0.0,
+			angular_damping_ratio: 1.0,
+			max_spring_torque: f64::INFINITY,
+			collide_connected: false,
+			user_data: PhysicsUserData3D::default(),
+		}
+	}
+
+	//==============================================================================
+	/// 월드의 닻에서 두 몸의 틀 셈하기. (body_id_a, body_id_b 를 먼저 넣는다, 용수철이 지금 두 몸의 자리와 돌림을 지키게 된다)
+	///
+	/// # 인자
+	/// - `world`: 두 몸이 든 월드.
+	/// - `anchor`: 닻. (월드)
+	//==============================================================================
+	pub fn set_world_frame(&mut self, world: &PhysicsWorld3D, anchor: Vector3) {
+		if let Some(frame) = compute_world_frame(world, self.body_id_a, self.body_id_b, anchor, Vector3::create(1.0, 0.0, 0.0), None) {
+			(self.local_anchor_a, self.local_anchor_b, self.local_rotation_a, self.local_rotation_b) = frame;
+		}
+	}
+}
+
+//==============================================================================
+/// 마우스 이음매 정의.
+/// - B 의 닻을 월드의 목표 자리(target)로 용수철처럼 끈다. 마우스나 손가락으로 몸을 집어 옮길 때 쓴다. 순간 이동이 아니라 힘이라 벽에 걸리고 남을 민다.
+/// - 잡을 때 set_world_frame 으로 잡은 자리를 정하고, 끄는 동안 Joint3D::set_target 으로 목표를 옮기고, 놓을 때 destroy_joint 로 없앤다.
+/// - A 는 힘을 받지 않는다. 움직이지 않는 몸(땅)을 준다.
+///
+/// # 예제
+/// 상자를 집어 옮기기
+/// ```rust
+/// use vanilla::Vector3;
+/// use vanilla::physics3d::{BodyDefinition3D, BodyType3D, Box3D, MouseJointDefinition3D, PhysicsWorld3D, ShapeDefinition3D, WorldDefinition3D};
+///
+/// let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+/// let ground_id = world.create_body(&BodyDefinition3D::new());
+/// let mut box_definition = BodyDefinition3D::new();
+/// box_definition.body_type = BodyType3D::Dynamic;
+/// let box_id = world.create_body(&box_definition);
+/// world.create_shape(box_id, &ShapeDefinition3D::new(), Box3D::make_box(0.5, 0.5, 0.5));
+/// let mut joint_definition = MouseJointDefinition3D::new();
+/// joint_definition.body_id_a = Some(ground_id);
+/// joint_definition.body_id_b = Some(box_id);
+/// joint_definition.set_world_frame(&world, Vector3::zero());
+/// let joint_id = world.create_mouse_joint(&joint_definition).expect("joint");
+/// world.get_joint_mut(joint_id).expect("joint").set_target(Vector3::create(3.0, 2.0, 0.0));
+/// for _ in 0..120 {
+/// 	world.step(1.0 / 60.0, 4);
+/// }
+/// assert!((world[box_id].get_position().x - 3.0).abs() < 0.05);
+/// world.destroy_joint(joint_id);
+/// ```
+//==============================================================================
+#[derive(Clone, Debug, PartialEq)]
+pub struct MouseJointDefinition3D {
+	/// 첫 몸. (움직이지 않는 몸, 힘을 받지 않는다)
+	pub body_id_a: Option<BodyId3D>,
+	/// 둘째 몸. (끌 몸)
+	pub body_id_b: Option<BodyId3D>,
+	/// 둘째 몸 기준 닻. (잡은 자리)
+	pub local_anchor_b: Vector3,
+	/// 목표 자리. (월드)
+	pub target: Vector3,
+	/// 용수철 진동수. (기본 4, 클수록 바짝 따라온다, 0 이면 끌지 않음)
+	pub hertz: f64,
+	/// 용수철 감쇠비. (기본 1)
+	pub damping_ratio: f64,
+	/// 가장 큰 힘. (기본은 끝없음, 무거운 몸을 못 들게 하려면 정한다)
+	pub max_force: f64,
+	/// 두 몸끼리 부딪힐지. (기본 true)
+	pub collide_connected: bool,
+	/// 사용자 값.
+	pub user_data: PhysicsUserData3D,
+}
+
+impl Default for MouseJointDefinition3D {
+	//==============================================================================
+	/// 기본값. (new 와 같다)
+	//==============================================================================
+	fn default() -> MouseJointDefinition3D {
+		MouseJointDefinition3D::new()
+	}
+}
+
+impl MouseJointDefinition3D {
+	//==============================================================================
+	/// 생성.
+	///
+	/// # 돌려줌
+	/// 새 정의.
+	//==============================================================================
+	pub fn new() -> MouseJointDefinition3D {
+		MouseJointDefinition3D {
+			body_id_a: None,
+			body_id_b: None,
+			local_anchor_b: Vector3::zero(),
+			target: Vector3::zero(),
+			hertz: 4.0,
+			damping_ratio: 1.0,
+			max_force: f64::INFINITY,
+			collide_connected: true,
+			user_data: PhysicsUserData3D::default(),
+		}
+	}
+
+	//==============================================================================
+	/// 월드의 잡은 자리에서 닻과 목표 정하기. (body_id_b 를 먼저 넣는다)
+	///
+	/// # 인자
+	/// - `world`: 몸이 든 월드.
+	/// - `anchor`: 잡은 자리. (월드)
+	//==============================================================================
+	pub fn set_world_frame(&mut self, world: &PhysicsWorld3D, anchor: Vector3) {
+		if let Some(body_b) = self.body_id_b.and_then(|body_id| world.get_body(body_id)) {
+			self.local_anchor_b = body_b.get_local_point(anchor);
+			self.target = anchor;
+		}
+	}
+}
+
+//==============================================================================
 /// 월드의 닻과 축으로 두 몸의 틀 셈하기. (첫 몸 기준 닻, 둘째 몸 기준 닻, 첫 몸 기준 돌림, 둘째 몸 기준 돌림, 몸이 없으면 None)
 //==============================================================================
 fn compute_world_frame(world: &PhysicsWorld3D, body_id_a: Option<BodyId3D>, body_id_b: Option<BodyId3D>, anchor: Vector3, axis: Vector3, second_axis: Option<Vector3>) -> Option<(Vector3, Vector3, Quaternion, Quaternion)> {
@@ -841,6 +1074,18 @@ pub struct Joint3D {
 	pub(crate) angular_hertz: f64,
 	pub(crate) angular_damping_ratio: f64,
 	pub(crate) steering_angle: f64,
+	pub(crate) motor_velocity_x: f64,
+	pub(crate) motor_velocity_y: f64,
+	pub(crate) motor_velocity_z: f64,
+	pub(crate) motor_angular_velocity_x: f64,
+	pub(crate) motor_angular_velocity_y: f64,
+	pub(crate) motor_angular_velocity_z: f64,
+	pub(crate) max_motor_force: f64,
+	pub(crate) max_spring_force: f64,
+	pub(crate) max_spring_torque: f64,
+	pub(crate) target_x: f64,
+	pub(crate) target_y: f64,
+	pub(crate) target_z: f64,
 	pub(crate) solver_offset_a: usize,
 	pub(crate) solver_offset_b: usize,
 	/// 걸음 처음의 틀. (work 의 앞 27 칸과 같은 꼴, 끝 셋은 질량 중심 사이)
@@ -851,7 +1096,7 @@ pub struct Joint3D {
 	pub(crate) spring_softness: Softness,
 	pub(crate) linear_softness: Softness,
 	pub(crate) angular_softness: Softness,
-	/// 0 ~ 2 닻, 3 ~ 5 돌림, 6 용수철, 7 모터, 8 아래 한도, 9 위 한도, 10 원뿔.
+	/// 0 ~ 2 닻, 3 ~ 5 돌림, 6 용수철, 7 모터, 8 아래 한도, 9 위 한도, 10 원뿔. (모터와 마우스는 0 ~ 2 자리 용수철, 3 ~ 5 돌림 용수철, 6 ~ 8 속도, 9 ~ 11 각속도)
 	pub(crate) impulses: [f64; 12],
 	pub(crate) is_wake_requested: bool,
 }
@@ -904,6 +1149,18 @@ impl Joint3D {
 			angular_hertz: 0.0,
 			angular_damping_ratio: 0.0,
 			steering_angle: 0.0,
+			motor_velocity_x: 0.0,
+			motor_velocity_y: 0.0,
+			motor_velocity_z: 0.0,
+			motor_angular_velocity_x: 0.0,
+			motor_angular_velocity_y: 0.0,
+			motor_angular_velocity_z: 0.0,
+			max_motor_force: 0.0,
+			max_spring_force: 0.0,
+			max_spring_torque: 0.0,
+			target_x: 0.0,
+			target_y: 0.0,
+			target_z: 0.0,
 			solver_offset_a: 0,
 			solver_offset_b: 0,
 			frame: [0.0; 27],
@@ -1130,7 +1387,7 @@ impl Joint3D {
 	}
 
 	//==============================================================================
-	/// 모터의 가장 큰 돌림힘 설정.
+	/// 모터의 가장 큰 돌림힘 설정. (경첩, 미닫이, 바퀴, 모터 이음매)
 	///
 	/// # 인자
 	/// - `max_motor_torque`: 돌림힘. (미닫이는 힘, 0 이상)
@@ -1147,9 +1404,12 @@ impl Joint3D {
 	/// - `inverse_sub_step_time`: 하위 걸음 시간의 역수. (걸음 1/60 초, 하위 걸음 4 면 240)
 	///
 	/// # 돌려줌
-	/// 돌림힘. (미닫이는 힘)
+	/// 돌림힘. (미닫이는 힘, 모터 이음매는 각속도를 맞춘 돌림힘의 크기)
 	//==============================================================================
 	pub fn get_motor_torque(&self, inverse_sub_step_time: f64) -> f64 {
+		if self.joint_type == JointType3D::Motor {
+			return inverse_sub_step_time * (self.impulses[9] * self.impulses[9] + self.impulses[10] * self.impulses[10] + self.impulses[11] * self.impulses[11]).sqrt();
+		}
 		inverse_sub_step_time * self.impulses[7]
 	}
 
@@ -1264,7 +1524,7 @@ impl Joint3D {
 	}
 
 	//==============================================================================
-	/// 닻 용수철 설정. (고정 이음매, 진동수가 0 이면 단단함)
+	/// 닻 용수철 설정. (고정 이음매는 진동수가 0 이면 단단함, 모터 이음매와 마우스 이음매는 0 이면 용수철 없음)
 	///
 	/// # 인자
 	/// - `hertz`: 진동수.
@@ -1277,7 +1537,7 @@ impl Joint3D {
 	}
 
 	//==============================================================================
-	/// 돌림 용수철 설정. (고정 이음매의 돌림, 바퀴의 꺾임, 진동수가 0 이면 단단함)
+	/// 돌림 용수철 설정. (고정 이음매의 돌림과 바퀴의 꺾임은 진동수가 0 이면 단단함, 모터 이음매는 0 이면 용수철 없음)
 	///
 	/// # 인자
 	/// - `hertz`: 진동수.
@@ -1287,6 +1547,110 @@ impl Joint3D {
 		self.angular_hertz = js_max(0.0, choose_usable_number(hertz, self.angular_hertz));
 		self.angular_damping_ratio = js_max(0.0, choose_usable_number(damping_ratio, self.angular_damping_ratio));
 		self.is_wake_requested = true;
+	}
+
+	//==============================================================================
+	/// A 에 대한 B 의 속도 설정. (모터 이음매)
+	///
+	/// # 인자
+	/// - `linear_velocity`: 속도. (월드 방향)
+	//==============================================================================
+	pub fn set_linear_velocity(&mut self, linear_velocity: Vector3) {
+		self.motor_velocity_x = choose_usable_number(linear_velocity.x, self.motor_velocity_x);
+		self.motor_velocity_y = choose_usable_number(linear_velocity.y, self.motor_velocity_y);
+		self.motor_velocity_z = choose_usable_number(linear_velocity.z, self.motor_velocity_z);
+		self.is_wake_requested = true;
+	}
+
+	//==============================================================================
+	/// A 에 대한 B 의 속도 반환. (모터 이음매)
+	///
+	/// # 돌려줌
+	/// 속도. (월드 방향)
+	//==============================================================================
+	pub fn get_linear_velocity(&self) -> Vector3 {
+		Vector3::create(self.motor_velocity_x, self.motor_velocity_y, self.motor_velocity_z)
+	}
+
+	//==============================================================================
+	/// A 에 대한 B 의 각속도 설정. (모터 이음매)
+	///
+	/// # 인자
+	/// - `angular_velocity`: 각속도. (월드 방향, 초당 라디안)
+	//==============================================================================
+	pub fn set_angular_velocity(&mut self, angular_velocity: Vector3) {
+		self.motor_angular_velocity_x = choose_usable_number(angular_velocity.x, self.motor_angular_velocity_x);
+		self.motor_angular_velocity_y = choose_usable_number(angular_velocity.y, self.motor_angular_velocity_y);
+		self.motor_angular_velocity_z = choose_usable_number(angular_velocity.z, self.motor_angular_velocity_z);
+		self.is_wake_requested = true;
+	}
+
+	//==============================================================================
+	/// A 에 대한 B 의 각속도 반환. (모터 이음매)
+	///
+	/// # 돌려줌
+	/// 각속도. (월드 방향, 초당 라디안)
+	//==============================================================================
+	pub fn get_angular_velocity(&self) -> Vector3 {
+		Vector3::create(self.motor_angular_velocity_x, self.motor_angular_velocity_y, self.motor_angular_velocity_z)
+	}
+
+	//==============================================================================
+	/// 속도를 맞추는 가장 큰 힘 설정. (모터 이음매)
+	///
+	/// # 인자
+	/// - `max_motor_force`: 힘. (0 이상, 0 이면 맞추지 않음)
+	//==============================================================================
+	pub fn set_max_motor_force(&mut self, max_motor_force: f64) {
+		self.max_motor_force = js_max(0.0, choose_number(max_motor_force, self.max_motor_force));
+		self.is_wake_requested = true;
+	}
+
+	//==============================================================================
+	/// 자리 용수철의 가장 큰 힘 설정. (모터 이음매와 마우스 이음매)
+	///
+	/// # 인자
+	/// - `max_spring_force`: 힘. (0 이상)
+	//==============================================================================
+	pub fn set_max_spring_force(&mut self, max_spring_force: f64) {
+		self.max_spring_force = js_max(0.0, choose_number(max_spring_force, self.max_spring_force));
+		self.is_wake_requested = true;
+	}
+
+	//==============================================================================
+	/// 돌림 용수철의 가장 큰 돌림힘 설정. (모터 이음매)
+	///
+	/// # 인자
+	/// - `max_spring_torque`: 돌림힘. (0 이상)
+	//==============================================================================
+	pub fn set_max_spring_torque(&mut self, max_spring_torque: f64) {
+		self.max_spring_torque = js_max(0.0, choose_number(max_spring_torque, self.max_spring_torque));
+		self.is_wake_requested = true;
+	}
+
+	//==============================================================================
+	/// 목표 자리 설정. (마우스 이음매)
+	///
+	/// # 인자
+	/// - `target`: 목표 자리. (월드)
+	//==============================================================================
+	pub fn set_target(&mut self, target: Vector3) {
+		if is_usable_number(target.x) && is_usable_number(target.y) && is_usable_number(target.z) {
+			self.target_x = target.x;
+			self.target_y = target.y;
+			self.target_z = target.z;
+			self.is_wake_requested = true;
+		}
+	}
+
+	//==============================================================================
+	/// 목표 자리 반환. (마우스 이음매)
+	///
+	/// # 돌려줌
+	/// 목표 자리. (월드)
+	//==============================================================================
+	pub fn get_target(&self) -> Vector3 {
+		Vector3::create(self.target_x, self.target_y, self.target_z)
 	}
 
 	//==============================================================================
@@ -1334,6 +1698,34 @@ pub(crate) fn prepare_joint(joint: &mut Joint3D, body_a: &Body3D, body_b: &Body3
 	else {
 		context.joint_softness
 	};
+	if joint.joint_type == JointType3D::Mouse {
+		// 마우스 이음매는 A 가 힘을 받지 않는다. (첫 칸은 멈춘 몸)
+		joint.solver_offset_a = 0;
+		joint.frame[0] = 0.0;
+		joint.frame[1] = 0.0;
+		joint.frame[2] = 0.0;
+		joint.frame[24] = body_b.center_x - joint.target_x;
+		joint.frame[25] = body_b.center_y - joint.target_y;
+		joint.frame[26] = body_b.center_z - joint.target_z;
+		joint.angular_softness = make_softness(MOUSE_ANGULAR_HERTZ, MOUSE_ANGULAR_DAMPING_RATIO, context.sub_step_time);
+	}
+	if joint.joint_type == JointType3D::Motor || joint.joint_type == JointType3D::Mouse {
+		// 꺼진 쪽은 쌓인 충격을 지운다. (웜 스타트가 밀지 않게)
+		let is_mouse = joint.joint_type == JointType3D::Mouse;
+		clear_impulses(joint, 0, joint.linear_hertz > 0.0 && joint.max_spring_force > 0.0);
+		clear_impulses(joint, 3, is_mouse || (joint.angular_hertz > 0.0 && joint.max_spring_torque > 0.0));
+		clear_impulses(joint, 6, joint.max_motor_force > 0.0);
+		clear_impulses(joint, 9, joint.max_motor_torque > 0.0);
+	}
+}
+
+//==============================================================================
+/// 쓰지 않는 충격 세 칸 지우기. (is_used 면 그대로 둔다)
+//==============================================================================
+fn clear_impulses(joint: &mut Joint3D, slot: usize, is_used: bool) {
+	if !is_used {
+		joint.impulses[slot..slot + 3].fill(0.0);
+	}
 }
 
 //==============================================================================
@@ -1485,6 +1877,39 @@ fn solve_limit_row(joint: &mut Joint3D, bodies: &mut [f64], context: &StepContex
 }
 
 //==============================================================================
+/// 유효 질량 행렬 뒤집기. (축이 잠겨 뒤집을 수 없으면 남은 축만 뒤집는다)
+//==============================================================================
+fn invert_joint_mass(mass: &mut [f64; 6], target: &mut [f64; 6]) {
+	if invert_symmetric(mass, target) {
+		return;
+	}
+	let is_locked = [!(mass[0] > 0.0), !(mass[1] > 0.0), !(mass[2] > 0.0)];
+	if !is_locked[0] && !is_locked[1] && !is_locked[2] {
+		return;
+	}
+	for axis in 0..3 {
+		if is_locked[axis] {
+			mass[axis] = 1.0;
+		}
+	}
+	if is_locked[0] || is_locked[1] {
+		mass[3] = 0.0;
+	}
+	if is_locked[0] || is_locked[2] {
+		mass[4] = 0.0;
+	}
+	if is_locked[1] || is_locked[2] {
+		mass[5] = 0.0;
+	}
+	invert_symmetric(mass, target);
+	for axis in 0..3 {
+		if is_locked[axis] {
+			target[axis] = 0.0;
+		}
+	}
+}
+
+//==============================================================================
 /// 닻 묶음의 유효 질량 행렬 셈하기. (inverseMass 에, 뒤집을 수 없으면 0)
 //==============================================================================
 fn compute_point_mass(joint: &mut Joint3D, bodies: &[f64]) {
@@ -1493,7 +1918,7 @@ fn compute_point_mass(joint: &mut Joint3D, bodies: &[f64]) {
 	}
 	add_point_mass(bodies, joint.solver_offset_a, joint.work[WORK_ARM_A], joint.work[WORK_ARM_A + 1], joint.work[WORK_ARM_A + 2], &mut joint.mass);
 	add_point_mass(bodies, joint.solver_offset_b, joint.work[WORK_ARM_B], joint.work[WORK_ARM_B + 1], joint.work[WORK_ARM_B + 2], &mut joint.mass);
-	invert_symmetric(&joint.mass, &mut joint.inverse_mass);
+	invert_joint_mass(&mut joint.mass, &mut joint.inverse_mass);
 }
 
 //==============================================================================
@@ -1503,7 +1928,7 @@ fn compute_angular_mass(joint: &mut Joint3D, bodies: &[f64]) {
 	for index in 0..6 {
 		joint.mass[index] = bodies[joint.solver_offset_a + BODY_INVERSE_INERTIA + index] + bodies[joint.solver_offset_b + BODY_INVERSE_INERTIA + index];
 	}
-	invert_symmetric(&joint.mass, &mut joint.inverse_mass);
+	invert_joint_mass(&mut joint.mass, &mut joint.inverse_mass);
 }
 
 //==============================================================================
@@ -1725,6 +2150,9 @@ pub(crate) fn solve_joint(joint: &mut Joint3D, bodies: &mut [f64], context: &Ste
 		compute_point_mass(joint, bodies);
 		solve_point_block(joint, bodies, mode);
 		solve_angular_lock(joint, bodies, mode, true);
+	}
+	else if joint.joint_type == JointType3D::Motor || joint.joint_type == JointType3D::Mouse {
+		solve_motor_joint(joint, bodies, context, mode);
 	}
 	else {
 		solve_wheel_joint(joint, bodies, context, mode);
@@ -1956,6 +2384,185 @@ fn solve_wheel_joint(joint: &mut Joint3D, bodies: &mut [f64], context: &StepCont
 		solve_limit_row(joint, bodies, context, mode, 9, joint.upper_limit - translation);
 	}
 	solve_side_rows(joint, bodies, context, mode, false);
+}
+
+//==============================================================================
+/// 모터와 마우스 이음매. (돌림 용수철, 각속도, 자리 용수철, 속도를 차례로, 힘은 벡터의 길이로 자른다)
+//==============================================================================
+fn solve_motor_joint(joint: &mut Joint3D, bodies: &mut [f64], context: &StepContext3D, mode: u8) {
+	let is_mouse = joint.joint_type == JointType3D::Mouse;
+	let sub_step_time = context.sub_step_time;
+	// 마우스 이음매는 목표 돌림 없이 도는 속도만 누그러뜨린다.
+	let has_angular_spring = is_mouse || (joint.angular_hertz > 0.0 && joint.max_spring_torque > 0.0);
+	if has_angular_spring || joint.max_motor_torque > 0.0 {
+		compute_angular_mass(joint, bodies);
+	}
+	if has_angular_spring {
+		let softness = joint.angular_softness;
+		joint.work[WORK_ROW] = 0.0;
+		joint.work[WORK_ROW + 1] = 0.0;
+		joint.work[WORK_ROW + 2] = 0.0;
+		if !is_mouse {
+			write_rotation_error(&mut joint.work);
+			for axis in 0..3 {
+				joint.work[WORK_ROW + axis] *= softness.bias_rate;
+			}
+		}
+		let maximum_impulse = if is_mouse {
+			f64::INFINITY
+		}
+		else {
+			sub_step_time * joint.max_spring_torque
+		};
+		solve_vector_block(joint, bodies, mode, 3, true, softness.mass_scale, softness.impulse_scale, maximum_impulse);
+	}
+	if joint.max_motor_torque > 0.0 {
+		joint.work[WORK_ROW] = -joint.motor_angular_velocity_x;
+		joint.work[WORK_ROW + 1] = -joint.motor_angular_velocity_y;
+		joint.work[WORK_ROW + 2] = -joint.motor_angular_velocity_z;
+		solve_vector_block(joint, bodies, mode, 9, true, 1.0, 0.0, sub_step_time * joint.max_motor_torque);
+	}
+	let has_linear_spring = joint.linear_hertz > 0.0 && joint.max_spring_force > 0.0;
+	if has_linear_spring || joint.max_motor_force > 0.0 {
+		// A 도 B 의 닻 자리에서 힘을 받는다. (떨어져 있어도 두 힘이 한 점에서 맞서 저절로 돌지 않는다)
+		joint.mass = [0.0; 6];
+		add_point_mass(bodies, joint.solver_offset_a, joint.work[WORK_SEPARATION] + joint.work[WORK_ARM_A], joint.work[WORK_SEPARATION + 1] + joint.work[WORK_ARM_A + 1], joint.work[WORK_SEPARATION + 2] + joint.work[WORK_ARM_A + 2], &mut joint.mass);
+		add_point_mass(bodies, joint.solver_offset_b, joint.work[WORK_ARM_B], joint.work[WORK_ARM_B + 1], joint.work[WORK_ARM_B + 2], &mut joint.mass);
+		invert_joint_mass(&mut joint.mass, &mut joint.inverse_mass);
+	}
+	if has_linear_spring {
+		let softness = joint.linear_softness;
+		for axis in 0..3 {
+			joint.work[WORK_ROW + axis] = softness.bias_rate * joint.work[WORK_SEPARATION + axis];
+		}
+		solve_vector_block(joint, bodies, mode, 0, false, softness.mass_scale, softness.impulse_scale, sub_step_time * joint.max_spring_force);
+	}
+	if joint.max_motor_force > 0.0 {
+		joint.work[WORK_ROW] = -joint.motor_velocity_x;
+		joint.work[WORK_ROW + 1] = -joint.motor_velocity_y;
+		joint.work[WORK_ROW + 2] = -joint.motor_velocity_z;
+		solve_vector_block(joint, bodies, mode, 6, false, 1.0, 0.0, sub_step_time * joint.max_motor_force);
+	}
+}
+
+//==============================================================================
+/// 두 틀의 어긋난 돌림 쓰기. (축 x 각도, 풀 줄의 앞 세 칸에, 반 바퀴까지 바르다)
+//==============================================================================
+fn write_rotation_error(work: &mut [f64; 36]) {
+	let mut sine_x = 0.0;
+	let mut sine_y = 0.0;
+	let mut sine_z = 0.0;
+	let mut trace = 0.0;
+	for axis in 0..3 {
+		let first = WORK_AXIS_A + axis * 3;
+		let second = WORK_AXIS_B + axis * 3;
+		sine_x += 0.5 * (work[first + 1] * work[second + 2] - work[first + 2] * work[second + 1]);
+		sine_y += 0.5 * (work[first + 2] * work[second] - work[first] * work[second + 2]);
+		sine_z += 0.5 * (work[first] * work[second + 1] - work[first + 1] * work[second]);
+		trace += work[first] * work[second] + work[first + 1] * work[second + 1] + work[first + 2] * work[second + 2];
+	}
+	let sine = f64::sqrt(sine_x * sine_x + sine_y * sine_y + sine_z * sine_z);
+	let cosine = 0.5 * (trace - 1.0);
+	if sine > 1e-9 {
+		let scale = PhysicsMath2D::compute_atan2(sine, cosine) / sine;
+		work[WORK_ROW] = sine_x * scale;
+		work[WORK_ROW + 1] = sine_y * scale;
+		work[WORK_ROW + 2] = sine_z * scale;
+		return;
+	}
+	work[WORK_ROW] = sine_x;
+	work[WORK_ROW + 1] = sine_y;
+	work[WORK_ROW + 2] = sine_z;
+	if cosine > 0.0 {
+		return;
+	}
+	// 꼭 반 바퀴. (사인이 0 이라, 돌림 행렬 2aa - 1 의 가장 큰 열에서 축을 얻는다)
+	let mut best_axis = 0;
+	let mut best_diagonal = -1.0;
+	for axis in 0..3 {
+		let diagonal = work[WORK_AXIS_A + axis] * work[WORK_AXIS_B + axis] + work[WORK_AXIS_A + 3 + axis] * work[WORK_AXIS_B + 3 + axis] + work[WORK_AXIS_A + 6 + axis] * work[WORK_AXIS_B + 6 + axis];
+		if diagonal > best_diagonal {
+			best_diagonal = diagonal;
+			best_axis = axis;
+		}
+	}
+	let scale = std::f64::consts::PI / f64::sqrt(2.0 * (best_diagonal + 1.0));
+	for axis in 0..3 {
+		let element = work[WORK_AXIS_A + best_axis] * work[WORK_AXIS_B + axis] + work[WORK_AXIS_A + 3 + best_axis] * work[WORK_AXIS_B + 3 + axis] + work[WORK_AXIS_A + 6 + best_axis] * work[WORK_AXIS_B + 6 + axis];
+		let unit = if axis == best_axis {
+			1.0
+		}
+		else {
+			0.0
+		};
+		work[WORK_ROW + axis] = scale * (element + unit);
+	}
+}
+
+//==============================================================================
+/// 세 방향을 함께 풀고 충격의 길이를 자르기. (더할 속도는 풀 줄의 앞 세 칸, 유효 질량은 inverse_mass)
+//==============================================================================
+fn solve_vector_block(joint: &mut Joint3D, bodies: &mut [f64], mode: u8, slot: usize, is_angular: bool, mass_scale: f64, impulse_scale: f64, maximum_impulse: f64) {
+	let offset_a = joint.solver_offset_a;
+	let offset_b = joint.solver_offset_b;
+	let mut arm_ax = 0.0;
+	let mut arm_ay = 0.0;
+	let mut arm_az = 0.0;
+	let mut arm_bx = 0.0;
+	let mut arm_by = 0.0;
+	let mut arm_bz = 0.0;
+	if !is_angular {
+		arm_ax = joint.work[WORK_SEPARATION] + joint.work[WORK_ARM_A];
+		arm_ay = joint.work[WORK_SEPARATION + 1] + joint.work[WORK_ARM_A + 1];
+		arm_az = joint.work[WORK_SEPARATION + 2] + joint.work[WORK_ARM_A + 2];
+		arm_bx = joint.work[WORK_ARM_B];
+		arm_by = joint.work[WORK_ARM_B + 1];
+		arm_bz = joint.work[WORK_ARM_B + 2];
+	}
+	let mut impulse_x = joint.impulses[slot];
+	let mut impulse_y = joint.impulses[slot + 1];
+	let mut impulse_z = joint.impulses[slot + 2];
+	if mode != JOINT_MODE_WARM_START {
+		let mut velocity_x = joint.work[WORK_ROW];
+		let mut velocity_y = joint.work[WORK_ROW + 1];
+		let mut velocity_z = joint.work[WORK_ROW + 2];
+		if is_angular {
+			velocity_x += bodies[offset_b + 3] - bodies[offset_a + 3];
+			velocity_y += bodies[offset_b + 4] - bodies[offset_a + 4];
+			velocity_z += bodies[offset_b + 5] - bodies[offset_a + 5];
+		}
+		else {
+			velocity_x += bodies[offset_b] + (bodies[offset_b + 4] * arm_bz - bodies[offset_b + 5] * arm_by) - bodies[offset_a] - (bodies[offset_a + 4] * arm_az - bodies[offset_a + 5] * arm_ay);
+			velocity_y += bodies[offset_b + 1] + (bodies[offset_b + 5] * arm_bx - bodies[offset_b + 3] * arm_bz) - bodies[offset_a + 1] - (bodies[offset_a + 5] * arm_ax - bodies[offset_a + 3] * arm_az);
+			velocity_z += bodies[offset_b + 2] + (bodies[offset_b + 3] * arm_by - bodies[offset_b + 4] * arm_bx) - bodies[offset_a + 2] - (bodies[offset_a + 3] * arm_ay - bodies[offset_a + 4] * arm_ax);
+		}
+		let old_impulse_x = joint.impulses[slot];
+		let old_impulse_y = joint.impulses[slot + 1];
+		let old_impulse_z = joint.impulses[slot + 2];
+		let mut new_impulse_x = old_impulse_x - mass_scale * (joint.inverse_mass[0] * velocity_x + joint.inverse_mass[3] * velocity_y + joint.inverse_mass[4] * velocity_z) - impulse_scale * old_impulse_x;
+		let mut new_impulse_y = old_impulse_y - mass_scale * (joint.inverse_mass[3] * velocity_x + joint.inverse_mass[1] * velocity_y + joint.inverse_mass[5] * velocity_z) - impulse_scale * old_impulse_y;
+		let mut new_impulse_z = old_impulse_z - mass_scale * (joint.inverse_mass[4] * velocity_x + joint.inverse_mass[5] * velocity_y + joint.inverse_mass[2] * velocity_z) - impulse_scale * old_impulse_z;
+		let impulse_length = f64::sqrt(new_impulse_x * new_impulse_x + new_impulse_y * new_impulse_y + new_impulse_z * new_impulse_z);
+		if impulse_length > maximum_impulse {
+			let impulse_ratio = maximum_impulse / impulse_length;
+			new_impulse_x *= impulse_ratio;
+			new_impulse_y *= impulse_ratio;
+			new_impulse_z *= impulse_ratio;
+		}
+		joint.impulses[slot] = new_impulse_x;
+		joint.impulses[slot + 1] = new_impulse_y;
+		joint.impulses[slot + 2] = new_impulse_z;
+		impulse_x = new_impulse_x - old_impulse_x;
+		impulse_y = new_impulse_y - old_impulse_y;
+		impulse_z = new_impulse_z - old_impulse_z;
+	}
+	if is_angular {
+		apply_solver_impulse(bodies, offset_a, -1.0, 0.0, 0.0, 0.0, impulse_x, impulse_y, impulse_z);
+		apply_solver_impulse(bodies, offset_b, 1.0, 0.0, 0.0, 0.0, impulse_x, impulse_y, impulse_z);
+		return;
+	}
+	apply_solver_impulse(bodies, offset_a, -1.0, impulse_x, impulse_y, impulse_z, arm_ay * impulse_z - arm_az * impulse_y, arm_az * impulse_x - arm_ax * impulse_z, arm_ax * impulse_y - arm_ay * impulse_x);
+	apply_solver_impulse(bodies, offset_b, 1.0, impulse_x, impulse_y, impulse_z, arm_by * impulse_z - arm_bz * impulse_y, arm_bz * impulse_x - arm_bx * impulse_z, arm_bx * impulse_y - arm_by * impulse_x);
 }
 
 //==============================================================================
