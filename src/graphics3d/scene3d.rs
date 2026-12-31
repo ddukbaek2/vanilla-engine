@@ -4057,7 +4057,7 @@ impl SceneState {
 		// 안쪽의 프리팹은 놓은 물체가 한꺼번에 펼친다.
 		let prefab_key = if record.root_id.is_none() && !is_streamed_out { create_prefab_key(&data) } else { String::new() };
 		// 프리팹을 잊은 뒤라 열쇠가 비었어도 안쪽이 남아 있으면 비운다.
-		let is_expanded = prefab_key == record.prefab_key && !(prefab_key.is_empty() && record.part_count > 0);
+		let is_expanded = prefab_key == record.prefab_key && !(record.root_id.is_none() && prefab_key.is_empty() && record.part_count > 0);
 		let expansion = if is_expanded {
 			None
 		}
