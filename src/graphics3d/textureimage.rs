@@ -227,7 +227,7 @@ fn decode_psd(bytes: &[u8]) -> Option<TextureImage> {
 			return None;
 		}
 		// 레이어의 수가 음수면 색 다음의 채널이 합친 그림의 투명도다.
-		has_transparency = section == 2 && size >= 6 && read_psd_u32(bytes, cursor + 4)? >= 2 && (read_psd_u16(bytes, cursor + 8)? & 0x8000) != 0;
+		has_transparency = section == 2 && has_psd_transparency(&bytes[cursor + 4..cursor + 4 + size]).unwrap_or(false);
 		cursor += 4 + size;
 	}
 	let compression = read_psd_u16(bytes, cursor)?;
@@ -268,6 +268,25 @@ fn read_psd_u16(bytes: &[u8], offset: usize) -> Option<usize> {
 //==============================================================================
 fn read_psd_u32(bytes: &[u8], offset: usize) -> Option<usize> {
 	bytes.get(offset..offset + 4).map(|value| u32::from_be_bytes([value[0], value[1], value[2], value[3]]) as usize)
+}
+
+//==============================================================================
+/// 색 다음의 채널이 합친 그림의 투명도인지. (레이어의 수가 음수면 그렇다, 16 비트 파일은 레이어를 뒤의 Lr16 칸에 적는다, 끊긴 자료면 None)
+//==============================================================================
+fn has_psd_transparency(layers: &[u8]) -> Option<bool> {
+	let layer_size = read_psd_u32(layers, 0)?;
+	if layer_size >= 2 {
+		return Some((read_psd_u16(layers, 4)? & 0x8000) != 0);
+	}
+	let mask_start = 4 + layer_size;
+	let mut blocks = layers.get(mask_start.checked_add(4)?.checked_add(read_psd_u32(layers, mask_start)?)?..)?; // 전체 마스크 뒤.
+	while blocks.starts_with(b"8BIM") || blocks.starts_with(b"8B64") {
+		if blocks.get(4..8)? == b"Lr16" {
+			return Some((read_psd_u16(blocks, 12)? & 0x8000) != 0);
+		}
+		blocks = blocks.get(read_psd_u32(blocks, 8)?.checked_next_multiple_of(4)?.checked_add(12)?..)?;
+	}
+	Some(false)
 }
 
 //==============================================================================
@@ -406,11 +425,12 @@ mod tests {
 		mode: u16,
 		color_data: &'a [u8],
 		layer_count: i16,
+		block_data: &'a [u8],
 		compression: u16,
 		body: &'a [u8],
 	}
 
-	const RGB: PsdOptions = PsdOptions { version: 1, channel_count: 3, width: 2, height: 1, depth: 8, mode: 3, color_data: &[], layer_count: 0, compression: 0, body: &[1, 2, 3, 4, 5, 6] };
+	const RGB: PsdOptions = PsdOptions { version: 1, channel_count: 3, width: 2, height: 1, depth: 8, mode: 3, color_data: &[], layer_count: 0, block_data: &[], compression: 0, body: &[1, 2, 3, 4, 5, 6] };
 
 	fn create_psd(options: PsdOptions) -> Vec<u8> {
 		let mut bytes = b"8BPS".to_vec();
@@ -424,9 +444,17 @@ mod tests {
 		bytes.extend((options.color_data.len() as u32).to_be_bytes());
 		bytes.extend_from_slice(options.color_data);
 		bytes.extend([0, 0, 0, 3, 0, 0, 0]); // 그림 정보. (세 바이트)
-		bytes.extend([0, 0, 0, 8, 0, 0, 0, 4]);
-		bytes.extend(options.layer_count.to_be_bytes());
-		bytes.extend([0, 0]);
+		if options.block_data.is_empty() {
+			bytes.extend([0, 0, 0, 8, 0, 0, 0, 4]);
+			bytes.extend(options.layer_count.to_be_bytes());
+			bytes.extend([0, 0]);
+		}
+		else {
+			// 레이어 정보와 전체 마스크를 비우고 뒤의 칸에 적은 파일.
+			bytes.extend((options.block_data.len() as u32 + 8).to_be_bytes());
+			bytes.extend([0; 8]);
+			bytes.extend_from_slice(options.block_data);
+		}
 		bytes.extend(options.compression.to_be_bytes());
 		bytes.extend_from_slice(options.body);
 		bytes
@@ -477,6 +505,8 @@ mod tests {
 			("알파 채널", PsdOptions { channel_count: 5, layer_count: 1, body: &[1, 2, 3, 4, 5, 6, 128, 255, 9, 9], ..RGB }, "2x1 1 3 5 128, 2 4 6 255"),
 			("투명도", PsdOptions { channel_count: 4, width: 3, layer_count: -1, body: &[255, 10, 255, 127, 20, 255, 200, 30, 255, 128, 255, 0], ..RGB }, "3x1 255 0 145 128, 10 20 30 255, 255 255 255 0"),
 			("섞지 않은 투명도", PsdOptions { channel_count: 4, layer_count: -1, body: &[10, 200, 20, 200, 30, 200, 128, 128], ..RGB }, "2x1 10 20 30 128, 200 200 200 128"),
+			("16 비트의 투명도", PsdOptions { channel_count: 4, depth: 16, block_data: b"8BIMPatt\0\0\0\x01\0\0\0\x008BIMLr16\0\0\0\x02\xff\xff\0\0", body: &[255, 255, 10, 0, 127, 255, 20, 0, 200, 0, 30, 0, 128, 0, 255, 255], ..RGB }, "2x1 255 0 145 128, 10 20 30 255"),
+			("16 비트의 알파 채널", PsdOptions { channel_count: 4, depth: 16, block_data: b"8BIMLr16\0\0\0\x02\0\x01\0\0", body: &[255, 255, 10, 0, 127, 255, 20, 0, 200, 0, 30, 0, 128, 0, 255, 255], ..RGB }, "2x1 255 127 200 128, 10 20 30 255"),
 			("회색 16 비트", PsdOptions { channel_count: 1, depth: 16, mode: 1, body: &[10, 255, 20, 1], ..RGB }, "2x1 10 10 10, 20 20 20"),
 			("색인", PsdOptions { channel_count: 1, mode: 2, color_data: &palette, body: &[0, 200], ..RGB }, "2x1 0 255 7, 200 55 7"),
 			("RLE", PsdOptions { width: 4, height: 2, compression: 1, body: &[0, 2, 0, 5, 0, 3, 0, 2, 0, 2, 0, 2, 0xfd, 1, 3, 2, 3, 4, 5, 0x80, 0xfd, 6, 0xfd, 7, 0xfd, 8, 0xfd, 9], ..RGB }, "4x2 1 6 8, 1 6 8, 1 6 8, 1 6 8, 2 7 9, 3 7 9, 4 7 9, 5 7 9"),
