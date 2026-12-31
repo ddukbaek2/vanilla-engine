@@ -58,6 +58,7 @@ pub mod scene3dbounds;
 pub mod scene3ddocument;
 mod scene3dfbx;
 mod scene3dfoliage;
+mod scene3dlightbake;
 mod scene3draycast;
 mod scene3dterrain;
 pub mod sceneerror3d;

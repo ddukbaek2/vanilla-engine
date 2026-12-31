@@ -372,6 +372,15 @@ const NAVIGATION_TABLE: SceneTable = &[
 	("minimumRegionArea", Number), ("edgeMaximumError", Number), ("detailSampleDistance", Number), ("detailMaximumError", Number),
 	("areas", List(&Table(&[("index", Number), ("name", Text), ("cost", Number), ("isBlocked", Boolean)]))),
 ];
+/// 물체의 라이트맵 굽기.
+const OBJECT_LIGHT_BAKING_TABLE: SceneTable = &[
+	("isStatic", Boolean), ("lightmapScale", Number), ("receivesLightmap", Boolean), ("stitchesLightmapSeams", Boolean),
+];
+/// 씬의 라이트맵 굽기. (이름은 LightBakeSettings, LightBakeLightOptions, LightBakeProbeOptions 의 칸과 같다)
+const LIGHT_BAKING_TABLE: SceneTable = &[
+	("texelsPerUnit", Number), ("maximumSize", Number), ("padding", Number), ("sampleCount", Number), ("bounceCount", Number), ("seed", Number), ("isDenoised", Boolean), ("isDirectional", Boolean), ("probeSampleCount", Number),
+	("sunAngularRadius", Number), ("pointLightRadius", Number), ("lightProbes", Table(&[("minimum", Vector(3)), ("maximum", Vector(3)), ("spacing", Number), ("blockedThreshold", Number)])),
+];
 /// 구역 값의 수. (NAVIGATION3D_MAXIMUM_AREAS 와 같다, 이 층은 길 찾기를 모른다)
 const NAVIGATION_AREA_COUNT: usize = 64;
 /// 나눠 읽기. (프리팹을 놓은 물체를 가까울 때만 읽는 거리와 구역 상자, 상자는 물체의 좌표이고 적지 않으면 물체의 자리)
@@ -384,7 +393,7 @@ const MAP_MESH_TYPE_LIST: [&str; 5] = ["wedge", "prism", "pyramid", "stairs", "d
 const OBJECT_TABLE: SceneTable = &[
 	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("streaming", Table(STREAMING_TABLE)), ("terrain", Table(TERRAIN_TABLE)), ("foliage", Table(FOLIAGE_TABLE)), ("model", File), ("isMtoonFollowed", Boolean), ("mesh", Table(MESH_TABLE)),
 	("fit", Table(&[("size", Number), ("axis", Choice(&["largest", "height"]))])), ("material", Text), ("drawableMaterials", List(&Table(&[("drawable", Drawable), ("material", Text), ("isVisible", Boolean)]))),
-	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean), ("isLoop", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("lightmapNames", Names), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
+	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean), ("isLoop", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("lightmapNames", Names), ("lightBaking", Table(OBJECT_LIGHT_BAKING_TABLE)), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
 	("light", Table(OBJECT_LIGHT_TABLE)),
 	("collider", Table(COLLIDER_TABLE)), ("navigation", Table(OBJECT_NAVIGATION_TABLE)), ("navigationVolume", Table(NAVIGATION_VOLUME_TABLE)),
 ];
@@ -400,7 +409,7 @@ pub(crate) const SCENE_TABLE: SceneTable = &[
 	("environment", Table(ENVIRONMENT_TABLE)), ("fog", Table(FOG_TABLE)), ("shadow", Table(SHADOW_TABLE)), ("toon", Table(TOON_TABLE)), ("postProcess", Table(POST_PROCESS_TABLE)),
 	("screenOutline", Table(SCREEN_OUTLINE_TABLE)), ("hairShadow", Table(HAIR_SHADOW_TABLE)), ("lightmap", File), ("lightProbes", File), ("reflectionProbes", List(&Table(REFLECTION_PROBE_TABLE))),
 	("materials", List(&Material)), ("objects", List(&Table(OBJECT_TABLE))),
-	("navigation", Table(NAVIGATION_TABLE)),
+	("navigation", Table(NAVIGATION_TABLE)), ("lightBaking", Table(LIGHT_BAKING_TABLE)),
 ];
 /// 텍스처를 객체로 적은 꼴.
 const TEXTURE_TABLE: SceneTable = &[
@@ -669,6 +678,9 @@ pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), Strin
 		check_scene_foliage(object, foliage, path)?;
 	}
 	check_scene_collider(object, path)?;
+	if let Some(light_baking) = object.get("lightBaking") {
+		check_range(light_baking, "lightmapScale", &format!("{}.lightBaking", path), &|value| value > 0.0, SceneExpectation::Positive)?;
+	}
 	check_scene_object_navigation(object, path)
 }
 
@@ -845,6 +857,34 @@ pub(crate) fn check_scene_navigation(navigation: &Value) -> Result<(), String> {
 			return Err(create_scene_error("areaRepeated", format!("Scene3D: navigation.areas 에 구역 {} 이(가) 겹친다.", index), &[&index.to_string()], &["navigation.areas"]));
 		}
 		check_range(area, "cost", &area_path, &|value| value > 0.0, SceneExpectation::Positive)?;
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 라이트맵 굽기의 값 살피기.
+///
+/// # 인자
+/// - `light_baking`: 맨 위의 lightBaking. (적지 않았으면 Null)
+//==============================================================================
+pub(crate) fn check_scene_light_baking(light_baking: &Value) -> Result<(), String> {
+	check_scene_value(light_baking, Table(LIGHT_BAKING_TABLE), "lightBaking")?;
+	check_range(light_baking, "texelsPerUnit", "lightBaking", &|value| value > 0.0, SceneExpectation::Positive)?;
+	for (name, minimum, maximum) in [("maximumSize", 16.0, 8192.0), ("padding", 0.0, 64.0), ("sampleCount", 1.0, 65536.0), ("bounceCount", 0.0, 64.0), ("seed", 0.0, 4294967295.0), ("probeSampleCount", 1.0, 1048576.0)] {
+		check_range(light_baking, name, "lightBaking", &|value| value.fract() == 0.0 && (minimum..=maximum).contains(&value), SceneExpectation::Integer(minimum, maximum))?;
+	}
+	for name in ["sunAngularRadius", "pointLightRadius"] {
+		check_range(light_baking, name, "lightBaking", &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
+	}
+	if let Some(light_probes) = light_baking.get("lightProbes").filter(|light_probes| light_probes.is_object()) {
+		for name in ["minimum", "maximum"] {
+			if !light_probes.get(name).is_some_and(Value::is_array) {
+				return Err(create_invalid_error(&format!("lightBaking.lightProbes.{}", name), SceneExpectation::Vector(3)));
+			}
+		}
+		if !light_probes.get("spacing").and_then(Value::as_f64).is_some_and(|spacing| spacing > 0.0) {
+			return Err(create_invalid_error("lightBaking.lightProbes.spacing", SceneExpectation::Positive));
+		}
 	}
 	Ok(())
 }
@@ -1135,6 +1175,7 @@ pub(crate) fn parse_scene_text(json_text: &str) -> Result<Map<String, Value>, St
 		check_scene_section(section, data.get(section.get_name()).unwrap_or(&Value::Null))?;
 	}
 	check_scene_navigation(data.get("navigation").unwrap_or(&Value::Null))?;
+	check_scene_light_baking(data.get("lightBaking").unwrap_or(&Value::Null))?;
 	let camera_list = read_scene_list(&data, "cameras");
 	check_names(camera_list, "cameras")?;
 	if let Some(active_name) = data.get("activeCamera").and_then(Value::as_str) {

@@ -124,7 +124,9 @@ use crate::graphics3d::lightenvironment::ToonPointLight;
 use crate::graphics3d::reflectionprobe::{ReflectionProbe, ReflectionProbeGroup, ReflectionProbeOptions, ReflectionProbeRefresh};
 use crate::graphics3d::renderer3d::{ToonMesh, ToonTextureOptions};
 use crate::graphics3d::scene3dbounds::{read_fit_shadow, read_fit_transform, read_fit_view, read_skinned_bounds, transform_direction, transform_position, unite_bounds, FitViewSource, SceneBounds3D};
-use crate::graphics3d::scene3ddocument::{check_scene_attachments, check_scene_camera, check_scene_material, check_scene_navigation, check_scene_object, check_scene_parents, check_scene_section, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_foliage_levels, read_foliage_types, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, read_scene_prefab, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
+use crate::graphics3d::lightbakescene::{LightBakeLightOptions, LightBakeProbeOptions, LightBakeScene, LightBakeSettings};
+use crate::graphics3d::scene3dlightbake::{create_scene_light_bake, SceneLightBakeEntry};
+use crate::graphics3d::scene3ddocument::{check_scene_attachments, check_scene_camera, check_scene_light_baking, check_scene_material, check_scene_navigation, check_scene_object, check_scene_parents, check_scene_section, is_absolute_path, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_foliage_levels, read_foliage_types, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, read_scene_prefab, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
 use crate::graphics3d::scene3dfbx::{create_fbx_material_json, read_scene_fbx, read_scene_model_format, write_scene_fbx_texture, MissingTexture, SceneFbx, SceneModelFormat};
 use crate::graphics3d::scene3dfoliage::{create_foliage_mesh_arrays, create_foliage_mesh_part, delete_plan_meshes, list_foliage_files, list_plan_model_keys, read_foliage_surface_name, read_model_triangles, read_model_vertices, transform_triangles, SceneFoliage, SceneFoliageLevelPlan, SceneFoliagePlan, SceneTerrainSurface, SceneTriangleSurface};
 use crate::graphics3d::scene3draycast::{intersect_ray_bounds, intersect_ray_sphere, raycast_parts, read_array_part, read_model_parts, ScenePosedParts, SceneRay, SceneRayHit, SceneRayPart};
@@ -1471,6 +1473,20 @@ impl SceneState {
 	//==============================================================================
 	fn find_record_index(&self, name: &str) -> Option<usize> {
 		self.record_name_table.get(name).copied()
+	}
+
+	//==============================================================================
+	/// 라이트맵에 굽는 물체인지. (적지 않은 물체는 부모를 따른다, 프리팹 안의 물체는 놓은 물체까지)
+	//==============================================================================
+	fn is_light_bake_static(&self, record: &SceneRecord) -> bool {
+		let mut next_record = Some(record);
+		while let Some(record) = next_record {
+			if let Some(is_static) = record.data.get("lightBaking").and_then(|light_baking| light_baking.get("isStatic")).and_then(Value::as_bool) {
+				return is_static;
+			}
+			next_record = read_text(&record.data, "parent").and_then(|parent_name| self.find_record_index(parent_name)).map(|parent_index| &self.record_list[parent_index]);
+		}
+		false
 	}
 
 	//==============================================================================
@@ -6328,6 +6344,113 @@ impl Scene3D {
 		}
 		Ok(())
 	}
+	//==============================================================================
+	/// 라이트맵 굽기의 값 반환. (씬 파일의 lightBaking, 사본)
+	///
+	/// # 돌려줌
+	/// 적은 칸. (적지 않았으면 None)
+	//==============================================================================
+	pub fn get_light_baking_settings(&self) -> Option<Value> {
+		self.state.borrow().data.get("lightBaking").filter(|value| !value.is_null()).cloned()
+	}
+
+	//==============================================================================
+	/// 라이트맵 굽기의 값 고치기. (준 칸만, null 인 칸은 지워 처음 값으로, 값 자체가 null 이면 모두 지운다)
+	/// - 화면에는 걸리지 않는다. create_light_bake_scene 이 읽는다.
+	///
+	/// # 인자
+	/// - `values`: 고칠 칸. (texelsPerUnit, maximumSize, padding, sampleCount, bounceCount, seed, isDenoised, isDirectional, probeSampleCount, sunAngularRadius, pointLightRadius, lightProbes 같은 씬 파일의 칸 이름)
+	///
+	/// # 돌려줌
+	/// 꼴이 틀리면 앞의 값으로 두고 Err.
+	//==============================================================================
+	pub fn set_light_baking_settings(&self, values: Value) -> Result<(), String> {
+		let mut state = self.state.borrow_mut();
+		let next_value = match &values {
+			Value::Null => None,
+			Value::Object(changes) => Some(merge_scene_record(state.data.get("lightBaking"), changes)),
+			_ => Some(values.clone()),
+		};
+		check_scene_light_baking(next_value.as_ref().unwrap_or(&EMPTY_VALUE))?;
+		match next_value {
+			Some(value) => {
+				state.data.insert(String::from("lightBaking"), value);
+			}
+			None => {
+				state.data.shift_remove("lightBaking");
+			}
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 이 씬을 구울 장면으로 옮기기. (유니티의 Contribute GI 물체와 Lighting 창 자리)
+	/// - lightBaking.isStatic 을 켠 물체만 든다. 적지 않은 물체는 부모를 따르고, 프리팹 안의 물체는 놓은 물체까지 거슬러 본다. 보이지 않는 물체와 뿌리기는 들지 않는다.
+	/// - 도형과 뼈대 없는 .glb 모형이 라이트맵을 받는다. 뼈대나 모프가 있는 모형과 FBX 모형과 지형은 빛을 막고 튕기기만 한다. drawableMaterials 는 보지 않고 모형 하나에 재질 하나(material)나 파일의 재질을 쓴다.
+	/// - 낸 글은 씬 파일 옆에 두고 굽는다. (안의 파일은 씬 파일에서 본 자리다) 구운 폴더의 lightmap.json 을 씬의 lightmap 에 적으면 걸린다.
+	/// - 파일을 다 읽은 뒤에 부른다. (wait_until_ready, 나눠 읽는 씬이면 set_streaming_enabled(false) 와 wait_until_streamed)
+	///
+	/// # 돌려줌
+	/// 물체와 빛과 설정을 넣은 장면. (to_json_text 의 글을 tools/lightbaker 에 준다) 아직 읽는 중이거나 구울 때의 이름이 겹치면 Err.
+	///
+	/// # 예제
+	/// 움직이지 않는 물체를 구울 자료로 쓰기
+	/// ```rust
+	/// use vanilla::Scene3D;
+	///
+	/// fn write_bake_file(scene: &Scene3D) -> Result<(), String> {
+	/// 	let bake_scene = scene.create_light_bake_scene()?;
+	/// 	std::fs::write("room.lightbake.json", bake_scene.to_json_text()).map_err(|error| error.to_string())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn create_light_bake_scene(&self) -> Result<LightBakeScene, String> {
+		if !self.is_ready() || !self.is_streamed() {
+			return Err(create_scene_error("sceneNotReady", String::from("Scene3D: 아직 읽는 중이라 구울 장면을 지을 수 없다. (wait_until_ready 를 기다리고, 나눠 읽는 씬이면 set_streaming_enabled(false) 와 wait_until_streamed 로 모두 읽는다)"), &[], &[]));
+		}
+		{
+			let mut state = self.state.borrow_mut();
+			state.refresh_layout();
+			let model_key_list: Vec<String> = state.record_list.iter().filter_map(|record| record.source.model_key.clone()).collect();
+			model_key_list.iter().for_each(|model_key| state.refresh_rest_model(model_key));
+		}
+		let state = self.state.borrow();
+		let static_record_list: Vec<&SceneRecord> = state.record_list.iter().filter(|record| record.is_shown && (record.source.mesh.is_some() || record.source.model.is_some() || record.source.terrain.is_some()) && state.is_light_bake_static(record)).collect();
+		let terrain_data_list: Vec<_> = static_record_list.iter().map(|record| record.source.terrain.as_ref().map(|terrain| terrain.get_data().borrow())).collect();
+		let entry_list: Vec<SceneLightBakeEntry> = static_record_list.iter().zip(&terrain_data_list).map(|(record, terrain_data)| SceneLightBakeEntry {
+			lightmap_name: read_lightmap_name(&record.data),
+			name: record.get_name(),
+			data: &record.data,
+			matrix: &record.model_matrix,
+			draw_options: record.drawing.drawable_options_list.first().map_or(&record.drawing.options, |(_, options)| options).read_draw_options(),
+			model: record.source.model_key.as_ref().and_then(|model_key| state.model_table.get(model_key)).map(|model_entry| model_entry.rest_model.as_ref().unwrap_or(&model_entry.source)),
+			terrain_data: terrain_data.as_deref(),
+		}).collect();
+		let mut bake_scene = create_scene_light_bake(&entry_list, state.data.get("materials").and_then(Value::as_array).map_or(&[], Vec::as_slice))?;
+		let light_baking = state.data.get("lightBaking").unwrap_or(&EMPTY_VALUE);
+		let read_count = |name: &str| read_number(light_baking, name).map(|value| value as u32);
+		let read_flag = |name: &str| light_baking.get(name).and_then(Value::as_bool);
+		let renderer = state.renderer.borrow();
+		let light_set = renderer.get_light_set();
+		let light_environment = light_set.get_light_environment();
+		bake_scene.set_light_environment(light_environment, LightBakeLightOptions { sun_angular_radius: read_number(light_baking, "sunAngularRadius").unwrap_or(0.0), point_light_radius: read_number(light_baking, "pointLightRadius").unwrap_or(0.0) });
+		let environment_file = read_text(state.data.get("environment").unwrap_or(&EMPTY_VALUE), "file");
+		if let Some(file) = environment_file.filter(|file| file.to_lowercase().ends_with(".hdr") && !is_absolute_path(file) && light_environment.get_environment_map().is_some()) {
+			bake_scene.set_environment_file(&join_scene_path("", file), light_environment.get_environment_rotation(), light_environment.get_environment_exposure());
+		}
+		bake_scene.set_energy_normalized(light_set.get_light_model().is_energy_normalized);
+		bake_scene.set_settings(LightBakeSettings {
+			texels_per_unit: read_number(light_baking, "texelsPerUnit"), maximum_size: read_count("maximumSize"), padding: read_count("padding"), sample_count: read_count("sampleCount"), bounce_count: read_count("bounceCount"),
+			seed: read_count("seed"), is_denoised: read_flag("isDenoised"), is_directional: read_flag("isDirectional"), probe_sample_count: read_count("probeSampleCount"),
+		});
+		bake_scene.set_light_probes(read_given(light_baking, "lightProbes").map(|light_probes| {
+			let read_corner = |name: &str| -> [f64; 3] { std::array::from_fn(|axis| light_probes[name][axis].as_f64().unwrap_or(0.0)) };
+			let options = LightBakeProbeOptions { minimum: read_corner("minimum"), maximum: read_corner("maximum"), spacing: [read_number(light_probes, "spacing").unwrap_or(1.0); 3], ..Default::default() };
+			LightBakeProbeOptions { blocked_threshold: read_number(light_probes, "blockedThreshold").unwrap_or(options.blocked_threshold), ..options }
+		}));
+		Ok(bake_scene)
+	}
+
 
 	//==============================================================================
 	/// 충돌과 길 찾기가 읽을 물체들 빌려 주기. (문서의 차례, 프리팹 안의 것은 놓은 물체 바로 뒤, 위층의 SceneColliderReader3D 가 읽는다)

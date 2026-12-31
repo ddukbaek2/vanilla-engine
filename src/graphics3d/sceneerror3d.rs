@@ -27,7 +27,7 @@ thread_local! {
 ///   itemCountExpected (가장 많은 수), colorExpected ("#rrggbb"), foliageColliderExpected (심은 것의 충돌에 크기가 없음), foliageLevelExpected (단계에 모형이나 도형 하나가 없음).
 /// - 칸들이 서로 맞지 않는 것. (path_list 는 그 물체나 칸)
 ///   meshWithModel, excludedWithPrefab, excludedWithTerrain, excludedWithFoliage (name_list 는 함께 적지 못하는 칸), streamingWithoutPrefab, colliderOnPrefab, colliderOnFoliage, colliderOnTerrain, heightFieldWithoutTerrain, colliderSizeMissing, terrainRotated, terrainScaled, foliageRotated, foliageScaled,
-///   areaRepeated (구역의 번호), fogIncomplete (빠진 칸), nameMissing, nameRepeated (이름), parentMissing (부모의 이름), parentCycle (물체의 이름), cameraMissing (이름), objectMissing (이름), materialMissing (재질의 이름), materialInUse (물체와 재질).
+///   areaRepeated (구역의 번호), fogIncomplete (빠진 칸), nameMissing, nameRepeated (이름), parentMissing (부모의 이름), parentCycle (물체의 이름), cameraMissing (이름), objectMissing (이름), materialMissing (재질의 이름), materialInUse (물체와 재질), lightmapNameRepeated (구울 때의 이름과 물체의 이름), sceneNotReady (아직 읽는 중).
 /// - 파일. fileNotJson (까닭), fileNotScene, versionInvalid, versionTooNew (읽는 판과 파일의 판), fileUnreadable, textureUnreadable, modelUnreadable, modelToonUnreadable, terrainUnreadable, foliageUnreadable, prefabUnreadable, navigationUnreadable (모두 path_list 가 그 파일, cause 가 안쪽의 까닭),
 ///   asciiFbx, unknownFormat (modelUnreadable 의 cause), prefabCycle (path_list 가 도는 차례), prefabReadOnly (물체나 재질의 이름과 원본 파일), navigationFileMissing.
 /// - 충돌. (name_list 는 물체의 이름) colliderFlat (배율에 눌림), convexHullFailed, triangleMeshFailed, colliderUnmeasured (모형에 메시가 없음).
