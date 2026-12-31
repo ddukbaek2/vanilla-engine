@@ -17,6 +17,10 @@ use crate::base::softness::{make_softness, Softness};
 /// 길이 한도의 기본 위쪽. (사실상 끝이 없다)
 const HUGE_LENGTH: f64 = 1e18;
 
+// 마우스 이음매가 도는 것을 누그러뜨리는 진동수와 감쇠비. (목표 각도 없이 속도만 줄인다)
+const MOUSE_ANGULAR_HERTZ: f64 = 0.5;
+const MOUSE_ANGULAR_DAMPING_RATIO: f64 = 0.1;
+
 //==============================================================================
 /// 이음매의 종류.
 //==============================================================================
@@ -32,6 +36,10 @@ pub enum JointType2D {
 	Weld = 3,
 	/// 바퀴. (축 위에서 용수철로 오르내리고 돈다, 수레의 바퀴)
 	Wheel = 4,
+	/// 모터. (두 몸의 상대 속도와 상대 자리를 정한 힘 안에서 맞춘다)
+	Motor = 5,
+	/// 마우스. (몸의 한 점을 월드의 목표 자리로 부드럽게 끈다)
+	Mouse = 6,
 }
 
 //==============================================================================
@@ -575,6 +583,225 @@ impl WheelJointDefinition2D {
 }
 
 //==============================================================================
+/// 모터 이음매 정의.
+/// - A 에 대한 B 의 상대 속도(linear_velocity, motor_speed)와 상대 자리(용수철)를 정한 힘 안에서 맞춘다. 힘이 모자라면 밀린다.
+/// - 속도 쪽은 max_motor_force, max_motor_torque 가 0 보다 클 때, 용수철 쪽은 linear_hertz, angular_hertz 가 0 보다 클 때 든다. 둘을 같이 쓸 수 있다.
+/// - 속도를 0 으로 두고 힘만 주면 위에서 내려다보는 게임의 바닥 마찰이 된다. 용수철만 켜면 A 를 따라다니는 몸이 된다.
+///
+/// # 예제
+/// 위에서 내려다보는 게임의 바닥 마찰
+/// ```rust
+/// use vanilla::{BodyDefinition2D, BodyType2D, Circle2D, MotorJointDefinition2D, PhysicsWorld2D, ShapeDefinition2D, Vector2, WorldDefinition2D};
+///
+/// let mut world_definition = WorldDefinition2D::new(1.0);
+/// world_definition.gravity = Vector2::zero();
+/// let mut world = PhysicsWorld2D::new(&world_definition);
+/// let floor_id = world.create_body(&BodyDefinition2D::new());
+/// let mut puck_definition = BodyDefinition2D::new();
+/// puck_definition.body_type = BodyType2D::Dynamic;
+/// puck_definition.linear_velocity = Vector2::create(4.0, 0.0);
+/// let puck_id = world.create_body(&puck_definition);
+/// world.create_shape(puck_id, &ShapeDefinition2D::new(), Circle2D::create(Vector2::zero(), 0.5));
+/// let mut joint_definition = MotorJointDefinition2D::new();
+/// joint_definition.body_id_a = Some(floor_id);
+/// joint_definition.body_id_b = Some(puck_id);
+/// joint_definition.max_motor_force = world[puck_id].get_mass() * 5.0;
+/// joint_definition.max_motor_torque = 1.0;
+/// world.create_motor_joint(&joint_definition);
+/// for _ in 0..60 {
+/// 	world.step(1.0 / 60.0, 4);
+/// }
+/// assert!(world[puck_id].get_linear_velocity().x.abs() < 0.001);
+/// ```
+//==============================================================================
+#[derive(Clone, Debug, PartialEq)]
+pub struct MotorJointDefinition2D {
+	/// 첫 몸. (기준)
+	pub body_id_a: Option<BodyId2D>,
+	/// 둘째 몸. (움직일 몸)
+	pub body_id_b: Option<BodyId2D>,
+	/// 첫 몸 기준 닻. (용수철이 끄는 자리)
+	pub local_anchor_a: Vector2,
+	/// 둘째 몸 기준 닻. (힘을 받는 자리)
+	pub local_anchor_b: Vector2,
+	/// 각도 용수철이 맞추는 B 와 A 의 돌림 차이. (라디안)
+	pub reference_angle: f64,
+	/// A 에 대한 B 의 속도. (월드 방향, A 가 돌면 A 의 그 자리가 움직이는 속도에서 잰다)
+	pub linear_velocity: Vector2,
+	/// 속도를 맞추는 가장 큰 힘. (0 이면 맞추지 않음)
+	pub max_motor_force: f64,
+	/// A 에 대한 B 의 각속도. (초당 라디안)
+	pub motor_speed: f64,
+	/// 각속도를 맞추는 가장 큰 돌림힘. (0 이면 맞추지 않음)
+	pub max_motor_torque: f64,
+	/// 자리 용수철 진동수. (0 이면 용수철 없음)
+	pub linear_hertz: f64,
+	/// 자리 용수철 감쇠비.
+	pub linear_damping_ratio: f64,
+	/// 자리 용수철의 가장 큰 힘. (기본은 끝없음)
+	pub max_spring_force: f64,
+	/// 각도 용수철 진동수. (0 이면 용수철 없음)
+	pub angular_hertz: f64,
+	/// 각도 용수철 감쇠비.
+	pub angular_damping_ratio: f64,
+	/// 각도 용수철의 가장 큰 돌림힘. (기본은 끝없음)
+	pub max_spring_torque: f64,
+	/// 두 몸끼리 부딪힐지. (기본 false)
+	pub collide_connected: bool,
+	/// 사용자 값.
+	pub user_data: PhysicsUserData2D,
+}
+
+impl Default for MotorJointDefinition2D {
+	//==============================================================================
+	/// 기본값. (new 와 같다)
+	//==============================================================================
+	fn default() -> MotorJointDefinition2D {
+		MotorJointDefinition2D::new()
+	}
+}
+
+impl MotorJointDefinition2D {
+	//==============================================================================
+	/// 생성.
+	///
+	/// # 돌려줌
+	/// 새 정의.
+	//==============================================================================
+	pub fn new() -> MotorJointDefinition2D {
+		MotorJointDefinition2D {
+			body_id_a: None,
+			body_id_b: None,
+			local_anchor_a: Vector2::zero(),
+			local_anchor_b: Vector2::zero(),
+			reference_angle: 0.0,
+			linear_velocity: Vector2::zero(),
+			max_motor_force: 0.0,
+			motor_speed: 0.0,
+			max_motor_torque: 0.0,
+			linear_hertz: 0.0,
+			linear_damping_ratio: 1.0,
+			max_spring_force: f64::INFINITY,
+			angular_hertz: 0.0,
+			angular_damping_ratio: 1.0,
+			max_spring_torque: f64::INFINITY,
+			collide_connected: false,
+			user_data: PhysicsUserData2D::default(),
+		}
+	}
+
+	//==============================================================================
+	/// 월드의 닻에서 두 몸의 닻과 기준 각도 셈하기. (body_id_a, body_id_b 를 먼저 넣는다, 용수철이 지금 두 몸의 자리를 지키게 된다)
+	///
+	/// # 인자
+	/// - `world`: 두 몸이 든 월드.
+	/// - `anchor`: 닻. (월드)
+	//==============================================================================
+	pub fn set_world_frame(&mut self, world: &PhysicsWorld2D, anchor: Vector2) {
+		if let Some(frame) = compute_world_frame(world, self.body_id_a, self.body_id_b, anchor, Vector2::zero()) {
+			(self.local_anchor_a, self.local_anchor_b, self.reference_angle, _) = frame;
+		}
+	}
+}
+
+//==============================================================================
+/// 마우스 이음매 정의.
+/// - B 의 닻을 월드의 목표 자리(target)로 용수철처럼 끈다. 마우스나 손가락으로 몸을 집어 옮길 때 쓴다. 순간 이동이 아니라 힘이라 벽에 걸리고 남을 민다.
+/// - 잡을 때 set_world_frame 으로 잡은 자리를 정하고, 끄는 동안 Joint2D::set_target 으로 목표를 옮기고, 놓을 때 destroy_joint 로 없앤다.
+/// - A 는 힘을 받지 않는다. 움직이지 않는 몸(땅)을 준다.
+///
+/// # 예제
+/// 상자를 집어 옮기기
+/// ```rust
+/// use vanilla::{BodyDefinition2D, BodyType2D, MouseJointDefinition2D, PhysicsWorld2D, Polygon2D, ShapeDefinition2D, Vector2, WorldDefinition2D};
+///
+/// let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(1.0));
+/// let ground_id = world.create_body(&BodyDefinition2D::new());
+/// let mut box_definition = BodyDefinition2D::new();
+/// box_definition.body_type = BodyType2D::Dynamic;
+/// let box_id = world.create_body(&box_definition);
+/// world.create_shape(box_id, &ShapeDefinition2D::new(), Polygon2D::make_box(0.5, 0.5));
+/// let mut joint_definition = MouseJointDefinition2D::new();
+/// joint_definition.body_id_a = Some(ground_id);
+/// joint_definition.body_id_b = Some(box_id);
+/// joint_definition.set_world_frame(&world, Vector2::create(0.0, 0.0));
+/// let joint_id = world.create_mouse_joint(&joint_definition).expect("joint");
+/// world.get_joint_mut(joint_id).expect("joint").set_target(Vector2::create(3.0, -2.0));
+/// for _ in 0..120 {
+/// 	world.step(1.0 / 60.0, 4);
+/// }
+/// assert!((world[box_id].get_position().x - 3.0).abs() < 0.05);
+/// world.destroy_joint(joint_id);
+/// ```
+//==============================================================================
+#[derive(Clone, Debug, PartialEq)]
+pub struct MouseJointDefinition2D {
+	/// 첫 몸. (움직이지 않는 몸, 힘을 받지 않는다)
+	pub body_id_a: Option<BodyId2D>,
+	/// 둘째 몸. (끌 몸)
+	pub body_id_b: Option<BodyId2D>,
+	/// 둘째 몸 기준 닻. (잡은 자리)
+	pub local_anchor_b: Vector2,
+	/// 목표 자리. (월드)
+	pub target: Vector2,
+	/// 용수철 진동수. (기본 4, 클수록 바짝 따라온다, 0 이면 끌지 않음)
+	pub hertz: f64,
+	/// 용수철 감쇠비. (기본 1)
+	pub damping_ratio: f64,
+	/// 가장 큰 힘. (기본은 끝없음, 무거운 몸을 못 들게 하려면 정한다)
+	pub max_force: f64,
+	/// 두 몸끼리 부딪힐지. (기본 true)
+	pub collide_connected: bool,
+	/// 사용자 값.
+	pub user_data: PhysicsUserData2D,
+}
+
+impl Default for MouseJointDefinition2D {
+	//==============================================================================
+	/// 기본값. (new 와 같다)
+	//==============================================================================
+	fn default() -> MouseJointDefinition2D {
+		MouseJointDefinition2D::new()
+	}
+}
+
+impl MouseJointDefinition2D {
+	//==============================================================================
+	/// 생성.
+	///
+	/// # 돌려줌
+	/// 새 정의.
+	//==============================================================================
+	pub fn new() -> MouseJointDefinition2D {
+		MouseJointDefinition2D {
+			body_id_a: None,
+			body_id_b: None,
+			local_anchor_b: Vector2::zero(),
+			target: Vector2::zero(),
+			hertz: 4.0,
+			damping_ratio: 1.0,
+			max_force: f64::INFINITY,
+			collide_connected: true,
+			user_data: PhysicsUserData2D::default(),
+		}
+	}
+
+	//==============================================================================
+	/// 월드의 잡은 자리에서 닻과 목표 정하기. (body_id_b 를 먼저 넣는다)
+	///
+	/// # 인자
+	/// - `world`: 몸이 든 월드.
+	/// - `anchor`: 잡은 자리. (월드)
+	//==============================================================================
+	pub fn set_world_frame(&mut self, world: &PhysicsWorld2D, anchor: Vector2) {
+		if let Some(body_b) = self.body_id_b.and_then(|body_id| world.get_body(body_id)) {
+			self.local_anchor_b = body_b.get_local_point(anchor);
+			self.target = anchor;
+		}
+	}
+}
+
+//==============================================================================
 /// 월드의 닻과 축에서 두 몸의 틀 셈하기. (첫 몸 기준 닻, 둘째 몸 기준 닻, 기준 각도, 첫 몸 기준 축, 몸이 없으면 None)
 //==============================================================================
 fn compute_world_frame(world: &PhysicsWorld2D, body_id_a: Option<BodyId2D>, body_id_b: Option<BodyId2D>, anchor: Vector2, axis: Vector2) -> Option<(Vector2, Vector2, f64, Vector2)> {
@@ -648,6 +875,13 @@ pub struct Joint2D {
 	pub(crate) angular_damping_ratio: f64,
 	pub(crate) local_axis_a_x: f64,
 	pub(crate) local_axis_a_y: f64,
+	pub(crate) motor_velocity_x: f64,
+	pub(crate) motor_velocity_y: f64,
+	pub(crate) max_motor_force: f64,
+	pub(crate) max_spring_force: f64,
+	pub(crate) max_spring_torque: f64,
+	pub(crate) target_x: f64,
+	pub(crate) target_y: f64,
 	pub(crate) linear_impulse_x: f64,
 	pub(crate) linear_impulse_y: f64,
 	pub(crate) angular_impulse: f64,
@@ -657,6 +891,8 @@ pub struct Joint2D {
 	pub(crate) lower_impulse: f64,
 	pub(crate) upper_impulse: f64,
 	pub(crate) perpendicular_impulse: f64,
+	pub(crate) motor_linear_impulse_x: f64,
+	pub(crate) motor_linear_impulse_y: f64,
 	pub(crate) solver_index_a: usize,
 	pub(crate) solver_index_b: usize,
 	pub(crate) inverse_mass_a_x: f64,
@@ -722,6 +958,13 @@ impl Joint2D {
 			angular_damping_ratio: 0.0,
 			local_axis_a_x: 0.0,
 			local_axis_a_y: 1.0,
+			motor_velocity_x: 0.0,
+			motor_velocity_y: 0.0,
+			max_motor_force: 0.0,
+			max_spring_force: 0.0,
+			max_spring_torque: 0.0,
+			target_x: 0.0,
+			target_y: 0.0,
 			linear_impulse_x: 0.0,
 			linear_impulse_y: 0.0,
 			angular_impulse: 0.0,
@@ -731,6 +974,8 @@ impl Joint2D {
 			lower_impulse: 0.0,
 			upper_impulse: 0.0,
 			perpendicular_impulse: 0.0,
+			motor_linear_impulse_x: 0.0,
+			motor_linear_impulse_y: 0.0,
 			solver_index_a: NO_INDEX,
 			solver_index_b: NO_INDEX,
 			inverse_mass_a_x: 0.0,
@@ -930,7 +1175,7 @@ impl Joint2D {
 	}
 
 	//==============================================================================
-	/// 모터 속력 설정.
+	/// 모터 속력 설정. (경첩, 미닫이, 바퀴, 모터 이음매의 각속도)
 	///
 	/// # 인자
 	/// - `motor_speed`: 초당 라디안. (미닫이는 초당 길이)
@@ -951,7 +1196,7 @@ impl Joint2D {
 	}
 
 	//==============================================================================
-	/// 모터의 가장 큰 돌림힘 설정.
+	/// 모터의 가장 큰 돌림힘 설정. (경첩, 미닫이, 바퀴, 모터 이음매)
 	///
 	/// # 인자
 	/// - `max_motor_torque`: 돌림힘. (미닫이는 힘, 0 이상)
@@ -1041,7 +1286,7 @@ impl Joint2D {
 	}
 
 	//==============================================================================
-	/// 닻 용수철 설정. (고정 이음매, 진동수가 0 이면 단단함)
+	/// 닻 용수철 설정. (고정 이음매는 진동수가 0 이면 단단함, 모터 이음매와 마우스 이음매는 0 이면 용수철 없음)
 	///
 	/// # 인자
 	/// - `hertz`: 진동수.
@@ -1054,7 +1299,7 @@ impl Joint2D {
 	}
 
 	//==============================================================================
-	/// 각도 용수철 설정. (고정 이음매, 진동수가 0 이면 단단함)
+	/// 각도 용수철 설정. (고정 이음매는 진동수가 0 이면 단단함, 모터 이음매는 0 이면 용수철 없음)
 	///
 	/// # 인자
 	/// - `hertz`: 진동수.
@@ -1064,6 +1309,85 @@ impl Joint2D {
 		self.angular_hertz = js_max(0.0, choose_usable_number(hertz, self.angular_hertz));
 		self.angular_damping_ratio = js_max(0.0, choose_usable_number(damping_ratio, self.angular_damping_ratio));
 		self.is_wake_requested = true;
+	}
+
+	//==============================================================================
+	/// A 에 대한 B 의 속도 설정. (모터 이음매)
+	///
+	/// # 인자
+	/// - `linear_velocity`: 속도. (월드 방향)
+	//==============================================================================
+	pub fn set_linear_velocity(&mut self, linear_velocity: Vector2) {
+		self.motor_velocity_x = choose_usable_number(linear_velocity.x, self.motor_velocity_x);
+		self.motor_velocity_y = choose_usable_number(linear_velocity.y, self.motor_velocity_y);
+		self.is_wake_requested = true;
+	}
+
+	//==============================================================================
+	/// A 에 대한 B 의 속도 반환. (모터 이음매)
+	///
+	/// # 돌려줌
+	/// 속도. (월드 방향)
+	//==============================================================================
+	pub fn get_linear_velocity(&self) -> Vector2 {
+		Vector2::create(self.motor_velocity_x, self.motor_velocity_y)
+	}
+
+	//==============================================================================
+	/// 속도를 맞추는 가장 큰 힘 설정. (모터 이음매)
+	///
+	/// # 인자
+	/// - `max_motor_force`: 힘. (0 이상, 0 이면 맞추지 않음)
+	//==============================================================================
+	pub fn set_max_motor_force(&mut self, max_motor_force: f64) {
+		self.max_motor_force = js_max(0.0, choose_number(max_motor_force, self.max_motor_force));
+		self.is_wake_requested = true;
+	}
+
+	//==============================================================================
+	/// 자리 용수철의 가장 큰 힘 설정. (모터 이음매와 마우스 이음매)
+	///
+	/// # 인자
+	/// - `max_spring_force`: 힘. (0 이상)
+	//==============================================================================
+	pub fn set_max_spring_force(&mut self, max_spring_force: f64) {
+		self.max_spring_force = js_max(0.0, choose_number(max_spring_force, self.max_spring_force));
+		self.is_wake_requested = true;
+	}
+
+	//==============================================================================
+	/// 각도 용수철의 가장 큰 돌림힘 설정. (모터 이음매)
+	///
+	/// # 인자
+	/// - `max_spring_torque`: 돌림힘. (0 이상)
+	//==============================================================================
+	pub fn set_max_spring_torque(&mut self, max_spring_torque: f64) {
+		self.max_spring_torque = js_max(0.0, choose_number(max_spring_torque, self.max_spring_torque));
+		self.is_wake_requested = true;
+	}
+
+	//==============================================================================
+	/// 목표 자리 설정. (마우스 이음매)
+	///
+	/// # 인자
+	/// - `target`: 목표 자리. (월드)
+	//==============================================================================
+	pub fn set_target(&mut self, target: Vector2) {
+		if is_usable_number(target.x) && is_usable_number(target.y) {
+			self.target_x = target.x;
+			self.target_y = target.y;
+			self.is_wake_requested = true;
+		}
+	}
+
+	//==============================================================================
+	/// 목표 자리 반환. (마우스 이음매)
+	///
+	/// # 돌려줌
+	/// 목표 자리. (월드)
+	//==============================================================================
+	pub fn get_target(&self) -> Vector2 {
+		Vector2::create(self.target_x, self.target_y)
 	}
 
 	//==============================================================================
@@ -1120,6 +1444,22 @@ pub(crate) fn compute_relative_angle(cosine_b: f64, sine_b: f64, cosine_a: f64, 
 //==============================================================================
 fn solve_symmetric22(a11: f64, a12: f64, a22: f64, bx: f64, by: f64) -> [f64; 2] {
 	let mut determinant = a11 * a22 - a12 * a12;
+	if determinant == 0.0 && a12 == 0.0 {
+		// 한 축이 잠긴 몸. (남은 축만 푼다)
+		let x = if a11 > 0.0 {
+			bx / a11
+		}
+		else {
+			0.0
+		};
+		let y = if a22 > 0.0 {
+			by / a22
+		}
+		else {
+			0.0
+		};
+		return [x, y];
+	}
 	if determinant != 0.0 {
 		determinant = 1.0 / determinant;
 	}
@@ -1136,7 +1476,13 @@ fn solve_symmetric22(a11: f64, a12: f64, a22: f64, bx: f64, by: f64) -> [f64; 2]
 /// - `context`: StepContext2D.
 //==============================================================================
 pub(crate) fn prepare_joint(joint: &mut Joint2D, body_data_a: &Body2D, body_data_b: &Body2D, solver_body_list: &[SolverBody2D], context: &StepContext2D) {
-	joint.solver_index_a = body_data_a.solver_index;
+	// 마우스 이음매는 A 가 힘을 받지 않는다.
+	joint.solver_index_a = if joint.joint_type == JointType2D::Mouse {
+		NO_INDEX
+	}
+	else {
+		body_data_a.solver_index
+	};
 	joint.solver_index_b = body_data_b.solver_index;
 	let solver_body_a = read_solver_body(solver_body_list, joint.solver_index_a);
 	let solver_body_b = read_solver_body(solver_body_list, joint.solver_index_b);
@@ -1218,6 +1564,41 @@ pub(crate) fn prepare_joint(joint: &mut Joint2D, body_data_a: &Body2D, body_data
 			make_softness(joint.angular_hertz, joint.angular_damping_ratio, sub_step_time)
 		};
 	}
+	else if joint.joint_type == JointType2D::Motor {
+		joint.axial_mass = if angular_mass_inverse > 0.0 {
+			1.0 / angular_mass_inverse
+		}
+		else {
+			0.0
+		};
+		// 꺼진 쪽은 쌓인 충격을 지운다. (웜 스타트가 밀지 않게)
+		if joint.angular_hertz <= 0.0 || joint.max_spring_torque <= 0.0 {
+			joint.angular_impulse = 0.0;
+		}
+		if joint.max_motor_torque <= 0.0 {
+			joint.motor_impulse = 0.0;
+		}
+		if joint.max_motor_force <= 0.0 {
+			joint.motor_linear_impulse_x = 0.0;
+			joint.motor_linear_impulse_y = 0.0;
+		}
+		joint.linear_softness = make_softness(joint.linear_hertz, joint.linear_damping_ratio, sub_step_time);
+		joint.angular_softness = make_softness(joint.angular_hertz, joint.angular_damping_ratio, sub_step_time);
+	}
+	else if joint.joint_type == JointType2D::Mouse {
+		joint.frame_a_x = 0.0;
+		joint.frame_a_y = 0.0;
+		joint.delta_center_x = body_data_b.center_x - joint.target_x;
+		joint.delta_center_y = body_data_b.center_y - joint.target_y;
+		joint.axial_mass = if angular_mass_inverse > 0.0 {
+			1.0 / angular_mass_inverse
+		}
+		else {
+			0.0
+		};
+		joint.linear_softness = make_softness(joint.linear_hertz, joint.linear_damping_ratio, sub_step_time);
+		joint.angular_softness = make_softness(MOUSE_ANGULAR_HERTZ, MOUSE_ANGULAR_DAMPING_RATIO, sub_step_time);
+	}
 	else {
 		joint.axis_a_x = body_data_a.rotation_cosine * joint.local_axis_a_x - body_data_a.rotation_sine * joint.local_axis_a_y;
 		joint.axis_a_y = body_data_a.rotation_sine * joint.local_axis_a_x + body_data_a.rotation_cosine * joint.local_axis_a_y;
@@ -1250,6 +1631,10 @@ pub(crate) fn prepare_joint(joint: &mut Joint2D, body_data_a: &Body2D, body_data
 			0.0
 		};
 		joint.spring_softness = make_softness(joint.hertz, joint.damping_ratio, sub_step_time);
+	}
+	if (joint.joint_type == JointType2D::Motor || joint.joint_type == JointType2D::Mouse) && (joint.linear_hertz <= 0.0 || joint.max_spring_force <= 0.0) {
+		joint.linear_impulse_x = 0.0;
+		joint.linear_impulse_y = 0.0;
 	}
 }
 
@@ -1304,6 +1689,15 @@ pub(crate) fn warm_start_joint(joint: &Joint2D, solver_body_list: &mut [SolverBo
 		impulse_y = joint.linear_impulse_y;
 		angular_impulse_a = anchor_a_x * impulse_y - anchor_a_y * impulse_x + joint.angular_impulse;
 		angular_impulse_b = anchor_b_x * impulse_y - anchor_b_y * impulse_x + joint.angular_impulse;
+	}
+	else if joint.joint_type == JointType2D::Motor || joint.joint_type == JointType2D::Mouse {
+		impulse_x = joint.linear_impulse_x + joint.motor_linear_impulse_x;
+		impulse_y = joint.linear_impulse_y + joint.motor_linear_impulse_y;
+		let turn_impulse = joint.angular_impulse + joint.motor_impulse;
+		let lever_a_x = solver_body_b.delta_position_x - solver_body_a.delta_position_x + joint.delta_center_x + anchor_b_x;
+		let lever_a_y = solver_body_b.delta_position_y - solver_body_a.delta_position_y + joint.delta_center_y + anchor_b_y;
+		angular_impulse_a = lever_a_x * impulse_y - lever_a_y * impulse_x + turn_impulse;
+		angular_impulse_b = anchor_b_x * impulse_y - anchor_b_y * impulse_x + turn_impulse;
 	}
 	else {
 		let offset_x = solver_body_b.delta_position_x - solver_body_a.delta_position_x + joint.delta_center_x + anchor_b_x - anchor_a_x;
@@ -1612,6 +2006,111 @@ pub(crate) fn solve_joint(joint: &mut Joint2D, solver_body_list: &mut [SolverBod
 		velocity_b_x += inverse_mass_b_x * impulse_x;
 		velocity_b_y += inverse_mass_b_y * impulse_y;
 		angular_velocity_b += inverse_inertia_b * (anchor_b_x * impulse_y - anchor_b_y * impulse_x);
+	}
+	else if joint.joint_type == JointType2D::Motor || joint.joint_type == JointType2D::Mouse {
+		let is_mouse = joint.joint_type == JointType2D::Mouse;
+		// 각도 용수철. (마우스 이음매는 목표 각도 없이 도는 속도만 누그러뜨린다)
+		if !is_fixed_rotation && (is_mouse || (joint.angular_hertz > 0.0 && joint.max_spring_torque > 0.0)) {
+			let angular_softness = joint.angular_softness;
+			let mut bias = 0.0;
+			if !is_mouse {
+				let relative_angle = compute_relative_angle(solver_body_b.delta_rotation_cosine, solver_body_b.delta_rotation_sine, solver_body_a.delta_rotation_cosine, solver_body_a.delta_rotation_sine);
+				bias = angular_softness.bias_rate * PhysicsMath2D::unwind_angle(relative_angle + joint.delta_angle);
+			}
+			let old_impulse = joint.angular_impulse;
+			let maximum_impulse = if is_mouse {
+				f64::INFINITY
+			}
+			else {
+				sub_step_time * joint.max_spring_torque
+			};
+			let wanted_impulse = old_impulse - angular_softness.mass_scale * joint.axial_mass * (angular_velocity_b - angular_velocity_a + bias) - angular_softness.impulse_scale * old_impulse;
+			joint.angular_impulse = js_max(-maximum_impulse, js_min(wanted_impulse, maximum_impulse));
+			let impulse = joint.angular_impulse - old_impulse;
+			angular_velocity_a -= inverse_inertia_a * impulse;
+			angular_velocity_b += inverse_inertia_b * impulse;
+		}
+
+		// 각속도.
+		if !is_fixed_rotation && joint.max_motor_torque > 0.0 {
+			let old_impulse = joint.motor_impulse;
+			let maximum_impulse = sub_step_time * joint.max_motor_torque;
+			let wanted_impulse = old_impulse - joint.axial_mass * (angular_velocity_b - angular_velocity_a - joint.motor_speed);
+			joint.motor_impulse = js_max(-maximum_impulse, js_min(wanted_impulse, maximum_impulse));
+			let impulse = joint.motor_impulse - old_impulse;
+			angular_velocity_a -= inverse_inertia_a * impulse;
+			angular_velocity_b += inverse_inertia_b * impulse;
+		}
+
+		// 자리 용수철(side 0)과 속도(side 1). A 도 B 의 닻 자리에서 힘을 받는다. (떨어져 있어도 두 힘이 한 점에서 맞서 저절로 돌지 않는다)
+		let lever_a_x = delta_position_x + joint.delta_center_x + anchor_b_x;
+		let lever_a_y = delta_position_y + joint.delta_center_y + anchor_b_y;
+		let k11 = inverse_mass_a_x + inverse_mass_b_x + lever_a_y * lever_a_y * inverse_inertia_a + anchor_b_y * anchor_b_y * inverse_inertia_b;
+		let k12 = -lever_a_y * lever_a_x * inverse_inertia_a - anchor_b_y * anchor_b_x * inverse_inertia_b;
+		let k22 = inverse_mass_a_y + inverse_mass_b_y + lever_a_x * lever_a_x * inverse_inertia_a + anchor_b_x * anchor_b_x * inverse_inertia_b;
+		for side in 0..2 {
+			let is_spring = side == 0;
+			let maximum_force = if is_spring {
+				joint.max_spring_force
+			}
+			else {
+				joint.max_motor_force
+			};
+			if maximum_force <= 0.0 || (is_spring && joint.linear_hertz <= 0.0) {
+				continue;
+			}
+			let mut bias_x = -joint.motor_velocity_x;
+			let mut bias_y = -joint.motor_velocity_y;
+			let mut mass_scale = 1.0;
+			let mut impulse_scale = 0.0;
+			if is_spring {
+				let linear_softness = joint.linear_softness;
+				bias_x = linear_softness.bias_rate * (lever_a_x - anchor_a_x);
+				bias_y = linear_softness.bias_rate * (lever_a_y - anchor_a_y);
+				mass_scale = linear_softness.mass_scale;
+				impulse_scale = linear_softness.impulse_scale;
+			}
+			let relative_velocity_x = velocity_b_x - angular_velocity_b * anchor_b_y - velocity_a_x + angular_velocity_a * lever_a_y;
+			let relative_velocity_y = velocity_b_y + angular_velocity_b * anchor_b_x - velocity_a_y - angular_velocity_a * lever_a_x;
+			let solution = solve_symmetric22(k11, k12, k22, relative_velocity_x + bias_x, relative_velocity_y + bias_y);
+			let old_impulse_x = if is_spring {
+				joint.linear_impulse_x
+			}
+			else {
+				joint.motor_linear_impulse_x
+			};
+			let old_impulse_y = if is_spring {
+				joint.linear_impulse_y
+			}
+			else {
+				joint.motor_linear_impulse_y
+			};
+			let mut new_impulse_x = old_impulse_x - mass_scale * solution[0] - impulse_scale * old_impulse_x;
+			let mut new_impulse_y = old_impulse_y - mass_scale * solution[1] - impulse_scale * old_impulse_y;
+			let maximum_impulse = sub_step_time * maximum_force;
+			let impulse_length = (new_impulse_x * new_impulse_x + new_impulse_y * new_impulse_y).sqrt();
+			if impulse_length > maximum_impulse {
+				let impulse_ratio = maximum_impulse / impulse_length;
+				new_impulse_x *= impulse_ratio;
+				new_impulse_y *= impulse_ratio;
+			}
+			if is_spring {
+				joint.linear_impulse_x = new_impulse_x;
+				joint.linear_impulse_y = new_impulse_y;
+			}
+			else {
+				joint.motor_linear_impulse_x = new_impulse_x;
+				joint.motor_linear_impulse_y = new_impulse_y;
+			}
+			let impulse_x = new_impulse_x - old_impulse_x;
+			let impulse_y = new_impulse_y - old_impulse_y;
+			velocity_a_x -= inverse_mass_a_x * impulse_x;
+			velocity_a_y -= inverse_mass_a_y * impulse_y;
+			angular_velocity_a -= inverse_inertia_a * (lever_a_x * impulse_y - lever_a_y * impulse_x);
+			velocity_b_x += inverse_mass_b_x * impulse_x;
+			velocity_b_y += inverse_mass_b_y * impulse_y;
+			angular_velocity_b += inverse_inertia_b * (anchor_b_x * impulse_y - anchor_b_y * impulse_x);
+		}
 	}
 	else {
 		// 미닫이와 바퀴.
