@@ -30,6 +30,8 @@ mod fbxblendshape;
 pub mod fbxloader;
 mod fbxpivot;
 mod fbxproperty;
+mod fbxtext;
+mod textureimage;
 pub mod hairshadow;
 pub mod hdrimage;
 pub mod jointblock;

@@ -1,6 +1,6 @@
 //==============================================================================
 //! FBX 로더. (원본 graphics3d/fbxloader.js)
-//! - 바이너리 FBX → GL 무관 중간 표현(FbxSceneData). 저수준 노드/프로퍼티 파싱 후 오브젝트/커넥션 그래프를 해석해
+//! - 바이너리 FBX 와 글로 저장한 FBX → GL 무관 중간 표현(FbxSceneData). 저수준 노드/프로퍼티 파싱 후 오브젝트/커넥션 그래프를 해석해
 //!   노드 계층 / 스키닝 메시 / 블렌드 셰이프 / 머티리얼 / 임베디드 텍스처 / 골격과 가중치 애니메이션을 뽑는다. 결과는 SkinnedModel 이 GL 리소스로 소비한다.
 //! - 블렌드 셰이프는 지오메트리 표의 get_morph_targets 와 get_morph_weights 이고, DeformPercent 의 클립은 path 가 AnimationPath::Weights 인 채널이다.
 //! - 노드의 회전 자리(RotationOrder, PostRotation, RotationPivot 같은 것)는 이동, 회전, 크기로 풀어 담는다. 한 노드로 담기지 않는 것만 보조 노드 "$FbxPivot" 을 부모와 노드 사이에 끼운다.
@@ -44,6 +44,8 @@ use crate::core::engine::Engine;
 use crate::graphics3d::fbxblendshape::{attach_fbx_blend_shapes, create_fbx_morph_channels, FbxMorphTable};
 use crate::graphics3d::fbxpivot::apply_fbx_pivots;
 use crate::graphics3d::fbxproperty::{find_property, read_fbx_object_name, read_property_vector};
+use crate::graphics3d::fbxtext::{is_old_fbx, is_text_fbx, parse_text_fbx};
+use crate::graphics3d::textureimage::convert_shared_texture_image;
 use crate::graphics3d::skinnedmodel::{AnimationPath, MorphTarget};
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, IntoFuture};
@@ -1474,16 +1476,16 @@ impl IntoFuture for FbxLoadHandle {
 
 //==============================================================================
 /// FBX 로더.
-/// - 바이너리 FBX 만 읽는다. (ASCII FBX 는 Err)
+/// - 이진이든 글(ASCII)이든 7.0 부터의 FBX 를 읽는다. 꼴은 확장자가 아니라 첫머리로 가른다.
 ///
 /// # 예제
-/// 바이너리 FBX 가 아닌 바이트는 Err
+/// FBX 가 아닌 바이트는 Err
 /// ```rust
 /// use vanilla::graphics3d::fbxloader::FbxLoader;
 ///
 /// let mut fbx_loader = FbxLoader::new();
-/// let parse_result = fbx_loader.parse(b"; FBX 7.4.0 project file");
-/// assert_eq!(parse_result.err(), Some(String::from("FbxLoader: not a binary FBX file.")));
+/// let parse_result = fbx_loader.parse(b"glTF");
+/// assert_eq!(parse_result.err(), Some(String::from("FbxLoader: not an FBX file.")));
 /// ```
 //==============================================================================
 pub struct FbxLoader {
@@ -1531,28 +1533,31 @@ impl FbxLoader {
 	}
 
 	//==============================================================================
-	/// 파싱. (바이너리 → 중간 표현)
+	/// 파싱. (바이너리나 글로 저장한 FBX → 중간 표현)
 	///
 	/// # 인자
-	/// - `file_bytes`: 바이너리 FBX 파일 바이트 전체.
+	/// - `file_bytes`: FBX 파일 바이트 전체.
 	///
 	/// # 돌려줌
-	/// 중간 표현. 바이너리 FBX 가 아니거나(ASCII FBX 포함), 파일이 잘렸거나, Objects 나 Connections 노드가 없으면 Err.
+	/// 중간 표현. FBX 가 아니거나, 7.0 보다 옛 FBX 이거나, 파일이 잘렸거나, Objects 나 Connections 노드가 없으면 Err.
 	//==============================================================================
 	pub fn parse(&mut self, file_bytes: &[u8]) -> Result<FbxSceneData, String> {
+		if is_old_fbx(file_bytes) {
+			return Err(String::from("FbxLoader: FBX older than 7.0 is not supported."));
+		}
 		let top_node_list = self.parse_node_records(file_bytes)?;
 		self.interpret(&top_node_list)
 	}
 
 	//==============================================================================
-	/// 최상위 노드 목록 파싱. (머리 확인 + 버전별 오프셋 크기 + 노드 레코드들, 원본 parse 의 앞부분)
+	/// 최상위 노드 목록 파싱. (머리 확인 + 버전별 오프셋 크기 + 노드 레코드들, 글로 저장한 FBX 도 같은 꼴, 원본 parse 의 앞부분)
 	/// - 버전 7500 부터는 64비트 오프셋으로 읽는다. 끝의 160 바이트 꼬리 앞에서 멈춘다.
 	///
 	/// # 인자
-	/// - `file_bytes`: 바이너리 FBX 파일 바이트 전체.
+	/// - `file_bytes`: FBX 파일 바이트 전체.
 	///
 	/// # 돌려줌
-	/// 최상위 노드 레코드 목록. 머리가 "Kaydara FBX Binary" 가 아니거나, 레코드가 파일 밖을 가리키거나, 모르는 프로퍼티 타입이거나, 압축 배열을 풀 수 없으면 Err.
+	/// 최상위 노드 레코드 목록. 머리가 FBX 가 아니거나, 레코드가 파일 밖을 가리키거나, 모르는 프로퍼티 타입이거나, 압축 배열을 풀 수 없으면 Err.
 	///
 	/// # 예제
 	/// 머리와 빈 Objects 노드 하나뿐인 7.4 파일
@@ -1582,7 +1587,10 @@ impl FbxLoader {
 		let magic_length = file_bytes.len().min(20);
 		let magic_text = String::from_utf8_lossy(&file_bytes[..magic_length]);
 		if !magic_text.starts_with("Kaydara FBX Binary") {
-			return Err(String::from("FbxLoader: not a binary FBX file."));
+			if is_text_fbx(file_bytes) {
+				return parse_text_fbx(file_bytes);
+			}
+			return Err(String::from("FbxLoader: not an FBX file."));
 		}
 		let fbx_version = read_uint32(file_bytes, 23)?;
 		self.use_wide_offsets = fbx_version >= 7500;
@@ -1603,7 +1611,7 @@ impl FbxLoader {
 	}
 
 	//==============================================================================
-	/// FBX 버전 반환. (머리의 버전 번호, 7400 = 7.4)
+	/// FBX 버전 반환. (바이너리 FBX 의 머리에 적힌 버전 번호, 7400 = 7.4)
 	///
 	/// # 인자
 	/// - `file_bytes`: FBX 파일 바이트. (머리가 맞는지는 보지 않는다)
@@ -1747,7 +1755,13 @@ impl FbxLoader {
 				self.read_cursor += 2;
 				Ok(FbxPropertyValue::Int16(value))
 			}
-			'C' => {
+			'Z' => {
+				// 8비트 정수. (소리가 든 파일에 있다, 16비트 정수로 낸다)
+				let value = read_uint8(file_bytes, self.read_cursor)?;
+				self.read_cursor += 1;
+				Ok(FbxPropertyValue::Int16(i16::from(value)))
+			}
+			'B' | 'C' => {
 				let value = read_uint8(file_bytes, self.read_cursor)?;
 				self.read_cursor += 1;
 				Ok(FbxPropertyValue::Boolean(value != 0))
@@ -1792,7 +1806,7 @@ impl FbxLoader {
 				let values = element_bytes.as_chunks::<4>().0.iter().map(|chunk| i32::from_le_bytes(*chunk)).collect();
 				Ok(FbxPropertyValue::Int32array(values))
 			}
-			'b' => {
+			'b' | 'c' => {
 				let element_bytes = self.read_array_property_bytes(file_bytes, 1)?;
 				Ok(FbxPropertyValue::BooleanArray(element_bytes))
 			}
@@ -2152,8 +2166,9 @@ impl FbxLoader {
 				}
 			};
 			let content_bytes = match object_node.find_child("Content").and_then(|content_node| content_node.get_property(0)) {
+				// TGA 와 PSD 는 PNG 로 바꿔 담는다.
 				Some(FbxPropertyValue::Raw(bytes)) => {
-					Some(bytes.clone())
+					Some(convert_shared_texture_image(bytes))
 				}
 				_ => {
 					None
@@ -2773,6 +2788,23 @@ pub(crate) mod tests {
 	use super::*;
 	use crate::graphics3d::skinnedmodel::SkinnedModel;
 	use std::io::Write;
+
+	//==============================================================================
+	/// 드문 값의 종류. (Z 는 8비트 정수, B 는 참거짓, c 는 바이트 배열)
+	//==============================================================================
+	#[test]
+	fn rare_property_types() {
+		let property_bytes = [b'Z', 200, b'B', 1, b'c', 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 7, 8];
+		let mut file_bytes = b"Kaydara FBX Binary  \x00\x1a\x00".to_vec();
+		for value in [7400, 27 + 14 + property_bytes.len() as u32, 3, property_bytes.len() as u32] {
+			file_bytes.extend_from_slice(&value.to_le_bytes());
+		}
+		file_bytes.extend_from_slice(b"\x01N");
+		file_bytes.extend_from_slice(&property_bytes);
+		file_bytes.extend_from_slice(&[0; 200]);
+		let top_node_list = FbxLoader::new().parse_node_records(&file_bytes).expect("파일");
+		assert_eq!(top_node_list[0].properties, [FbxPropertyValue::Int16(200), FbxPropertyValue::Boolean(true), FbxPropertyValue::BooleanArray(vec![7, 8])]);
+	}
 
 	//==============================================================================
 	/// 노드의 끝이 앞이나 부모 밖을 가리키는 깨진 파일은 끝없이 읽지 않고 Err 다. (원본 tests/graphics3d/modelfilecheck.test.mjs 와 같은 파일)

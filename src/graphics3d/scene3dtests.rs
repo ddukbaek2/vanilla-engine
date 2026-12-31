@@ -7,8 +7,10 @@
 //==============================================================================
 use crate::core::asset::AssetLoadHandle;
 use crate::core::graphic::GlFramebuffer;
+use crate::graphics3d::fbxloader::FbxLoader;
+use crate::graphics3d::fbxtext::tests::encode_text_fbx;
 use crate::graphics3d::scene3d::{read_part_lightmap_name, Scene3D, SceneFileFetcher, SceneFileSource};
-use crate::graphics3d::scene3dfbx::tests::{create_pattern_png, create_test_fbx, TestFbxOptions};
+use crate::graphics3d::scene3dfbx::tests::{create_pattern_png, create_pattern_tga, create_test_fbx, TestFbxOptions};
 use crate::graphics3d::scene3ddocument::{parse_scene_text, SceneSection3D};
 use crate::graphics3d::foliagedata::FoliageBrush;
 use crate::graphics3d::terraindata::TerrainBrush;
@@ -343,9 +345,13 @@ fn fbx_models_stand_the_same_in_any_unit_and_axis() {
 			"zup.fbx" => create_test_fbx(TestFbxOptions { up: [0.0, 0.0, 1.0], front: [0.0, -1.0, 0.0], ..embedded() }),
 			"relative/box.fbx" | "beside/box.fbx" | "missing/box.fbx" => create_test_fbx(TestFbxOptions::default()),
 			"relative/textures/pattern.png" | "beside/pattern.png" => create_pattern_png(),
-			"targa/box.fbx" => create_test_fbx(TestFbxOptions { image_bytes: Some(vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 24, 0, 1, 2, 3]), ..TestFbxOptions::default() }),
+			"unknown/box.fbx" => create_test_fbx(TestFbxOptions { image_bytes: Some(b"unknown image".to_vec()), ..TestFbxOptions::default() }),
+			"targa/box.fbx" => create_test_fbx(TestFbxOptions { image_bytes: Some(create_pattern_tga()), ..TestFbxOptions::default() }),
+			"targaside/box.fbx" => create_test_fbx(TestFbxOptions { image_relative_name: "pattern.tga", ..TestFbxOptions::default() }),
+			"targaside/pattern.tga" => create_pattern_tga(),
 			"empty.fbx" => create_test_fbx(TestFbxOptions { has_mesh: false, ..TestFbxOptions::default() }),
-			"ascii.fbx" => b"; FBX 7.4.0 project file\nFBXHeaderExtension:  {\n}\n".to_vec(),
+			"ascii.fbx" => b"; FBX 6.1.0 project file\nFBXHeaderExtension:  {\n\tFBXVersion: 6100\n}\n".to_vec(),
+			"text/box.fbx" => encode_text_fbx(&FbxLoader::new().parse_node_records(&create_test_fbx(embedded())).expect("이진")),
 			_ => {
 				return Err(format!("missing file {}", path));
 			}
@@ -365,7 +371,7 @@ fn fbx_models_stand_the_same_in_any_unit_and_axis() {
 	let drawn_count = count_differences(&pixels, &vec![0; pixels.len()]);
 	assert!(drawn_count > 800, "그려진 화소: {}", drawn_count);
 	assert!(count_differences(&pixels, &swing_pixels) > 200, "클립으로 팔이 움직인다");
-	for model in ["meter.fbx", "nounit.fbx", "zup.fbx", "renamed.glb", "relative/box.fbx", "beside/box.fbx"] {
+	for model in ["meter.fbx", "nounit.fbx", "zup.fbx", "renamed.glb", "relative/box.fbx", "beside/box.fbx", "text/box.fbx", "targa/box.fbx", "targaside/box.fbx"] {
 		let (other_pixels, other_warning_list) = draw_model(model, false);
 		// 배정밀도로 옮긴 자리의 끝자리가 달라 모서리의 화소 몇 개는 다를 수 있다.
 		assert!(count_differences(&pixels, &other_pixels) <= 8 && other_warning_list.is_empty(), "{}: {}", model, count_differences(&pixels, &other_pixels));
@@ -374,16 +380,16 @@ fn fbx_models_stand_the_same_in_any_unit_and_axis() {
 	let (missing_pixels, missing_warning_list) = draw_model("missing/box.fbx", false);
 	assert!(count_differences(&pixels, &missing_pixels) > 200, "그림 없이 그린다");
 	assert!(missing_warning_list.len() == 1 && missing_warning_list[0].text.contains("missing/textures/pattern.png, missing/pattern.png"), "{:?}", missing_warning_list);
-	assert!(draw_model("targa/box.fbx", false).1.iter().any(|warning| warning.code == "textureUnreadable" && warning.name_list == ["pattern.png"]));
+	assert!(draw_model("unknown/box.fbx", false).1.iter().any(|warning| warning.code == "textureUnreadable" && warning.name_list == ["pattern.png"]));
 	assert_eq!(draw_model("empty.fbx", false).1.len(), 1);
 
 	// 읽지 못하면 거절하고 그대로.
 	let scene = Scene3D::create_from_files(gl, &create_fbx_scene("centimeter.fbx", false), read_test_file).expect("씬");
 	let text = scene.to_json_text();
 	let error_message = scene.find_object("model").expect("물체").set_model(gl, Some("ascii.fbx"), None).err().expect("글로 저장한 FBX");
-	assert!(error_message.contains("ascii.fbx") && error_message.contains("이진(Binary) FBX"), "{}", error_message);
+	assert!(error_message.contains("ascii.fbx") && error_message.contains("7.0 보다 옛"), "{}", error_message);
 	let scene_error = crate::graphics3d::sceneerror3d::SceneError3D::find(&error_message).expect("코드");
-	assert_eq!((scene_error.code.as_str(), scene_error.path_list[0].as_str(), scene_error.cause.map(|cause| cause.code).as_deref()), ("modelUnreadable", "ascii.fbx", Some("asciiFbx")));
+	assert_eq!((scene_error.code.as_str(), scene_error.path_list[0].as_str(), scene_error.cause.map(|cause| cause.code).as_deref()), ("modelUnreadable", "ascii.fbx", Some("oldFbx")));
 	assert!(scene.to_json_text() == text && draw_scene(gl, framebuffer, &scene) == pixels);
 	scene.destroy(gl);
 

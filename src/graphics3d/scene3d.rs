@@ -27,8 +27,9 @@
 //!   스포트라이트는 물체의 -Z 쪽을 비춘다. (glTF 의 KHR_lights_punctual) 물체의 크기는 빛의 범위를 바꾸지 않는다. 모형이나 도형이 있는 물체에도 단다.
 //!   light 구역의 pointLights 는 이름도 부모도 없는 월드의 빛이다. 둘을 함께 쓸 수 있고, 걸리는 차례는 pointLights 가 앞이다.
 //! - 카메라와 반사 프로브의 parent: 물체의 이름을 적으면 그 물체를 따라간다. 카메라의 세 자리는 부모의 좌표로 읽고, 반사 프로브는 옮기기만 한다. (상자는 돌거나 커지지 않는다, 유니티와 같다)
+//! - 그림 파일: 이미지 해독기가 푸는 꼴(PNG, JPEG, WebP, GIF, BMP)과 TGA, PSD(합쳐 둔 그림), GPU 압축 텍스처(KTX2). 모형에 든 그림도 같다.
 //! - 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.
-//! - 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.
+//! - 모형 파일: GLB(.glb, .vrm)와 FBX(.fbx, 이진이나 7.0 부터의 글자). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.
 //! - VRM 의 툰 재질: isMtoonFollowed 를 켜면 모형 파일의 MToon 재질(1.0 과 0.x)로 그린다. 바깥선과 텍스처의 흐름까지 나온다. 물체나 드로어블에 재질을 적은 것은 그 재질이 먼저다. MToon 이 없는 파일이면 켜도 그대로다.
 //! - 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다. isLoop 를 false 로 적으면 끝에서 그 자세로 멈춘다. (다시 돌리려면 time 을 0 으로 고친다)
 //! - 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.
@@ -118,6 +119,7 @@ use crate::graphics3d::foliagedata::{FoliageArea, FoliageChange, FoliageCover, F
 use crate::graphics3d::lightmap::LightmapBake;
 use crate::graphics3d::lightprobegroup::{LightProbeGroup, LightProbeGroupOptions};
 use crate::graphics3d::litmaterial::{decode_image_bytes, flip_pixel_rows, LitMaterial};
+use crate::graphics3d::textureimage::convert_texture_image;
 use crate::graphics3d::postprocessstack::{read_cube_color_lookup, read_strip_color_lookup, ColorLookup, ColorLookupStripPixels, PostProcessStack};
 use crate::graphics3d::proceduralsky::ProceduralSky;
 use crate::graphics3d::lightenvironment::ToonPointLight;
@@ -983,7 +985,7 @@ fn read_face_pixels(bytes: &[u8]) -> Result<(usize, Vec<f32>), String> {
 		let hdr_image = HdrImage::decode(bytes)?;
 		return Ok((hdr_image.get_width() as usize, hdr_image.get_data().to_vec()));
 	}
-	let (width, _, pixels) = Image::decode_texture_straight_pixels(bytes)?;
+	let (width, _, pixels) = Image::decode_texture_straight_pixels(&convert_texture_image(bytes))?;
 	let data = pixels.iter().enumerate().map(|(index, pixel)| {
 		let value = *pixel as f64 * (1.0 / 255.0);
 		(if index % 4 == 3 { value } else if value <= 0.04045 { value / 12.92 } else { crate::base::math::pow((value + 0.055) / 1.055, 2.4) }) as f32
@@ -2655,14 +2657,14 @@ impl SceneState {
 					EnvironmentMap::create_from_hdr_image(gl, &HdrImage::decode(&bytes)?, options)?
 				}
 				else {
-					let (width, height, pixels) = Image::decode_texture_straight_pixels(&bytes)?;
+					let (width, height, pixels) = Image::decode_texture_straight_pixels(&convert_texture_image(&bytes))?;
 					EnvironmentMap::create_from_image(gl, width, height, &pixels, options)?
 				}
 			}
 			None => {
 				let mut image_list: Vec<(u32, u32, Vec<u8>)> = Vec::new();
 				for face_file in face_files.into_iter().flatten().filter_map(Value::as_str) {
-					image_list.push(Image::decode_texture_straight_pixels(&*self.read_bytes(face_file)?)?);
+					image_list.push(Image::decode_texture_straight_pixels(&convert_texture_image(&self.read_bytes(face_file)?))?);
 				}
 				let pixels_list: Vec<&[u8]> = image_list.iter().map(|(_, _, pixels)| pixels.as_slice()).collect();
 				let faces: &[&[u8]; 6] = pixels_list.as_slice().try_into().map_err(|_| String::from("EnvironmentMap: 큐브 그림은 같은 크기의 정사각형 여섯 장이어야 한다. (오른쪽, 왼쪽, 위, 아래, 앞, 뒤)"))?;
@@ -2719,7 +2721,7 @@ impl SceneState {
 			read_cube_color_lookup(&String::from_utf8_lossy(&bytes))?
 		}
 		else {
-			let (width, height, pixels) = Image::decode_texture_straight_pixels(&bytes)?;
+			let (width, height, pixels) = Image::decode_texture_straight_pixels(&convert_texture_image(&bytes))?;
 			read_strip_color_lookup(width as i32, height as i32, ColorLookupStripPixels::Bytes(&pixels), read_boolean(&settings, "isBottomUp") == Some(true))?
 		};
 		self.color_lookup_file = Some((key, color_lookup));
@@ -2862,7 +2864,7 @@ impl SceneState {
 			CompressedTexture::create_from_bytes(&bytes).and_then(|compressed_texture| renderer.create_compressed_texture(gl, &compressed_texture, options))
 		}
 		else {
-			Image::decode_texture_straight_pixels(&bytes).and_then(|(width, height, pixels)| renderer.create_texture(gl, width, height, &pixels, options))
+			Image::decode_texture_straight_pixels(&convert_texture_image(&bytes)).and_then(|(width, height, pixels)| renderer.create_texture(gl, width, height, &pixels, options))
 		};
 		let texture = result.map_err(|error_message| create_scene_error_with_cause("textureUnreadable", format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message), &[file], &error_message))?;
 		self.texture_table.insert(key.clone(), SceneTexture { texture, count: 1 });
@@ -3603,7 +3605,7 @@ impl SceneState {
 				};
 				if !image_table.contains_key(file) {
 					let bytes = self.read_bytes(file)?;
-					let decoded = decode_image_bytes(&bytes).map_err(|error_message| create_scene_error_with_cause("textureUnreadable", format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message), &[file], &error_message))?;
+					let decoded = decode_image_bytes(&convert_texture_image(&bytes)).map_err(|error_message| create_scene_error_with_cause("textureUnreadable", format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message), &[file], &error_message))?;
 					image_table.insert(file.clone(), Rc::new(decoded));
 				}
 				*image = image_table.get(file).cloned();
