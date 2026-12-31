@@ -707,6 +707,99 @@ impl PhysicsWorld3D {
 	}
 
 	//==============================================================================
+	/// 몸 종류 바꾸기. (부서져 떨어지는 문, 손에 들었다 놓는 물건, 멈춰 세운 상자)
+	///
+	/// 만든 뒤에 몸의 종류를 바꾼다. 모양, 이음매, 아이디, 자리는 그대로다.
+	/// - 질량을 바로 다시 셈하고, 닿아 있거나 이음매로 이은 몸을 깨운다.
+	/// - 정적 몸이 되면 속도와 힘이 0 이 된다. 다른 종류가 되면 깨어나고, 움직이던 속도를 이어 간다.
+	/// - 새 종류로는 부딪히지 않는 짝의 닿음은 끝난다. (끝 사건을 낸다)
+	/// - 삼각형 메시나 높이맵이 붙은 몸은 동적 몸이 되지 못한다. (create_shape 와 같은 한도)
+	///
+	/// # 인자
+	/// - `body_id`: 몸 아이디.
+	/// - `body_type`: 새 종류.
+	///
+	/// # 돌려줌
+	/// 그 종류가 되었으면 참. (이미 그 종류여도 참, 몸이 없거나 될 수 없는 종류면 거짓)
+	///
+	/// # 예제
+	/// ```
+	/// use vanilla::physics3d::{BodyDefinition3D, BodyType3D, Box3D, PhysicsWorld3D, ShapeDefinition3D, WorldDefinition3D};
+	///
+	/// let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	/// let crate_id = world.create_body(&BodyDefinition3D::new());
+	/// world.create_shape(crate_id, &ShapeDefinition3D::new(), Box3D::make_box(0.5, 0.5, 0.5));
+	/// world.advance(0.5);
+	/// assert_eq!(world[crate_id].get_position().y, 0.0);
+	/// assert!(world.set_body_type(crate_id, BodyType3D::Dynamic));
+	/// world.advance(0.5);
+	/// assert!(world[crate_id].get_position().y < 0.0);
+	/// ```
+	//==============================================================================
+	pub fn set_body_type(&mut self, body_id: BodyId3D, body_type: BodyType3D) -> bool {
+		let Some(index) = self.resolve_body_index(body_id) else {
+			return false;
+		};
+		let data = self.body_list[index].as_ref().expect("몸");
+		if data.body_type == body_type {
+			return true;
+		}
+		if body_type == BodyType3D::Dynamic && data.shape_id_list.iter().any(|shape_id| self.shape_list[shape_id.get_index()].as_ref().expect("모양").shape_type >= ShapeType3D::TriangleMesh) {
+			return false;
+		}
+		let joint_index_list = data.joint_index_list.clone();
+		let shape_id_list = data.shape_id_list.clone();
+		// 기대거나 디디던 몸은 잠들어 있어도 다시 셈해야 한다.
+		for contact_index in 0..self.contact_list.len() {
+			let contact = &self.contact_list[contact_index];
+			let (body_index_a, body_index_b) = (contact.body_index_a, contact.body_index_b);
+			if contact.is_alive && contact.is_touching && !contact.is_sensor && (body_index_a == index || body_index_b == index) {
+				self.wake_body_index(body_index_a);
+				self.wake_body_index(body_index_b);
+			}
+		}
+		for joint_index in joint_index_list {
+			let joint_data = self.joint_list[joint_index].as_ref().expect("이음매");
+			let (body_index_a, body_index_b) = (joint_data.body_index_a, joint_data.body_index_b);
+			self.wake_body_index(body_index_a);
+			self.wake_body_index(body_index_b);
+		}
+		let data = self.body_list[index].as_mut().expect("몸");
+		data.body_type = body_type;
+		data.is_awake = body_type != BodyType3D::Static;
+		data.sleep_time = 0.0;
+		if body_type == BodyType3D::Static {
+			data.linear_velocity_x = 0.0;
+			data.linear_velocity_y = 0.0;
+			data.linear_velocity_z = 0.0;
+			data.angular_velocity_x = 0.0;
+			data.angular_velocity_y = 0.0;
+			data.angular_velocity_z = 0.0;
+		}
+		if body_type != BodyType3D::Dynamic {
+			data.force_x = 0.0;
+			data.force_y = 0.0;
+			data.force_z = 0.0;
+			data.torque_x = 0.0;
+			data.torque_y = 0.0;
+			data.torque_z = 0.0;
+		}
+		self.update_body_mass(index);
+		apply_motion_locks(self.body_list[index].as_mut().expect("몸"));
+		for contact_index in 0..self.contact_list.len() {
+			let contact = &self.contact_list[contact_index];
+			if contact.is_alive && (contact.body_index_a == index || contact.body_index_b == index) && !self.should_shapes_collide(contact.shape_index_a, contact.shape_index_b) {
+				self.destroy_contact(contact_index);
+			}
+		}
+		// 상자의 여유가 종류마다 다르고, 새로 부딪히게 된 짝을 찾아야 한다.
+		for shape_id in shape_id_list {
+			self.synchronize_proxy(shape_id.get_index(), true);
+		}
+		true
+	}
+
+	//==============================================================================
 	/// 몸 아이디의 칸 번호. (없거나 세대가 다르면 None)
 	//==============================================================================
 	fn resolve_body_index(&self, body_id: BodyId3D) -> Option<usize> {

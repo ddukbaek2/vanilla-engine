@@ -257,6 +257,7 @@ fn run_comparison_scene() -> String {
 	run_character_scene(&mut line_list);
 	run_broken_scene(&mut line_list);
 	run_drive_scene(&mut line_list);
+	run_switch_scene(&mut line_list);
 	line_list.join("\n") + "\n"
 }
 
@@ -895,6 +896,86 @@ fn physics2d_rolling() {
 	for (position_x, stopped_speed, _, is_awake) in [roll_ball(resistance, 0.0, 600), roll_ball(0.0, resistance, 600)] {
 		assert!((position_x - speed * speed / (2.0 * deceleration)).abs() < 0.05, "멈춘 자리 {}", position_x);
 		assert!(stopped_speed == 0.0 && !is_awake, "멈춰 잠듦");
+	}
+}
+
+//==============================================================================
+/// 몸 종류 바꾸기 장면. (떨어지는 발판, 멈춰 세운 상자, 나르는 상자, 중심이 치우친 몸, 이음매로 매단 몸, 센서, 순간 이동과 함께)
+//==============================================================================
+fn run_switch_scene(line_list: &mut Vec<String>) {
+	fn create_typed_body(world: &mut PhysicsWorld2D, body_type: BodyType2D, position: Vector2, geometry: impl Into<ShapeGeometry2D>) -> BodyId2D {
+		let mut body_definition = BodyDefinition2D::new();
+		body_definition.body_type = body_type;
+		body_definition.position = position;
+		let body_id = world.create_body(&body_definition);
+		world.create_shape(body_id, &ShapeDefinition2D::new(), geometry);
+		body_id
+	}
+	let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(1.0));
+	create_typed_body(&mut world, BodyType2D::Static, Vector2::create(0.0, 0.0), Polygon2D::make_offset_box(40.0, 0.5, Vector2::create(0.0, 0.5), 0.0));
+	let ledge_id = create_typed_body(&mut world, BodyType2D::Static, Vector2::create(0.0, -4.0), Polygon2D::make_box(3.0, 0.25));
+	let mut body_id_list = vec![ledge_id];
+	for index in 0..9 {
+		body_id_list.push(create_typed_body(&mut world, BodyType2D::Dynamic, Vector2::create(-1.1 + (index % 3) as f64 * 1.1, -4.75 - (index / 3) as f64 * 1.01), Polygon2D::make_box(0.5, 0.5)));
+	}
+	let lopsided_id = create_typed_body(&mut world, BodyType2D::Dynamic, Vector2::create(8.0, -9.0), Circle2D::create(Vector2::create(0.4, 0.0), 0.4));
+	world[lopsided_id].set_angular_velocity(2.0);
+	let hook_id = create_typed_body(&mut world, BodyType2D::Static, Vector2::create(-8.0, -9.0), Polygon2D::make_box(0.2, 0.2));
+	let hanging_id = create_typed_body(&mut world, BodyType2D::Dynamic, Vector2::create(-6.0, -9.0), Polygon2D::make_box(0.4, 0.3));
+	let mut rope_definition = DistanceJointDefinition2D::new();
+	rope_definition.body_id_a = Some(hook_id);
+	rope_definition.body_id_b = Some(hanging_id);
+	rope_definition.length = 2.0;
+	world.create_distance_joint(&rope_definition);
+	let mut sensor_definition = ShapeDefinition2D::new();
+	sensor_definition.is_sensor = true;
+	world.create_shape(hook_id, &sensor_definition, Polygon2D::make_box(3.0, 3.0));
+	let mut visitor_definition = ShapeDefinition2D::new();
+	visitor_definition.enable_sensor_events = true;
+	world.create_shape(hanging_id, &visitor_definition, Polygon2D::make_box(0.1, 0.6));
+	body_id_list.extend([lopsided_id, hook_id, hanging_id]);
+
+	let switch_list = [
+		(100, ledge_id, BodyType2D::Dynamic),
+		(130, body_id_list[3], BodyType2D::Static),
+		(170, body_id_list[3], BodyType2D::Kinematic),
+		(210, body_id_list[3], BodyType2D::Dynamic),
+		(30, lopsided_id, BodyType2D::Kinematic),
+		(45, lopsided_id, BodyType2D::Dynamic),
+		(60, hanging_id, BodyType2D::Static),
+		(80, hanging_id, BodyType2D::Dynamic),
+		(120, hook_id, BodyType2D::Dynamic),
+		(125, hanging_id, BodyType2D::Kinematic),
+		(160, hanging_id, BodyType2D::Dynamic),
+		(220, ledge_id, BodyType2D::Static),
+		(250, ledge_id, BodyType2D::Kinematic),
+		(290, ledge_id, BodyType2D::Dynamic),
+	];
+	for step_index in 0..420 {
+		for (switch_step, body_id, body_type) in switch_list {
+			if switch_step == step_index {
+				world.set_body_type(body_id, body_type);
+			}
+		}
+		if step_index == 170 {
+			world[body_id_list[3]].set_linear_velocity(Vector2::create(0.5, -1.0));
+		}
+		if step_index == 250 {
+			world[ledge_id].set_angular_velocity(0.5);
+		}
+		if step_index == 300 {
+			world[body_id_list[5]].set_transform(Vector2::create(3.0, -4.0), 0.3);
+			world.set_body_type(body_id_list[5], BodyType2D::Static);
+		}
+		world.step(1.0 / 60.0, 4);
+		line_list.push(format!("switch {} {} {} {} {} {} {}", step_index, world.get_contact_begin_events().len(), world.get_contact_end_events().len(), world.get_sensor_begin_events().len(), world.get_sensor_end_events().len(), world.get_contact_count(), world.get_awake_body_count()));
+		if step_index % 20 != 19 {
+			continue;
+		}
+		for body_id in &body_id_list {
+			let body = &world[*body_id];
+			line_list.push(format!("switch {} body {} {} {} {}", step_index, body_id.get_index(), body.get_type() as u8, to_bits(body.get_mass()), describe_body(&world, *body_id)));
+		}
 	}
 }
 
@@ -2319,4 +2400,96 @@ fn physics2d_determinism() {
 		value_list
 	}
 	assert!(run_scene() == run_scene(), "두 번이 같음");
+}
+
+//==============================================================================
+/// 만든 뒤에 몸의 종류를 바꾼다.
+//==============================================================================
+#[test]
+fn physics2d_body_type() {
+	// 정적 발판 위에 잠든 상자: 발판이 동적 몸이 되면 상자도 깨어 같이 떨어진다.
+	let mut world = create_world(10.0);
+	create_ground(&mut world);
+	let ledge = create_body(&mut world, BodyType2D::Static, vector(0.0, -5.0), Polygon2D::make_box(2.0, 0.5), |_, _| {}).0;
+	let rider = create_body(&mut world, BodyType2D::Dynamic, vector(0.0, -6.0), Polygon2D::make_box(0.5, 0.5), |_, _| {}).0;
+	run(&mut world, 120, |_, _| {});
+	assert!(!world[rider].is_awake() && world.get_awake_body_count() == 0, "상자가 잠듦");
+	assert_eq!(world[ledge].get_mass(), 0.0);
+	assert!(world.set_body_type(ledge, BodyType2D::Dynamic), "동적으로");
+	assert!(world[ledge].get_type() == BodyType2D::Dynamic && world[ledge].is_awake() && world[rider].is_awake(), "둘 다 깸");
+	check_near(&[world[ledge].get_mass()], &[4.0], 1e-9, "질량을 바로 셈함");
+	run(&mut world, 180, |_, _| {});
+	check_near(&[world[ledge].get_position().y.abs()], &[0.5], 0.02, "발판이 바닥에");
+	check_near(&[world[rider].get_position().y.abs()], &[1.5], 0.03, "상자가 그 위에");
+
+	// 동적에서 정적: 그 자리에 선다. 바닥과의 닿음이 끝나고 위의 상자는 그대로 얹혀 있다.
+	assert!(world.set_body_type(ledge, BodyType2D::Static), "정적으로");
+	assert_eq!(world[ledge].get_mass(), 0.0);
+	assert!(!world[ledge].is_awake(), "정적 몸은 깨어 있지 않음");
+	let rest_position = to_array(world[ledge].get_position());
+	world.step(1.0 / 60.0, 4);
+	assert_eq!(world.get_contact_end_events().len(), 1, "바닥과의 닿음 끝");
+	run(&mut world, 120, |_, _| {});
+	assert_eq!(to_array(world[ledge].get_position()), rest_position, "자리가 그대로");
+	check_near(&[world[rider].get_position().y.abs()], &[1.5], 0.03, "상자도 그대로");
+
+	// 날아가던 몸을 세우면 속도가 0 이고, 다시 풀면 거기서 떨어진다.
+	let flying = create_body(&mut world, BodyType2D::Dynamic, vector(20.0, -10.0), Polygon2D::make_box(0.5, 0.5), |_, _| {}).0;
+	world[flying].set_linear_velocity(vector(1.0, 2.0));
+	world[flying].set_angular_velocity(3.0);
+	run(&mut world, 5, |_, _| {});
+	world.set_body_type(flying, BodyType2D::Static);
+	assert!(to_array(world[flying].get_linear_velocity()).iter().all(|value| *value == 0.0), "멈춤");
+	let stopped = to_array(world[flying].get_position());
+	run(&mut world, 30, |_, _| {});
+	assert_eq!(to_array(world[flying].get_position()), stopped, "떠 있음");
+	world.set_body_type(flying, BodyType2D::Dynamic);
+	run(&mut world, 200, |_, _| {});
+	check_near(&[world[flying].get_position().y.abs()], &[0.5], 0.02, "다시 떨어짐");
+
+	// 바닥을 지나던 운동학 몸이 동적 몸이 되면 그때부터 바닥과 부딪힌다.
+	let (lift, lift_shape) = create_body(&mut world, BodyType2D::Kinematic, vector(-20.0, -0.4), Polygon2D::make_box(0.5, 0.5), |_, _| {});
+	run(&mut world, 3, |_, _| {});
+	assert!(!world.get_contact_begin_events().iter().any(|event| event.shape_id_a == lift_shape || event.shape_id_b == lift_shape), "운동학 몸은 바닥과 닿지 않음");
+	world.set_body_type(lift, BodyType2D::Dynamic);
+	world.step(1.0 / 60.0, 4);
+	assert_eq!(world.get_contact_begin_events().len(), 1, "바닥과 닿기 시작");
+	run(&mut world, 120, |_, _| {});
+	check_near(&[world[lift].get_position().y.abs()], &[0.5], 0.02, "바닥 위로 밀려 나옴");
+
+	// 질량 중심이 원점과 다른 몸은 운동학 몸이 되어도 원점의 속도가 이어진다.
+	let lopsided = create_body(&mut world, BodyType2D::Dynamic, vector(30.0, -30.0), Circle2D::create(vector(1.0, 0.0), 0.5), |_, _| {}).0;
+	world[lopsided].set_linear_velocity(vector(1.0, 2.0));
+	world[lopsided].set_angular_velocity(3.0);
+	let before = to_array(world[lopsided].get_world_point_velocity(world[lopsided].get_position()));
+	world.set_body_type(lopsided, BodyType2D::Kinematic);
+	check_near(&to_array(world[lopsided].get_world_point_velocity(world[lopsided].get_position())), &before, 1e-12, "원점의 속도");
+	check_near(&to_array(world[lopsided].get_linear_velocity()), &before, 1e-12, "운동학 몸의 속도는 원점의 속도");
+	world.set_body_type(lopsided, BodyType2D::Dynamic);
+	check_near(&to_array(world[lopsided].get_world_point_velocity(world[lopsided].get_position())), &before, 1e-12, "돌아와도 같음");
+
+	// 정적 몸에 붙은 센서: 안에 있는 정적 몸은 보지 않다가, 운동학 몸이 되면 들어오고, 돌아가면 나간다.
+	let mut sensor_world = create_world(10.0);
+	let base = sensor_world.create_body(&BodyDefinition2D::new());
+	let mut sensor_definition = ShapeDefinition2D::new();
+	sensor_definition.is_sensor = true;
+	sensor_world.create_shape(base, &sensor_definition, Polygon2D::make_box(2.0, 0.5));
+	let visitor = sensor_world.create_body(&BodyDefinition2D::new());
+	let mut visitor_definition = ShapeDefinition2D::new();
+	visitor_definition.enable_sensor_events = true;
+	sensor_world.create_shape(visitor, &visitor_definition, Polygon2D::make_box(0.5, 0.5));
+	sensor_world.step(1.0 / 60.0, 4);
+	assert_eq!(sensor_world.get_sensor_begin_events().len(), 0, "정적끼리는 보지 않음");
+	sensor_world.set_body_type(visitor, BodyType2D::Kinematic);
+	sensor_world.step(1.0 / 60.0, 4);
+	assert_eq!(sensor_world.get_sensor_begin_events().len(), 1, "들어옴");
+	sensor_world.set_body_type(visitor, BodyType2D::Static);
+	sensor_world.step(1.0 / 60.0, 4);
+	assert_eq!(sensor_world.get_sensor_end_events().len(), 1, "나감");
+
+	// 될 수 없는 것.
+	assert!(world.set_body_type(ledge, BodyType2D::Static), "같은 종류는 참");
+	world.destroy_body(ledge);
+	assert!(!world.set_body_type(ledge, BodyType2D::Dynamic), "없앤 몸");
+	assert!(world.get_broad_phase_tree().validate(), "넓은 단계 나무");
 }
