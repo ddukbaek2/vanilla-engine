@@ -20,6 +20,31 @@ const MAXIMUM_DETOUR_COUNT: usize = 12;
 const SYMMETRY_BREAK: f64 = 0.02;
 /// 먼저 온 이웃에 막혀 이보다 느려지면 다 온 것으로 본다. (가장 빠른 속도의 비)
 const CROWDED_SPEED: f64 = 0.25;
+/// 막힌 채 이만큼 지나면 앞에 선 에이전트가 비켜 준다. (초)
+const YIELD_BLOCKED_TIME: f64 = 0.25;
+/// 비켜 설 자리를 찾지 못했으면 이만큼 뒤에 다시 찾는다. (초)
+const YIELD_RETRY_TIME: f64 = 1.0;
+/// 비키는 에이전트가 이만큼 막혀 있으면 그 자리에 선다. (초)
+const YIELD_STALL_TIME: f64 = 1.0;
+/// 비켜 준 에이전트끼리 자리를 주고받는 수의 한도. (넘으면 그 자리에 머문다, 끝없이 주고받지 않게)
+const YIELD_MAXIMUM_TURNS: u32 = 3;
+/// 비켜 설 자리를 길을 따라 찾는 거리. (이웃을 볼 거리의 배)
+const YIELD_SEARCH_SCALE: f64 = 4.0;
+/// 길에서 비켜 서는 거리. (두 반지름의 합의 배)
+const YIELD_CLEARANCE: f64 = 1.05;
+
+//==============================================================================
+/// 길을 비켜 주는 차례.
+//==============================================================================
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum YieldPhase3D {
+	/// 비키지 않는다.
+	None,
+	/// 비켜 설 자리로 가거나 거기서 기다린다.
+	Leaving,
+	/// 있던 자리로 돌아간다.
+	Returning,
+}
 
 //==============================================================================
 /// 에이전트의 상태.
@@ -208,6 +233,20 @@ pub struct NavigationAgent3D {
 	link: Option<LinkCrossing>,
 	/// 피할 이웃. (목록의 자리와 거리의 제곱)
 	neighbor_list: Vec<(usize, f64)>,
+	/// 이번 걸음에 따라가는 꺾이는 점들. (걷는 중에만 쓴다)
+	corner_list: Vec<NavigationPathPoint3D>,
+	/// 걷다가 막혀 있은 시간. (비켜 달라고 할 때마다 되돌린다)
+	blocked_time: f64,
+	/// 비켜 서러 가거나 돌아가다가 막혀 있은 시간.
+	stall_time: f64,
+	is_yield_enabled: bool,
+	yield_phase: YieldPhase3D,
+	/// 멈춰 선 자리. (밀려나거나 비켜도 그대로다)
+	settled_point: Option<NavigationPoint3D>,
+	/// 비키기 앞의 상태.
+	yield_state: NavigationAgentState3D,
+	/// 비켜 준 에이전트끼리 자리를 주고받은 수. (제 길을 걷는 에이전트에게 비킬 때와 둘레가 잠잠할 때 0)
+	yield_turn_count: u32,
 }
 
 impl NavigationAgent3D {
@@ -257,6 +296,14 @@ impl NavigationAgent3D {
 			pending_position: None,
 			link: None,
 			neighbor_list: Vec::new(),
+			corner_list: Vec::new(),
+			blocked_time: 0.0,
+			stall_time: 0.0,
+			is_yield_enabled: false,
+			yield_phase: YieldPhase3D::None,
+			settled_point: None,
+			yield_state: NavigationAgentState3D::Idle,
+			yield_turn_count: 0,
 		}
 	}
 
@@ -281,6 +328,8 @@ impl NavigationAgent3D {
 			return;
 		}
 		self.target = Some(target);
+		self.yield_phase = YieldPhase3D::None;
+		self.settled_point = None;
 		self.is_path_needed = true;
 		if self.state != NavigationAgentState3D::CrossingLink && self.corridor.is_none() {
 			self.state = NavigationAgentState3D::Waiting;
@@ -294,6 +343,8 @@ impl NavigationAgent3D {
 		self.target = None;
 		self.corridor = None;
 		self.is_path_needed = false;
+		self.yield_phase = YieldPhase3D::None;
+		self.settled_point = None;
 		self.next_corner = None;
 		self.remaining_distance = 0.0;
 		if self.state != NavigationAgentState3D::CrossingLink {
@@ -454,6 +505,65 @@ impl NavigationAgent3D {
 	}
 
 	//==============================================================================
+	/// 길을 비켜 줄지 설정. (처음은 끔)
+	/// - 켜면, 멈춰 서 있는 동안(다 왔거나 목표가 없을 때) 좁은 길에서 남을 막았을 때 넓은 데로 비켜 섰다가 그가 지나가면 있던 자리로 돌아온다.
+	/// - 비켜 설 자리가 없으면 그대로 서 있다. 비키는 동안의 상태는 Walking 이고, 비켜 서서 기다릴 때는 Arrived 다.
+	/// - 돌아올 자리를 다른 에이전트가 차지했으면 그 앞에 선다. 목표를 새로 주거나 지우면 비키기를 그만둔다.
+	///
+	/// # 인자
+	/// - `is_yield_enabled`: 비켜 줄지.
+	///
+	/// # 예제
+	/// 좁은 복도에 먼저 와 선 에이전트가 뒤에 오는 에이전트에게 길을 내주기
+	/// ```rust
+	/// use vanilla::{Quaternion, Vector3};
+	/// use vanilla::navigation3d::{NavigationAgentDefinition3D, NavigationArea3D, NavigationCrowd3D, NavigationMesh3D, NavigationMeshSettings3D, NavigationMeshSource3D};
+	/// use vanilla::physics3d::Box3D;
+	///
+	/// let mut source = NavigationMeshSource3D::new();
+	/// source.add_shape(Box3D::make_box(8.0, 0.5, 0.8), Vector3::create(0.0, -0.5, 0.0), Quaternion::identity(), NavigationArea3D::WALKABLE);
+	/// source.add_shape(Box3D::make_box(2.0, 0.5, 3.0), Vector3::create(6.0, -0.5, 0.0), Quaternion::identity(), NavigationArea3D::WALKABLE);
+	/// let mesh = NavigationMesh3D::build(&NavigationMeshSettings3D::new(), &source);
+	/// let mut crowd = NavigationCrowd3D::new();
+	/// let mut definition = NavigationAgentDefinition3D::new();
+	/// let guard_id = crowd.add_agent(&definition);
+	/// crowd.get_agent_mut(guard_id).expect("agent").set_yield_enabled(true);
+	/// definition.position = Vector3::create(-6.0, 0.0, 0.0);
+	/// let walker_id = crowd.add_agent(&definition);
+	/// crowd.get_agent_mut(walker_id).expect("agent").set_target(Vector3::create(7.0, 0.0, 2.0));
+	/// for _ in 0..900 {
+	/// 	crowd.update(&mesh, 1.0 / 60.0);
+	/// }
+	/// let guard = crowd.get_agent(guard_id).expect("agent");
+	/// assert!(crowd.get_agent(walker_id).expect("agent").get_position().x > 6.5);
+	/// assert!(!guard.is_yielding() && guard.get_position().x < 0.5);
+	/// ```
+	//==============================================================================
+	pub fn set_yield_enabled(&mut self, is_yield_enabled: bool) {
+		self.is_yield_enabled = is_yield_enabled;
+	}
+
+	//==============================================================================
+	/// 길을 비켜 줄지 반환.
+	///
+	/// # 돌려줌
+	/// 비켜 주면 true.
+	//==============================================================================
+	pub fn is_yield_enabled(&self) -> bool {
+		self.is_yield_enabled
+	}
+
+	//==============================================================================
+	/// 길을 비켜 주는 중인지. (비켜 섰다가 있던 자리로 돌아올 때까지)
+	///
+	/// # 돌려줌
+	/// 비켜 주는 중이면 true.
+	//==============================================================================
+	pub fn is_yielding(&self) -> bool {
+		self.yield_phase != YieldPhase3D::None
+	}
+
+	//==============================================================================
 	/// 반지름 반환.
 	///
 	/// # 돌려줌
@@ -490,6 +600,7 @@ impl NavigationAgent3D {
 	/// 길을 버리고 다시 찾게 하기.
 	//==============================================================================
 	fn drop_path(&mut self) {
+		self.yield_phase = YieldPhase3D::None;
 		self.is_path_needed = self.target.is_some();
 		self.corridor = None;
 		self.state = if self.target.is_some() { NavigationAgentState3D::Waiting } else { NavigationAgentState3D::Idle };
@@ -499,6 +610,11 @@ impl NavigationAgent3D {
 	/// 면에 붙이고 길이 아직 쓸 수 있는지 보기.
 	//==============================================================================
 	fn place(&mut self, mesh: &NavigationMesh3D, is_mesh_changed: bool) {
+		if let Some(settled) = self.settled_point {
+			if is_mesh_changed && !mesh.is_polygon_valid(settled.polygon) {
+				self.settled_point = mesh.find_nearest_point(settled.position, &self.filter);
+			}
+		}
 		if self.state == NavigationAgentState3D::CrossingLink {
 			if let Some(position) = self.pending_position.take() {
 				self.x = position.x;
@@ -518,6 +634,7 @@ impl NavigationAgent3D {
 				// 미끄러져 따라간 자리와 다르면 멀리 옮긴 것이다. (벽 너머, 다른 층)
 				if offset_x * offset_x + offset_z * offset_z > self.radius * self.radius || (position.y - self.y).abs() > self.height * 0.5 {
 					self.polygon = 0;
+					self.settled_point = None;
 				}
 			}
 			if self.polygon == 0 {
@@ -529,6 +646,8 @@ impl NavigationAgent3D {
 		if self.polygon == 0 {
 			let Some(point) = mesh.find_nearest_point(self.get_position(), &self.filter) else {
 				self.state = NavigationAgentState3D::OffMesh;
+				self.yield_phase = YieldPhase3D::None;
+				self.settled_point = None;
 				self.corridor = None;
 				self.velocity_x = 0.0;
 				self.velocity_y = 0.0;
@@ -543,8 +662,16 @@ impl NavigationAgent3D {
 			self.y = point.position.y;
 			self.z = point.position.z;
 			self.polygon = point.polygon;
+			self.yield_turn_count = 0;
 			self.drop_path();
 			return;
+		}
+		if is_mesh_changed && self.yield_phase != YieldPhase3D::None {
+			// 비켜 설 자리도 있던 자리도 달라졌을 수 있다.
+			self.yield_phase = YieldPhase3D::None;
+			self.yield_turn_count = 0;
+			self.corridor = None;
+			self.state = if self.target.is_some() { NavigationAgentState3D::Waiting } else { NavigationAgentState3D::Idle };
 		}
 		if !is_mesh_changed || self.target.is_none() {
 			return;
@@ -686,21 +813,14 @@ impl NavigationAgent3D {
 		};
 		let mut polygon_list = Vec::new();
 		let mut portal_list = Vec::new();
-		let mut portal = [0.0; 6];
 		for index in (visited_index + 1..moved.polygon_list.len()).rev() {
-			let polygon = moved.polygon_list[index];
-			let next = moved.polygon_list[index - 1];
-			let tile = mesh.get_tile_of_polygon(polygon);
-			let polygon_index = (polygon % POLYGON_RANGE) as usize;
-			if let Some(link) = tile.get_links(polygon_index).find(|link| link.target == next) {
-				portal = tile.get_portal(polygon_index, &link);
-			}
-			polygon_list.push(polygon);
-			portal_list.push(portal);
+			polygon_list.push(moved.polygon_list[index]);
+			portal_list.extend(find_portal(mesh, moved.polygon_list[index], moved.polygon_list[index - 1]));
 		}
 		let mut link_list = vec![0; polygon_list.len()];
 		self.detour_count = if polygon_list.is_empty() { 0 } else { self.detour_count + polygon_list.len() };
-		if self.detour_count > MAXIMUM_DETOUR_COUNT {
+		let is_extended = !polygon_list.is_empty();
+		if self.detour_count > MAXIMUM_DETOUR_COUNT && self.yield_phase == YieldPhase3D::None {
 			self.is_path_needed = self.target.is_some();
 		}
 		polygon_list.extend_from_slice(&corridor.polygon_list[corridor_index..]);
@@ -709,7 +829,207 @@ impl NavigationAgent3D {
 		corridor.polygon_list = polygon_list;
 		corridor.portal_list = portal_list;
 		corridor.link_list = link_list;
+		if is_extended {
+			self.use_near_polygon(mesh);
+		}
 	}
+
+	//==============================================================================
+	/// 길의 앞을 다른 다각형들로 바꾸기. (바꾼 길이 더 짧을 때만)
+	/// - front_list 는 선 다각형부터 길과 만나는 다각형까지, corridor_index 는 만나는 다각형의 길에서의 차례다. (길의 끝까지 다 바꾸면 None)
+	//==============================================================================
+	fn replace_corridor_front(&mut self, mesh: &NavigationMesh3D, front_list: &[u64], corridor_index: Option<usize>) {
+		let Some((corridor, goal)) = &self.corridor else {
+			return;
+		};
+		let read_cost = |&polygon: &u64| self.filter.get_area_cost(mesh.get_area_of(polygon));
+		let replaced_list = match corridor_index {
+			Some(index) => &corridor.polygon_list[..=index],
+			None => &corridor.polygon_list[..],
+		};
+		if front_list.iter().map(read_cost).fold(f64::NEG_INFINITY, js_max) > replaced_list.iter().map(read_cost).fold(f64::INFINITY, js_min) {
+			// 비싼 구역을 돌아가던 길이다.
+			return;
+		}
+		let Some(mut portal_list) = front_list.windows(2).map(|pair| find_portal(mesh, pair[0], pair[1])).collect::<Option<Vec<[f64; 6]>>>() else {
+			return;
+		};
+		let mut polygon_list = front_list.to_vec();
+		let mut link_list = vec![0; front_list.len() - 1];
+		if let Some(index) = corridor_index {
+			polygon_list.extend_from_slice(&corridor.polygon_list[index + 1..]);
+			portal_list.extend_from_slice(&corridor.portal_list[index..]);
+			link_list.extend_from_slice(&corridor.link_list[index..]);
+		}
+		let shorter = NavigationCorridor3D { polygon_list, portal_list, link_list, is_complete: corridor.is_complete, cost: corridor.cost };
+		let goal = *goal;
+		let position = self.get_position();
+		if measure_corners(position, &pull_string(&shorter, position, goal)) < measure_corners(position, &pull_string(corridor, position, goal)) {
+			self.corridor = Some((shorter, goal));
+		}
+	}
+
+	//==============================================================================
+	/// 밀려나 앞에 붙은 길이 돌아가면 질러가기. (선 다각형이 길의 더 먼 다각형과 바로 닿을 때)
+	//==============================================================================
+	fn use_near_polygon(&mut self, mesh: &NavigationMesh3D) {
+		let Some((corridor, _)) = &self.corridor else {
+			return;
+		};
+		let polygon_list = &corridor.polygon_list;
+		let first = polygon_list[0];
+		let far_index = mesh
+			.get_tile_of_polygon(first)
+			.get_links((first % POLYGON_RANGE) as usize)
+			.filter_map(|link| polygon_list.iter().rposition(|&polygon| polygon == link.target))
+			.max()
+			.unwrap_or(0);
+		if far_index > 1 {
+			let front_list = [first, polygon_list[far_index]];
+			self.replace_corridor_front(mesh, &front_list, Some(far_index));
+		}
+	}
+
+	//==============================================================================
+	/// 다음다음 꺾이는 점이 바로 보이면 곧게 가기. (밀려난 자리에서는 처음 찾은 길이 돌아가는 길일 수 있다)
+	/// - 지금 길의 꺾이는 점을 받아 고른 길의 꺾이는 점을 돌려준다.
+	//==============================================================================
+	fn use_sight(&mut self, mesh: &NavigationMesh3D, corner_list: Vec<NavigationPathPoint3D>) -> Vec<NavigationPathPoint3D> {
+		if corner_list.len() < 2 || corner_list[0].link_id != 0 {
+			return corner_list;
+		}
+		let Some((corridor, goal)) = &self.corridor else {
+			return corner_list;
+		};
+		let goal = *goal;
+		let next = corner_list[1].position;
+		let sight = cast_ray(mesh, &self.get_point(), next.x, next.z, &self.filter);
+		if sight.is_hit {
+			return corner_list;
+		}
+		let corridor_index = corridor.polygon_list.iter().rposition(|&polygon| polygon == sight.polygon);
+		match corridor_index {
+			Some(0) => return corner_list,
+			Some(_) => {}
+			// 목표가 두 다각형의 경계에 있으면 길에 없는 쪽에서 끝날 수 있다.
+			None => {
+				let height = mesh.get_tile_of_polygon(sight.polygon).get_height((sight.polygon % POLYGON_RANGE) as usize, next.x, next.z);
+				// 높이가 다르면 다른 층이다.
+				if corner_list.len() != 2 || corner_list[1].link_id != 0 || (height - next.y).abs() > mesh.get_settings().step_height {
+					return corner_list;
+				}
+			}
+		}
+		self.replace_corridor_front(mesh, &sight.polygon_list, corridor_index);
+		match &self.corridor {
+			Some((corridor, _)) => pull_string(corridor, self.get_position(), goal),
+			None => corner_list,
+		}
+	}
+
+	//==============================================================================
+	/// 남은 길이 한 자리의 둘레를 지나는 데까지의 거리. (지나지 않으면 None)
+	//==============================================================================
+	fn measure_path_to(&self, x: f64, z: f64, radius: f64) -> Option<f64> {
+		measure_path(self.x, self.z, &self.corner_list, x, z, radius)
+	}
+
+	//==============================================================================
+	/// 다른 에이전트와 목표가 한자리인지.
+	//==============================================================================
+	fn is_target_shared(&self, other: &NavigationAgent3D) -> bool {
+		let (Some(target), Some(other_target)) = (self.target, other.target) else {
+			return false;
+		};
+		let combined_radius = self.radius + other.radius;
+		let target_x = other_target.x - target.x;
+		let target_z = other_target.z - target.z;
+		target_x * target_x + target_z * target_z <= combined_radius * combined_radius
+	}
+
+	//==============================================================================
+	/// 막힌 에이전트에게 비켜 줄 차례가 남았는지. (비켜 준 에이전트끼리만 센다)
+	//==============================================================================
+	fn can_take_turn(&self, walker: &NavigationAgent3D) -> bool {
+		if walker.yield_phase == YieldPhase3D::None || (walker.yield_phase == YieldPhase3D::Leaving && walker.yield_turn_count == 0) {
+			return true;
+		}
+		self.yield_turn_count.max(walker.yield_turn_count) < YIELD_MAXIMUM_TURNS
+	}
+
+	//==============================================================================
+	/// 비켜 서러 가기나 돌아가기를 마치기. (돌아왔으면 비키기 앞의 상태로)
+	//==============================================================================
+	fn stop_yield_walk(&mut self) {
+		self.state = NavigationAgentState3D::Arrived;
+		self.arrived_x = self.x;
+		self.arrived_z = self.z;
+		self.remaining_distance = 0.0;
+		self.blocked_time = 0.0;
+		self.stall_time = 0.0;
+		self.desired_x = 0.0;
+		self.desired_z = 0.0;
+		if self.yield_phase == YieldPhase3D::Leaving {
+			return;
+		}
+		self.yield_phase = YieldPhase3D::None;
+		self.settled_point = Some(self.get_point());
+		if self.yield_state == NavigationAgentState3D::Idle {
+			self.state = NavigationAgentState3D::Idle;
+			self.corridor = None;
+			self.next_corner = None;
+		}
+	}
+}
+
+//==============================================================================
+/// 맞닿은 두 다각형의 문턱. (닿지 않으면 None)
+//==============================================================================
+fn find_portal(mesh: &NavigationMesh3D, polygon: u64, next: u64) -> Option<[f64; 6]> {
+	let tile = mesh.get_tile_of_polygon(polygon);
+	let polygon_index = (polygon % POLYGON_RANGE) as usize;
+	let link = tile.get_links(polygon_index).find(|link| link.target == next)?;
+	Some(tile.get_portal(polygon_index, &link))
+}
+
+//==============================================================================
+/// 꺾이는 점들을 잇는 길이.
+//==============================================================================
+fn measure_corners(start: Vector3, corner_list: &[NavigationPathPoint3D]) -> f64 {
+	let mut length = 0.0;
+	let mut previous = start;
+	for corner in corner_list {
+		let offset_x = corner.position.x - previous.x;
+		let offset_y = corner.position.y - previous.y;
+		let offset_z = corner.position.z - previous.z;
+		length += (offset_x * offset_x + offset_y * offset_y + offset_z * offset_z).sqrt();
+		previous = corner.position;
+	}
+	length
+}
+
+//==============================================================================
+/// 꺾이는 점들을 따라가는 길이 한 자리의 둘레를 지나는 데까지의 거리. (지나지 않으면 None)
+//==============================================================================
+fn measure_path(from_x: f64, from_z: f64, corner_list: &[NavigationPathPoint3D], x: f64, z: f64, radius: f64) -> Option<f64> {
+	let mut start_x = from_x;
+	let mut start_z = from_z;
+	let mut travel = 0.0;
+	for corner in corner_list {
+		let end_x = corner.position.x;
+		let end_z = corner.position.z;
+		let length = ((end_x - start_x) * (end_x - start_x) + (end_z - start_z) * (end_z - start_z)).sqrt();
+		let amount = if length > 0.0 { compute_segment_amount(x, z, start_x, start_z, end_x, end_z) } else { 0.0 };
+		let offset_x = start_x + (end_x - start_x) * amount - x;
+		let offset_z = start_z + (end_z - start_z) * amount - z;
+		if offset_x * offset_x + offset_z * offset_z < radius * radius {
+			return Some(travel + length * amount);
+		}
+		travel += length;
+		start_x = end_x;
+		start_z = end_z;
+	}
+	None
 }
 
 //==============================================================================
@@ -889,6 +1209,7 @@ impl NavigationCrowd3D {
 			self.steer_agent(mesh, index, time_step);
 		}
 		self.collect_neighbors();
+		self.give_way(mesh, time_step);
 		for index in 0..self.agent_list.len() {
 			self.choose_velocity(mesh, index, time_step);
 		}
@@ -916,6 +1237,7 @@ impl NavigationCrowd3D {
 			agent.detour_count = 0;
 			agent.corridor = None;
 			agent.is_partial = false;
+			agent.yield_phase = YieldPhase3D::None;
 			let Some(goal) = agent.target.and_then(|target| mesh.find_nearest_point(target, &agent.filter)) else {
 				agent.state = NavigationAgentState3D::Unreachable;
 				continue;
@@ -947,6 +1269,11 @@ impl NavigationCrowd3D {
 			let shift_x = agent.x - agent.arrived_x;
 			let shift_z = agent.z - agent.arrived_z;
 			if shift_x * shift_x + shift_z * shift_z > agent.radius * agent.radius {
+				if agent.is_yield_enabled || agent.yield_phase != YieldPhase3D::None {
+					// 지나가는 에이전트를 되밀지 않고 기다렸다가 돌아간다.
+					self.wait_aside(index);
+					return;
+				}
 				agent.state = NavigationAgentState3D::Walking;
 			}
 		}
@@ -954,15 +1281,9 @@ impl NavigationCrowd3D {
 			return;
 		}
 		let corner_list = pull_string(corridor, agent.get_position(), goal);
-		let mut remaining = 0.0;
-		let mut previous = agent.get_position();
-		for corner in &corner_list {
-			let offset_x = corner.position.x - previous.x;
-			let offset_y = corner.position.y - previous.y;
-			let offset_z = corner.position.z - previous.z;
-			remaining += (offset_x * offset_x + offset_y * offset_y + offset_z * offset_z).sqrt();
-			previous = corner.position;
-		}
+		let corner_list = agent.use_sight(mesh, corner_list);
+		let remaining = measure_corners(agent.get_position(), &corner_list);
+		agent.corner_list.clone_from(&corner_list);
 		agent.remaining_distance = remaining;
 
 		// 이미 다다른 모서리는 건너뛴다.
@@ -993,12 +1314,19 @@ impl NavigationCrowd3D {
 		agent.next_corner = Some(corner_list[corner_index].position);
 		let is_last = corner_index + 1 == corner_list.len();
 		let is_near = distance <= agent.stopping_distance || distance <= 0.001;
-		if is_last && (is_near || self.is_target_crowded(index, goal, distance)) {
+		if agent.yield_phase != YieldPhase3D::None {
+			if is_last && distance <= js_max(reach, agent.radius * 0.1) {
+				agent.stop_yield_walk();
+				return;
+			}
+		}
+		else if is_last && (is_near || self.is_target_crowded(index, goal, distance)) {
 			let agent = &mut self.agent_list[index];
 			agent.state = NavigationAgentState3D::Arrived;
 			agent.arrived_x = agent.x;
 			agent.arrived_z = agent.z;
 			agent.remaining_distance = 0.0;
+			agent.settled_point = agent.settled_point.or(Some(agent.get_point()));
 			return;
 		}
 		// 끝에서 멈출 수 있는 속도까지만.
@@ -1016,9 +1344,6 @@ impl NavigationCrowd3D {
 	//==============================================================================
 	fn is_target_crowded(&self, index: usize, goal: Vector3, distance: f64) -> bool {
 		let agent = &self.agent_list[index];
-		let Some(target) = agent.target else {
-			return false;
-		};
 		// 아직 잘 나아가고 있으면 둘레를 돌아 더 다가간다.
 		let speed_squared = agent.velocity_x * agent.velocity_x + agent.velocity_z * agent.velocity_z;
 		if speed_squared > CROWDED_SPEED * CROWDED_SPEED * agent.maximum_speed * agent.maximum_speed {
@@ -1026,18 +1351,10 @@ impl NavigationCrowd3D {
 		}
 		for &(other_index, _) in &agent.neighbor_list {
 			let other = &self.agent_list[other_index];
-			let Some(other_target) = other.target else {
-				continue;
-			};
-			if other.state != NavigationAgentState3D::Arrived {
+			if other.state != NavigationAgentState3D::Arrived || !agent.is_target_shared(other) {
 				continue;
 			}
 			let combined_radius = agent.radius + other.radius;
-			let target_x = other_target.x - target.x;
-			let target_z = other_target.z - target.z;
-			if target_x * target_x + target_z * target_z > combined_radius * combined_radius {
-				continue;
-			}
 			let offset_x = other.x - agent.x;
 			let offset_z = other.z - agent.z;
 			let goal_x = other.x - goal.x;
@@ -1091,6 +1408,322 @@ impl NavigationCrowd3D {
 			agent.neighbor_list.sort_by(|first, second| first.1.partial_cmp(&second.1).unwrap_or(Ordering::Equal).then(first.0.cmp(&second.0)));
 			agent.neighbor_list.truncate(agent.maximum_neighbor_count);
 		}
+	}
+
+	//==============================================================================
+	/// 좁은 길을 막고 선 에이전트를 비키게 하고, 다 지나갔으면 돌려보내기.
+	//==============================================================================
+	fn give_way(&mut self, mesh: &NavigationMesh3D, time_step: f64) {
+		if !self.agent_list.iter().any(|agent| agent.is_yield_enabled || agent.yield_phase != YieldPhase3D::None) {
+			return;
+		}
+		for index in 0..self.agent_list.len() {
+			if self.agent_list[index].state == NavigationAgentState3D::Idle {
+				self.update_idle_place(index);
+			}
+			let agent = &self.agent_list[index];
+			let is_calm = agent.yield_phase == YieldPhase3D::None && agent.neighbor_list.iter().all(|&(other_index, _)| self.agent_list[other_index].yield_phase == YieldPhase3D::None);
+			let agent = &mut self.agent_list[index];
+			let speed_squared = agent.velocity_x * agent.velocity_x + agent.velocity_z * agent.velocity_z;
+			let is_blocked = agent.state == NavigationAgentState3D::Walking && !agent.neighbor_list.is_empty() && speed_squared <= CROWDED_SPEED * CROWDED_SPEED * agent.maximum_speed * agent.maximum_speed;
+			agent.blocked_time = if is_blocked { agent.blocked_time + time_step } else { 0.0 };
+			agent.stall_time = if is_blocked && agent.yield_phase != YieldPhase3D::None { agent.stall_time + time_step } else { 0.0 };
+			if is_calm {
+				agent.yield_turn_count = 0;
+			}
+		}
+		for index in 0..self.agent_list.len() {
+			if self.agent_list[index].blocked_time < YIELD_BLOCKED_TIME {
+				continue;
+			}
+			if let Some(other_index) = self.find_blocker(index) {
+				let is_started = self.start_yield(mesh, other_index, index);
+				self.agent_list[index].blocked_time = if is_started { 0.0 } else { YIELD_BLOCKED_TIME - YIELD_RETRY_TIME };
+			}
+		}
+		for index in 0..self.agent_list.len() {
+			let agent = &self.agent_list[index];
+			if agent.yield_phase == YieldPhase3D::Leaving && agent.state == NavigationAgentState3D::Arrived {
+				if !self.is_place_needed(index) {
+					self.start_return(mesh, index);
+				}
+			}
+			else if agent.yield_phase != YieldPhase3D::None && agent.stall_time >= YIELD_STALL_TIME {
+				let is_waiting = agent.yield_phase == YieldPhase3D::Returning && !self.is_place_taken(index);
+				let agent = &mut self.agent_list[index];
+				if is_waiting {
+					// 마주 오는 에이전트가 있다. 여기서 기다렸다가 다시 돌아간다.
+					agent.yield_phase = YieldPhase3D::Leaving;
+				}
+				agent.stop_yield_walk();
+			}
+		}
+	}
+
+	//==============================================================================
+	/// 막힌 에이전트의 길을 막고 선 이웃 찾기. (비켜 줄 수 있는 가장 가까운 것)
+	//==============================================================================
+	fn find_blocker(&self, index: usize) -> Option<usize> {
+		let agent = &self.agent_list[index];
+		for &(other_index, distance_squared) in &agent.neighbor_list {
+			let other = &self.agent_list[other_index];
+			let combined_radius = agent.radius + other.radius;
+			if distance_squared > combined_radius * combined_radius * 2.25 {
+				return None;
+			}
+			let is_standing = other.state == NavigationAgentState3D::Arrived || other.state == NavigationAgentState3D::Idle || other.yield_phase == YieldPhase3D::Returning;
+			let is_able = other.is_yield_enabled && is_standing && other.polygon != 0 && !agent.is_target_shared(other) && other.can_take_turn(agent);
+			if is_able && agent.measure_path_to(other.x, other.z, combined_radius * 0.98).is_some() {
+				return Some(other_index);
+			}
+		}
+		None
+	}
+
+	//==============================================================================
+	/// 비켜 서기 시작. (index 의 에이전트가 walker_index 의 막힌 에이전트에게, 설 자리가 없으면 거짓)
+	//==============================================================================
+	fn start_yield(&mut self, mesh: &NavigationMesh3D, index: usize, walker_index: usize) -> bool {
+		let Some((position, corridor)) = self.find_yield_spot(mesh, index, walker_index) else {
+			return false;
+		};
+		let walker = &self.agent_list[walker_index];
+		let walker_phase = walker.yield_phase;
+		let walker_turn_count = walker.yield_turn_count;
+		let agent = &mut self.agent_list[index];
+		if agent.yield_phase == YieldPhase3D::None {
+			agent.yield_state = agent.state;
+		}
+		agent.yield_turn_count = if walker_phase == YieldPhase3D::None {
+			0
+		}
+		else if walker_phase == YieldPhase3D::Leaving && walker_turn_count == 0 {
+			1
+		}
+		else {
+			agent.yield_turn_count.max(walker_turn_count) + 1
+		};
+		agent.yield_phase = YieldPhase3D::Leaving;
+		agent.corner_list = pull_string(&corridor, agent.get_position(), position);
+		agent.corridor = Some((corridor, position));
+		agent.is_partial = false;
+		agent.is_path_needed = false;
+		agent.detour_count = 0;
+		agent.blocked_time = 0.0;
+		agent.stall_time = 0.0;
+		agent.state = NavigationAgentState3D::Walking;
+		true
+	}
+
+	//==============================================================================
+	/// 비켜 설 자리 찾기. (막힌 에이전트의 길을 앞으로 따라가며 옆으로 벗어날 수 있는 첫 자리, 길이 끝나면 그 너머)
+	//==============================================================================
+	fn find_yield_spot(&self, mesh: &NavigationMesh3D, index: usize, walker_index: usize) -> Option<(Vector3, NavigationCorridor3D)> {
+		let agent = &self.agent_list[index];
+		let walker = &self.agent_list[walker_index];
+		let combined_radius = agent.radius + walker.radius;
+		let clearance = combined_radius * YIELD_CLEARANCE;
+		let step = js_max(0.05, agent.radius * 0.5);
+		let limit = agent.neighbor_distance * YIELD_SEARCH_SCALE;
+		let first = walker.measure_path_to(agent.x, agent.z, combined_radius).unwrap_or(0.0);
+		// 다음에 볼 자리까지 길을 따라간 거리.
+		let mut place = first;
+		let mut travel = 0.0;
+		let mut previous = walker.get_position();
+		let mut direction_x = 0.0;
+		let mut direction_z = 0.0;
+		for corner in &walker.corner_list {
+			let end = corner.position;
+			let offset_x = end.x - previous.x;
+			let offset_z = end.z - previous.z;
+			let length = (offset_x * offset_x + offset_z * offset_z).sqrt();
+			if length > 0.001 {
+				direction_x = offset_x / length;
+				direction_z = offset_z / length;
+				let is_left = (agent.x - previous.x) * -direction_z + (agent.z - previous.z) * direction_x >= 0.0;
+				while place <= travel + length && place <= first + limit {
+					let amount = (place - travel) / length;
+					place += step;
+					let center = Vector3::create(previous.x + offset_x * amount, previous.y + (end.y - previous.y) * amount, previous.z + offset_z * amount);
+					let Some(point) = mesh.find_nearest_point(center, &agent.filter) else {
+						continue;
+					};
+					// 지금 치우친 쪽을 먼저 본다.
+					for side in if is_left { [1.0, -1.0] } else { [-1.0, 1.0] } {
+						let spot = self.check_yield_spot(mesh, index, walker_index, &point, -direction_z * side * clearance, direction_x * side * clearance);
+						if spot.is_some() {
+							return spot;
+						}
+					}
+				}
+			}
+			travel += length;
+			previous = end;
+			if corner.link_id != 0 {
+				return None;
+			}
+		}
+		let last = mesh.find_nearest_point(previous, &agent.filter)?;
+		if direction_x == 0.0 && direction_z == 0.0 {
+			return None;
+		}
+		let mut distance = clearance;
+		while travel + distance <= first + limit {
+			let spot = self.check_yield_spot(mesh, index, walker_index, &last, direction_x * distance, direction_z * distance);
+			if spot.is_some() {
+				return spot;
+			}
+			distance += step;
+		}
+		None
+	}
+
+	//==============================================================================
+	/// 비켜 설 자리로 쓸 수 있는지 보기. (면 위에서 곧게 닿고, 막힌 에이전트의 길과 선 에이전트를 비켜나고, 걸어갈 수 있다)
+	/// - point 는 막힌 에이전트의 길 위의 자리, offset_x 와 offset_z 는 거기서 옮길 거리다.
+	//==============================================================================
+	fn check_yield_spot(&self, mesh: &NavigationMesh3D, index: usize, walker_index: usize, point: &NavigationPoint3D, offset_x: f64, offset_z: f64) -> Option<(Vector3, NavigationCorridor3D)> {
+		let agent = &self.agent_list[index];
+		let walker = &self.agent_list[walker_index];
+		let x = point.position.x + offset_x;
+		let z = point.position.z + offset_z;
+		if walker.measure_path_to(x, z, agent.radius + walker.radius).is_some() {
+			return None;
+		}
+		let ray = cast_ray(mesh, point, x, z, &agent.filter);
+		if ray.is_hit {
+			return None;
+		}
+		let position = mesh.clamp_to_polygon(ray.polygon, Vector3::create(x, point.position.y, z));
+		for (other_index, other) in self.agent_list.iter().enumerate() {
+			// 서 있는 자리나 비켜 서러 가는 자리를 차지한 에이전트.
+			let is_walking = other.state == NavigationAgentState3D::Walking;
+			if other_index == index || other_index == walker_index || (is_walking && other.yield_phase != YieldPhase3D::Leaving) {
+				continue;
+			}
+			let (other_x, other_z) = match &other.corridor {
+				Some((_, goal)) if is_walking => (goal.x, goal.z),
+				_ => (other.x, other.z),
+			};
+			let gap_x = other_x - x;
+			let gap_z = other_z - z;
+			let combined_radius = agent.radius + other.radius;
+			if (other.y - position.y).abs() < js_max(agent.height, other.height) && gap_x * gap_x + gap_z * gap_z < combined_radius * combined_radius {
+				return None;
+			}
+		}
+		let end = NavigationPoint3D { position, polygon: ray.polygon };
+		let corridor = find_corridor(mesh, &agent.get_point(), &end, &agent.filter);
+		corridor.is_complete.then_some((position, corridor))
+	}
+
+	//==============================================================================
+	/// 목표 없이 선 에이전트의 자리 적어 두기. (비켜 주는 에이전트가 밀려났으면 기다렸다가 돌아가게 한다)
+	//==============================================================================
+	fn update_idle_place(&mut self, index: usize) {
+		let agent = &mut self.agent_list[index];
+		if !agent.is_yield_enabled || agent.polygon == 0 {
+			agent.settled_point = None;
+			return;
+		}
+		let Some(settled) = agent.settled_point else {
+			agent.settled_point = Some(agent.get_point());
+			return;
+		};
+		let shift_x = agent.x - settled.position.x;
+		let shift_z = agent.z - settled.position.z;
+		if shift_x * shift_x + shift_z * shift_z > agent.radius * agent.radius {
+			self.wait_aside(index);
+		}
+	}
+
+	//==============================================================================
+	/// 밀려난 자리에서 기다리기. (길이 비면 선 자리로 돌아간다)
+	//==============================================================================
+	fn wait_aside(&mut self, index: usize) {
+		let agent = &self.agent_list[index];
+		let is_passed = agent.neighbor_list.iter().any(|&(other_index, _)| {
+			let other = &self.agent_list[other_index];
+			other.state == NavigationAgentState3D::Walking && other.yield_phase == YieldPhase3D::None
+		});
+		let agent = &mut self.agent_list[index];
+		// 있던 자리의 면이 없어졌으면 여기가 새 자리다.
+		agent.settled_point = agent.settled_point.or(Some(agent.get_point()));
+		if agent.yield_phase == YieldPhase3D::None {
+			agent.yield_state = agent.state;
+		}
+		if is_passed {
+			agent.yield_turn_count = 0;
+		}
+		agent.yield_phase = YieldPhase3D::Leaving;
+		agent.stop_yield_walk();
+	}
+
+	//==============================================================================
+	/// 선 자리를 지나갈 에이전트가 남았는지.
+	//==============================================================================
+	fn is_place_needed(&self, index: usize) -> bool {
+		let agent = &self.agent_list[index];
+		let Some(settled) = agent.settled_point else {
+			return false;
+		};
+		self.agent_list.iter().enumerate().any(|(other_index, other)| {
+			other_index != index
+				&& other.state == NavigationAgentState3D::Walking
+				&& other.measure_path_to(settled.position.x, settled.position.z, agent.radius + other.radius).is_some_and(|distance| distance <= agent.neighbor_distance * YIELD_SEARCH_SCALE)
+		})
+	}
+
+	//==============================================================================
+	/// 선 자리를 다른 에이전트가 차지하고 섰는지.
+	//==============================================================================
+	fn is_place_taken(&self, index: usize) -> bool {
+		let agent = &self.agent_list[index];
+		let Some(settled) = agent.settled_point else {
+			return false;
+		};
+		let home = settled.position;
+		self.agent_list.iter().enumerate().any(|(other_index, other)| {
+			let combined_radius = agent.radius + other.radius;
+			let is_standing = other.yield_phase == YieldPhase3D::None && (other.state == NavigationAgentState3D::Arrived || other.state == NavigationAgentState3D::Idle);
+			let offset_x = other.x - home.x;
+			let offset_z = other.z - home.z;
+			other_index != index && is_standing && (other.y - home.y).abs() < js_max(agent.height, other.height) && offset_x * offset_x + offset_z * offset_z < combined_radius * combined_radius
+		})
+	}
+
+	//==============================================================================
+	/// 선 자리로 돌아가기 시작. (돌아갈 길에 걷는 에이전트가 있으면 기다리고, 갈 수 없게 됐으면 여기에 머문다)
+	//==============================================================================
+	fn start_return(&mut self, mesh: &NavigationMesh3D, index: usize) {
+		let agent = &self.agent_list[index];
+		let Some(settled) = agent.settled_point else {
+			return;
+		};
+		let corridor = find_corridor(mesh, &agent.get_point(), &settled, &agent.filter);
+		if !corridor.is_complete || agent.yield_turn_count >= YIELD_MAXIMUM_TURNS {
+			let agent = &mut self.agent_list[index];
+			agent.yield_phase = YieldPhase3D::Returning;
+			agent.stop_yield_walk();
+			return;
+		}
+		let corner_list = pull_string(&corridor, agent.get_position(), settled.position);
+		let is_crossed = self.agent_list.iter().enumerate().any(|(other_index, other)| {
+			other_index != index && other.state == NavigationAgentState3D::Walking && measure_path(agent.x, agent.z, &corner_list, other.x, other.z, agent.radius + other.radius).is_some()
+		});
+		if is_crossed {
+			return;
+		}
+		let agent = &mut self.agent_list[index];
+		agent.corner_list = corner_list;
+		agent.yield_phase = YieldPhase3D::Returning;
+		agent.yield_turn_count += 1;
+		agent.corridor = Some((corridor, settled.position));
+		agent.is_partial = false;
+		agent.detour_count = 0;
+		agent.blocked_time = 0.0;
+		agent.stall_time = 0.0;
+		agent.state = NavigationAgentState3D::Walking;
 	}
 
 	//==============================================================================

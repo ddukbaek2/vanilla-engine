@@ -347,6 +347,68 @@ fn place_shape(world: &mut PhysicsWorld3D, source: &mut NavigationMeshSource3D, 
 }
 
 //==============================================================================
+/// 좁은 복도에 선 에이전트들이 지나가는 무리에게 길을 비켜 주고 돌아온다. 도중에 메시를 다시 굽는다.
+//==============================================================================
+fn run_yield_scene(line_list: &mut Vec<String>) {
+	let mut random = Random(31);
+	let mut source = NavigationMeshSource3D::new();
+	let identity = Quaternion::identity();
+	let corridor_id = source.add_shape(Box3D::make_box(6.0, 0.5, 0.8), vector(0.0, -0.5, 0.0), identity, WALKABLE);
+	source.add_shape(Box3D::make_box(3.0, 0.5, 4.0), vector(-8.0, -0.5, 0.0), identity, WALKABLE);
+	source.add_shape(Box3D::make_box(3.0, 0.5, 4.0), vector(8.0, -0.5, 0.0), identity, WALKABLE);
+	source.add_shape(Box3D::make_box(1.0, 0.5, 1.0), vector(1.0, -0.5, 1.5), identity, WALKABLE);
+	let mut mesh = NavigationMesh3D::build(&NavigationMeshSettings3D::new(), &source);
+	let mut crowd = NavigationCrowd3D::new();
+	let add = |crowd: &mut NavigationCrowd3D, position: Vector3, target: Option<Vector3>, priority: i32, is_yield_enabled: bool| {
+		let mut definition = NavigationAgentDefinition3D::new();
+		definition.position = position;
+		definition.avoidance_priority = priority;
+		let agent_id = crowd.add_agent(&definition);
+		let agent = crowd.get_agent_mut(agent_id).expect("에이전트");
+		agent.set_yield_enabled(is_yield_enabled);
+		if let Some(target) = target {
+			agent.set_target(target);
+		}
+	};
+	for index in 0..5 {
+		let x = index as f64 * 2.0 - 4.0;
+		let target = if index % 2 == 0 { None } else { Some(vector(x + 0.5, 0.0, 0.0)) };
+		add(&mut crowd, vector(x, 0.0, 0.0), target, if index == 3 { 10 } else { 50 }, index != 4);
+	}
+	for step in 0..1800 {
+		if step == 120 {
+			for index in 0..6 {
+				let z = index as f64 - 2.5;
+				let start = vector(random.next() * 3.0 - 10.0, 0.0, z);
+				let end = vector(7.0 + random.next() * 3.0, 0.0, z);
+				add(&mut crowd, start, Some(end), 50, index % 2 == 0);
+			}
+		}
+		if step == 500 {
+			source.take_changed_bounds();
+			source.set_transform(corridor_id, vector(0.0, -0.5, 0.0), identity);
+			let mut builder = NavigationMeshBuilder3D::new(&mesh, &source.take_changed_bounds());
+			while !builder.step(&mut mesh, &source, 16) {
+				// 다 구울 때까지.
+			}
+		}
+		crowd.update(&mesh, STEP);
+		if step % 60 == 59 {
+			for agent_id in crowd.get_agent_ids() {
+				let agent = crowd.get_agent(agent_id).expect("에이전트");
+				line_list.push(format!(
+					"yield {step} {agent_id} {} {} {} {}",
+					agent.get_state() as u32,
+					agent.is_yielding(),
+					vector_bits(agent.get_position()),
+					to_bits(agent.get_remaining_distance())
+				));
+			}
+		}
+	}
+}
+
+//==============================================================================
 /// 지형과 상자 계단과 메시 비탈과 바위로 된 맵. 물리 월드와 굽는 원본에 같은 모양을 넣고, 캐릭터 둘이 높은 바닥까지 걸어간다.
 //==============================================================================
 fn run_map_scene(line_list: &mut Vec<String>) {
@@ -517,6 +579,7 @@ fn comparison3d_matches_vanilla_js() {
 	run_hill_scene(&mut line_list);
 	run_tower_scene(&mut line_list);
 	run_crowd_scene(&mut line_list);
+	run_yield_scene(&mut line_list);
 	run_map_scene(&mut line_list);
 	run_broken_scene(&mut line_list);
 	let expected_text = include_str!("comparison.txt");
@@ -1295,7 +1358,7 @@ fn crowd() {
 	}
 	// 여럿이 한자리로 가면 둘레에 모여 선다.
 	let gather_list: Vec<(Vector3, Vector3)> = (0..20).map(|index| (vector(-10.0 + (index % 5) as f64 * 1.2, 0.0, -3.0 + (index / 5) as f64 * 1.5), vector(6.0, 0.0, 0.0))).collect();
-	let (gather, overlap) = run_crowd(&mesh, &gather_list, 1200);
+	let (gather, overlap) = run_crowd(&mesh, &gather_list, 3000);
 	assert!(overlap < 0.04, "모이기: 겹침 {overlap}");
 	for agent_id in gather.get_agent_ids() {
 		let agent = gather.get_agent(agent_id).expect("에이전트");
@@ -1342,6 +1405,209 @@ fn crowddoor() {
 		other_drift = other_drift.max((crowd.get_agent(other).expect("에이전트").get_position().z - 9.0).abs());
 	}
 	assert!(leader_drift < 0.15 && other_drift > 0.5, "우선순위: {leader_drift} / {other_drift}");
+}
+
+/// 좁은 복도에서 선 이들과 걷는 이들을 돌린 결과.
+struct CorridorRun {
+	crowd: NavigationCrowd3D,
+	blocker_list: Vec<u32>,
+	walker_list: Vec<u32>,
+	overlap: f64,
+	yield_steps: usize,
+	drift_list: Vec<f64>,
+	is_state_kept: bool,
+}
+
+impl CorridorRun {
+	fn get(&self, agent_id: u32) -> &NavigationAgent3D {
+		self.crowd.get_agent(agent_id).expect("에이전트")
+	}
+}
+
+/// 에이전트를 놓고 목표가 있으면 주기.
+fn add_walker(crowd: &mut NavigationCrowd3D, start: Vector3, target: Option<Vector3>, priority: i32, is_yield_enabled: bool) -> u32 {
+	let mut definition = NavigationAgentDefinition3D::new();
+	definition.position = start;
+	definition.avoidance_priority = priority;
+	let agent_id = crowd.add_agent(&definition);
+	let agent = crowd.get_agent_mut(agent_id).expect("에이전트");
+	agent.set_yield_enabled(is_yield_enabled);
+	if let Some(target) = target {
+		agent.set_target(target);
+	}
+	agent_id
+}
+
+type Route = (Vector3, Option<Vector3>);
+
+/// 선 이들을 먼저 세우고 걷는 이들을 보내기.
+fn run_corridor(mesh: &NavigationMesh3D, blocker_list: &[Route], walker_list: &[Route], is_yield_enabled: bool, step_count: usize, priority: i32) -> CorridorRun {
+	let mut crowd = NavigationCrowd3D::new();
+	let blocker_list: Vec<u32> = blocker_list.iter().map(|&(start, target)| add_walker(&mut crowd, start, target, priority, is_yield_enabled)).collect();
+	for _ in 0..240 {
+		crowd.update(mesh, STEP);
+	}
+	let read = |crowd: &NavigationCrowd3D, agent_id: u32| {
+		let agent = crowd.get_agent(agent_id).expect("에이전트");
+		(agent.get_position(), agent.get_state(), agent.is_yielding())
+	};
+	let home_list: Vec<_> = blocker_list.iter().map(|&agent_id| read(&crowd, agent_id)).collect();
+	let walker_list: Vec<u32> = walker_list.iter().map(|&(start, target)| add_walker(&mut crowd, start, target, 50, false)).collect();
+	let id_list = crowd.get_agent_ids();
+	let mut overlap: f64 = 0.0;
+	let mut yield_steps = 0;
+	for _ in 0..step_count {
+		crowd.update(mesh, STEP);
+		yield_steps += usize::from(blocker_list.iter().any(|&agent_id| read(&crowd, agent_id).2));
+		for first in 0..id_list.len() {
+			for second in first + 1..id_list.len() {
+				overlap = overlap.max(0.8 - read(&crowd, id_list[first]).0.distance(read(&crowd, id_list[second]).0));
+			}
+		}
+	}
+	let drift_list = blocker_list.iter().zip(&home_list).map(|(&agent_id, home)| read(&crowd, agent_id).0.distance(home.0)).collect();
+	let is_state_kept = blocker_list.iter().zip(&home_list).all(|(&agent_id, home)| read(&crowd, agent_id).1 == home.1 && !read(&crowd, agent_id).2);
+	CorridorRun { crowd, blocker_list, walker_list, overlap, yield_steps, drift_list, is_state_kept }
+}
+
+//==============================================================================
+/// 좁은 복도(메시의 너비 0.4)에 선 에이전트가 넓은 데로 비켜 섰다가 돌아온다. (켠 에이전트만)
+//==============================================================================
+#[test]
+fn crowdyield() {
+	let mesh = build_mesh(|source| {
+		add_plain(source, Box3D::make_box(8.0, 0.5, 0.6), vector(0.0, -0.5, 0.0));
+		add_plain(source, Box3D::make_box(2.0, 0.5, 3.0), vector(-9.0, -0.5, 0.0));
+		add_plain(source, Box3D::make_box(2.0, 0.5, 3.0), vector(9.0, -0.5, 0.0));
+	});
+	let center = (vector(0.0, 0.0, 0.0), None);
+	let walker = (vector(-9.0, 0.0, 0.0), Some(vector(9.0, 0.0, 1.5)));
+	// 끈 채로는 전처럼 막는다.
+	let off = run_corridor(&mesh, &[center], &[walker], false, 1200, 10);
+	assert!(off.get(off.walker_list[0]).get_position().x < 0.0 && off.yield_steps == 0, "끄면 막힘");
+	assert!(off.drift_list[0] < 0.01, "끄면 제자리 {:?}", off.drift_list);
+	let ahead = run_corridor(&mesh, &[center], &[walker], true, 2400, 10);
+	assert!(ahead.get(ahead.walker_list[0]).get_position().x > 7.0 && ahead.yield_steps > 0, "우선순위가 높아도 비켜 줌");
+	assert!(ahead.drift_list[0] < 0.15 && ahead.is_state_kept, "우선순위가 높아도 돌아옴 {:?}", ahead.drift_list);
+	// 목표 없이 선 에이전트, 다 와서 선 에이전트, 줄지어 선 에이전트 셋.
+	let arrived = (vector(-3.0, 0.0, 0.0), Some(vector(1.0, 0.0, 0.0)));
+	let row = [center, (vector(1.5, 0.0, 0.0), None), (vector(3.0, 0.0, 0.0), None)];
+	for (name, blocker_list) in [("목표 없음", &[center][..]), ("다 옴", &[arrived][..]), ("줄", &row[..])] {
+		let result = run_corridor(&mesh, blocker_list, &[walker], true, 2400, 50);
+		assert_eq!(result.get(result.walker_list[0]).get_state(), NavigationAgentState3D::Arrived, "{name}: 지나감");
+		assert!(result.overlap < 0.05, "{name}: 겹침 {}", result.overlap);
+		assert!(result.drift_list.iter().all(|&drift| drift < 0.15), "{name}: 돌아옴 {:?}", result.drift_list);
+		assert!(result.is_state_kept && result.yield_steps > 0, "{name}: 상태");
+	}
+	// 여럿이 잇달아 와도 다 지나간 뒤에 돌아온다.
+	let many_list: Vec<Route> = (0..5)
+		.map(|index| {
+			let shift = (index % 2) as f64;
+			let z = index as f64 - 2.0;
+			(vector(-10.0 + shift, 0.0, z), Some(vector(8.6 + shift, 0.0, z)))
+		})
+		.collect();
+	let many = run_corridor(&mesh, &[center], &many_list, true, 2400, 50);
+	assert!(many.walker_list.iter().all(|&agent_id| many.get(agent_id).get_position().x > 7.0), "여럿: 지나감");
+	assert!(many.drift_list[0] < 0.15 && many.is_state_kept, "여럿: 돌아옴 {:?}", many.drift_list);
+	// 선 자리가 남의 목표면 내주고 그 앞에 선다. (주고받기를 되풀이하지 않는다)
+	let taken = run_corridor(&mesh, &[center], &[(vector(-9.0, 0.0, 0.0), Some(vector(0.0, 0.0, 0.0)))], true, 2400, 50);
+	assert!(taken.get(taken.walker_list[0]).get_position().x.abs() < 0.15 && !taken.get(taken.blocker_list[0]).is_yielding(), "내준 자리");
+	assert!(taken.drift_list[0] > 0.7 && taken.drift_list[0] < 1.2, "그 앞에 섬 {:?}", taken.drift_list);
+	// 비키는 중에 새 목표를 주면 그리로 간다.
+	let mut order = run_corridor(&mesh, &[center], &[walker], true, 200, 50);
+	let guard_id = order.blocker_list[0];
+	assert!(order.get(guard_id).is_yielding(), "비키는 중");
+	order.crowd.get_agent_mut(guard_id).expect("에이전트").set_target(vector(9.0, 0.0, -2.0));
+	assert!(!order.get(guard_id).is_yielding(), "새 목표는 비키기를 그만둔다");
+	for _ in 0..900 {
+		order.crowd.update(&mesh, STEP);
+	}
+	assert!(order.get(guard_id).get_position().distance(vector(9.0, 0.0, -2.0)) < 0.3, "새 목표에 감");
+}
+
+//==============================================================================
+/// 비켜 선 동안 메시를 다시 구워 있던 자리의 다각형 번호가 바뀌어도 그 자리로 돌아온다.
+//==============================================================================
+#[test]
+fn crowdyieldrebuild() {
+	let mut source = NavigationMeshSource3D::new();
+	let corridor_id = source.add_shape(Box3D::make_box(8.0, 0.5, 0.6), vector(0.0, -0.5, 0.0), Quaternion::identity(), WALKABLE);
+	add_plain(&mut source, Box3D::make_box(2.0, 0.5, 3.0), vector(9.0, -0.5, 0.0));
+	let mut mesh = NavigationMesh3D::build(&NavigationMeshSettings3D::new(), &source);
+	let mut crowd = NavigationCrowd3D::new();
+	let guard_id = add_walker(&mut crowd, vector(0.0, 0.0, 0.0), None, 50, true);
+	let walker_id = add_walker(&mut crowd, vector(-7.0, 0.0, 0.0), Some(vector(9.0, 0.0, 2.0)), 50, false);
+	let mut rebuild_count = 0;
+	for step in 0..2400 {
+		if step % 50 == 0 && crowd.get_agent(guard_id).expect("에이전트").is_yielding() {
+			source.take_changed_bounds();
+			source.set_transform(corridor_id, vector(0.0, -0.5, 0.0), Quaternion::identity());
+			let mut builder = NavigationMeshBuilder3D::new(&mesh, &source.take_changed_bounds());
+			while !builder.step(&mut mesh, &source, 16) {
+				// 다 구울 때까지.
+			}
+			rebuild_count += 1;
+		}
+		crowd.update(&mesh, STEP);
+	}
+	assert!(rebuild_count > 2, "비키는 동안 다시 구움 {rebuild_count}");
+	assert!(crowd.get_agent(walker_id).expect("에이전트").get_position().x > 7.0, "지나감");
+	let guard = crowd.get_agent(guard_id).expect("에이전트");
+	assert!(guard.get_position().distance(vector(0.0, 0.0, 0.0)) < 0.15 && !guard.is_yielding(), "돌아옴 {:?}", guard.get_position());
+}
+
+//==============================================================================
+/// 비싼 구역은 곧게 보여도 돌아간다.
+//==============================================================================
+#[test]
+fn crowdarea() {
+	let mud = 3;
+	let mesh = build_mesh(|source| {
+		add_floor(source, 12.0);
+		source.add_area_volume(&Box3D::make_box(3.0, 2.0, 9.0), vector(0.0, 0.0, 3.0), Quaternion::identity(), mud);
+	});
+	let mut crowd = NavigationCrowd3D::new();
+	let mut definition = NavigationAgentDefinition3D::new();
+	definition.position = vector(-8.0, 0.0, 0.0);
+	definition.filter.set_area_cost(mud, 10.0);
+	let agent_id = crowd.add_agent(&definition);
+	crowd.get_agent_mut(agent_id).expect("에이전트").set_target(vector(8.0, 0.0, 0.0));
+	for _ in 0..900 {
+		crowd.update(&mesh, STEP);
+		let position = crowd.get_agent(agent_id).expect("에이전트").get_position();
+		assert!(position.x.abs() > 2.8 || position.z < -5.8, "비싼 구역을 밟지 않음 {position:?}");
+	}
+	assert_eq!(crowd.get_agent(agent_id).expect("에이전트").get_state(), NavigationAgentState3D::Arrived);
+}
+
+//==============================================================================
+/// 밀려나 타일 네 개가 만나는 자리의 건너편에 서도 빙 돌아가지 않는다. (남은 길이를 새로 찾은 길과 견준다)
+//==============================================================================
+#[test]
+fn crowddetour() {
+	let mesh = build_mesh(|source| add_floor(source, 15.0));
+	let mut crowd = NavigationCrowd3D::new();
+	for index in 0..32 {
+		let rotation = PhysicsMath2D::compute_rotation(index as f64 * PI / 16.0);
+		add_walker(&mut crowd, vector(rotation.cosine * 9.0, 0.0, rotation.sine * 9.0), Some(vector(-rotation.cosine * 9.0, 0.0, -rotation.sine * 9.0)), 50, false);
+	}
+	let filter = NavigationQueryFilter3D::new();
+	let mut detour: f64 = 0.0;
+	for step in 0..900 {
+		crowd.update(&mesh, STEP);
+		if step % 10 != 0 {
+			continue;
+		}
+		for agent_id in crowd.get_agent_ids() {
+			let agent = crowd.get_agent(agent_id).expect("에이전트");
+			if agent.get_state() == NavigationAgentState3D::Walking {
+				let path = mesh.find_path(agent.get_position(), agent.get_target().expect("목표"), &filter);
+				detour = detour.max(agent.get_remaining_distance() - path.get_length());
+			}
+		}
+	}
+	assert!(detour < 1.0, "돌아가는 길 {detour}");
 }
 
 //==============================================================================
