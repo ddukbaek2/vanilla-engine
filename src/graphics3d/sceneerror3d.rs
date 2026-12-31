@@ -22,7 +22,7 @@ thread_local! {
 //==============================================================================
 /// 3D 씬의 오류 하나. (모형 파일의 경고인 SceneModelWarning3D 와 같은 칸)
 /// - 칸의 값이 틀린 것. (path_list 는 그 칸의 자리 하나, objects[2].mesh.width 꼴)
-///   numberExpected (수), booleanExpected, textExpected, fileExpected (파일의 경로), amountExpected (0 ~ 1 의 수나 true, false), drawableExpected (드로어블의 이름이나 번호), arrayExpected, objectExpected, numberArrayExpected, weightsExpected (이름마다 수),
+///   numberExpected (수), booleanExpected, textExpected, fileExpected (파일의 경로), amountExpected (0 ~ 1 의 수나 true, false), drawableExpected (드로어블의 이름이나 번호), arrayExpected, objectExpected, numberArrayExpected, weightsExpected (이름마다 수), namesExpected (이름마다 글),
 ///   textureExpected, vectorExpected (name_list 는 수의 개수), choiceExpected (고를 값들), positiveNumberExpected, minimumNumberExpected (가장 작은 값), numberRangeExpected (가장 작은 값과 큰 값), integerRangeExpected (같다), positiveVectorExpected (개수),
 ///   itemCountExpected (가장 많은 수), colorExpected ("#rrggbb"), foliageColliderExpected (심은 것의 충돌에 크기가 없음), foliageLevelExpected (단계에 모형이나 도형 하나가 없음).
 /// - 칸들이 서로 맞지 않는 것. (path_list 는 그 물체나 칸)

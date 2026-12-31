@@ -174,7 +174,7 @@ const DEFAULT_PROBE_EXTENT: f64 = 5.0;
 /// 클립이 지나는 자리를 재는 자세의 수.
 const MOTION_SAMPLE_COUNT: usize = 12;
 /// 바뀌면 모형과 그리기 꼴을 다시 짓는 물체의 칸.
-const SOURCE_VALUE_NAME_LIST: [&str; 11] = ["prefab", "streaming", "terrain", "foliage", "model", "isMtoonFollowed", "mesh", "material", "drawableMaterials", "drawOptions", "lightmapName"];
+const SOURCE_VALUE_NAME_LIST: [&str; 12] = ["prefab", "streaming", "terrain", "foliage", "model", "isMtoonFollowed", "mesh", "material", "drawableMaterials", "drawOptions", "lightmapName", "lightmapNames"];
 /// 내려놓는 거리를 적지 않았을 때 읽는 거리의 배. (경계에서 오가며 거듭 읽지 않게)
 const STREAMING_UNLOAD_RATIO: f64 = 1.25;
 /// 나눠 읽기가 한 프레임에 쓰는 시간. (밀리초)
@@ -843,7 +843,7 @@ struct SceneState {
 /// 펼친 프리팹을 가르는 열쇠. (파일과 구울 때의 이름, prefab 을 적지 않았으면 빈 글)
 //==============================================================================
 fn create_prefab_key(data: &Value) -> String {
-	read_text(data, "prefab").map_or(String::new(), |file| format!("{}|{}", join_scene_path("", file), read_text(data, "lightmapName").unwrap_or("")))
+	read_text(data, "prefab").map_or(String::new(), |file| format!("{}|{}|{}", join_scene_path("", file), read_text(data, "lightmapName").unwrap_or(""), read_given(data, "lightmapNames").map_or(String::new(), Value::to_string)))
 }
 
 //==============================================================================
@@ -938,6 +938,23 @@ fn create_vector(values: [f64; 3]) -> Vector3 {
 //==============================================================================
 fn read_lightmap_name(data: &Value) -> &str {
 	read_text(data, "lightmapName").unwrap_or(read_scene_name(data))
+}
+
+//==============================================================================
+/// 프리팹 안의 물체를 구웠을 때의 이름. (놓은 물체의 lightmapNames 에 적은 이름, 적지 않았으면 "놓은 물체/안의 물체")
+/// - 라이트맵을 구운 뒤에 물체를 프리팹으로 묶어도 다시 굽지 않게 한다. 안의 프리팹에 적으면 그 안쪽은 "적은 이름/나머지" 가 된다.
+//==============================================================================
+pub(crate) fn read_part_lightmap_name(root_data: &Value, part_name: &str) -> String {
+	if let Some(names) = root_data.get("lightmapNames").and_then(Value::as_object) {
+		let mut length = Some(part_name.len());
+		while let Some(end) = length {
+			if let Some(name) = names.get(&part_name[..end]).and_then(Value::as_str) {
+				return format!("{}{}", name, &part_name[end..]);
+			}
+			length = part_name[..end].rfind('/');
+		}
+	}
+	format!("{}/{}", read_lightmap_name(root_data), part_name)
 }
 
 //==============================================================================
@@ -1139,10 +1156,10 @@ impl SceneRecord {
 	//==============================================================================
 	/// 안쪽 물체의 이름과 부모, 구울 때의 이름 쓰기. (놓은 물체의 이름에서)
 	//==============================================================================
-	fn write_part_name(&mut self, root_name: &str, root_lightmap_name: &str) {
+	fn write_part_name(&mut self, root_name: &str, root_data: &Value) {
 		self.data["name"] = Value::from(format!("{}/{}", root_name, self.part_name));
 		self.data["parent"] = Value::from(if self.part_parent_name.is_empty() { String::from(root_name) } else { format!("{}/{}", root_name, self.part_parent_name) });
-		self.data["lightmapName"] = Value::from(format!("{}/{}", root_lightmap_name, self.part_name));
+		self.data["lightmapName"] = Value::from(read_part_lightmap_name(root_data, &self.part_name));
 		if !self.part_surface_name.is_empty() {
 			self.data["foliage"]["surface"] = Value::from(format!("{}/{}", root_name, self.part_surface_name));
 		}
@@ -1740,9 +1757,9 @@ impl SceneState {
 		let object_name = Rc::new(SceneObjectName { name: String::from(new_name), next: OnceCell::new() });
 		let previous_name = std::mem::replace(&mut record.object_name, object_name.clone());
 		let _ = previous_name.next.set(object_name);
-		let lightmap_name = String::from(read_lightmap_name(&record.data));
+		let root_data = record.data.clone();
 		for part in &mut self.record_list[part_range] {
-			part.write_part_name(new_name, &lightmap_name);
+			part.write_part_name(new_name, &root_data);
 			let part_name = Rc::new(SceneObjectName { name: String::from(part.get_name()), next: OnceCell::new() });
 			let previous_name = std::mem::replace(&mut part.object_name, part_name.clone());
 			let _ = previous_name.next.set(part_name);
@@ -2186,7 +2203,7 @@ impl SceneState {
 		}
 		// 읽는 동안 놓은 물체의 이름을 바꿨을 수 있다.
 		for part in &mut expansion.record_list {
-			part.write_part_name(&name, read_lightmap_name(&data));
+			part.write_part_name(&name, &data);
 			part.object_name = Rc::new(SceneObjectName { name: String::from(part.get_name()), next: OnceCell::new() });
 		}
 		if let Some(record) = self.find_record_mut(record_id) {
@@ -3868,7 +3885,7 @@ impl SceneState {
 			part.part_name = read_part_name(read_scene_name(object));
 			part.part_parent_name = read_text(object, "parent").map_or_else(|| String::from(owner_name), read_part_name);
 			part.part_surface_name = read_foliage_surface_name(object).map_or(String::new(), read_part_name);
-			part.write_part_name(read_scene_name(root.1), read_lightmap_name(root.1));
+			part.write_part_name(read_scene_name(root.1), root.1);
 			part.object_name = Rc::new(SceneObjectName { name: String::from(part.get_name()), next: OnceCell::new() });
 			let part_name = part.part_name.clone();
 			let part_index = expansion.record_list.len();
@@ -5246,7 +5263,7 @@ impl SceneObject3D {
 	///
 	/// # 인자
 	/// - `gl`: 씬을 지은 GL 컨텍스트.
-	/// - `values`: 고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, terrain, foliage, model, isMtoonFollowed, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)
+	/// - `values`: 고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, terrain, foliage, model, isMtoonFollowed, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, lightmapNames, drawOptions)
 	///
 	/// # 돌려줌
 	/// 고침의 손잡이. (꼴이 틀렸거나 그 자리에서 읽지 못하면 Err)
@@ -5304,7 +5321,7 @@ impl SceneObject3D {
 	/// 고침의 손잡이. (그 자리에서 읽지 못하면 앞의 모형을 두고 Err)
 	//==============================================================================
 	pub fn set_model(&self, gl: &GlContext, file: Option<&str>, bytes: Option<&[u8]>) -> Result<SceneTask3D, String> {
-		let values = serde_json::json!({ "prefab": null, "terrain": null, "foliage": null, "model": file, "mesh": null, "animation": null, "morphWeights": null });
+		let values = serde_json::json!({ "prefab": null, "terrain": null, "foliage": null, "model": file, "mesh": null, "animation": null, "morphWeights": null, "streaming": null, "lightmapNames": null });
 		self.change(gl, &values, file.zip(bytes))
 	}
 

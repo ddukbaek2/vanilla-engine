@@ -136,6 +136,8 @@ pub(crate) enum SceneValueType {
 	Numbers,
 	/// 이름마다 수인 객체.
 	Weights,
+	/// 이름마다 글.
+	Names,
 	/// 게임의 값인 객체. (안은 살피지 않는다, glTF 의 extras 와 같은 뜻)
 	Record,
 	/// 그림 파일의 경로나 { file, isRepeated, ... }.
@@ -155,7 +157,7 @@ pub(crate) enum SceneValueType {
 /// 칸 이름 → 꼴.
 pub(crate) type SceneTable = &'static [(&'static str, SceneValueType)];
 
-use SceneValueType::{Amount, Boolean, Choice, Drawable, File, List, Material, Number, Numbers, Record, Table, Text, Texture, Vector, Weights};
+use SceneValueType::{Amount, Boolean, Choice, Drawable, File, List, Material, Number, Numbers, Record, Table, Text, Texture, Vector, Weights, Names};
 
 /// 고르는 글의 목록. (엔진의 열거 값과 같은 글)
 const COLOR_SPACE_LIST: &[&str] = &["gamma", "linear"];
@@ -382,7 +384,7 @@ const MAP_MESH_TYPE_LIST: [&str; 5] = ["wedge", "prism", "pyramid", "stairs", "d
 const OBJECT_TABLE: SceneTable = &[
 	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("streaming", Table(STREAMING_TABLE)), ("terrain", Table(TERRAIN_TABLE)), ("foliage", Table(FOLIAGE_TABLE)), ("model", File), ("isMtoonFollowed", Boolean), ("mesh", Table(MESH_TABLE)),
 	("fit", Table(&[("size", Number), ("axis", Choice(&["largest", "height"]))])), ("material", Text), ("drawableMaterials", List(&Table(&[("drawable", Drawable), ("material", Text), ("isVisible", Boolean)]))),
-	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean), ("isLoop", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
+	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean), ("isLoop", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("lightmapNames", Names), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
 	("light", Table(OBJECT_LIGHT_TABLE)),
 	("collider", Table(COLLIDER_TABLE)), ("navigation", Table(OBJECT_NAVIGATION_TABLE)), ("navigationVolume", Table(NAVIGATION_VOLUME_TABLE)),
 ];
@@ -465,6 +467,8 @@ enum SceneExpectation {
 	Object,
 	Numbers,
 	Weights,
+	/// 이름마다 글.
+	Names,
 	Texture,
 	/// 수의 배열. (개수)
 	Vector(usize),
@@ -506,6 +510,7 @@ impl SceneExpectation {
 			SceneExpectation::Object => describe_text("objectExpected", "객체"),
 			SceneExpectation::Numbers => describe_text("numberArrayExpected", "수의 배열"),
 			SceneExpectation::Weights => describe_text("weightsExpected", "이름마다 수인 객체"),
+			SceneExpectation::Names => describe_text("namesExpected", "이름마다 글인 객체"),
 			SceneExpectation::Texture => describe_text("textureExpected", "그림 파일의 경로나 { file, isRepeated, isMipmapped, isFiltered, anisotropy }"),
 			SceneExpectation::Vector(length) => ("vectorExpected", format!("수 {} 개의 배열", length), vec![length.to_string()]),
 			SceneExpectation::Choice(choice_list) => {
@@ -582,6 +587,7 @@ pub(crate) fn check_scene_value(value: &Value, value_type: SceneValueType, path:
 		Drawable => (value.is_string() || value.as_f64().is_some_and(|number| number >= 0.0 && number.fract() == 0.0), SceneExpectation::Drawable),
 		Numbers => (is_number_list(value), SceneExpectation::Numbers),
 		Weights => (value.as_object().is_some_and(|record| record.values().all(Value::is_number)), SceneExpectation::Weights),
+		Names => (value.as_object().is_some_and(|record| record.values().all(Value::is_string)), SceneExpectation::Names),
 		Record => (value.is_object(), SceneExpectation::Object),
 		Texture => {
 			let is_valid = match value {
@@ -1196,6 +1202,7 @@ pub(crate) fn read_scene_prefab(data: &Map<String, Value>, file: &str) -> (Vec<V
 		if let Some(record) = object.as_object_mut() {
 			record.shift_remove("isSlot");
 			record.shift_remove("lightmapName");
+			record.shift_remove("lightmapNames");
 		}
 		join_file(object, "model");
 		join_file(object, "prefab");

@@ -7,7 +7,7 @@
 //==============================================================================
 use crate::core::asset::AssetLoadHandle;
 use crate::core::graphic::GlFramebuffer;
-use crate::graphics3d::scene3d::{Scene3D, SceneFileFetcher, SceneFileSource};
+use crate::graphics3d::scene3d::{read_part_lightmap_name, Scene3D, SceneFileFetcher, SceneFileSource};
 use crate::graphics3d::scene3dfbx::tests::{create_pattern_png, create_test_fbx, TestFbxOptions};
 use crate::graphics3d::scene3ddocument::{parse_scene_text, SceneSection3D};
 use crate::graphics3d::foliagedata::FoliageBrush;
@@ -835,4 +835,16 @@ fn screens_for_comparison() {
 		std::fs::write(format!("{}/{}.json", folder, name), scene.to_json_text()).expect(name);
 		scene.destroy(gl);
 	}
+}
+
+//==============================================================================
+/// 프리팹 안의 물체를 구웠을 때의 이름. (원본 sceneprefablightmap.test.mjs 와 같은 값)
+//==============================================================================
+#[test]
+fn part_lightmap_names_follow_the_placed_object() {
+	let root_data = serde_json::json!({ "name": "room", "lightmapNames": { "a/b": "x", "a": "y" } });
+	assert_eq!(read_part_lightmap_name(&root_data, "a/b/c"), "x/c");
+	assert_eq!(read_part_lightmap_name(&root_data, "a/d"), "y/d");
+	assert_eq!(read_part_lightmap_name(&root_data, "ab"), "room/ab");
+	assert_eq!(read_part_lightmap_name(&serde_json::json!({ "name": "hall", "lightmapName": "room" }), "a"), "room/a");
 }

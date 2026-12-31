@@ -631,6 +631,37 @@ fn check_baked(target: &Target) {
 		"materials": room["objects"].as_array().expect("objects").iter().map(|object| json!({ "name": object["name"], "baseColorFactor": object["color"] })).collect::<Vec<Value>>(), "objects": object_list,
 	}));
 	let baked_pixels = target.draw_scene(&scene);
+	// 구운 뒤에 프리팹으로 묶은 것. (lightmapNames 가 구울 때의 이름을 남긴다, 안의 프리팹과 이름 바꾸기까지)
+	let room_data: Value = serde_json::from_str(&scene.to_json_text()).expect("씬의 글");
+	let write_prefab_file = |list: Value| json!({ "kind": "scene3d", "version": 1, "colorSpace": "gamma", "materials": room_data["materials"], "objects": list }).to_string();
+	let baked_object_list = room_data["objects"].as_array().expect("objects").clone();
+	let mut outer_object_list = vec![json!({ "name": "inner", "prefab": "inner.scene3d.json" })];
+	outer_object_list.extend(baked_object_list[1..].iter().cloned());
+	let mut lightmap_names = json!({});
+	lightmap_names[format!("inner/{}", baked_object_list[0]["name"].as_str().expect("이름"))] = baked_object_list[0]["name"].clone();
+	for object in &baked_object_list[1..] {
+		lightmap_names[object["name"].as_str().expect("이름")] = object["name"].clone();
+	}
+	for names in [lightmap_names, Value::Null] {
+		let mut grouped_data = room_data.clone();
+		grouped_data["objects"] = json!([]);
+		let grouped_scene = create_scene(gl, &grouped_data);
+		grouped_scene.set_file_bytes("inner.scene3d.json", Some(write_prefab_file(json!([baked_object_list[0]])).into_bytes()));
+		grouped_scene.set_file_bytes("room.scene3d.json", Some(write_prefab_file(json!(outer_object_list)).into_bytes()));
+		grouped_scene.add_object(gl, json!({ "name": "room", "prefab": "room.scene3d.json", "lightmapNames": names })).expect("묶은 방");
+		let difference = count_differences(&baked_pixels, &target.draw_scene(&grouped_scene));
+		if names.is_null() {
+			check(difference > 500, "구울 때의 이름이 없으면 라이트맵이 걸리지 않는다");
+		}
+		else {
+			check(difference == 0, &format!("구운 것을 프리팹으로 묶은 화면의 다른 화소 {}", difference));
+			grouped_scene.rename_object("room", "hall").expect("이름 바꾸기");
+			grouped_scene.reload_prefab(gl, "room.scene3d.json", None).expect("다시 읽기");
+			let difference = count_differences(&baked_pixels, &target.draw_scene(&grouped_scene));
+			check(difference == 0, &format!("이름을 바꾸고 다시 읽은 화면의 다른 화소 {}", difference));
+		}
+		grouped_scene.destroy(gl);
+	}
 	scene.set_settings(gl, SceneSection3D::Lightmap, Value::Null).expect("라이트맵 빼기");
 	let plain_pixels = target.draw_scene(&scene);
 	scene.set_settings(gl, SceneSection3D::LightProbes, json!(format!("{}lightprobes.json", folder))).expect("프로브");

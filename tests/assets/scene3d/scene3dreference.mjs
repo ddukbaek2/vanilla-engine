@@ -83,7 +83,7 @@ const errorList = [
 			{ foliage: { file: "a.foliage", types: [{ collider: { type: "capsule", radius: 1 } }] } }, { foliage: { file: "a.foliage", types: [{ collider: { type: "convexHull" } }] } }, { foliage: { file: "a.foliage", types: [{ collider: { type: "box", size: [1, 1, 0] } }] } },
 			{ navigation: { area: 64 } }, { navigation: { area: 1.5 } }, { navigationVolume: {} }, { navigationVolume: { size: [1, 1, -1] } }, { navigationVolume: { size: [1, 1, 1], area: -1 } },
 			{ mesh: { type: "box" }, streaming: { loadDistance: 1 } }, { prefab: "a.scene3d.json", streaming: {} }, { prefab: "a.scene3d.json", streaming: { loadDistance: -1 } }, { prefab: "a.scene3d.json", streaming: { loadDistance: 10, unloadDistance: 9.5 } }, { prefab: "a.scene3d.json", streaming: { loadDistance: 10, size: [1, 0, 1] } },
-			{ prefab: "a.scene3d.json", streaming: { loadDistance: 10, center: [1, 2] } }, { prefab: "a.scene3d.json", streaming: 3 },
+			{ prefab: "a.scene3d.json", streaming: { loadDistance: 10, center: [1, 2] } }, { prefab: "a.scene3d.json", streaming: 3 }, { prefab: "a.scene3d.json", lightmapNames: { b: 1 } },
 		].map((object) => ({ objects: [{ name: "a", ...object }] })),
 	].map((extra) => JSON.stringify({ kind: "scene3d", version: 1, ...extra })),
 ].map((text) => ({ text: text, ...readError(() => parseSceneText(text)) }));
