@@ -29,6 +29,8 @@
 - 웨이랜드에서 창으로 바꾼 바로 뒤에 창 크기를 정하면(Engine::set_window_size) 거절하던 것을 고쳤다. 전체 화면이 풀린 뒤에 그 크기가 된다.
 - 배타 전체 화면에서 포커스를 잠깐 잃었다가 바로 되찾아도 창을 접고 해상도를 돌려놓던 것을 고쳤다. (윈도우와 X11)
 - 맥의 OpenGL 에서 화면 MSAA 길이 ScreenMsaaPath::Engine 이고 표본 수가 창과 다르면 창에 아무것도 나오지 않던 것을 고쳤다. 화면을 넘기기 앞에 창의 기본 프레임 버퍼를 묶는다. 찍은 그림과 Metal, 윈도우, 리눅스의 화면은 전과 같다.
+- 인스턴스 버퍼(create_instance_buffer)가 점광과 스포트라이트를 구역마다 고른다. Renderer3D::set_instance_buffer_point_light_cell_size 로 구역의 크기를 정하면, 넓게 퍼진 버퍼 하나를 한 번에 그려도 등불마다 그 둘레를 비춘다. 정하지 않은 버퍼는 전처럼 버퍼 전체가 빛 8 개까지 받는다.
+- 풀 밀도가 품질 단계를 따른다. 품질 항목 FoliageDensityScale 을 더했고, 낮음 단계에서는 밀도 배율을 받는 종류(is_density_scaled)를 반만 그린다. 다른 단계와 받지 않는 종류는 전과 같다. Engine::set_foliage_density_scale 을 부르면 게임이 정한 값을 쓰고, Engine::set_quality_following 으로 다시 단계에 맡긴다.
 
 # 0.4.5 (2026-12-29)
 

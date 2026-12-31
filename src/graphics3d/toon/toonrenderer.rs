@@ -5537,6 +5537,8 @@ pub struct ToonRenderer {
 	builtin_sampler_memo: (u32, u32, usize),
 	/// 영구 인스턴스 버퍼 그리기의 월드 옮김. (draw_mesh_instance_buffer 가 정하고 draw_with_count 가 읽는다, None 이면 없음)
 	instance_buffer_shift: Option<[f64; 3]>,
+	/// 영구 인스턴스 버퍼 그리기의 world_offset. (렌더 원점을 빼지 않은 것)
+	instance_buffer_offset: [f64; 3],
 	/// instanceOrigin 유니폼에 0 아닌 값을 쓴 적이 있는지. (쓴 뒤로는 다른 인스턴스 그리기에서 0 으로 되돌린다)
 	is_instance_origin_written: Cell<bool>,
 	/// 판이 없을 때 받을 해 그림자. (원본 #textureShadowInput, 깊이 텍스처와 행렬로 받은 것이나 빈 것, SkinnedModelRenderer 가 품은 렌더러만)
@@ -5975,6 +5977,7 @@ impl ToonRenderer {
 			known_material_block: None,
 			builtin_sampler_memo: (0, 0, read_builtin_sampler_count(0, 0)),
 			instance_buffer_shift: None,
+			instance_buffer_offset: [0.0; 3],
 			is_instance_origin_written: Cell::new(false),
 			texture_shadow_input: None,
 			direct_pass: None,
@@ -8590,7 +8593,7 @@ impl ToonRenderer {
 	/// 이 그리기에 걸 점광 고르기. (원본 applyDrawPointLights, 장면의 점광이 물체마다의 한도보다 많을 때, 몸 프로그램을 쓰는 중에 부른다)
 	/// - 번호 목록을 도는 프로그램: 보통 그리기는 고른 번호를 유니폼 하나로, 묶어 그린 인스턴스는 저마다 고른 번호를 인스턴스 어트리뷰트로 준다. 빛 값은 장면의 유니폼 블록에 한 번 올린다.
 	/// - 그 밖의 프로그램(짓는 동안 대신 그리는 몸, 점광 유니폼을 직접 읽는 재질): 고른 점광을 여덟 칸 유니폼에 모아 올린다. 묶어 그린 인스턴스는 모두를 두르는 구로 한 번 고른다.
-	/// - 영구 인스턴스 버퍼는 버퍼 전체를 물체 하나로 보고 고른다. 뿌리기(Foliage3D)의 버퍼는 칸마다 고른 번호를 인스턴스 어트리뷰트로 준다. (CellPointLights::apply)
+	/// - 영구 인스턴스 버퍼는 버퍼 전체를 물체 하나로 보고 고른다. 뿌리기(Foliage3D)의 버퍼와 set_instance_buffer_point_light_cell_size 를 부른 버퍼는 칸마다 고른 번호를 인스턴스 어트리뷰트로 준다. (CellPointLights::apply)
 	///   경계를 모르는 그리기는 카메라에 가까운 빛부터 고른다.
 	///
 	/// # 인자
@@ -8642,7 +8645,7 @@ impl ToonRenderer {
 			// 인스턴스 버퍼를 짓지 못했으면 묶음을 물체 하나로 보고 고른다.
 		}
 		if let Some(instance_buffer) = draw.instance_buffer.filter(|_| program_state.is_listed) {
-			if let Some((maximum_count, vertex_array)) = CellPointLights::apply(gl, record, draw.mesh, instance_buffer, draw.instance_count.max(0) as usize, &choice) {
+			if let Some((maximum_count, vertex_array)) = CellPointLights::apply(gl, record, draw.mesh, instance_buffer, self.instance_buffer_offset, draw.instance_count.max(0) as usize, &choice) {
 				self.write_uniform_floats(gl, program, POINT_LIGHT_LIST_UNIFORM_NAME, 4, [-1.0, 0.0, 0.0, 0.0]);
 				return ((light_count - maximum_count) as u32, Some(vertex_array));
 			}
@@ -9427,6 +9430,7 @@ impl ToonRenderer {
 		self.renderer.frame_statistics.drawn_object_count += count as u32;
 		self.draw_bounds = DrawBounds::InstanceBuffer;
 		self.instance_buffer_shift = if has_shift { Some(shift) } else { None };
+		self.instance_buffer_offset = options.world_offset.unwrap_or([0.0; 3]);
 		self.draw_with_count(gl, mesh, &model_matrix, count as i32, &options, Some(instance_buffer), DRAW_PART_ALL, None);
 		self.instance_buffer_shift = None;
 	}

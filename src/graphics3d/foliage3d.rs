@@ -1655,6 +1655,130 @@ mod gltests {
 		screen.draw(renderer, camera, &draw_queue)
 	}
 
+	//==============================================================================
+	/// 돌밭 40 x 40 의 행렬. (줄 차례로 담아 구역의 차례와 다르다, 원본 시험의 createData)
+	//==============================================================================
+	fn create_stone_data(count: usize, line_values: &[f32]) -> Vec<f32> {
+		let mut data = Vec::new();
+		for index in 0..count {
+			data.extend_from_slice(create_stone_matrix(index, [0.0; 3]).get_elements());
+			data.extend_from_slice(line_values);
+		}
+		data
+	}
+
+	//==============================================================================
+	/// 돌밭의 돌 하나의 행렬.
+	//==============================================================================
+	fn create_stone_matrix(index: usize, offset: [f64; 3]) -> Matrix4 {
+		Matrix4::create_translation((index % 40) as f64 - 19.5 + offset[0], offset[1], (index / 40) as f64 - 19.5 + offset[2])
+	}
+
+	// 원본 tests/graphics3d/instancebufferlightschrome.test.mjs 와 같은 장면, 같은 기준.
+	#[test]
+	fn instance_buffers_choose_point_lights_by_cell() {
+		let context = crate::core::glstatecache::tests::create_surfaceless_context().expect("창 없는 GL 컨텍스트");
+		crate::core::glstatecache::attach(&context);
+		let gl: &GlContext = &context;
+		let screen = Screen::new(gl, WIDTH, HEIGHT);
+		let mut renderer = ToonRenderer::new(gl).expect("툰 렌더러");
+		renderer.set_async_program_build(false);
+		renderer.set_light([-0.3, -1.0, -0.4], [0.0; 3], [0.03; 3], [0.03; 3]);
+		let mut builder = MeshBuilder::new();
+		let part_options = ToonPartOptions { has_outline: false, ..ToonPartOptions::default() };
+		builder.add_part(&create_faceted_chunk_geometry(0.45, &[1.0, 0.8, 1.1, 0.9], [1.3, 0.8, 0.8]), &Matrix4::create_translation(0.0, 0.3, 0.0), "#ffffff", part_options);
+		let mesh = renderer.create_mesh(gl, &builder.read_arrays()).unwrap();
+		let lit_material = LitMaterial::new_with_options(LitMaterialOptions { roughness_factor: 0.8, ..LitMaterialOptions::default() });
+		let toon_material = ToonMaterial::new(ToonMaterialChunks { name: String::from("instanceLightToon"), ..ToonMaterialChunks::default() });
+		let lit_options = ToonDrawOptions { mesh_material: Some(&lit_material), ..ToonDrawOptions::default() };
+		let toon_options = ToonDrawOptions { material: Some(&toon_material), ..ToonDrawOptions::default() };
+		let layout = renderer.create_instance_layout(&[("instanceMatrix", 16)]).unwrap();
+		let line_layout = renderer.create_instance_layout(&[("instanceMatrix", 16), ("instanceTint", 4), ("instanceLineId", 1)]).unwrap();
+		let camera = create_top_camera([0.0; 3]);
+		const COUNT: usize = 1600;
+		let draw_buffer = |renderer: &mut ToonRenderer, camera: &Camera3D, buffer: &ToonInstanceBuffer, options: ToonDrawOptions, count: usize| {
+			let mut draw_queue = DrawQueue3D::new();
+			draw_queue.add_mesh_instance_buffer(&mesh, buffer, count, options);
+			CELL_UPLOADS.with(|uploads| uploads.borrow_mut().clear());
+			let pixels = screen.draw(renderer, camera, &draw_queue);
+			(pixels, CELL_UPLOADS.with(|uploads| uploads.borrow_mut().split_off(0)).iter().map(Vec::len).collect::<Vec<usize>>())
+		};
+		let draw_singles = |renderer: &mut ToonRenderer, options: ToonDrawOptions, count: usize| {
+			let mut draw_queue = DrawQueue3D::new();
+			for index in 0..count {
+				draw_queue.add_mesh(&mesh, &create_stone_matrix(index, [0.0; 3]), options);
+			}
+			screen.draw(renderer, &camera, &draw_queue)
+		};
+		let lamp_list = create_lamps([0.0; 3]);
+		renderer.set_point_lights(&lamp_list);
+
+		// 1. 낱개와 같은 화면.
+		for (name, options, instance_layout, line_values) in [("lit", lit_options, &layout, &[] as &[f32]), ("toon", toon_options, &layout, &[]), ("line", lit_options, &line_layout, &[1.0, 1.0, 1.0, 1.0, 7.0])] {
+			let buffer = renderer.create_instance_buffer(gl, instance_layout, &create_stone_data(COUNT, line_values), ToonBufferUsage::Static).unwrap();
+			let singles = draw_singles(&mut renderer, options, COUNT);
+			let (whole, whole_uploads) = draw_buffer(&mut renderer, &camera, &buffer, options, COUNT);
+			assert!(whole_uploads.is_empty() && count_different(&whole, &singles, 2) > 1000, "구역을 정하지 않으면 버퍼 전체로 고른다 {name}");
+			renderer.set_instance_buffer_point_light_cell_size(&buffer, 8.0).unwrap();
+			let (cells, _) = draw_buffer(&mut renderer, &camera, &buffer, options, COUNT);
+			assert_eq!(count_different(&cells, &singles, 2), 0, "낱개로 그린 것과 같은 화면 {name}");
+			assert_eq!(count_dark_lamps(&cells, &camera, &lamp_list), 0, "등불마다 그 아래가 밝다 {name}");
+			assert_eq!(renderer.get_frame_statistics().draw_call_count, 1, "그리기 한 번 {name}");
+			renderer.set_instance_buffer_point_light_cell_size(&buffer, 0.0).unwrap();
+			assert_eq!(count_different(&draw_buffer(&mut renderer, &camera, &buffer, options, COUNT).0, &whole, 0), 0, "0 이면 다시 버퍼 전체로 고른다 {name}");
+			renderer.delete_instance_buffer(gl, buffer);
+		}
+
+		// 2. 올리기.
+		let buffer = renderer.create_instance_buffer(gl, &layout, &create_stone_data(COUNT, &[]), ToonBufferUsage::Dynamic).unwrap();
+		renderer.set_instance_buffer_point_light_cell_size(&buffer, 8.0).unwrap();
+		let (reference, first_uploads) = draw_buffer(&mut renderer, &camera, &buffer, lit_options, COUNT);
+		assert_eq!(first_uploads, [COUNT * 4], "인스턴스마다 번호 넷을 한 번 올린다");
+		assert!(draw_buffer(&mut renderer, &camera, &buffer, lit_options, COUNT).1.is_empty(), "그대로면 올리지 않는다");
+		renderer.set_point_lights(&lamp_list.iter().map(|lamp| ToonPointLight { intensity: 1.5, ..*lamp }).collect::<Vec<_>>());
+		assert!(draw_buffer(&mut renderer, &camera, &buffer, lit_options, COUNT).1.is_empty(), "밝기만 바뀌면 올리지 않는다");
+		renderer.set_point_lights(&create_lamps([3.0, 0.0, 0.0]));
+		let (moved, moved_uploads) = draw_buffer(&mut renderer, &camera, &buffer, lit_options, COUNT);
+		assert_eq!(moved_uploads, [COUNT * 4], "빛이 옮겨지면 올린다");
+		assert_eq!(count_different(&moved, &draw_singles(&mut renderer, lit_options, COUNT), 2), 0, "옮긴 빛도 낱개와 같은 화면");
+		renderer.set_point_lights(&lamp_list);
+		renderer.update_instance_buffer_range(gl, &buffer, 0, create_stone_matrix(COUNT - 1, [0.0; 3]).get_elements()).unwrap();
+		renderer.update_instance_buffer_range(gl, &buffer, COUNT - 1, create_stone_matrix(0, [0.0; 3]).get_elements()).unwrap();
+		let (swapped, swapped_uploads) = draw_buffer(&mut renderer, &camera, &buffer, lit_options, COUNT);
+		assert_eq!((count_different(&swapped, &reference, 2), swapped_uploads), (0, vec![COUNT * 4]), "맞바꾼 인스턴스도 같은 화면");
+
+		// 3. 옮김, 카메라 상대, 늘어난 버퍼, 껐다 켠 버퍼, 여덟 이하.
+		let far_offset = [64.0, 4.0, -32.0];
+		let far_options = ToonDrawOptions { world_offset: Some(far_offset), ..lit_options };
+		renderer.set_point_lights(&create_lamps(far_offset));
+		assert_eq!(count_different(&draw_buffer(&mut renderer, &create_top_camera(far_offset), &buffer, far_options, COUNT).0, &reference, 2), 0, "world_offset 으로 옮긴 버퍼");
+		renderer.set_camera_relative_rendering(true);
+		assert_eq!(count_different(&draw_buffer(&mut renderer, &create_top_camera(far_offset), &buffer, far_options, COUNT).0, &reference, 2), 0, "카메라 상대 그리기");
+		assert!(draw_buffer(&mut renderer, &create_top_camera([far_offset[0] + 0.25, far_offset[1], far_offset[2]]), &buffer, far_options, COUNT).1.is_empty(), "렌더 원점만 옮기면 올리지 않는다");
+		renderer.set_camera_relative_rendering(false);
+		renderer.set_point_lights(&lamp_list);
+		let grow_buffer = renderer.create_instance_buffer(gl, &layout, &create_stone_data(400, &[]), ToonBufferUsage::Dynamic).unwrap();
+		renderer.set_instance_buffer_point_light_cell_size(&grow_buffer, 8.0).unwrap();
+		assert_eq!(count_different(&draw_buffer(&mut renderer, &camera, &grow_buffer, lit_options, 400).0, &draw_singles(&mut renderer, lit_options, 400), 2), 0, "작은 버퍼");
+		renderer.set_instance_buffer_point_light_cell_size(&grow_buffer, 0.0).unwrap();
+		renderer.update_instance_buffer(gl, &grow_buffer, &create_stone_data(COUNT, &[]));
+		draw_buffer(&mut renderer, &camera, &grow_buffer, lit_options, COUNT);
+		renderer.set_instance_buffer_point_light_cell_size(&grow_buffer, 4.0).unwrap();
+		assert_eq!(count_different(&draw_buffer(&mut renderer, &camera, &grow_buffer, lit_options, COUNT).0, &reference, 2), 0, "늘리고 다시 켠 버퍼");
+		renderer.set_point_lights(&lamp_list[..8]);
+		assert_eq!(count_different(&draw_buffer(&mut renderer, &camera, &grow_buffer, lit_options, COUNT).0, &draw_singles(&mut renderer, lit_options, COUNT), 2), 0, "여덟 이하의 빛");
+
+		// 4. 맞지 않는 꼴과 크기.
+		let offset_layout = renderer.create_instance_layout(&[("instanceOffset", 3)]).unwrap();
+		let offset_buffer = renderer.create_instance_buffer(gl, &offset_layout, &[0.0; 3], ToonBufferUsage::Static).unwrap();
+		let full_layout = renderer.create_instance_layout(&[("instanceMatrix", 16), ("first", 1), ("second", 1), ("third", 1)]).unwrap();
+		let full_buffer = renderer.create_instance_buffer(gl, &full_layout, &[0.0; 19], ToonBufferUsage::Static).unwrap();
+		for (instance_buffer, cell_size) in [(&buffer, -1.0), (&buffer, f64::NAN), (&offset_buffer, 4.0), (&full_buffer, 4.0)] {
+			assert!(renderer.set_instance_buffer_point_light_cell_size(instance_buffer, cell_size).is_err(), "맞지 않는 꼴과 크기 {cell_size}");
+		}
+		assert!(renderer.set_instance_buffer_point_light_cell_size(&full_buffer, 0.0).is_ok(), "0 은 어느 꼴이나 받는다");
+	}
+
 	// 원본 tests/graphics3d/foliagelightschrome.test.mjs 와 같은 장면, 같은 차례, 같은 번호 표. (testdata/foliagelights.json 은 원본의 같은 이름 파일을 베낀 것)
 	#[test]
 	fn cells_receive_their_own_point_lights() {
