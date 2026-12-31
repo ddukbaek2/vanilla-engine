@@ -14,6 +14,15 @@
   - 도형과 뼈대 없는 .glb 모형이 라이트맵을 받고, 뼈대나 모프가 있는 모형과 FBX 모형과 지형은 빛을 막고 튕기기만 한다. 뿌리기는 들지 않는다.
   - 굽는 설정(texelsPerUnit, sampleCount, bounceCount, lightProbes 같은 것)은 씬의 lightBaking 에 적고 Scene3D::set_light_baking_settings 로 고친다.
   - 씬 에디터의 인스펙터에서 스태틱과 설정을 고치고, 굽기 자료를 저장하고, 구운 파일을 불러와 건다.
+- 인스턴스 버퍼(create_instance_buffer)가 점광과 스포트라이트를 구역마다 고른다. Renderer3D::set_instance_buffer_point_light_cell_size 로 구역의 크기를 정하면, 넓게 퍼진 버퍼 하나를 한 번에 그려도 등불마다 그 둘레를 비춘다. 정하지 않은 버퍼는 전처럼 버퍼 전체가 빛 8 개까지 받는다.
+- 풀 밀도가 품질 단계를 따른다. 품질 항목 FoliageDensityScale 을 더했고, 낮음 단계에서는 밀도 배율을 받는 종류(is_density_scaled)를 반만 그린다. 다른 단계와 받지 않는 종류는 전과 같다. Engine::set_foliage_density_scale 을 부르면 게임이 정한 값을 쓰고, Engine::set_quality_following 으로 다시 단계에 맡긴다.
+- 길 찾기 무리의 에이전트가 길을 비켜 준다. NavigationAgent3D::set_yield_enabled 를 켜면, 좁은 복도에 멈춰 선 에이전트가 막힌 에이전트에게 넓은 데로 비켜 섰다가 지나간 뒤 있던 자리로 돌아온다. is_yielding 으로 비키는 중인지 안다. 처음은 꺼져 있다.
+- 2D 물리와 3D 물리에 모터 이음매와 마우스 이음매를 더했다.
+  - 모터 이음매(MotorJointDefinition2D 와 3D, create_motor_joint)는 두 몸의 상대 속도와 상대 자리를 정한 힘 안에서 맞춘다. 위에서 내려다보는 게임의 바닥 마찰, 도는 발판 위의 몸, 앞의 몸을 용수철처럼 따라가는 몸, 손에 든 물건에 쓴다.
+  - 마우스 이음매(MouseJointDefinition2D 와 3D, create_mouse_joint)는 몸의 잡은 점을 월드의 목표 자리로 끈다. 끄는 동안 이음매의 set_target 으로 목표를 옮긴다. 힘으로 끌어서 벽에 걸리고 다른 몸을 민다.
+  - JointType2D 와 JointType3D 에 Motor 와 Mouse 가 늘었다. 종류를 match 로 모두 적어 둔 코드는 두 갈래를 더한다.
+- 글자(ASCII)로 저장한 FBX 를 읽는다. 이진 FBX 와 같은 길로 읽어 모형, 뼈대, 블렌드 셰이프, 애니메이션, 안에 든 그림이 모두 같다. 7.0 부터 읽고, 더 옛 FBX 는 이진이든 글자든 씬 오류의 코드 oldFbx 로 알린다. (앞의 코드 asciiFbx 는 없어졌다)
+- TGA 와 PSD 그림을 읽는다. FBX 에 들었거나 곁에 둔 텍스처, 씬의 재질과 지형과 환경에 적은 텍스처 모두다. TGA 는 색인, 15 - 32 비트, 회색과 RLE, PSD 는 합쳐 둔 그림(RGB, 회색, 색인)이다.
 
 ## 나아진 것
 
@@ -29,21 +38,11 @@
 - 웨이랜드에서 창으로 바꾼 바로 뒤에 창 크기를 정하면(Engine::set_window_size) 거절하던 것을 고쳤다. 전체 화면이 풀린 뒤에 그 크기가 된다.
 - 배타 전체 화면에서 포커스를 잠깐 잃었다가 바로 되찾아도 창을 접고 해상도를 돌려놓던 것을 고쳤다. (윈도우와 X11)
 - 맥의 OpenGL 에서 화면 MSAA 길이 ScreenMsaaPath::Engine 이고 표본 수가 창과 다르면 창에 아무것도 나오지 않던 것을 고쳤다. 화면을 넘기기 앞에 창의 기본 프레임 버퍼를 묶는다. 찍은 그림과 Metal, 윈도우, 리눅스의 화면은 전과 같다.
-- 인스턴스 버퍼(create_instance_buffer)가 점광과 스포트라이트를 구역마다 고른다. Renderer3D::set_instance_buffer_point_light_cell_size 로 구역의 크기를 정하면, 넓게 퍼진 버퍼 하나를 한 번에 그려도 등불마다 그 둘레를 비춘다. 정하지 않은 버퍼는 전처럼 버퍼 전체가 빛 8 개까지 받는다.
-- 풀 밀도가 품질 단계를 따른다. 품질 항목 FoliageDensityScale 을 더했고, 낮음 단계에서는 밀도 배율을 받는 종류(is_density_scaled)를 반만 그린다. 다른 단계와 받지 않는 종류는 전과 같다. Engine::set_foliage_density_scale 을 부르면 게임이 정한 값을 쓰고, Engine::set_quality_following 으로 다시 단계에 맡긴다.
-- 길 찾기 무리의 에이전트가 길을 비켜 준다. NavigationAgent3D::set_yield_enabled 를 켜면, 좁은 복도에 멈춰 선 에이전트가 막힌 에이전트에게 넓은 데로 비켜 섰다가 지나간 뒤 있던 자리로 돌아온다. is_yielding 으로 비키는 중인지 안다. 처음은 꺼져 있다.
-- 2D 물리와 3D 물리에 모터 이음매와 마우스 이음매를 더했다.
-  - 모터 이음매(MotorJointDefinition2D 와 3D, create_motor_joint)는 두 몸의 상대 속도와 상대 자리를 정한 힘 안에서 맞춘다. 위에서 내려다보는 게임의 바닥 마찰, 도는 발판 위의 몸, 앞의 몸을 용수철처럼 따라가는 몸, 손에 든 물건에 쓴다.
-  - 마우스 이음매(MouseJointDefinition2D 와 3D, create_mouse_joint)는 몸의 잡은 점을 월드의 목표 자리로 끈다. 끄는 동안 이음매의 set_target 으로 목표를 옮긴다. 힘으로 끌어서 벽에 걸리고 다른 몸을 민다.
-  - JointType2D 와 JointType3D 에 Motor 와 Mouse 가 늘었다. 종류를 match 로 모두 적어 둔 코드는 두 갈래를 더한다.
-- 글자(ASCII)로 저장한 FBX 를 읽는다. 이진 FBX 와 같은 길로 읽어 모형, 뼈대, 블렌드 셰이프, 애니메이션, 안에 든 그림이 모두 같다. 7.0 부터 읽고, 더 옛 FBX 는 이진이든 글자든 씬 오류의 코드 oldFbx 로 알린다. (앞의 코드 asciiFbx 는 없어졌다)
-- TGA 와 PSD 그림을 읽는다. FBX 에 들었거나 곁에 둔 텍스처, 씬의 재질과 지형과 환경에 적은 텍스처 모두다. TGA 는 색인, 15 - 32 비트, 회색과 RLE, PSD 는 합쳐 둔 그림(RGB, 회색, 색인)이다.
-
-## 나아진 것
-
 - 길 찾기 무리에서 밀려난 에이전트가 타일이 만나는 자리로 되돌아가 빙 돌던 것을 고쳤다. 다음다음 꺾이는 점이 바로 보이면 곧게 간다. 비용이 비싼 구역은 전처럼 돌아간다.
 - 2D 물리와 3D 물리에서 자리 축과 돌기가 잠긴 몸을 경첩이나 고정 이음매로 이으면 남은 축까지 풀리지 않던 것을 고쳤다.
 - 소리가 든 이진 FBX(8 비트 정수와 바이트 배열의 값)를 모르는 값이라며 읽지 못하던 것을 고쳤다. 7.0 보다 옛 FBX 는 알아볼 수 없는 오류 대신 까닭을 알린다.
+- 그래픽 백엔드(Metal, DirectX 12, Vulkan)에서 아무것도 그리지 않으면서 버퍼만 고치는 프레임이 이어지면 메모리가 프레임마다 늘던 것을 고쳤다.
+- 그래픽 백엔드에서 자주 고치는 버퍼(BufferUpdate::EveryFrame 같은)가 고치기를 멈추면, 작은 버퍼 하나가 메모리 512 KB 를 붙들 수 있던 것을 고쳤다. 1 KB 버퍼 100 개가 쉬는 시험에서 51 MB 가 1 MB 로 줄었다. (맥 M2 Pro, Metal)
 
 # 0.4.5 (2026-12-29)
 

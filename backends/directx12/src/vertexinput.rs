@@ -6,7 +6,7 @@
 //! - 거의 고치지 않는 정점과 색인은 GPU 의 힙에 두고 앞 명령에서 옮겨 쓴다. 나머지(유니폼도)는 CPU 가 바로 쓰는 올리기 힙에 둔다.
 //==============================================================================
 use crate::commands::CommandStream;
-use crate::memory::{BufferArena, BufferSlice, Graveyard, StaticBufferArena, BUFFER_ALIGNMENT};
+use crate::memory::{BufferArena, BufferSlice, Graveyard, StaticBufferArena, VersionedBufferArena};
 use std::cell::Cell;
 use std::rc::Rc;
 use vanilla::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate};
@@ -17,7 +17,7 @@ pub(crate) struct BufferMemory {
 	/// 한 번 쓰고 버리는 자리. (유니폼, 고정 정점 속성, 올릴 바이트)
 	pub(crate) transient: BufferArena,
 	/// 고칠 때마다 새로 받는 자리.
-	pub(crate) versioned: BufferArena,
+	pub(crate) versioned: VersionedBufferArena,
 	/// GPU 의 힙의 자리.
 	pub(crate) fixed: StaticBufferArena,
 }
@@ -29,7 +29,7 @@ impl BufferMemory {
 	pub(crate) fn new(device: &ID3D12Device, graveyard: &Rc<Graveyard>) -> BufferMemory {
 		BufferMemory {
 			transient: BufferArena::new(device.clone(), graveyard.clone(), "vanilla-engine 고리 버퍼"),
-			versioned: BufferArena::new(device.clone(), graveyard.clone(), "vanilla-engine 고치는 버퍼"),
+			versioned: VersionedBufferArena::new(device.clone(), graveyard.clone(), "vanilla-engine 고치는 버퍼"),
 			fixed: StaticBufferArena::new(device.clone(), graveyard.clone()),
 		}
 	}
@@ -224,7 +224,7 @@ impl BufferRecord {
 		if self.is_fixed {
 			return memory.fixed.allocate(&self.label, byte_count, is_alone);
 		}
-		memory.versioned.allocate(byte_count.next_multiple_of(BUFFER_ALIGNMENT), BUFFER_ALIGNMENT, commands.read_serials())
+		memory.versioned.allocate(byte_count, commands.read_serials())
 	}
 }
 

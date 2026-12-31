@@ -447,6 +447,38 @@ fn memory_stays_flat_over_a_thousand_frames() {
 }
 
 //==============================================================================
+/// 고치기를 멈춘 작은 버퍼들이 메모리의 덩어리를 붙들지 않는다. (저마다 다른 프레임에 마지막으로 고친 것 백 개)
+//==============================================================================
+#[test]
+fn resting_buffers_do_not_hold_chunks() {
+	let metal = create_bare_metal();
+	let device: &dyn GraphicsDevice = &metal;
+	let resting_list: Vec<BufferHandle> = (0..100).map(|_| device.create_buffer(&BufferDescriptor::new_empty("쉬는 것", BufferKind::Vertex, BufferUpdate::EveryFrame, 0)).expect("버퍼")).collect();
+	let stream_bytes = vec![7u8; 60 * 1024];
+	let first_byte_count = metal.read_allocated_byte_count();
+	for frame in 0..400usize {
+		device.begin_frame([4, 4]).expect("프레임");
+		for _ in 0..8 {
+			// GPU 가 읽지 않은 버퍼는 그 자리에 덮어쓰므로, 새 자리를 받게 버퍼를 새로 짓는다.
+			let stream_buffer = device.create_buffer(&BufferDescriptor::new_empty("흐름", BufferKind::Vertex, BufferUpdate::EveryFrame, 0)).expect("버퍼");
+			device.write_buffer(stream_buffer, 0, &stream_bytes, true);
+			device.delete_buffer(stream_buffer);
+		}
+		if let Some(buffer) = resting_list.get(frame) {
+			device.write_buffer(*buffer, 0, &[frame as u8; 1000], true);
+		}
+		device.end_frame().expect("프레임");
+	}
+	let grown_byte_count = metal.read_allocated_byte_count().saturating_sub(first_byte_count);
+	println!("늘어난 메모리 {} KB", grown_byte_count >> 10);
+	assert!(grown_byte_count <= 8 << 20, "늘어난 메모리 {} KB", grown_byte_count >> 10);
+	for (frame, buffer) in resting_list.iter().enumerate() {
+		assert_eq!(device.read_buffer(*buffer), [frame as u8; 1000], "쉬는 버퍼의 내용");
+	}
+	device.wait_idle();
+}
+
+//==============================================================================
 /// 두 장치의 한도와 형식의 답. (엔진이 갈래를 나누는 것은 GL 과 같아야 한다)
 //==============================================================================
 #[test]

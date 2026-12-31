@@ -1170,7 +1170,11 @@ impl GraphicsDevice for VulkanDevice {
 			None
 		};
 		state.staged_byte_count = 0;
+		let first_serial = state.commands.get_serial();
 		let serial = state.commands.submit_with_semaphores(window_semaphores);
+		if state.commands.get_serial() == first_serial {
+			state.commands.finish_empty_frame();
+		}
 		state.frame_serial_list.push_back(serial);
 		let is_presented = window_semaphores.is_some() && state.present_window(serial);
 		let serials = state.commands.read_serials();

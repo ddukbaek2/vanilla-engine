@@ -6,7 +6,7 @@
 //! - CPU 가 바로 쓰는 메모리는 읽기에는 아주 느릴 수 있다. (캐시를 거치지 않는다) 그래서 앞의 내용이 필요했던 버퍼는 그때부터 내용의 사본을 보통 메모리에 쥐고, 다음부터는 그것을 읽는다. 통째로만 고치는 버퍼에는 사본이 없다.
 //==============================================================================
 use crate::commands::CommandStream;
-use crate::memory::{BufferArena, BufferSlice, BufferSource, StaticBufferArena};
+use crate::memory::{BufferArena, BufferSlice, BufferSource, StaticBufferArena, VersionedBufferArena};
 use std::cell::{Cell, OnceCell};
 use vanilla::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate};
 
@@ -16,7 +16,7 @@ pub(crate) struct BufferMemory {
 	/// 한 번 쓰고 버리는 자리. (유니폼, 고정 정점 속성, 올릴 바이트)
 	pub(crate) transient: BufferArena,
 	/// 고칠 때마다 새로 받는 자리.
-	pub(crate) versioned: BufferArena,
+	pub(crate) versioned: VersionedBufferArena,
 	/// GPU 의 메모리의 자리.
 	pub(crate) fixed: StaticBufferArena,
 }
@@ -28,7 +28,7 @@ impl BufferMemory {
 	pub(crate) fn new(source: BufferSource) -> BufferMemory {
 		BufferMemory {
 			transient: BufferArena::new(source.clone(), "vanilla-engine 고리 버퍼"),
-			versioned: BufferArena::new(source.clone(), "vanilla-engine 고치는 버퍼"),
+			versioned: VersionedBufferArena::new(source.clone(), "vanilla-engine 고치는 버퍼"),
 			fixed: StaticBufferArena::new(source.clone()),
 			source,
 		}

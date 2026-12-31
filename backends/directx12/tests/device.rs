@@ -578,6 +578,41 @@ fn memory_stays_flat_over_a_thousand_frames() {
 }
 
 //==============================================================================
+/// 고치기를 멈춘 작은 버퍼들이 메모리의 덩어리를 붙들지 않는다. (저마다 다른 프레임에 마지막으로 고친 것 백 개)
+//==============================================================================
+#[test]
+fn resting_buffers_do_not_hold_chunks() {
+	let _turn = take_turn();
+	if open_reference().is_none() {
+		return;
+	}
+	let own_device = create_device();
+	let device: &dyn GraphicsDevice = &own_device;
+	let resting_list: Vec<BufferHandle> = (0..100).map(|_| device.create_buffer(&BufferDescriptor::new_empty("쉬는 것", BufferKind::Vertex, BufferUpdate::EveryFrame, 0)).expect("버퍼")).collect();
+	let stream_bytes = vec![7u8; 60 * 1024];
+	for frame in 0..400usize {
+		device.begin_frame([4, 4]).expect("프레임");
+		for _ in 0..8 {
+			// GPU 가 읽지 않은 버퍼는 그 자리에 덮어쓰므로, 새 자리를 받게 버퍼를 새로 짓는다.
+			let stream_buffer = device.create_buffer(&BufferDescriptor::new_empty("흐름", BufferKind::Vertex, BufferUpdate::EveryFrame, 0)).expect("버퍼");
+			device.write_buffer(stream_buffer, 0, &stream_bytes, true);
+			device.delete_buffer(stream_buffer);
+		}
+		if let Some(buffer) = resting_list.get(frame) {
+			device.write_buffer(*buffer, 0, &[frame as u8; 1000], true);
+		}
+		device.end_frame().expect("프레임");
+	}
+	let chunk_count = own_device.read_memory_counts()[1];
+	println!("버퍼의 덩어리 {} 개", chunk_count);
+	assert!(chunk_count <= 12, "버퍼의 덩어리 {} 개", chunk_count);
+	for (frame, buffer) in resting_list.iter().enumerate() {
+		assert_eq!(device.read_buffer(*buffer), [frame as u8; 1000], "쉬는 버퍼의 내용");
+	}
+	assert_eq!(own_device.get_monitor().read_error_count(), 0);
+}
+
+//==============================================================================
 /// 한도와 형식의 답. (엔진이 갈래를 나누는 것은 맥의 GL 이 되는 것을 모두 덮어야 한다)
 //==============================================================================
 #[test]
