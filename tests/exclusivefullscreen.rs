@@ -20,6 +20,8 @@ mod checks {
 	const STEP_SECONDS: f64 = 15.0;
 	/// 걸음이 된 채로 이만큼 이어지면 된 것으로 본다. (초, 창 관리자가 뒤늦게 옮기는 것까지 본다)
 	const SETTLE_SECONDS: f64 = 0.5;
+	/// 창으로 돌아오며 게임이 정할 창 크기. (물리 픽셀)
+	const NEXT_WINDOW_SIZE: (u32, u32) = (600, 400);
 	/// 창의 처음 크기.
 	const WINDOW_SIZE: [u32; 2] = [480, 320];
 
@@ -142,6 +144,16 @@ mod checks {
 		Step { name: "배타에서 경계 없는 전체 화면", start: |engine, _| engine.set_window_mode(WindowMode::Fullscreen), is_done: is_borderless },
 		Step { name: "경계 없는 전체 화면에서 배타", start: |engine, shared| assert!(engine.set_exclusive_fullscreen(Some(shared.monitor_mode))), is_done: is_exclusive },
 		Step { name: "배타에서 창", start: |engine, _| engine.set_window_mode(WindowMode::Windowed), is_done: is_windowed },
+		Step { name: "크기를 정하기 앞의 배타", start: |engine, shared| assert!(engine.set_exclusive_fullscreen(Some(shared.monitor_mode))), is_done: is_exclusive },
+		Step {
+			name: "창으로 돌아오며 크기 정하기",
+			start: |engine, _| {
+				engine.set_window_mode(WindowMode::Windowed);
+				assert!(engine.set_window_size(NEXT_WINDOW_SIZE.0, NEXT_WINDOW_SIZE.1));
+			},
+			is_done: |engine, shared| engine.get_window_mode() == WindowMode::Windowed && engine.read_monitor_size() == Some(shared.monitor_size) && read_window_size(engine) == NEXT_WINDOW_SIZE && read_screen_size(engine) == NEXT_WINDOW_SIZE,
+		},
+		Step { name: "처음 크기로", start: |engine, shared| assert!(engine.set_window_size(shared.window_size.0, shared.window_size.1)), is_done: is_windowed },
 		Step {
 			name: "지금 해상도로 배타",
 			start: |engine, _| engine.set_window_mode(WindowMode::ExclusiveFullscreen),
@@ -195,14 +207,14 @@ mod checks {
 				return;
 			}
 			self.done_time = (step.is_done)(engine, shared).then(|| self.done_time.unwrap_or_else(std::time::Instant::now));
-			let state_text = format!("{:?}, 모니터 {:?}, 창 {:?}, 자리 {:?}", engine.get_window_mode(), engine.read_monitor_size(), read_window_size(engine), read_window_position(engine));
+			let state_text = format!("{:?}, 모니터 {:?}, 창 {:?}, 자리 {:?}, 배율 {}", engine.get_window_mode(), engine.read_monitor_size(), read_window_size(engine), read_window_position(engine), engine.get_canvas().expect("창").scale_factor());
 			if self.done_time.is_some_and(|done_time| done_time.elapsed().as_secs_f64() >= SETTLE_SECONDS) {
 				println!("{}: 통과 ({:.2} 초, {})", step.name, elapsed_seconds, state_text);
 				assert!(!self.is_panicking || engine.get_window_mode() != WindowMode::ExclusiveFullscreen, "일부러 낸 패닉");
 				self.step_index += 1;
 				self.is_started = false;
 				if self.step_index == STEP_LIST.len() {
-					assert_eq!(shared.read_events(), [true, false, true, false, true, false, true], "전체 화면 이벤트");
+					assert_eq!(shared.read_events(), [true, false, true, false, true, false, true, false, true], "전체 화면 이벤트");
 				}
 			}
 			assert!(elapsed_seconds < STEP_SECONDS, "{}: 되지 않았다. {}", step.name, state_text);
@@ -217,7 +229,10 @@ mod checks {
 		let monitor_mode_list = engine.read_monitor_mode_list();
 		println!("모니터 {:?}, 받는 해상도 {} 개: {:?}", monitor_size, monitor_mode_list.len(), monitor_mode_list.iter().map(|mode| format!("{}x{}@{:.2}", mode.width, mode.height, mode.refresh_rate)).collect::<Vec<_>>());
 		assert!(monitor_mode_list.windows(2).all(|pair| (pair[0].width, pair[0].height, pair[0].refresh_rate) > (pair[1].width, pair[1].height, pair[1].refresh_rate)), "차례");
-		let mut smaller_mode_list = monitor_mode_list.into_iter().filter(|mode| (mode.width, mode.height) != monitor_size && mode.width >= 640 && mode.width <= monitor_size.0 && mode.height <= monitor_size.1);
+		// VANILLA_DISPLAY_TEST_SIZES=1280x720,1024x768 처럼 주면 그 해상도에서 고른다. (윈도우는 해상도마다 배율이 다를 수 있다)
+		let wanted_text = std::env::var("VANILLA_DISPLAY_TEST_SIZES").unwrap_or_default();
+		let is_wanted = |mode: &MonitorMode| wanted_text.is_empty() || wanted_text.split(',').any(|size_text| size_text == format!("{}x{}", mode.width, mode.height));
+		let mut smaller_mode_list = monitor_mode_list.into_iter().filter(|mode| is_wanted(mode) && (mode.width, mode.height) != monitor_size && mode.width >= 640 && mode.width <= monitor_size.0 && mode.height <= monitor_size.1);
 		let monitor_mode = smaller_mode_list.next().expect("지금과 다른 해상도");
 		// 다른 크기가 하나뿐인 모니터에서는 처음의 해상도로 바꾼다.
 		let next_monitor_mode = smaller_mode_list.find(|mode| (mode.width, mode.height) != (monitor_mode.width, monitor_mode.height)).unwrap_or(MonitorMode { width: monitor_size.0, height: monitor_size.1, refresh_rate: 0.0 });

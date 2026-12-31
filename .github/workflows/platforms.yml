@@ -361,7 +361,11 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           pwsh -NoProfile -File .github/scripts/displayscale.ps1 -scale 150
-          VANILLA_DISPLAY_TEST=1 cargo test --test exclusivefullscreen
+          # 이 모니터는 1920x1080 과 1600x900 에서 150%, 1280x720 에서 100%, 1024x768 에서 125% 가 된다.
+          for sizes in 1280x720,1024x768 1280x720,1600x900; do
+            echo "== $sizes"
+            VANILLA_DISPLAY_TEST=1 VANILLA_DISPLAY_TEST_SIZES=$sizes cargo test --test exclusivefullscreen
+          done
 
       - name: 창 방식 시험 (웨이랜드, 화면 없는 weston)
         if: runner.os == 'Linux'
