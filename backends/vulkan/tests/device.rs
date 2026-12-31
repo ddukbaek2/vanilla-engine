@@ -73,7 +73,9 @@ fn deferred_programs_build_in_the_background() {
 	device.set_pipeline(&PipelineDescriptor { state: RenderState { color_write: [true, false, true, true], ..state }, ..descriptor }).expect("파이프라인");
 	println!("파이프라인 고르기: 미리 지은 것 {:?}, 그 자리에서 {:?}", prepared_time, start.elapsed());
 	device.end_pass();
-	assert_eq!(read_pixel(device, Some(target), [16, 16]), [255, 128, 64, 255]);
+	// 0.5 는 127 과 128 의 한가운데라 GPU 마다 어느 쪽으로든 간다. (엔비디아는 127)
+	let [red, green, blue, alpha] = read_pixel(device, Some(target), [16, 16]);
+	assert!([red, blue, alpha] == [255, 64, 255] && (127..=128).contains(&green), "{:?}", [red, green, blue, alpha]);
 	// 맡긴 채로 지워도 된다.
 	let abandoned = device.create_program(&describe(COLOR_SOURCE)).expect("맡기기");
 	device.delete_program(abandoned);
@@ -244,9 +246,11 @@ fn errors_name_the_reason() {
 	println!("버퍼가 너무 클 때: {}", error);
 	assert!(error.contains("너무 큰 버퍼") && error.contains("한도"), "{}", error);
 	let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
-	let error = bare.create_texture(&TextureDescriptor::new_plane("너무 큰 텍스처", TextureFormat::Rgba8Unorm, [20000, 4], sampler)).expect_err("너무 크다");
+	// 한도는 GPU 마다 다르다. (엔비디아는 32768)
+	let maximum_size = bare.get_limits().maximum_texture_size;
+	let error = bare.create_texture(&TextureDescriptor::new_plane("너무 큰 텍스처", TextureFormat::Rgba8Unorm, [maximum_size + 1, 4], sampler)).expect_err("너무 크다");
 	println!("텍스처가 너무 클 때: {}", error);
-	assert!(error.contains("너무 큰 텍스처") && error.contains("16384"), "{}", error);
+	assert!(error.contains("너무 큰 텍스처") && error.contains(&maximum_size.to_string()), "{}", error);
 	let error = bare.create_texture(&TextureDescriptor { sample_count: 4, ..TextureDescriptor::new_plane("표본", TextureFormat::Rgba8Unorm, [4, 4], sampler) }).expect_err("텍스처가 아니다");
 	assert!(error.contains("create_surface"), "{}", error);
 	let error = bare.create_texture(&TextureDescriptor { initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&[0; 15]] }), ..TextureDescriptor::new_plane("짧은 것", TextureFormat::Rgba8Unorm, [2, 2], sampler) }).expect_err("모자란다");

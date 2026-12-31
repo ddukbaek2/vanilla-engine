@@ -99,6 +99,8 @@ mod textinput;
 #[cfg(target_os = "windows")]
 mod windowsinputpane;
 #[cfg(target_os = "windows")]
+mod windowswindowplacement;
+#[cfg(target_os = "windows")]
 mod windowsplatform;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
 mod linuxplatform;
@@ -1679,7 +1681,13 @@ fn set_window_fullscreen(window: &Window, fullscreen: Option<winit::window::Full
 	if fullscreen.is_some() {
 		remember_x11_window_position(window);
 	}
+	#[cfg(target_os = "windows")]
+	if fullscreen.is_some() {
+		windowswindowplacement::remember(window);
+	}
 	window.set_fullscreen(fullscreen);
+	#[cfg(target_os = "windows")]
+	windowswindowplacement::restore(window);
 }
 
 //==============================================================================
@@ -1740,7 +1748,7 @@ fn is_wayland_window(window: &Window) -> bool {
 //==============================================================================
 /// 배타 전체 화면에서 나와 모니터를 원래 해상도로 돌리기. (배타 전체 화면이 아니면 아무것도 하지 않는다)
 /// - 흉내 내던 것이면 흉내만 그치고 창은 전체 화면으로 남는다. 맥에서 경계 없는 전체 화면에서 들어온 것도 그리로 나온다.
-/// - 경계 없는 전체 화면으로 갈 때도 창을 거친다. 바로 건너가면 winit 이 돌아올 창 자리를 전체 화면의 것으로 덮어쓴다. (윈도우는 자리와 크기, X11 은 자리)
+/// - 경계 없는 전체 화면으로 갈 때도 창을 거친다. 모니터를 원래 해상도로 돌려놓은 뒤의 크기로 채우기 위해서다.
 //==============================================================================
 fn leave_exclusive_fullscreen(window: &Window) {
 	#[cfg(target_os = "macos")]
@@ -1859,14 +1867,8 @@ fn enter_exclusive_fullscreen(window: &Window, monitor: &winit::monitor::Monitor
 	let video_mode = find_monitor_mode(&mode_list, monitor_mode).map(|index| &video_mode_list[index]).filter(|video_mode| is_video_mode_accepted(video_mode));
 	if let Some(video_mode) = video_mode {
 		SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| suspended.borrow_mut().take());
-		let fullscreen = Some(winit::window::Fullscreen::Exclusive(video_mode.clone()));
-		let present_fullscreen = window.fullscreen();
-		// 경계 없는 전체 화면이나 다른 해상도의 배타 전체 화면에서 바로 건너가면 돌아올 창 자리를 잃는다. (leave_exclusive_fullscreen 과 같은 까닭)
-		// X11 은 엔진이 자리를 기억하므로(X11_WINDOW_POSITION) 바로 건너가 모니터를 한 번만 바꾼다.
-		if cfg!(target_os = "windows") && present_fullscreen.is_some() && present_fullscreen != fullscreen {
-			set_window_fullscreen(window, None);
-		}
-		set_window_fullscreen(window, fullscreen);
+		// 경계 없는 전체 화면이나 다른 해상도의 배타 전체 화면에서도 바로 건너가 모니터를 한 번만 바꾼다. (돌아올 창 자리는 엔진이 기억한다)
+		set_window_fullscreen(window, Some(winit::window::Fullscreen::Exclusive(video_mode.clone())));
 	}
 }
 
@@ -1914,6 +1916,8 @@ fn suspend_exclusive_fullscreen(window: &Window) {
 		SUSPENDED_EXCLUSIVE_FULLSCREEN.with(|suspended| *suspended.borrow_mut() = Some(video_mode));
 		set_window_fullscreen(window, None);
 		window.set_minimized(true);
+		#[cfg(target_os = "windows")]
+		windowswindowplacement::handle_suspended();
 	}
 }
 
@@ -1933,7 +1937,7 @@ fn resume_exclusive_fullscreen(window: &Window) {
 //==============================================================================
 /// 배타 전체 화면을 지금의 창에 맞추기. (프레임 사이마다)
 /// - 다른 창에서 돌아온 창은 다시 건다. 포커스와 접힘은 따로 알려져서 둘이 다 맞을 때까지 본다.
-/// - 맥의 창은 바뀐 모니터의 크기에 맞추고, X11 에서 창으로 돌아온 창은 들어가기 앞의 자리에 둔다. 흉내 내던 창을 화면 서버가 전체 화면에서 풀었으면 흉내도 그친다.
+/// - 맥의 창은 바뀐 모니터의 크기에 맞추고, 윈도우와 X11 에서 창으로 돌아온 창은 들어가기 앞의 자리에 둔다. 흉내 내던 창을 화면 서버가 전체 화면에서 풀었으면 흉내도 그친다.
 //==============================================================================
 fn follow_exclusive_fullscreen(window: &Window) {
 	#[cfg(target_os = "macos")]
@@ -1941,6 +1945,10 @@ fn follow_exclusive_fullscreen(window: &Window) {
 	resume_exclusive_fullscreen(window);
 	#[cfg(all(unix, not(target_os = "macos")))]
 	restore_x11_window_position(window);
+	#[cfg(target_os = "windows")]
+	if !is_exclusive_fullscreen_suspended() {
+		windowswindowplacement::restore(window);
+	}
 	EMULATED_EXCLUSIVE_FULLSCREEN.with(|present| {
 		if let Some(emulated) = present.get() {
 			let is_fullscreen = window.fullscreen().is_some();
@@ -1973,6 +1981,8 @@ pub fn set_window_size(platform_window: Option<&PlatformWindow>, width: u32, hei
 	if width == 0 || height == 0 || window.fullscreen().is_some() || get_window_mode(Some(window)) != Some(WindowMode::Windowed) {
 		return false;
 	}
+	#[cfg(target_os = "windows")]
+	windowswindowplacement::handle_size_requested(winit::dpi::PhysicalSize::new(width, height));
 	let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
 	true
 }
@@ -2524,6 +2534,14 @@ impl ApplicationHandler for DesktopApplication {
 					self.engine_runner.engine.update_window_mode(window_mode);
 				}
 			}
+			#[cfg(target_os = "windows")]
+			WindowEvent::ScaleFactorChanged { inner_size_writer, .. } => {
+				if let Some(window_state) = &self.window_state {
+					windowswindowplacement::hold_size(&window_state.window, inner_size_writer);
+				}
+				self.resize();
+			}
+			#[cfg(not(target_os = "windows"))]
 			WindowEvent::ScaleFactorChanged { .. } => {
 				self.resize();
 			}
