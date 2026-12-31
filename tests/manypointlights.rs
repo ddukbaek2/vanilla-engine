@@ -52,6 +52,7 @@ impl Difference {
 	//==============================================================================
 	/// 툰의 경계 화소 몇(60 개 안팎까지)을 빼고 같은지.
 	/// - 맥의 OpenGL 에서 툰은 묶어 그린 것과 따로 그린 것이 흩어진 화소 약 40 개에서 갈린다. 경계 너비를 정하는 fwidth 를 상수로 바꾸면 사라지고, fwidth 를 쓰지 않는 Lit 에는 없고, 점광이 한도 이하인 장면에도 있다. (기울기가 왜 갈리는지는 드라이버 안의 일이라 모른다)
+	/// - 컴퓨터가 바쁘면 같은 장면을 같은 명령으로 이어 그려도 한 프레임만 삼각형 가장자리의 화소 약 100 개가 갈렸다 돌아온다. 점광의 고리 밖에서 fwidth 를 쓰는 해 빛만 켜도 그렇다. 그래서 툰은 0 개로 견주지 않는다.
 	/// - 물체 하나에서 닿는 빛 하나를 빼면 화소 200 ~ 350 개가 갈려 여기서 걸린다.
 	//==============================================================================
 	fn is_near_but_edges(&self) -> bool {
@@ -538,7 +539,7 @@ fn main() {
 	let padded = stage.draw(&mut renderer, DrawPath::Queue, toon, None, &item_list);
 	renderer.set_point_lights(&light_list);
 	let difference = compare(&padded.pixels, &stage.draw(&mut renderer, DrawPath::Queue, toon, None, &item_list).pixels);
-	check(difference.different_count == 0, &format!("둘째 블록의 빛이 같은 값 ({:?})", difference));
+	check(difference.is_near_but_edges(), &format!("둘째 블록의 빛이 같은 값 ({:?})", difference));
 	renderer.set_point_lights(&vec![ToonPointLight::default(); 600]);
 	assert_eq!(renderer.get_light_set().get_point_lights().len(), LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS, "시험 실패: 장면의 한도");
 	assert_eq!(read_error(), 0, "시험 실패: 그림자와 둘째 블록의 GL 오류");
