@@ -537,7 +537,8 @@ fn main() {
 	renderer.set_point_lights(&create_far_lights(300, 100.0).into_iter().chain(light_list.iter().copied()).collect::<Vec<ToonPointLight>>());
 	let padded = stage.draw(&mut renderer, DrawPath::Queue, toon, None, &item_list);
 	renderer.set_point_lights(&light_list);
-	assert_eq!(compare(&padded.pixels, &stage.draw(&mut renderer, DrawPath::Queue, toon, None, &item_list).pixels).different_count, 0, "시험 실패: 둘째 블록의 빛이 같은 값");
+	let difference = compare(&padded.pixels, &stage.draw(&mut renderer, DrawPath::Queue, toon, None, &item_list).pixels);
+	check(difference.different_count == 0, &format!("둘째 블록의 빛이 같은 값 ({:?})", difference));
 	renderer.set_point_lights(&vec![ToonPointLight::default(); 600]);
 	assert_eq!(renderer.get_light_set().get_point_lights().len(), LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS, "시험 실패: 장면의 한도");
 	assert_eq!(read_error(), 0, "시험 실패: 그림자와 둘째 블록의 GL 오류");
