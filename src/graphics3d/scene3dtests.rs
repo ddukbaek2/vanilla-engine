@@ -13,6 +13,7 @@ use crate::graphics3d::scene3ddocument::{parse_scene_text, SceneSection3D};
 use crate::graphics3d::foliagedata::FoliageBrush;
 use crate::graphics3d::terraindata::TerrainBrush;
 use crate::GlContext;
+use crate::Vector3;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -570,6 +571,205 @@ fn replaced_files_release_edited_field_data() {
 	scene.set_file_bytes("tests/assets/terraindata.bin", Some(read_file("tests/assets/terraindata.bin").expect("지형")));
 	assert!(terrain_data.upgrade().is_none(), "파일을 바꾸면 앞 자료를 놓음");
 	scene.destroy(gl);
+}
+
+//==============================================================================
+/// 나눠 읽을 구역 둘을 놓은 씬과 그 구역의 파일.
+//==============================================================================
+fn read_streaming_files() -> (Value, HashMap<String, Vec<u8>>) {
+	let create_section = |texture: &str| {
+		serde_json::to_vec(&json!({
+			"kind": "scene3d", "version": 1, "colorSpace": "linear", "materials": [{ "name": "skin", "type": "lit", "baseColorTexture": texture }],
+			"objects": [
+				{ "name": "floor", "mesh": { "type": "box", "width": 8, "height": 1, "depth": 8 }, "material": "skin", "collider": {} },
+				{ "name": "ball", "mesh": { "type": "sphere" }, "position": [0, 2, 0], "collider": {} },
+				{ "name": "fox", "model": "fox.glb", "position": [2, 0.5, 0], "scale": [0.02, 0.02, 0.02] },
+			],
+		})).expect("구역")
+	};
+	let fox = read_file("examples/assets/ancientmountain/fox.glb").expect("여우");
+	let files = HashMap::from([
+		(String::from("west.scene3d.json"), create_section("red.png")), (String::from("east.scene3d.json"), create_section("green.png")),
+		(String::from("red.png"), create_pattern_png()), (String::from("green.png"), create_pattern_png()), (String::from("fox.glb"), fox),
+	]);
+	let streaming = json!({ "loadDistance": 30, "unloadDistance": 50, "size": [8, 4, 8] });
+	let document = json!({
+		"kind": "scene3d", "version": 1, "colorSpace": "linear", "cameras": [{ "name": "main", "eyePosition": [0, 6, 14], "targetPosition": [0, 1, 0] }], "light": { "ambientColor": [1, 1, 1] },
+		"objects": [
+			{ "name": "west", "prefab": "west.scene3d.json", "streaming": streaming },
+			{ "name": "east", "prefab": "east.scene3d.json", "position": [100, 0, 0], "streaming": streaming },
+		],
+	});
+	(document, files)
+}
+
+//==============================================================================
+/// 구역 둘의 읽은 상태. (west, east)
+//==============================================================================
+fn read_streamed_in(scene: &Scene3D) -> [bool; 2] {
+	["west", "east"].map(|name| scene.find_object(name).expect(name).is_streamed_in())
+}
+
+//==============================================================================
+/// 재는 자리를 옮기고 다 읽을 때까지 프레임 돌리기. (돌린 프레임 수)
+//==============================================================================
+fn stream_to(gl: &GlContext, framebuffer: GlFramebuffer, scene: &Scene3D, x: f64) -> usize {
+	scene.set_streaming_origins(Some(&[Vector3::create(x, 0.0, 0.0)]));
+	for frame_count in 1..200 {
+		scene.update(0.016);
+		draw_scene(gl, framebuffer, scene);
+		if scene.is_streamed() {
+			return frame_count;
+		}
+	}
+	panic!("나눠 읽기가 끝나지 않음");
+}
+
+//==============================================================================
+/// 가까운 구역만 읽고 멀어지면 내려놓는다. (화면은 그냥 놓은 프리팹과 같고, 읽는 동안의 고침은 기다리지 않는다)
+//==============================================================================
+#[test]
+fn streamed_sections_follow_the_origin() {
+	let gl = create_context();
+	let framebuffer = create_target(&gl, SIZE);
+	let (document, files) = read_streaming_files();
+	let read_list: Rc<RefCell<Vec<String>>> = Rc::default();
+	let create_scene = |document: &Value| {
+		let (files, read_list) = (files.clone(), read_list.clone());
+		Scene3D::create_from_files(&gl, &document.to_string(), move |path| {
+			read_list.borrow_mut().push(String::from(path));
+			files.get(path).cloned().ok_or_else(|| format!("missing file {}", path))
+		}).expect("씬")
+	};
+	let scene = create_scene(&document);
+	assert_eq!(read_streamed_in(&scene), [true, false]);
+	assert!(read_list.borrow().iter().all(|path| path != "east.scene3d.json" && path != "green.png"), "{:?}", read_list.borrow());
+	assert!(scene.is_streamed());
+	let mut plain_document = document.clone();
+	plain_document["objects"] = json!([{ "name": "west", "prefab": "west.scene3d.json" }]);
+	let plain_scene = create_scene(&plain_document);
+	assert_eq!(count_differences(&draw_scene(&gl, framebuffer, &scene), &draw_scene(&gl, framebuffer, &plain_scene)), 0);
+	plain_scene.destroy(&gl);
+	// 두 구역 사이. (읽는 거리 밖이고 서쪽은 내려놓는 거리 안)
+	stream_to(&gl, framebuffer, &scene, 50.0);
+	assert_eq!(read_streamed_in(&scene), [true, false]);
+	// 나눠 읽는 동안의 고침은 그 자리에서 끝난다.
+	scene.set_streaming_budget(0.0);
+	scene.set_streaming_origins(Some(&[Vector3::create(100.0, 0.0, 0.0)]));
+	let mut states = Vec::new();
+	for frame in 0..8 {
+		scene.update(0.016);
+		if frame == 2 {
+			assert!(scene.is_ready() && !scene.is_streamed());
+			scene.add_object(&gl, json!({ "name": "extra", "mesh": { "type": "box" } })).expect("더하기");
+			assert!(scene.find_object("extra").is_some());
+			assert!(scene.add_object(&gl, json!({ "name": "wrong", "model": "nothing.glb" })).is_err());
+			scene.rename_object("east", "harbor").expect("이름");
+			scene.set_material_settings(&gl, "other", json!({ "type": "lit" })).expect("재질");
+		}
+		draw_scene(&gl, framebuffer, &scene);
+		states.push(scene.find_object("harbor").is_some_and(|object| object.is_streamed_in()));
+	}
+	assert!(!states[2] && states[7], "{:?}", states);
+	assert!(scene.find_object("harbor/ball").is_some() && scene.find_object("east/ball").is_none() && scene.find_object("west/ball").is_none());
+	scene.rename_object("harbor", "east").expect("이름");
+	scene.remove_object(&gl, "extra");
+	// 다시 와도 화면이 처음과 같다.
+	stream_to(&gl, framebuffer, &scene, 0.0);
+	let first = draw_scene(&gl, framebuffer, &scene);
+	stream_to(&gl, framebuffer, &scene, 100.0);
+	stream_to(&gl, framebuffer, &scene, 0.0);
+	assert_eq!(count_differences(&first, &draw_scene(&gl, framebuffer, &scene)), 0);
+	// 읽는 도중 뺀 물체와, 끄기와, 저장하는 문서.
+	scene.set_streaming_origins(Some(&[Vector3::create(100.0, 0.0, 0.0)]));
+	for _ in 0..3 {
+		scene.update(0.016);
+		draw_scene(&gl, framebuffer, &scene);
+	}
+	scene.remove_object(&gl, "east");
+	stream_to(&gl, framebuffer, &scene, 0.0);
+	scene.add_object(&gl, document["objects"][1].clone()).expect("다시 놓기");
+	assert_eq!(read_streamed_in(&scene), [true, false]);
+	scene.set_streaming_enabled(false);
+	stream_to(&gl, framebuffer, &scene, 0.0);
+	assert_eq!(read_streamed_in(&scene), [true, true]);
+	let saved: Value = serde_json::from_str(&scene.to_json_text()).expect("저장");
+	assert_eq!(saved["objects"], document["objects"]);
+	scene.set_streaming_enabled(true);
+	// 읽는 도중 컨텍스트를 잃었다 되찾기.
+	stream_to(&gl, framebuffer, &scene, 0.0);
+	scene.set_streaming_origins(Some(&[Vector3::create(100.0, 0.0, 0.0)]));
+	for _ in 0..3 {
+		scene.update(0.016);
+		draw_scene(&gl, framebuffer, &scene);
+	}
+	GlContext::set_context_lost(true);
+	scene.update(0.016);
+	GlContext::set_context_lost(false);
+	stream_to(&gl, framebuffer, &scene, 100.0);
+	assert_eq!(read_streamed_in(&scene), [false, true]);
+	assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
+	scene.destroy(&gl);
+}
+
+//==============================================================================
+/// 읽지 못한 구역은 비워 둔 채 넘어가고, 파일을 고쳐 주면 다시 읽는다. 프리팹이 아닌 물체에는 적지 못한다.
+//==============================================================================
+#[test]
+fn unreadable_sections_are_skipped_until_repaired() {
+	let gl = create_context();
+	let framebuffer = create_target(&gl, SIZE);
+	let (mut document, files) = read_streaming_files();
+	document["objects"][1]["prefab"] = json!("broken.scene3d.json");
+	let east_bytes = files["east.scene3d.json"].clone();
+	let scene = Scene3D::create_from_files(&gl, &document.to_string(), move |path| files.get(path).cloned().ok_or_else(|| format!("missing file {}", path))).expect("씬");
+	stream_to(&gl, framebuffer, &scene, 100.0);
+	assert_eq!(read_streamed_in(&scene), [false, false]);
+	scene.reload_prefab(&gl, "broken.scene3d.json", Some(&east_bytes)).expect("고친 파일");
+	stream_to(&gl, framebuffer, &scene, 100.0);
+	assert_eq!(read_streamed_in(&scene), [false, true]);
+	let error_message = scene.add_object(&gl, json!({ "name": "wrong", "mesh": { "type": "box" }, "streaming": { "loadDistance": 1 } })).err().expect("오류");
+	assert_eq!(crate::SceneError3D::find(&error_message).map(|error| error.code), Some(String::from("streamingWithoutPrefab")));
+	scene.destroy(&gl);
+}
+
+//==============================================================================
+/// 받는 씬은 가까운 구역의 파일만 처음에 부탁하고, 다가가면 나머지를 부탁한다.
+//==============================================================================
+#[test]
+fn streamed_files_are_requested_when_near() {
+	let gl = create_context();
+	let framebuffer = create_target(&gl, SIZE);
+	let (document, files) = read_streaming_files();
+	let (scene, request_table) = create_fetched_scene(&gl, &document.to_string());
+	let finish = || {
+		let mut path_list: Vec<String> = Vec::new();
+		for (path, load_handle) in std::mem::take(&mut *request_table.borrow_mut()) {
+			load_handle.finish(Ok(files[&path].clone()));
+			path_list.push(path);
+		}
+		path_list
+	};
+	let mut requested_list = Vec::new();
+	for _ in 0..6 {
+		requested_list.extend(finish());
+		scene.update(0.016);
+		draw_scene(&gl, framebuffer, &scene);
+	}
+	requested_list.sort();
+	assert_eq!(requested_list, ["fox.glb", "red.png", "west.scene3d.json"]);
+	assert!(scene.is_ready() && scene.is_streamed());
+	scene.set_streaming_origins(Some(&[Vector3::create(100.0, 0.0, 0.0)]));
+	requested_list.clear();
+	for _ in 0..12 {
+		scene.update(0.016);
+		draw_scene(&gl, framebuffer, &scene);
+		requested_list.extend(finish());
+	}
+	requested_list.sort();
+	assert_eq!(requested_list, ["east.scene3d.json", "fox.glb", "green.png"]);
+	assert_eq!(read_streamed_in(&scene), [false, true]);
+	scene.destroy(&gl);
 }
 
 //==============================================================================

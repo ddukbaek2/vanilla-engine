@@ -372,11 +372,15 @@ const NAVIGATION_TABLE: SceneTable = &[
 ];
 /// 구역 값의 수. (NAVIGATION3D_MAXIMUM_AREAS 와 같다, 이 층은 길 찾기를 모른다)
 const NAVIGATION_AREA_COUNT: usize = 64;
+/// 나눠 읽기. (프리팹을 놓은 물체를 가까울 때만 읽는 거리와 구역 상자, 상자는 물체의 좌표이고 적지 않으면 물체의 자리)
+const STREAMING_TABLE: SceneTable = &[
+	("loadDistance", Number), ("unloadDistance", Number), ("center", Vector(3)), ("size", Vector(3)),
+];
 /// 값의 범위까지 살피는 도형. (맵용 도형)
 const MAP_MESH_TYPE_LIST: [&str; 5] = ["wedge", "prism", "pyramid", "stairs", "doorway"];
 /// 물체.
 const OBJECT_TABLE: SceneTable = &[
-	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("terrain", Table(TERRAIN_TABLE)), ("foliage", Table(FOLIAGE_TABLE)), ("model", File), ("isMtoonFollowed", Boolean), ("mesh", Table(MESH_TABLE)),
+	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("streaming", Table(STREAMING_TABLE)), ("terrain", Table(TERRAIN_TABLE)), ("foliage", Table(FOLIAGE_TABLE)), ("model", File), ("isMtoonFollowed", Boolean), ("mesh", Table(MESH_TABLE)),
 	("fit", Table(&[("size", Number), ("axis", Choice(&["largest", "height"]))])), ("material", Text), ("drawableMaterials", List(&Table(&[("drawable", Drawable), ("material", Text), ("isVisible", Boolean)]))),
 	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean), ("isLoop", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
 	("light", Table(OBJECT_LIGHT_TABLE)),
@@ -651,6 +655,7 @@ pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), Strin
 			return Err(create_scene_error("excludedWithPrefab", format!("Scene3D: {} 에 prefab 과 {} 이(가) 같이 있다. 프리팹을 놓은 물체에는 자리와 보임, tag, userData 만 적는다.", path, excluded_name), &[excluded_name], &[path]));
 		}
 	}
+	check_scene_streaming(object, path)?;
 	if let Some(terrain) = object.get("terrain").filter(|terrain| terrain.is_object()) {
 		check_scene_terrain(object, terrain, path)?;
 	}
@@ -659,6 +664,25 @@ pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), Strin
 	}
 	check_scene_collider(object, path)?;
 	check_scene_object_navigation(object, path)
+}
+
+//==============================================================================
+/// 나눠 읽기 칸 살피기. (프리팹을 놓은 물체에만, 내려놓는 거리는 읽는 거리보다 짧을 수 없다)
+//==============================================================================
+fn check_scene_streaming(object: &Value, path: &str) -> Result<(), String> {
+	let Some(streaming) = object.get("streaming").filter(|streaming| streaming.is_object()) else {
+		return Ok(());
+	};
+	let streaming_path = format!("{}.streaming", path);
+	if !object.get("prefab").is_some_and(Value::is_string) {
+		return Err(create_scene_error("streamingWithoutPrefab", format!("Scene3D: {} 은(는) prefab 이 있는 물체에만 적는다.", streaming_path), &[], &[&streaming_path]));
+	}
+	let Some(load_distance) = streaming.get("loadDistance").and_then(Value::as_f64) else {
+		return Err(create_invalid_error(&format!("{}.loadDistance", streaming_path), SceneExpectation::Minimum(0.0)));
+	};
+	check_range(streaming, "loadDistance", &streaming_path, &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
+	check_range(streaming, "unloadDistance", &streaming_path, &|value| value >= load_distance, SceneExpectation::Minimum(load_distance))?;
+	check_size(streaming, &streaming_path)
 }
 
 //==============================================================================
