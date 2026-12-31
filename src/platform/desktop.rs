@@ -33,7 +33,7 @@
 //! - 캔버스 비 상한(EngineConfiguration.max_canvas_aspect_ratio): 창이 그보다 길쭉하면 캔버스(그리는 영역)를 원본처럼 줄여 창 가운데에 두고 나머지는 검다.
 //!   하한(min_canvas_aspect_ratio)도 같은 길로, 창이 그보다 세로로 길면 세로를 줄인다. (platform::fit_canvas_aspect_ratio)
 //! - 창 방식(Engine::set_window_mode): 전체 화면은 경계 없는 전체 화면(winit Fullscreen::Borderless), 운영체제가 바꾼 것은 창 크기가 바뀔 때 읽어 알린다. 배타 전체 화면(Engine::set_exclusive_fullscreen)은 윈도우와 X11 은 winit Fullscreen::Exclusive 이고 다른 창으로 넘어가면 모니터를 돌려놓고 접어 둔다.
-//!   맥은 모니터를 잡지 않고 해상도만 바꾼다. (desktop/macexclusivefullscreen.rs) 웨이랜드는 프로그램이 모니터의 해상도를 바꿀 수 없어, 고른 해상도로 그린 화면을 전체 화면 창에 비를 지켜 채운다. (SDL 과 같은 길)
+//!   맥은 모니터를 잡지 않고 해상도만 바꾼다. (desktop/macexclusivefullscreen.rs, 다른 프로그램이 해상도를 되돌리면 웨이랜드의 길로 간다) 웨이랜드는 프로그램이 모니터의 해상도를 바꿀 수 없어, 고른 해상도로 그린 화면을 전체 화면 창에 비를 지켜 채운다. (SDL 과 같은 길)
 //!   입력 좌표에서 캔버스의 왼쪽 위를 빼고, read_canvas_client_position 이 그 자리를 돌려준다.
 //! - 페이지 주소의 쿼리 값(read_page_query_value)은 환경 변수 VANILLA_ 뒤에 이름을 대문자 뱀꼴로 붙인 것으로 읽는다. (safeArea → VANILLA_SAFE_AREA)
 //! - 찍기 모드(VANILLA_CAPTURE_PATH)는 창을 숨기고 돈다. 숨긴 창은 다시 그리기 요청과 수직 동기가 없어 about_to_wait 에서 프레임을 바로 돌고 주사율로 빠르기를 맞춘다.

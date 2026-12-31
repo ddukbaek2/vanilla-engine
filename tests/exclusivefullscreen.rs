@@ -5,7 +5,7 @@
 //! - CI 는 platforms 워크플로(.github/workflows/platforms.yml)의 '창 방식' 작업이 윈도우와 리눅스(X11 은 dummy 드라이버, 웨이랜드는 weston)에서 돌린다.
 //! - 보는 것: 들어가면 모니터와 창이 고른 해상도가 되는지, 나오면 둘 다 처음으로 돌아오는지, 페이지 이벤트가 한 번씩 오는지, 도는 도중에 끝나도 모니터가 돌아오는지,
 //!   다른 창으로 넘어가면 모니터를 돌려놓았다가 돌아오면 다시 들어가는지. (웨이랜드는 모니터를 바꾸지 않아 넘어갈 때 할 일이 없다)
-//! - 웨이랜드는 고른 해상도로 그려 전체 화면 창에 채운다. 그래서 창은 모니터의 크기이고 엔진의 화면이 고른 해상도다.
+//! - 웨이랜드는 고른 해상도로 그려 전체 화면 창에 채운다. 그래서 창은 모니터의 크기이고 엔진의 화면이 고른 해상도다. 맥에서 다른 프로그램이 해상도를 되돌렸을 때(원격 접속의 가상 화면)도 그렇다.
 //==============================================================================
 
 #[cfg(all(not(target_arch = "wasm32"), not(vanilla_external_platform)))]
@@ -36,6 +36,8 @@ mod checks {
 	struct Shared {
 		/// 처음 모니터 크기.
 		monitor_size: (u32, u32),
+		/// 처음 화면 배율.
+		scale_factor: f64,
 		/// 처음 창 크기.
 		window_size: (u32, u32),
 		/// 처음 창 자리. (웨이랜드는 알려 주지 않아 None)
@@ -80,6 +82,13 @@ mod checks {
 	}
 
 	//==============================================================================
+	/// 고른 해상도를 흉내 내는지. (웨이랜드는 늘, 맥은 다른 프로그램이 해상도를 되돌렸을 때. 창은 모니터의 원래 크기다)
+	//==============================================================================
+	fn is_emulated(engine: &Engine, shared: &Shared) -> bool {
+		is_wayland(engine) || (cfg!(target_os = "macos") && read_window_size(engine) == shared.monitor_size && engine.read_monitor_size() != Some(shared.monitor_size))
+	}
+
+	//==============================================================================
 	/// 엔진의 화면 크기. (그리는 픽셀)
 	//==============================================================================
 	fn read_screen_size(engine: &Engine) -> (u32, u32) {
@@ -95,11 +104,11 @@ mod checks {
 	}
 
 	//==============================================================================
-	/// 모니터와 창이 준 해상도인지. (엔진의 화면도, 웨이랜드의 창은 모니터의 원래 크기)
+	/// 모니터와 창이 준 해상도인지. (엔진의 화면도, 흉내 내는 창은 모니터의 원래 크기)
 	//==============================================================================
 	fn is_exclusive_at(engine: &Engine, shared: &Shared, monitor_mode: MonitorMode) -> bool {
 		let wanted_size = (monitor_mode.width, monitor_mode.height);
-		engine.get_window_mode() == WindowMode::ExclusiveFullscreen && engine.read_monitor_size() == Some(wanted_size) && read_screen_size(engine) == wanted_size && read_window_size(engine) == if is_wayland(engine) { shared.monitor_size } else { wanted_size }
+		engine.get_window_mode() == WindowMode::ExclusiveFullscreen && engine.read_monitor_size() == Some(wanted_size) && read_screen_size(engine) == wanted_size && read_window_size(engine) == if is_emulated(engine, shared) { shared.monitor_size } else { wanted_size }
 	}
 
 	//==============================================================================
@@ -130,7 +139,7 @@ mod checks {
 			is_done: |engine, shared| {
 				let is_restored = engine.get_window_mode() == WindowMode::ExclusiveFullscreen && engine.read_monitor_size() == Some(shared.monitor_size);
 				// 맥은 창을 접지 않는다. 앱을 바꿔 돌아와도 접은 창은 펴지지 않기 때문이다.
-				is_wayland(engine) || (is_restored && (cfg!(target_os = "macos") || engine.get_canvas().expect("창").is_minimized() == Some(true)))
+				is_emulated(engine, shared) || (is_restored && (cfg!(target_os = "macos") || engine.get_canvas().expect("창").is_minimized() == Some(true)))
 			},
 		},
 		Step { name: "돌아옴", start: |engine, _| focus::give_back(engine), is_done: is_exclusive },
@@ -157,7 +166,7 @@ mod checks {
 		Step {
 			name: "지금 해상도로 배타",
 			start: |engine, _| engine.set_window_mode(WindowMode::ExclusiveFullscreen),
-			is_done: |engine, shared| engine.get_window_mode() == WindowMode::ExclusiveFullscreen && read_window_size(engine) == shared.monitor_size,
+			is_done: |engine, shared| engine.get_window_mode() == WindowMode::ExclusiveFullscreen && read_window_size(engine) == shared.monitor_size && read_screen_size(engine) == shared.monitor_size && engine.get_canvas().expect("창").scale_factor() == shared.scale_factor,
 		},
 		Step { name: "다시 창", start: |engine, _| engine.set_window_mode(WindowMode::Windowed), is_done: is_windowed },
 		Step { name: "끝내기 앞의 배타", start: |engine, shared| assert!(engine.set_exclusive_fullscreen(Some(shared.monitor_mode))), is_done: is_exclusive },
@@ -236,7 +245,7 @@ mod checks {
 		let monitor_mode = smaller_mode_list.next().expect("지금과 다른 해상도");
 		// 다른 크기가 하나뿐인 모니터에서는 처음의 해상도로 바꾼다.
 		let next_monitor_mode = smaller_mode_list.find(|mode| (mode.width, mode.height) != (monitor_mode.width, monitor_mode.height)).unwrap_or(MonitorMode { width: monitor_size.0, height: monitor_size.1, refresh_rate: 0.0 });
-		Shared { monitor_size, window_size: read_window_size(engine), window_position: read_window_position(engine), monitor_mode, next_monitor_mode, event_list: event_list.clone() }
+		Shared { monitor_size, scale_factor: engine.get_canvas().expect("창").scale_factor(), window_size: read_window_size(engine), window_position: read_window_position(engine), monitor_mode, next_monitor_mode, event_list: event_list.clone() }
 	}
 
 	/// 다른 앱으로 넘어갔다 돌아오기. (맥)
