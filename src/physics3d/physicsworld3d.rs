@@ -1500,7 +1500,7 @@ impl PhysicsWorld3D {
 	//==============================================================================
 	/// 이음매의 틀을 두 몸의 지금 자리로 셈하기. (종류와 셈 자리, 없으면 None)
 	//==============================================================================
-	fn measure_joint_internal(&self, joint_id: JointId3D) -> Option<(JointType3D, [f64; 36])> {
+	fn measure_joint_internal(&self, joint_id: JointId3D) -> Option<(JointType3D, [f64; 37])> {
 		let mut data = self.get_joint(joint_id)?.clone();
 		let body_a = self.body_list[data.body_index_a].as_ref().expect("몸");
 		let body_b = self.body_list[data.body_index_b].as_ref().expect("몸");

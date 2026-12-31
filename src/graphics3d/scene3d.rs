@@ -904,6 +904,15 @@ fn list_near_prefabs(data: &Map<String, Value>, object_list: &[&Value]) -> Vec<S
 }
 
 //==============================================================================
+/// 나눠 읽는 물체의 구역 상자. (월드)
+//==============================================================================
+fn read_streaming_bounds(streaming: &Value, world_matrix: &Matrix4) -> SceneBounds3D {
+	let center: [f64; 3] = read_vector(streaming, "center").unwrap_or([0.0; 3]);
+	let size: [f64; 3] = read_vector(streaming, "size").unwrap_or([0.0; 3]);
+	SceneBounds3D { minimum: std::array::from_fn(|axis| center[axis] - size[axis] * 0.5), maximum: std::array::from_fn(|axis| center[axis] + size[axis] * 0.5) }.transform(world_matrix)
+}
+
+//==============================================================================
 /// 구역의 상자까지의 거리. (자리가 여럿이면 가까운 것, 안이면 0)
 ///
 /// # 인자
@@ -912,9 +921,7 @@ fn list_near_prefabs(data: &Map<String, Value>, object_list: &[&Value]) -> Vec<S
 /// - `origin_list`: 재는 자리들.
 //==============================================================================
 fn read_streaming_distance(streaming: &Value, world_matrix: &Matrix4, origin_list: &[[f64; 3]]) -> f64 {
-	let center: [f64; 3] = read_vector(streaming, "center").unwrap_or([0.0; 3]);
-	let size: [f64; 3] = read_vector(streaming, "size").unwrap_or([0.0; 3]);
-	let bounds = SceneBounds3D { minimum: std::array::from_fn(|axis| center[axis] - size[axis] * 0.5), maximum: std::array::from_fn(|axis| center[axis] + size[axis] * 0.5) }.transform(world_matrix);
+	let bounds = read_streaming_bounds(streaming, world_matrix);
 	origin_list.iter().map(|position| {
 		let offset: [f64; 3] = std::array::from_fn(|axis| (bounds.minimum[axis] - position[axis]).max(0.0).max(position[axis] - bounds.maximum[axis]));
 		hypot_list(&offset)
@@ -2085,9 +2092,43 @@ impl SceneState {
 		}
 		if let Some(settings) = self.read_active_camera().cloned() {
 			let aspect_ratio = self.camera.borrow().get_aspect_ratio();
-			self.apply_camera(&settings, aspect_ratio);
+			self.apply_camera(&settings, aspect_ratio, true);
 		}
 		vec![self.camera.borrow().get_eye_position().to_array()]
+	}
+
+	//==============================================================================
+	/// 나눠 읽기의 거리를 잴 때 카메라를 맞출 상자. (구역은 안쪽 대신 구역 상자로 센다. 안쪽으로 세면 읽을 때마다 카메라가 물러나 읽기와 내려놓기가 되풀이된다)
+	///
+	/// # 인자
+	/// - `target_id`: 맞출 물체의 번호. (장면 전체면 None)
+	//==============================================================================
+	fn read_streaming_fit_bounds(&self, target_id: Option<u64>) -> Option<SceneBounds3D> {
+		if let Some(target_id) = target_id {
+			let record = self.find_record(target_id)?;
+			let zone_record = record.root_id.and_then(|root_id| self.find_record(root_id)).unwrap_or(record);
+			return match read_given(&zone_record.data, "streaming") {
+				Some(streaming) => Some(read_streaming_bounds(streaming, &zone_record.world_matrix)),
+				None => record.world_motion_bounds,
+			};
+		}
+		let mut bounds = None;
+		let mut is_zone_part = false;
+		// 프리팹 안의 물체는 놓은 물체 바로 뒤에 선다.
+		for record in &self.record_list {
+			if record.root_id.is_none() {
+				let streaming = read_given(&record.data, "streaming");
+				is_zone_part = streaming.is_some();
+				if let Some(streaming) = streaming {
+					bounds = unite_bounds(bounds, Some(read_streaming_bounds(streaming, &record.world_matrix)));
+					continue;
+				}
+			}
+			if record.is_shown && record.part_count == 0 && !is_zone_part {
+				bounds = unite_bounds(bounds, record.world_motion_bounds);
+			}
+		}
+		bounds
 	}
 
 	//==============================================================================
@@ -2148,7 +2189,8 @@ impl SceneState {
 			let is_loaded = !record.prefab_key.is_empty();
 			if distance > unload_distance {
 				record.is_streaming_failed = false;
-				if is_loaded {
+				// 프리팹을 잊은 뒤라 열쇠가 비었어도 안쪽이 남아 있으면 비운다.
+				if is_loaded || record.part_count > 0 {
 					change_list.push((record.id, true, -1.0));
 				}
 			}
@@ -2181,7 +2223,7 @@ impl SceneState {
 	fn run_streaming(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, record_id: u64, is_streamed_out: bool, pending: &mut Option<(SceneExpansion, usize)>) -> Result<bool, String> {
 		let start_time = Instant::now();
 		// 그 사이 빼거나 고친 물체면 할 일이 달라졌다.
-		let record = self.find_record(record_id).filter(|record| read_given(&record.data, "streaming").is_some() && record.prefab_key.is_empty() != is_streamed_out);
+		let record = self.find_record(record_id).filter(|record| read_given(&record.data, "streaming").is_some() && if is_streamed_out { !record.prefab_key.is_empty() || record.part_count > 0 } else { record.prefab_key.is_empty() });
 		let root = record.map(|record| (record.data.clone(), String::from(record.get_name())));
 		let prefab_key = root.as_ref().map_or(String::new(), |(data, _)| create_prefab_key(data));
 		if let Some((expansion, _)) = pending.take_if(|(expansion, _)| expansion.prefab_key != prefab_key) {
@@ -2327,6 +2369,7 @@ impl SceneState {
 					record.is_streaming_failed = true;
 					record.is_streamed_out = Some(true);
 				}
+				self.release_unused_prefabs();
 			}
 			SceneTaskKind::Section { section, previous, next } => {
 				if is_same_scene_value(self.data.get(section.get_name()), next.as_ref()) {
@@ -4013,7 +4056,8 @@ impl SceneState {
 		let data = record.data.clone();
 		// 안쪽의 프리팹은 놓은 물체가 한꺼번에 펼친다.
 		let prefab_key = if record.root_id.is_none() && !is_streamed_out { create_prefab_key(&data) } else { String::new() };
-		let is_expanded = prefab_key == record.prefab_key;
+		// 프리팹을 잊은 뒤라 열쇠가 비었어도 안쪽이 남아 있으면 비운다.
+		let is_expanded = prefab_key == record.prefab_key && !(prefab_key.is_empty() && record.part_count > 0);
 		let expansion = if is_expanded {
 			None
 		}
@@ -4511,8 +4555,9 @@ impl SceneState {
 	/// # 인자
 	/// - `settings`: 카메라의 값. (없으면 Null)
 	/// - `aspect_ratio`: 화면의 너비 / 높이.
+	/// - `is_streaming`: 나눠 읽기의 거리를 잴 상자에 맞출지.
 	//==============================================================================
-	fn apply_camera(&mut self, settings: &Value, aspect_ratio: f64) {
+	fn apply_camera(&mut self, settings: &Value, aspect_ratio: f64, is_streaming: bool) {
 		let defaults = Camera3D::new();
 		let read_position = |name: &str, default_value: Vector3| read_vector(settings, name).unwrap_or([default_value.x, default_value.y, default_value.z]);
 		let mut eye_position = read_position("eyePosition", defaults.get_eye_position());
@@ -4531,6 +4576,8 @@ impl SceneState {
 			self.refresh_layout();
 			// 클립이 도는 동안 뻗는 자리까지 든다.
 			fit_bounds = match read_text(fit_settings, "object") {
+				Some(object_name) if is_streaming => self.find_record_index(object_name).and_then(|record_index| self.read_streaming_fit_bounds(Some(self.record_list[record_index].id))),
+				None if is_streaming => self.read_streaming_fit_bounds(None),
 				Some(object_name) => self.find_record_index(object_name).and_then(|record_index| self.record_list[record_index].world_motion_bounds),
 				None => self.scene_bounds,
 			};
@@ -4778,7 +4825,7 @@ impl SceneState {
 		self.apply_object_lights(renderer);
 		let camera_settings = self.read_active_camera().cloned().unwrap_or(Value::Null);
 		let result = self.refresh_post_process(gl, width, height).and_then(|_| self.refresh_screen_outline(gl)).and_then(|_| {
-			self.apply_camera(&camera_settings, width as f64 / height as f64);
+			self.apply_camera(&camera_settings, width as f64 / height as f64, false);
 			self.refresh_shadow_map(gl, renderer)
 		}).and_then(|_| self.refresh_shadow_atlas(gl, renderer));
 		// 흐르는 텍스처를 움직이고 고친 빛을 따라간다.
@@ -6662,7 +6709,7 @@ impl Scene3D {
 		settings.shift_remove("farDistance");
 		settings.insert(String::from("fit"), serde_json::json!({ "object": object_name, "margin": margin }));
 		let aspect_ratio = state.camera.borrow().get_aspect_ratio();
-		state.apply_camera(&Value::Object(settings), aspect_ratio);
+		state.apply_camera(&Value::Object(settings), aspect_ratio, false);
 		let camera = state.camera.borrow().clone();
 		let active_settings = state.read_active_camera().cloned().unwrap_or(Value::Null);
 		let inverse_matrix = state.read_attached_matrix(&active_settings).map(|matrix| Matrix4::create_inverse(&matrix));
@@ -7393,5 +7440,22 @@ impl std::fmt::Debug for Scene3D {
 	//==============================================================================
 	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		formatter.debug_struct("Scene3D").field("name", &self.get_name()).field("objects", &self.get_object_name_list()).finish()
+	}
+}
+
+#[cfg(test)]
+impl Scene3D {
+	//==============================================================================
+	/// 프리팹을 잊은 채로 두기. (다시 읽기가 끝나기 앞의 모습, 시험만 쓴다)
+	//==============================================================================
+	pub(crate) fn forget_prefab_for_test(&self, file: &str) {
+		self.state.borrow_mut().forget_prefab(file);
+	}
+
+	//==============================================================================
+	/// 쥐고 있는 프리팹 문서의 수. (시험만 쓴다)
+	//==============================================================================
+	pub(crate) fn get_prefab_count_for_test(&self) -> usize {
+		self.state.borrow().prefab_table.len()
 	}
 }

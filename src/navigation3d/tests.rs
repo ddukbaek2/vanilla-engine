@@ -1558,6 +1558,41 @@ fn crowdyieldrebuild() {
 }
 
 //==============================================================================
+/// 새 목표의 길을 기다리는 에이전트는 비킬 상대가 되지 않아 목표를 잃지 않는다.
+//==============================================================================
+#[test]
+fn crowdyieldwaiting() {
+	let mut source = NavigationMeshSource3D::new();
+	add_plain(&mut source, Box3D::make_box(8.0, 0.5, 0.6), vector(0.0, -0.5, 0.0));
+	add_plain(&mut source, Box3D::make_box(2.0, 0.5, 3.0), vector(9.0, -0.5, 0.0));
+	add_plain(&mut source, Box3D::make_box(10.0, 0.5, 10.0), vector(0.0, -0.5, 40.0));
+	let mesh = NavigationMesh3D::build(&NavigationMeshSettings3D::new(), &source);
+	let goal = vector(9.0, 0.0, -1.5);
+	for when in 50..58 {
+		let mut crowd = NavigationCrowd3D::new();
+		let guard_id = add_walker(&mut crowd, vector(-3.0, 0.0, 0.0), Some(vector(1.0, 0.0, 0.0)), 50, true);
+		// 다른 방에서 걸음마다 목표를 바꿔 길 찾기 차례를 채우는 무리.
+		let chaser_id_list: Vec<u32> = (0..40).map(|index| add_walker(&mut crowd, vector(f64::from(index % 10) * 2.0 - 9.0, 0.0, 32.0 + f64::from(index / 10) * 4.0), None, 50, false)).collect();
+		for _ in 0..240 {
+			crowd.update(&mesh, STEP);
+		}
+		add_walker(&mut crowd, vector(-0.5, 0.0, 0.0), Some(vector(9.0, 0.0, 1.5)), 50, false);
+		for step in 0..900 {
+			let angle = f64::from(step) / 100.0;
+			for &chaser_id in &chaser_id_list {
+				crowd.get_agent_mut(chaser_id).expect("에이전트").set_target(vector(9.0 * angle.cos(), 0.0, 40.0 + 9.0 * angle.sin()));
+			}
+			if step == when {
+				crowd.get_agent_mut(guard_id).expect("에이전트").set_target(goal);
+			}
+			crowd.update(&mesh, STEP);
+		}
+		let position = crowd.get_agent(guard_id).expect("에이전트").get_position();
+		assert!(position.distance(goal) < 1.0, "새 목표에 감 ({when}) {position:?}");
+	}
+}
+
+//==============================================================================
 /// 비싼 구역은 곧게 보여도 돌아간다.
 //==============================================================================
 #[test]

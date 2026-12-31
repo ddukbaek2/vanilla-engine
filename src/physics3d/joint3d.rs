@@ -5,7 +5,7 @@
 //!   정의의 set_world_frame 이 월드의 닻과 축에서 두 틀을 셈해 준다.
 //! - 풀이는 하위 걸음마다 지금 자리에서 축을 다시 셈하는 부드러운 구속이다. 닻은 세 방향을 함께, 나머지는 한 줄씩 푼다. (Erin Catto, GDC 2011 Soft Constraints)
 //==============================================================================
-use super::body3d::Body3D;
+use super::body3d::{Body3D, MotionLock3D};
 use super::physicsid3d::{BodyId3D, JointId3D};
 use super::physicsmath3d::{choose_number, choose_usable_number, invert_symmetric, is_usable_number, write_rotation_matrix, PhysicsMath3D};
 use super::physicsworld3d::PhysicsWorld3D;
@@ -24,13 +24,14 @@ pub(crate) const JOINT_MODE_WARM_START: u8 = 0;
 pub(crate) const JOINT_MODE_SOLVE: u8 = 1;
 /// 이완.
 pub(crate) const JOINT_MODE_RELAX: u8 = 2;
-/// 셈 자리의 칸. (A 의 팔 3, A 의 세 축 9, B 의 팔 3, B 의 세 축 9, 두 닻 사이 3, 풀 줄 9)
+/// 셈 자리의 칸. (A 의 팔 3, A 의 세 축 9, B 의 팔 3, B 의 세 축 9, 두 닻 사이 3, 풀 줄 9, 줄의 유효 역질량에 더할 몫 1)
 const WORK_ARM_A: usize = 0;
 const WORK_AXIS_A: usize = 3;
 const WORK_ARM_B: usize = 12;
 const WORK_AXIS_B: usize = 15;
 const WORK_SEPARATION: usize = 24;
 const WORK_ROW: usize = 27;
+const WORK_ROW_LOCK: usize = 36;
 /// 마우스 이음매가 도는 것을 누그러뜨리는 진동수와 감쇠비. (목표 돌림 없이 속도만 줄인다)
 const MOUSE_ANGULAR_HERTZ: f64 = 0.5;
 const MOUSE_ANGULAR_DAMPING_RATIO: f64 = 0.1;
@@ -1090,8 +1091,12 @@ pub struct Joint3D {
 	pub(crate) solver_offset_b: usize,
 	/// 걸음 처음의 틀. (work 의 앞 27 칸과 같은 꼴, 끝 셋은 질량 중심 사이)
 	pub(crate) frame: [f64; 27],
-	pub(crate) work: [f64; 36],
+	pub(crate) work: [f64; 37],
 	pub(crate) mass: [f64; 6],
+	/// 두 몸이 모두 밀리지 않는 축에만, 잠기지 않았을 때의 역질량. (아니면 0)
+	pub(crate) locked_inverse_mass: [f64; 3],
+	/// 두 몸이 모두 돌지 않는 축에만, 잠기지 않았을 때의 역관성. (아니면 0)
+	pub(crate) locked_inverse_inertia: [f64; 3],
 	pub(crate) inverse_mass: [f64; 6],
 	pub(crate) spring_softness: Softness,
 	pub(crate) linear_softness: Softness,
@@ -1164,8 +1169,10 @@ impl Joint3D {
 			solver_offset_a: 0,
 			solver_offset_b: 0,
 			frame: [0.0; 27],
-			work: [0.0; 36],
+			work: [0.0; 37],
 			mass: [0.0; 6],
+			locked_inverse_mass: [0.0; 3],
+			locked_inverse_inertia: [0.0; 3],
 			inverse_mass: [0.0; 6],
 			spring_softness: Softness::new(),
 			linear_softness: Softness::new(),
@@ -1680,6 +1687,9 @@ impl Joint3D {
 pub(crate) fn prepare_joint(joint: &mut Joint3D, body_a: &Body3D, body_b: &Body3D, context: &StepContext3D) {
 	joint.solver_offset_a = body_a.solver_index.wrapping_add(1) * BODY_STRIDE;
 	joint.solver_offset_b = body_b.solver_index.wrapping_add(1) * BODY_STRIDE;
+	// 축이 잠긴 몸은 그 축으로 밀리지 않아 닻의 팔만 유효 질량에 남고, 팔이 짧아지면 충격이 끝없이 커진다. 잠긴 축에 몸의 질량을 더해 막는다.
+	joint.locked_inverse_mass = [MotionLock3D::POSITION_X, MotionLock3D::POSITION_Y, MotionLock3D::POSITION_Z].map(|motion_lock| compute_locked_inverse_mass(joint, body_a, body_b, motion_lock));
+	joint.locked_inverse_inertia = [MotionLock3D::ROTATION_X, MotionLock3D::ROTATION_Y, MotionLock3D::ROTATION_Z].map(|motion_lock| compute_locked_inverse_inertia(joint, body_a, body_b, motion_lock));
 	write_joint_frame(&mut joint.frame, 0, joint.local_anchor_ax, joint.local_anchor_ay, joint.local_anchor_az, joint.local_rotation_ax, joint.local_rotation_ay, joint.local_rotation_az, joint.local_rotation_aw, body_a);
 	write_joint_frame(&mut joint.frame, 12, joint.local_anchor_bx, joint.local_anchor_by, joint.local_anchor_bz, joint.local_rotation_bx, joint.local_rotation_by, joint.local_rotation_bz, joint.local_rotation_bw, body_b);
 	joint.frame[24] = body_b.center_x - body_a.center_x;
@@ -1716,6 +1726,46 @@ pub(crate) fn prepare_joint(joint: &mut Joint3D, body_a: &Body3D, body_b: &Body3
 		clear_impulses(joint, 3, is_mouse || (joint.angular_hertz > 0.0 && joint.max_spring_torque > 0.0));
 		clear_impulses(joint, 6, joint.max_motor_force > 0.0);
 		clear_impulses(joint, 9, joint.max_motor_torque > 0.0);
+	}
+}
+
+//==============================================================================
+/// 두 몸이 모두 밀리지 않는 축의 역질량. (잠기지 않았을 때의 값, 하나라도 밀리면 0)
+//==============================================================================
+fn compute_locked_inverse_mass(joint: &Joint3D, body_a: &Body3D, body_b: &Body3D, motion_lock: u32) -> f64 {
+	let inverse_mass_a = if joint.joint_type == JointType3D::Mouse {
+		0.0
+	}
+	else {
+		body_a.inverse_mass
+	};
+	let inverse_mass_b = body_b.inverse_mass;
+	let is_movable = (inverse_mass_a > 0.0 && (body_a.motion_locks & motion_lock) == 0) || (inverse_mass_b > 0.0 && (body_b.motion_locks & motion_lock) == 0);
+	if is_movable {
+		0.0
+	}
+	else {
+		inverse_mass_a + inverse_mass_b
+	}
+}
+
+//==============================================================================
+/// 두 몸이 모두 돌지 않는 축의 역관성. (잠기지 않았을 때 세 축의 평균, 하나라도 돌면 0)
+//==============================================================================
+fn compute_locked_inverse_inertia(joint: &Joint3D, body_a: &Body3D, body_b: &Body3D, motion_lock: u32) -> f64 {
+	let inverse_inertia_a = if joint.joint_type == JointType3D::Mouse {
+		0.0
+	}
+	else {
+		(body_a.local_inverse_inertia[0] + body_a.local_inverse_inertia[1] + body_a.local_inverse_inertia[2]) / 3.0
+	};
+	let inverse_inertia_b = (body_b.local_inverse_inertia[0] + body_b.local_inverse_inertia[1] + body_b.local_inverse_inertia[2]) / 3.0;
+	let is_movable = (inverse_inertia_a > 0.0 && (body_a.motion_locks & motion_lock) == 0) || (inverse_inertia_b > 0.0 && (body_b.motion_locks & motion_lock) == 0);
+	if is_movable {
+		0.0
+	}
+	else {
+		inverse_inertia_a + inverse_inertia_b
 	}
 }
 
@@ -1789,12 +1839,15 @@ fn write_linear_row(work: &mut [f64], axis_x: f64, axis_y: f64, axis_z: f64) {
 	work[WORK_ROW + 6] = work[WORK_ARM_B + 1] * axis_z - work[WORK_ARM_B + 2] * axis_y;
 	work[WORK_ROW + 7] = work[WORK_ARM_B + 2] * axis_x - work[WORK_ARM_B] * axis_z;
 	work[WORK_ROW + 8] = work[WORK_ARM_B] * axis_y - work[WORK_ARM_B + 1] * axis_x;
+	work[WORK_ROW_LOCK] = 0.0;
 }
 
 //==============================================================================
 /// 도는 줄 쓰기. (축을 두고 B 가 A 에 대해 도는 속도)
 //==============================================================================
-fn write_angular_row(work: &mut [f64], axis_x: f64, axis_y: f64, axis_z: f64) {
+fn write_angular_row(joint: &mut Joint3D, axis_x: f64, axis_y: f64, axis_z: f64) {
+	let locked = joint.locked_inverse_inertia;
+	let work = &mut joint.work;
 	work[WORK_ROW] = 0.0;
 	work[WORK_ROW + 1] = 0.0;
 	work[WORK_ROW + 2] = 0.0;
@@ -1804,6 +1857,7 @@ fn write_angular_row(work: &mut [f64], axis_x: f64, axis_y: f64, axis_z: f64) {
 	work[WORK_ROW + 6] = axis_x;
 	work[WORK_ROW + 7] = axis_y;
 	work[WORK_ROW + 8] = axis_z;
+	work[WORK_ROW_LOCK] = locked[0] * axis_x * axis_x + locked[1] * axis_y * axis_y + locked[2] * axis_z * axis_z;
 }
 
 //==============================================================================
@@ -1837,10 +1891,12 @@ fn solve_row(joint: &mut Joint3D, bodies: &mut [f64], mode: u8, slot: usize, bia
 		if !(inverse_mass > 0.0) {
 			return;
 		}
+		let locked = joint.locked_inverse_mass;
+		let locked_inverse_mass = locked[0] * linear_x * linear_x + locked[1] * linear_y * linear_y + locked[2] * linear_z * linear_z + joint.work[WORK_ROW_LOCK];
 		let velocity = (bodies[offset_b] - bodies[offset_a]) * linear_x + (bodies[offset_b + 1] - bodies[offset_a + 1]) * linear_y + (bodies[offset_b + 2] - bodies[offset_a + 2]) * linear_z
 			+ (bodies[offset_b + 3] * angular_bx + bodies[offset_b + 4] * angular_by + bodies[offset_b + 5] * angular_bz) - (bodies[offset_a + 3] * angular_ax + bodies[offset_a + 4] * angular_ay + bodies[offset_a + 5] * angular_az);
 		let old_impulse = joint.impulses[slot];
-		let new_impulse = js_max(lower_impulse, js_min(upper_impulse, old_impulse - mass_scale * (velocity + bias) / inverse_mass - impulse_scale * old_impulse));
+		let new_impulse = js_max(lower_impulse, js_min(upper_impulse, old_impulse - mass_scale * (velocity + bias) / (inverse_mass + locked_inverse_mass) - impulse_scale * old_impulse));
 		joint.impulses[slot] = new_impulse;
 		impulse = new_impulse - old_impulse;
 	}
@@ -1910,6 +1966,17 @@ fn invert_joint_mass(mass: &mut [f64; 6], target: &mut [f64; 6]) {
 }
 
 //==============================================================================
+/// 유효 역질량 행렬에 잠긴 축의 몫 더하기. (팔도 힘을 받지 않는 축은 그대로 0)
+//==============================================================================
+fn add_locked_mass(joint: &mut Joint3D) {
+	for axis in 0..3 {
+		if joint.mass[axis] > 0.0 {
+			joint.mass[axis] += joint.locked_inverse_mass[axis];
+		}
+	}
+}
+
+//==============================================================================
 /// 닻 묶음의 유효 질량 행렬 셈하기. (inverseMass 에, 뒤집을 수 없으면 0)
 //==============================================================================
 fn compute_point_mass(joint: &mut Joint3D, bodies: &[f64]) {
@@ -1918,6 +1985,7 @@ fn compute_point_mass(joint: &mut Joint3D, bodies: &[f64]) {
 	}
 	add_point_mass(bodies, joint.solver_offset_a, joint.work[WORK_ARM_A], joint.work[WORK_ARM_A + 1], joint.work[WORK_ARM_A + 2], &mut joint.mass);
 	add_point_mass(bodies, joint.solver_offset_b, joint.work[WORK_ARM_B], joint.work[WORK_ARM_B + 1], joint.work[WORK_ARM_B + 2], &mut joint.mass);
+	add_locked_mass(joint);
 	invert_joint_mass(&mut joint.mass, &mut joint.inverse_mass);
 }
 
@@ -2100,7 +2168,7 @@ fn solve_angular_lock(joint: &mut Joint3D, bodies: &mut [f64], mode: u8, is_pinn
 		let axis_x = joint.work[slot];
 		let axis_y = joint.work[slot + 1];
 		let axis_z = joint.work[slot + 2];
-		write_angular_row(&mut joint.work, axis_x, axis_y, axis_z);
+		write_angular_row(joint, axis_x, axis_y, axis_z);
 		if is_pinned {
 			blend_point_impulse(joint, bodies);
 		}
@@ -2215,7 +2283,7 @@ fn solve_ball_limits(joint: &mut Joint3D, bodies: &mut [f64], context: &StepCont
 		let sine = (cross_x * cross_x + cross_y * cross_y + cross_z * cross_z).sqrt();
 		if sine > 1e-9 {
 			let angle = PhysicsMath2D::compute_atan2(sine, alignment);
-			write_angular_row(&mut joint.work, -cross_x / sine, -cross_y / sine, -cross_z / sine);
+			write_angular_row(joint, -cross_x / sine, -cross_y / sine, -cross_z / sine);
 			blend_point_impulse(joint, bodies);
 			solve_limit_row(joint, bodies, context, mode, 10, joint.cone_angle - angle);
 		}
@@ -2224,7 +2292,7 @@ fn solve_ball_limits(joint: &mut Joint3D, bodies: &mut [f64], context: &StepCont
 		// 비틀림. (상대 회전의 x 축 몫, 축은 두 x 축의 가운데)
 		let angle = compute_twist_angle(&joint.work);
 		let scale = 1.0 / (1.0 + alignment);
-		write_angular_row(&mut joint.work, scale * (axis_ax + axis_bx), scale * (axis_ay + axis_by), scale * (axis_az + axis_bz));
+		write_angular_row(joint, scale * (axis_ax + axis_bx), scale * (axis_ay + axis_by), scale * (axis_az + axis_bz));
 		blend_point_impulse(joint, bodies);
 		solve_limit_row(joint, bodies, context, mode, 8, angle - joint.lower_limit);
 		negate_row(&mut joint.work);
@@ -2265,11 +2333,11 @@ fn solve_hinge_joint(joint: &mut Joint3D, bodies: &mut [f64], context: &StepCont
 		let axis_x = joint.work[slot];
 		let axis_y = joint.work[slot + 1];
 		let axis_z = joint.work[slot + 2];
-		write_angular_row(&mut joint.work, axis_x, axis_y, axis_z);
+		write_angular_row(joint, axis_x, axis_y, axis_z);
 		blend_point_impulse(joint, bodies);
 		solve_equality_row(joint, bodies, mode, 3 + axis, error_x * axis_x + error_y * axis_y + error_z * axis_z, softness.bias_rate, softness.mass_scale, softness.impulse_scale, false);
 	}
-	write_angular_row(&mut joint.work, hinge_x, hinge_y, hinge_z);
+	write_angular_row(joint, hinge_x, hinge_y, hinge_z);
 	blend_point_impulse(joint, bodies);
 	solve_drive(joint, bodies, context, mode, angle);
 }
@@ -2355,20 +2423,20 @@ fn solve_wheel_joint(joint: &mut Joint3D, bodies: &mut [f64], context: &StepCont
 	// 구르는 모터.
 	if joint.enable_motor {
 		let maximum_impulse = context.sub_step_time * joint.max_motor_torque;
-		write_angular_row(&mut joint.work, spin_x, spin_y, spin_z);
+		write_angular_row(joint, spin_x, spin_y, spin_z);
 		solve_row(joint, bodies, mode, 7, -joint.motor_speed, 1.0, 0.0, -maximum_impulse, maximum_impulse);
 	}
 
 	// 꺾임. (A 의 z 축에서 구르는 축까지의 각도를 목표에 맞춘다)
 	let steering = compute_steering_angle(&joint.work);
 	let steering_softness = joint.angular_softness;
-	write_angular_row(&mut joint.work, axis_x, axis_y, axis_z);
+	write_angular_row(joint, axis_x, axis_y, axis_z);
 	solve_equality_row(joint, bodies, mode, 3, steering - joint.steering_angle, steering_softness.bias_rate, steering_softness.mass_scale, steering_softness.impulse_scale, joint.angular_hertz > 0.0);
 
 	// 구르는 축은 오르내림 축에 수직이다.
 	let softness = context.joint_softness;
 	let tilt = spin_x * axis_x + spin_y * axis_y + spin_z * axis_z;
-	write_angular_row(&mut joint.work, spin_y * axis_z - spin_z * axis_y, spin_z * axis_x - spin_x * axis_z, spin_x * axis_y - spin_y * axis_x);
+	write_angular_row(joint, spin_y * axis_z - spin_z * axis_y, spin_z * axis_x - spin_x * axis_z, spin_x * axis_y - spin_y * axis_x);
 	solve_equality_row(joint, bodies, mode, 4, tilt, softness.bias_rate, softness.mass_scale, softness.impulse_scale, false);
 
 	// 오르내림 용수철과 한도.
@@ -2428,6 +2496,7 @@ fn solve_motor_joint(joint: &mut Joint3D, bodies: &mut [f64], context: &StepCont
 		joint.mass = [0.0; 6];
 		add_point_mass(bodies, joint.solver_offset_a, joint.work[WORK_SEPARATION] + joint.work[WORK_ARM_A], joint.work[WORK_SEPARATION + 1] + joint.work[WORK_ARM_A + 1], joint.work[WORK_SEPARATION + 2] + joint.work[WORK_ARM_A + 2], &mut joint.mass);
 		add_point_mass(bodies, joint.solver_offset_b, joint.work[WORK_ARM_B], joint.work[WORK_ARM_B + 1], joint.work[WORK_ARM_B + 2], &mut joint.mass);
+		add_locked_mass(joint);
 		invert_joint_mass(&mut joint.mass, &mut joint.inverse_mass);
 	}
 	if has_linear_spring {
@@ -2448,7 +2517,7 @@ fn solve_motor_joint(joint: &mut Joint3D, bodies: &mut [f64], context: &StepCont
 //==============================================================================
 /// 두 틀의 어긋난 돌림 쓰기. (축 x 각도, 풀 줄의 앞 세 칸에, 반 바퀴까지 바르다)
 //==============================================================================
-fn write_rotation_error(work: &mut [f64; 36]) {
+fn write_rotation_error(work: &mut [f64; 37]) {
 	let mut sine_x = 0.0;
 	let mut sine_y = 0.0;
 	let mut sine_z = 0.0;

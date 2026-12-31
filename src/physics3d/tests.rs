@@ -427,6 +427,7 @@ fn run_comparison_scene() -> String {
 	run_broken_scene(&mut line_list);
 	run_drive_scene(&mut line_list);
 	run_switch_scene(&mut line_list);
+	run_lock_scene(&mut line_list);
 	line_list.join("\n") + "\n"
 }
 
@@ -491,6 +492,82 @@ fn run_rolling_scene(line_list: &mut Vec<String>) {
 		for &body_id in &body_id_list {
 			let body = &world[body_id];
 			line_list.push(format!("roll {} {} {} {} {} {}", step_index, body_id.get_index(), vector_bits(body.get_position()), vector_bits(body.get_linear_velocity()), vector_bits(body.get_angular_velocity()), if body.is_awake() { 1 } else { 0 }));
+		}
+	}
+}
+
+//==============================================================================
+/// 축이 잠긴 몸에 건 이음매 장면. (종류마다 잠금 열둘과 닻 둘, 셋에 하나는 A 도 잠긴 동적 몸, 줄이 lock 으로 시작)
+//==============================================================================
+fn run_lock_scene(line_list: &mut Vec<String>) {
+	let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	let lock_list = [0, 1, 2, 3, 7, 15, 28, 31, 47, 56, 62, 63];
+	let mut body_id_list = Vec::new();
+	for index in 0..192u32 {
+		let center = Vector3::create(index as f64 * 20.0, 0.0, 0.0);
+		let mut body_definition = BodyDefinition3D::new();
+		body_definition.position = center;
+		if index % 3 == 2 {
+			body_definition.body_type = BodyType3D::Dynamic;
+			body_definition.motion_locks = (index * 11) % 64;
+		}
+		let first_id = world.create_body(&body_definition);
+		world.create_shape(first_id, &ShapeDefinition3D::new(), Box3D::make_box(0.5, 0.5, 0.5));
+		body_definition.body_type = BodyType3D::Dynamic;
+		body_definition.motion_locks = lock_list[(index / 8 % 12) as usize];
+		let second_id = world.create_body(&body_definition);
+		world.create_shape(second_id, &ShapeDefinition3D::new(), Box3D::make_box(1.0, 0.5, 0.7));
+		let local_anchor = if index < 96 {
+			Vector3::create(0.7, 0.3, 0.2)
+		}
+		else {
+			Vector3::create(1.0, 0.0, 0.0)
+		};
+		let anchor = Vector3::create(center.x + local_anchor.x, local_anchor.y, local_anchor.z);
+		let axis = Vector3::create(0.0, 0.6, 0.8);
+		let second_axis = Some(Vector3::create(1.0, 0.0, 0.0));
+		macro_rules! create_joint {
+			($definition_type:ident, $create:ident, |$definition:ident| $setup:block) => {{
+				let mut $definition = $definition_type::new();
+				$definition.body_id_a = Some(first_id);
+				$definition.body_id_b = Some(second_id);
+				$setup
+				world.$create(&$definition);
+			}};
+		}
+		match index % 8 {
+			0 => create_joint!(DistanceJointDefinition3D, create_distance_joint, |definition| {
+				definition.local_anchor_a = Vector3::create(1.5, 1.0, -0.5);
+				definition.local_anchor_b = local_anchor;
+				definition.length = 1.25;
+			}),
+			1 => create_joint!(BallJointDefinition3D, create_ball_joint, |definition| { definition.set_world_frame(&world, anchor, axis, second_axis); }),
+			2 => create_joint!(HingeJointDefinition3D, create_hinge_joint, |definition| { definition.set_world_frame(&world, anchor, axis, second_axis); }),
+			3 => create_joint!(SliderJointDefinition3D, create_slider_joint, |definition| { definition.set_world_frame(&world, anchor, axis, second_axis); }),
+			4 => create_joint!(WeldJointDefinition3D, create_weld_joint, |definition| { definition.set_world_frame(&world, anchor, axis, second_axis); }),
+			5 => create_joint!(WheelJointDefinition3D, create_wheel_joint, |definition| { definition.set_world_frame(&world, anchor, axis, second_axis); }),
+			6 => create_joint!(MotorJointDefinition3D, create_motor_joint, |definition| {
+				definition.set_world_frame(&world, anchor);
+				definition.local_anchor_a = Vector3::create(-1.0, 1.5, 0.5);
+				definition.linear_hertz = 3.0;
+			}),
+			_ => create_joint!(MouseJointDefinition3D, create_mouse_joint, |definition| {
+				definition.set_world_frame(&world, anchor);
+				definition.target = Vector3::create(center.x + 2.0, 1.0, -1.0);
+			}),
+		}
+		world[second_id].set_angular_velocity(Vector3::create(1.0, 2.0, 1.0));
+		body_id_list.extend([first_id, second_id]);
+	}
+	for step_index in 0..120 {
+		world.step(1.0 / 60.0, 4);
+		if step_index != 29 && step_index != 119 {
+			continue;
+		}
+		for body_id in &body_id_list {
+			let body = &world[*body_id];
+			let rotation = body.get_rotation();
+			line_list.push(format!("lock {} {} {} {} {} {}", step_index, body_id.get_index(), vector_bits(body.get_position()), [rotation.x, rotation.y, rotation.z, rotation.w].map(to_bits).join(" "), vector_bits(body.get_linear_velocity()), vector_bits(body.get_angular_velocity())));
 		}
 	}
 }
@@ -2304,6 +2381,31 @@ fn physics3d_motor_joint() {
 	run_steps(&mut space, 120);
 	check_near(&[space[rider_id].get_linear_velocity().length()], &[1.5], 0.02, "발판을 따라 도는 속력");
 	check_near(&to_array(space[rider_id].get_angular_velocity()), &[0.0, 0.5, 0.0], 1e-6, "발판을 따라 도는 각속도");
+}
+
+//==============================================================================
+/// 제자리에 잠긴 몸을 가운데가 아닌 곳에서 끌어도 폭주하지 않고 잡은 점이 목표 쪽으로 돈다.
+//==============================================================================
+#[test]
+fn physics3d_locked_joint() {
+	let mut world = create_awake_world(Vector3::zero());
+	let (holder_id, _) = create_body(&mut world, BodyType3D::Static, Vector3::zero(), Sphere3D::create(Vector3::zero(), 0.1), &Options::default());
+	let locks = MotionLock3D::POSITION_X | MotionLock3D::POSITION_Y | MotionLock3D::POSITION_Z;
+	let (dial_id, _) = create_body(&mut world, BodyType3D::Dynamic, vector(0.0, 5.0, 0.0), Box3D::make_box(1.0, 0.5, 0.5), &Options { motion_locks: locks, ..Default::default() });
+	let mut definition = MouseJointDefinition3D::new();
+	definition.body_id_a = Some(holder_id);
+	definition.body_id_b = Some(dial_id);
+	definition.set_world_frame(&world, vector(1.0, 5.0, 0.0));
+	definition.target = vector(0.0, 8.0, 0.0);
+	world.create_mouse_joint(&definition).expect("이음매");
+	let mut fastest = 0.0_f64;
+	for _ in 0..600 {
+		world.step(STEP, 4);
+		fastest = fastest.max(world[dial_id].get_angular_velocity().length());
+	}
+	assert!(fastest < 100.0, "가장 빠른 회전 {fastest}");
+	check_near(&to_array(world[dial_id].get_position()), &[0.0, 5.0, 0.0], 1e-9, "잠긴 자리");
+	check_near(&to_array(world[dial_id].get_world_point(vector(1.0, 0.0, 0.0))), &[0.0, 6.0, 0.0], 0.05, "목표 쪽으로 돈 잡은 점");
 }
 
 //==============================================================================

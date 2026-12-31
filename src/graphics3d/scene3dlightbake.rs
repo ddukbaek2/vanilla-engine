@@ -134,6 +134,13 @@ fn read_texture_file(material: Option<&Value>, name: &str) -> Option<String> {
 }
 
 //==============================================================================
+/// 모형 파일의 색을 모두 이어받는 재질인지. (바운스에 드는 바탕색, 빛남, 불투명도를 하나도 덮지 않은 것)
+//==============================================================================
+fn is_color_followed(material: Option<&Value>) -> bool {
+	material.is_some_and(|material| material["isMaterialFollowed"].as_bool() == Some(true) && ["baseColorFactor", "baseColorTexture", "emissiveFactor", "emissiveTexture", "opacity"].iter().all(|name| read_given(material, name).is_none()))
+}
+
+//==============================================================================
 /// 뼈대도 모프도 없는 모형인지. (굽는 도구가 읽는 것, 뼈대 없는 메시에는 엔진이 제 노드 하나에 매인 스킨을 붙인다)
 //==============================================================================
 fn is_static_model(model: &SkinnedModel) -> bool {
@@ -186,11 +193,11 @@ pub(crate) fn create_scene_light_bake(entry_list: &[SceneLightBakeEntry], materi
 		};
 		let model_file = data["model"].as_str().unwrap_or("");
 		if has_extension(model_file, &[".glb", ".vrm"]) && !is_absolute_path(model_file) && is_static_model(model) {
-			// 재질을 바꾸지 않았거나 툰으로 바꿨으면 파일의 재질과 그림을 그대로 쓴다. (툰은 모형 파일의 바탕색을 이어받는다)
+			// 재질을 바꾸지 않았거나 툰으로 바꿨거나 색을 덮지 않고 이어받으면 파일의 재질과 그림을 그대로 쓴다. (툰은 모형 파일의 바탕색을 이어받는다)
 			if model_file_set.insert(model_file) {
 				bake_scene.add_mesh_file(model_file, &join_scene_path("", model_file));
 			}
-			if material_name.is_some() && draw_options.mesh_material.is_some() {
+			if material_name.is_some() && draw_options.mesh_material.is_some() && !is_color_followed(material_data) {
 				bake_scene.add_object(lightmap_name, model_file, matrix, &draw_options, textured_options);
 			}
 			else {

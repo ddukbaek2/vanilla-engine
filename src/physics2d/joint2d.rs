@@ -20,6 +20,8 @@ const HUGE_LENGTH: f64 = 1e18;
 // 마우스 이음매가 도는 것을 누그러뜨리는 진동수와 감쇠비. (목표 각도 없이 속도만 줄인다)
 const MOUSE_ANGULAR_HERTZ: f64 = 0.5;
 const MOUSE_ANGULAR_DAMPING_RATIO: f64 = 0.1;
+/// 준비 때 센 유효 질량을 지금의 몇 배까지 그대로 쓸지. (2 부터는 풀수록 어긋난다)
+const AXIS_MASS_LIMIT: f64 = 1.5;
 
 //==============================================================================
 /// 이음매의 종류.
@@ -901,6 +903,9 @@ pub struct Joint2D {
 	pub(crate) inverse_mass_b_y: f64,
 	pub(crate) inverse_inertia_a: f64,
 	pub(crate) inverse_inertia_b: f64,
+	/// 두 몸이 모두 x 로 밀리지 않을 때만, 잠기지 않았을 때의 역질량. (아니면 0)
+	pub(crate) locked_inverse_mass_x: f64,
+	pub(crate) locked_inverse_mass_y: f64,
 	pub(crate) frame_a_x: f64,
 	pub(crate) frame_a_y: f64,
 	pub(crate) frame_b_x: f64,
@@ -984,6 +989,8 @@ impl Joint2D {
 			inverse_mass_b_y: 0.0,
 			inverse_inertia_a: 0.0,
 			inverse_inertia_b: 0.0,
+			locked_inverse_mass_x: 0.0,
+			locked_inverse_mass_y: 0.0,
 			frame_a_x: 0.0,
 			frame_a_y: 0.0,
 			frame_b_x: 0.0,
@@ -1440,6 +1447,38 @@ pub(crate) fn compute_relative_angle(cosine_b: f64, sine_b: f64, cosine_a: f64, 
 }
 
 //==============================================================================
+/// 한 방향의 유효 역질량에 더할 잠긴 축의 몫. (잠긴 축이 없으면 0)
+//==============================================================================
+fn compute_locked_inverse_mass(joint: &Joint2D, axis_x: f64, axis_y: f64) -> f64 {
+	joint.locked_inverse_mass_x * axis_x * axis_x + joint.locked_inverse_mass_y * axis_y * axis_y
+}
+
+//==============================================================================
+/// 유효 역질량에 잠긴 축의 몫 더하기. (팔도 힘을 받지 않으면 그대로 0)
+//==============================================================================
+fn add_locked_mass(mass_inverse: f64, locked_inverse_mass: f64) -> f64 {
+	if mass_inverse > 0.0 {
+		mass_inverse + locked_inverse_mass
+	}
+	else {
+		0.0
+	}
+}
+
+//==============================================================================
+/// 한 방향의 유효 질량. (작은 걸음 사이에 축과 팔이 돌아 준비 때 값이 지금의 두 배에 가까워지면 풀 때마다 어긋남이 커진다. 그때만 지금 값으로 바꾼다)
+//==============================================================================
+fn choose_axis_mass(joint: &Joint2D, prepared_mass: f64, axis_x: f64, axis_y: f64, cross_a: f64, cross_b: f64) -> f64 {
+	let mass_inverse = (joint.inverse_mass_a_x + joint.inverse_mass_b_x) * axis_x * axis_x + (joint.inverse_mass_a_y + joint.inverse_mass_b_y) * axis_y * axis_y + joint.inverse_inertia_a * cross_a * cross_a + joint.inverse_inertia_b * cross_b * cross_b + compute_locked_inverse_mass(joint, axis_x, axis_y);
+	if mass_inverse * prepared_mass > AXIS_MASS_LIMIT {
+		1.0 / mass_inverse
+	}
+	else {
+		prepared_mass
+	}
+}
+
+//==============================================================================
 /// 2x2 대칭 행렬 풀기. ([x, y])
 //==============================================================================
 fn solve_symmetric22(a11: f64, a12: f64, a22: f64, bx: f64, by: f64) -> [f64; 2] {
@@ -1498,6 +1537,25 @@ pub(crate) fn prepare_joint(joint: &mut Joint2D, body_data_a: &Body2D, body_data
 	joint.inverse_mass_b_y = inverse_mass_b_y;
 	joint.inverse_inertia_a = inverse_inertia_a;
 	joint.inverse_inertia_b = inverse_inertia_b;
+	// 축이 잠긴 몸은 그 축으로 밀리지 않아 닻의 팔만 유효 질량에 남고, 팔이 짧아지면 충격이 끝없이 커진다. 잠긴 축에 몸의 질량을 더해 막는다.
+	let plain_inverse_mass = if joint.joint_type == JointType2D::Mouse {
+		body_data_b.inverse_mass
+	}
+	else {
+		body_data_a.inverse_mass + body_data_b.inverse_mass
+	};
+	joint.locked_inverse_mass_x = if inverse_mass_a_x + inverse_mass_b_x > 0.0 {
+		0.0
+	}
+	else {
+		plain_inverse_mass
+	};
+	joint.locked_inverse_mass_y = if inverse_mass_a_y + inverse_mass_b_y > 0.0 {
+		0.0
+	}
+	else {
+		plain_inverse_mass
+	};
 	// 닻. (질량 중심 기준, 월드 방향)
 	let local_offset_a_x = joint.local_anchor_a_x - body_data_a.local_center_x;
 	let local_offset_a_y = joint.local_anchor_a_y - body_data_a.local_center_y;
@@ -1527,7 +1585,7 @@ pub(crate) fn prepare_joint(joint: &mut Joint2D, body_data_a: &Body2D, body_data
 		let cross_b = joint.frame_b_x * axis_y - joint.frame_b_y * axis_x;
 		let mass_inverse = (inverse_mass_a_x + inverse_mass_b_x) * axis_x * axis_x + (inverse_mass_a_y + inverse_mass_b_y) * axis_y * axis_y + inverse_inertia_a * cross_a * cross_a + inverse_inertia_b * cross_b * cross_b;
 		joint.axial_mass = if mass_inverse > 0.0 {
-			1.0 / mass_inverse
+			1.0 / (mass_inverse + compute_locked_inverse_mass(joint, axis_x, axis_y))
 		}
 		else {
 			0.0
@@ -1610,7 +1668,7 @@ pub(crate) fn prepare_joint(joint: &mut Joint2D, body_data_a: &Body2D, body_data
 		let perpendicular_cross_b = joint.frame_b_x * perpendicular_y - joint.frame_b_y * perpendicular_x;
 		let perpendicular_mass_inverse = (inverse_mass_a_x + inverse_mass_b_x) * perpendicular_x * perpendicular_x + (inverse_mass_a_y + inverse_mass_b_y) * perpendicular_y * perpendicular_y + inverse_inertia_a * perpendicular_cross_a * perpendicular_cross_a + inverse_inertia_b * perpendicular_cross_b * perpendicular_cross_b;
 		joint.perpendicular_mass = if perpendicular_mass_inverse > 0.0 {
-			1.0 / perpendicular_mass_inverse
+			1.0 / (perpendicular_mass_inverse + compute_locked_inverse_mass(joint, perpendicular_x, perpendicular_y))
 		}
 		else {
 			0.0
@@ -1619,7 +1677,7 @@ pub(crate) fn prepare_joint(joint: &mut Joint2D, body_data_a: &Body2D, body_data
 		let axial_cross_b = joint.frame_b_x * joint.axis_a_y - joint.frame_b_y * joint.axis_a_x;
 		let axial_mass_inverse = (inverse_mass_a_x + inverse_mass_b_x) * joint.axis_a_x * joint.axis_a_x + (inverse_mass_a_y + inverse_mass_b_y) * joint.axis_a_y * joint.axis_a_y + inverse_inertia_a * axial_cross_a * axial_cross_a + inverse_inertia_b * axial_cross_b * axial_cross_b;
 		joint.axial_mass = if axial_mass_inverse > 0.0 {
-			1.0 / axial_mass_inverse
+			1.0 / (axial_mass_inverse + compute_locked_inverse_mass(joint, joint.axis_a_x, joint.axis_a_y))
 		}
 		else {
 			0.0
@@ -1786,7 +1844,7 @@ pub(crate) fn solve_joint(joint: &mut Joint2D, solver_body_list: &mut [SolverBod
 		}
 		let cross_a = anchor_a_x * axis_y - anchor_a_y * axis_x;
 		let cross_b = anchor_b_x * axis_y - anchor_b_y * axis_x;
-		let axial_mass = joint.axial_mass;
+		let axial_mass = choose_axis_mass(joint, joint.axial_mass, axis_x, axis_y, cross_a, cross_b);
 		let is_soft = joint.enable_spring && (joint.min_length < joint.max_length || !joint.enable_limit);
 		if is_soft {
 			if joint.hertz > 0.0 {
@@ -1995,7 +2053,7 @@ pub(crate) fn solve_joint(joint: &mut Joint2D, solver_body_list: &mut [SolverBod
 		let k11 = inverse_mass_a_x + inverse_mass_b_x + anchor_a_y * anchor_a_y * inverse_inertia_a + anchor_b_y * anchor_b_y * inverse_inertia_b;
 		let k12 = -anchor_a_y * anchor_a_x * inverse_inertia_a - anchor_b_y * anchor_b_x * inverse_inertia_b;
 		let k22 = inverse_mass_a_y + inverse_mass_b_y + anchor_a_x * anchor_a_x * inverse_inertia_a + anchor_b_x * anchor_b_x * inverse_inertia_b;
-		let solution = solve_symmetric22(k11, k12, k22, relative_velocity_x + bias_x, relative_velocity_y + bias_y);
+		let solution = solve_symmetric22(add_locked_mass(k11, joint.locked_inverse_mass_x), k12, add_locked_mass(k22, joint.locked_inverse_mass_y), relative_velocity_x + bias_x, relative_velocity_y + bias_y);
 		let impulse_x = -mass_scale * solution[0] - impulse_scale * joint.linear_impulse_x;
 		let impulse_y = -mass_scale * solution[1] - impulse_scale * joint.linear_impulse_y;
 		joint.linear_impulse_x += impulse_x;
@@ -2072,7 +2130,7 @@ pub(crate) fn solve_joint(joint: &mut Joint2D, solver_body_list: &mut [SolverBod
 			}
 			let relative_velocity_x = velocity_b_x - angular_velocity_b * anchor_b_y - velocity_a_x + angular_velocity_a * lever_a_y;
 			let relative_velocity_y = velocity_b_y + angular_velocity_b * anchor_b_x - velocity_a_y - angular_velocity_a * lever_a_x;
-			let solution = solve_symmetric22(k11, k12, k22, relative_velocity_x + bias_x, relative_velocity_y + bias_y);
+			let solution = solve_symmetric22(add_locked_mass(k11, joint.locked_inverse_mass_x), k12, add_locked_mass(k22, joint.locked_inverse_mass_y), relative_velocity_x + bias_x, relative_velocity_y + bias_y);
 			let old_impulse_x = if is_spring {
 				joint.linear_impulse_x
 			}
@@ -2122,10 +2180,11 @@ pub(crate) fn solve_joint(joint: &mut Joint2D, solver_body_list: &mut [SolverBod
 		let translation = axis_x * offset_x + axis_y * offset_y;
 		let axial_cross_a = (offset_x + anchor_a_x) * axis_y - (offset_y + anchor_a_y) * axis_x;
 		let axial_cross_b = anchor_b_x * axis_y - anchor_b_y * axis_x;
+		let axial_mass = choose_axis_mass(joint, joint.axial_mass, axis_x, axis_y, axial_cross_a, axial_cross_b);
 		// 모터.
 		if joint.enable_motor && is_slider {
 			let speed = axis_x * (velocity_b_x - velocity_a_x) + axis_y * (velocity_b_y - velocity_a_y) + axial_cross_b * angular_velocity_b - axial_cross_a * angular_velocity_a;
-			let mut impulse = joint.axial_mass * (joint.motor_speed - speed);
+			let mut impulse = axial_mass * (joint.motor_speed - speed);
 			let old_impulse = joint.motor_impulse;
 			let maximum_impulse = sub_step_time * joint.max_motor_torque;
 			joint.motor_impulse = js_max(-maximum_impulse, js_min(old_impulse + impulse, maximum_impulse));
@@ -2152,7 +2211,7 @@ pub(crate) fn solve_joint(joint: &mut Joint2D, solver_body_list: &mut [SolverBod
 			let spring_softness = joint.spring_softness;
 			let bias = spring_softness.bias_rate * (translation - joint.spring_target);
 			let speed = axis_x * (velocity_b_x - velocity_a_x) + axis_y * (velocity_b_y - velocity_a_y) + axial_cross_b * angular_velocity_b - axial_cross_a * angular_velocity_a;
-			let impulse = -spring_softness.mass_scale * joint.axial_mass * (speed + bias) - spring_softness.impulse_scale * joint.spring_impulse;
+			let impulse = -spring_softness.mass_scale * axial_mass * (speed + bias) - spring_softness.impulse_scale * joint.spring_impulse;
 			joint.spring_impulse += impulse;
 			velocity_a_x -= inverse_mass_a_x * impulse * axis_x;
 			velocity_a_y -= inverse_mass_a_y * impulse * axis_y;
@@ -2194,7 +2253,7 @@ pub(crate) fn solve_joint(joint: &mut Joint2D, solver_body_list: &mut [SolverBod
 				else {
 					joint.upper_impulse
 				};
-				let mut impulse = -joint.axial_mass * mass_scale * (speed + bias) - impulse_scale * old_impulse;
+				let mut impulse = -axial_mass * mass_scale * (speed + bias) - impulse_scale * old_impulse;
 				let new_impulse = js_max(old_impulse + impulse, 0.0);
 				impulse = new_impulse - old_impulse;
 				if side == 0 {
@@ -2243,12 +2302,13 @@ pub(crate) fn solve_joint(joint: &mut Joint2D, solver_body_list: &mut [SolverBod
 			else {
 				inverse_inertia_a + inverse_inertia_b
 			};
-			let solution = solve_symmetric22(k11, k12, k22, speed + bias, angular_speed + angular_bias);
+			let solution = solve_symmetric22(add_locked_mass(k11, compute_locked_inverse_mass(joint, perpendicular_x, perpendicular_y)), k12, k22, speed + bias, angular_speed + angular_bias);
 			impulse = -mass_scale * solution[0] - impulse_scale * joint.perpendicular_impulse;
 			angular_impulse = -mass_scale * solution[1] - impulse_scale * joint.angular_impulse;
 		}
 		else {
-			impulse = -mass_scale * joint.perpendicular_mass * (speed + bias) - impulse_scale * joint.perpendicular_impulse;
+			let perpendicular_mass = choose_axis_mass(joint, joint.perpendicular_mass, perpendicular_x, perpendicular_y, perpendicular_cross_a, perpendicular_cross_b);
+			impulse = -mass_scale * perpendicular_mass * (speed + bias) - impulse_scale * joint.perpendicular_impulse;
 		}
 		joint.perpendicular_impulse += impulse;
 		joint.angular_impulse += angular_impulse;

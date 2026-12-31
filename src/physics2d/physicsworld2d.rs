@@ -13,7 +13,7 @@
 //!   길이 단위는 WorldDefinition2D 의 length_units_per_meter 로 정한다. 화소로 쓰면 1 미터를 몇 화소로 볼지 준다. (50 ~ 100 이 흔하다)
 //! - 빠른 몸은 지나온 길을 되짚어 정적 모양을 뚫지 않게 하고, BodyDefinition2D 의 is_bullet 이면 움직이는 몸도 뚫지 않는다.
 //! - 원본과 다른 점: 몸과 모양과 이음매는 get_body, get_body_mut 처럼 빌려 쓰고 world[body_id] 로도 읽는다. 질의(cast_ray 같은)는 순간 이동을 반영하느라 &mut self 다.
-//! - 아직 없는 것: 몸 종류 바꾸기, 여러 스레드.
+//! - 아직 없는 것: 여러 스레드.
 //==============================================================================
 // 옮긴 원문: Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
 use super::body2d::{Body2D, BodyDefinition2D, BodyType2D, MotionLock2D, NO_INDEX};

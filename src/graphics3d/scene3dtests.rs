@@ -740,6 +740,68 @@ fn unreadable_sections_are_skipped_until_repaired() {
 }
 
 //==============================================================================
+/// 더한 물체의 부모 자리로 거리를 재고, 장면에 맞춘 카메라로도 나눠 읽기가 끝나고, 잊은 프리팹의 안쪽이 남지 않고, 못 읽은 구역의 텍스처를 놓는다.
+//==============================================================================
+#[test]
+fn streamed_sections_settle_in_every_order() {
+	let gl = create_context();
+	let framebuffer = create_target(&gl, SIZE);
+	let (document, mut files) = read_streaming_files();
+	files.insert(String::from("torn.scene3d.json"), serde_json::to_vec(&json!({
+		"kind": "scene3d", "version": 1, "colorSpace": "linear", "materials": [{ "name": "skin", "type": "lit", "baseColorTexture": "green.png" }],
+		"objects": [{ "name": "floor", "mesh": { "type": "box" }, "material": "skin" }, { "name": "gone", "model": "missing.glb" }],
+	})).expect("구역"));
+	let create_scene = |document: &Value| {
+		let files = files.clone();
+		Scene3D::create_from_files(&gl, &document.to_string(), move |path| files.get(path).cloned().ok_or_else(|| format!("missing file {}", path))).expect("씬")
+	};
+	// 부모가 옮겨 놓은 구역을 한꺼번에 더한다.
+	let mut added_document = document.clone();
+	added_document["objects"] = json!([]);
+	let scene = create_scene(&added_document);
+	scene.set_streaming_origins(Some(&[Vector3::create(200.0, 0.0, 0.0)]));
+	scene.add_object_list(&gl, vec![
+		json!({ "name": "group", "position": [200, 0, 0] }),
+		json!({ "name": "west", "parent": "group", "prefab": "west.scene3d.json", "streaming": { "loadDistance": 30 } }),
+		json!({ "name": "east", "prefab": "east.scene3d.json", "streaming": { "loadDistance": 30 } }),
+	]).expect("더하기");
+	assert_eq!(read_streamed_in(&scene), [true, false]);
+	// 다시 읽느라 잊은 프리팹도 멀면 안쪽이 남지 않는다.
+	scene.add_object(&gl, json!({ "name": "plain", "prefab": "west.scene3d.json", "position": [500, 0, 0] })).expect("더하기");
+	assert!(scene.find_object("plain/floor").is_some());
+	scene.forget_prefab_for_test("west.scene3d.json");
+	scene.find_object("plain").expect("plain").set_settings(&gl, json!({ "streaming": { "loadDistance": 10 } })).expect("나눠 읽기");
+	stream_to(&gl, framebuffer, &scene, 200.0);
+	assert!(scene.find_object("plain/floor").is_none());
+	assert_eq!(read_streamed_in(&scene), [true, false]);
+	// 못 읽은 구역이 읽던 프리팹과 재질은 남지 않는다.
+	let prefab_count = scene.get_prefab_count_for_test();
+	scene.add_object(&gl, json!({ "name": "torn", "prefab": "torn.scene3d.json", "position": [0, 0, 300], "streaming": { "loadDistance": 10 } })).expect("더하기");
+	scene.set_streaming_origins(Some(&[Vector3::create(0.0, 0.0, 300.0), Vector3::create(200.0, 0.0, 0.0)]));
+	for _ in 0..10 {
+		scene.update(0.016);
+		draw_scene(&gl, framebuffer, &scene);
+	}
+	assert!(scene.is_streamed() && !scene.find_object("torn").expect("torn").is_streamed_in());
+	assert_eq!(scene.get_prefab_count_for_test(), prefab_count);
+	scene.destroy(&gl);
+	// 장면 전체에 맞춘 카메라. (안쪽이 구역 상자보다 넓어 읽으면 카메라가 물러난다)
+	let mut fit_document = document.clone();
+	fit_document["cameras"] = json!([{ "name": "main", "eyePosition": [0, 0, 10], "targetPosition": [0, 0, 0], "fit": {} }]);
+	fit_document["objects"] = json!([{ "name": "center", "mesh": { "type": "box" } }, { "name": "west", "prefab": "west.scene3d.json", "scale": [4, 4, 4], "streaming": { "loadDistance": 12, "unloadDistance": 13, "size": [0.2, 0.2, 0.2] } }]);
+	let scene = create_scene(&fit_document);
+	let mut states = Vec::new();
+	for _ in 0..12 {
+		scene.update(0.016);
+		draw_scene(&gl, framebuffer, &scene);
+		states.push(scene.find_object("west").expect("west").is_streamed_in());
+	}
+	assert_eq!(states, [true; 12]);
+	assert!(scene.is_streamed());
+	scene.destroy(&gl);
+}
+
+//==============================================================================
 /// 받는 씬은 가까운 구역의 파일만 처음에 부탁하고, 다가가면 나머지를 부탁한다.
 //==============================================================================
 #[test]

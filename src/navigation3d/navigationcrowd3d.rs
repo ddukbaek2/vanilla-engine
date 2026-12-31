@@ -1472,7 +1472,8 @@ impl NavigationCrowd3D {
 				return None;
 			}
 			let is_standing = other.state == NavigationAgentState3D::Arrived || other.state == NavigationAgentState3D::Idle || other.yield_phase == YieldPhase3D::Returning;
-			let is_able = other.is_yield_enabled && is_standing && other.polygon != 0 && !agent.is_target_shared(other) && other.can_take_turn(agent);
+			// 새 목표의 길 찾기를 기다리는 에이전트는 곧 스스로 떠난다.
+			let is_able = other.is_yield_enabled && is_standing && !other.is_path_needed && other.polygon != 0 && !agent.is_target_shared(other) && other.can_take_turn(agent);
 			if is_able && agent.measure_path_to(other.x, other.z, combined_radius * 0.98).is_some() {
 				return Some(other_index);
 			}

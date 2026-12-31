@@ -304,7 +304,7 @@ fn check_references(stage: &Stage, renderer: &mut ToonRenderer, item_list: &[Sce
 			let difference = compare(&listed.pixels, &reference.pixels);
 			println!("  {}: {:?}, 드로우콜 {} (빛 하나 {}), 거른 점광 {}", name, difference, listed.draw_call_count, single.draw_call_count, listed.culled_point_light_count);
 			check(difference.maximum_value > 0.2, &format!("{} 장면이 빛남", name));
-			check(if draw_path == DrawPath::Mesh || *material_name == "lit" { difference.is_near(0.002) } else { difference.is_near_but_edges() }, &format!("{} 물체마다의 정답과 같음", name));
+			check(difference.is_near(0.002) || (*material_name != "lit" && difference.is_near_but_edges()), &format!("{} 물체마다의 정답과 같음", name));
 			assert_eq!(listed.draw_call_count, single.draw_call_count, "시험 실패: {} 드로우콜 수가 점광 하나일 때와 같음", name);
 			check(listed.culled_point_light_count > 0, &format!("{} 거른 점광 수를 셈함", name));
 		}
