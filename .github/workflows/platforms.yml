@@ -357,6 +357,12 @@ jobs:
       - name: 창 방식 시험
         run: VANILLA_DISPLAY_TEST=1 cargo test --test exclusivefullscreen
 
+      - name: 창 방식 시험 (윈도우, 배율 150%)
+        if: runner.os == 'Windows'
+        run: |
+          pwsh -NoProfile -File .github/scripts/displayscale.ps1 -scale 150
+          VANILLA_DISPLAY_TEST=1 cargo test --test exclusivefullscreen
+
       - name: 창 방식 시험 (웨이랜드, 화면 없는 weston)
         if: runner.os == 'Linux'
         run: |
