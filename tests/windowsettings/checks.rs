@@ -8,7 +8,7 @@
 //==============================================================================
 use std::cell::Cell;
 use std::time::{Duration, Instant};
-use vanilla::{Color, Engine, EngineConfiguration, Graphic, QualityValue, Rect, Scene, SceneBase, ScreenMsaaPath, Vector2, WindowMode};
+use vanilla::{Color, Engine, EngineConfiguration, Graphic, QualityValue, Rect, RenderTarget, Scene, SceneBase, ScreenMsaaPath, Vector2, WindowMode};
 
 /// 걸음이 이 시간 안에 맞지 않으면 실패다. (초)
 const STEP_SECONDS: f64 = 15.0;
@@ -117,6 +117,23 @@ impl Picture {
 	}
 }
 
+//==============================================================================
+/// 창이 모니터 안에 다 있는지. (밖으로 걸치면 안으로 옮기고 까닭을 낸다, 창의 화면 밖은 운영체제가 그려 두지 않아 읽을 수 없다)
+//==============================================================================
+fn check_inside_monitor(engine: &Engine) -> Result<(), String> {
+	let window = engine.get_canvas().expect("창");
+	let (Some(monitor), Ok(position)) = (window.current_monitor(), window.inner_position()) else {
+		return Ok(());
+	};
+	let (size, monitor_position, monitor_size) = (window.inner_size(), monitor.position(), monitor.size());
+	let is_inside = position.x >= monitor_position.x && position.y >= monitor_position.y && position.x + size.width as i32 <= monitor_position.x + monitor_size.width as i32 && position.y + size.height as i32 <= monitor_position.y + monitor_size.height as i32;
+	if is_inside {
+		return Ok(());
+	}
+	window.set_outer_position(monitor_position);
+	Err(format!("{size:?} 의 창이 {position:?} 에 있어 모니터 {monitor_size:?} 밖으로 걸친다"))
+}
+
 /// 걸음을 밟는 씬.
 struct SettingsScene {
 	scene_base: SceneBase,
@@ -126,6 +143,8 @@ struct SettingsScene {
 	started_time: Instant,
 	checked_time: Instant,
 	sample_count: Cell<i32>,
+	/// 걸음이 청한 표본 수로 이 기기가 지을 수. (그릴 때 묻는다, 소프트웨어 GPU 는 2 를 청하면 4 로 짓기도 한다)
+	wanted_sample_count: Cell<i32>,
 }
 
 impl SettingsScene {
@@ -156,7 +175,7 @@ impl SettingsScene {
 	/// 지금 화면이 걸음에 맞는지. (맞으면 적을 글, 아니면 까닭)
 	//==============================================================================
 	fn check_step(&self, engine: &Engine) -> Result<String, String> {
-		let (_, sample_count, _, _, window_size, is_fullscreen) = STEP_LIST[self.step_index];
+		let (_, _, _, _, window_size, is_fullscreen) = STEP_LIST[self.step_index];
 		let size = engine.get_canvas().expect("창").inner_size();
 		if !is_fullscreen && (size.width, size.height) != window_size {
 			return Err(format!("창이 {size:?}"));
@@ -164,12 +183,15 @@ impl SettingsScene {
 		if is_fullscreen && (size.width, size.height) == WINDOW_SIZE {
 			return Err(String::from("전체 화면이 아니다"));
 		}
+		if !is_fullscreen {
+			check_inside_monitor(engine)?;
+		}
 		let picture = screen::read(size.width as usize, size.height as usize)?;
 		picture.check_colors()?;
 		let edge_level_count = picture.count_edge_levels();
 		// 창의 멀티샘플은 기계가 주지 않을 수 있다. 엔진의 화면 판은 정한 수가 바로 걸린다.
 		if self.path == ScreenMsaaPath::Engine {
-			let wanted_sample_count = sample_count.unwrap_or(self.first_sample_count);
+			let wanted_sample_count = self.wanted_sample_count.get();
 			if self.sample_count.get() != wanted_sample_count {
 				return Err(format!("표본 {} 이고 바라는 것은 {wanted_sample_count}", self.sample_count.get()));
 			}
@@ -225,6 +247,9 @@ impl Scene for SettingsScene {
 
 	fn draw(&mut self, graphic: &mut Graphic) {
 		self.sample_count.set(graphic.get_screen_sample_count());
+		// 화면 판의 형식. (RGB8, DEPTH24_STENCIL8)
+		let requested_sample_count = STEP_LIST[self.step_index].1.unwrap_or(self.first_sample_count);
+		self.wanted_sample_count.set(RenderTarget::read_supported_sample_count(graphic.get_gl(), requested_sample_count, &[0x8051, 0x88F0]));
 		let create_color = |color: [f64; 3]| Color::create(color[0], color[1], color[2], 1.0);
 		graphic.set_fill_color(create_color(BACKGROUND));
 		graphic.draw_rect(Rect::create(-4000.0, -4000.0, 10000.0, 10000.0));
@@ -457,7 +482,7 @@ fn run_steps(run_index: usize) {
 		..EngineConfiguration::new()
 	});
 	let now = Instant::now();
-	let scene = SettingsScene { scene_base: SceneBase::new(), path, first_sample_count: sample_count, step_index: 0, started_time: now, checked_time: now, sample_count: Cell::new(-1) };
+	let scene = SettingsScene { scene_base: SceneBase::new(), path, first_sample_count: sample_count, step_index: 0, started_time: now, checked_time: now, sample_count: Cell::new(-1), wanted_sample_count: Cell::new(-1) };
 	engine.run(Box::new(scene)).expect("엔진");
 }
 
