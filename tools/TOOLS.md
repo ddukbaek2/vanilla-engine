@@ -190,7 +190,7 @@ cargo build --release --example toonshading --example oldface --example ancientm
 tools/bakedemoshaders.sh target/release/examples . out/shaders metallib                          # 맥: 데모마다 셰이더 꾸러미 하나
 tools/packagedemos.sh <판> macos-universal <실행 파일 폴더> . out out/shaders
 ```
-- 맥의 데모는 Metal, 윈도우의 데모는 DirectX 12, 리눅스의 데모는 Vulkan 으로 그리므로 꾸러미가 꼭 든다. bakedemoshaders.sh 가 데모를 숨긴 창에서 OpenGL 로 돌리며 화면을 모두 지나가고, 그때 적힌 셰이더와 파이프라인을 `<데모>.shaderpack` 으로 굽는다. 적은 것은 남겨 두어 표적을 바꿔 다시 구울 때(`dxil`, `spirv`) 데모를 다시 돌리지 않는다. 데모의 실행 파일이 바뀌면 그 데모의 적은 것을 지우고 다시 돌린다.
+- 맥의 데모는 Metal, 윈도우의 데모는 DirectX 12, 리눅스의 데모는 Vulkan 으로 그리므로 꾸러미가 꼭 든다. bakedemoshaders.sh 가 데모를 숨긴 창에서 OpenGL 로 돌리며 화면을 모두 지나가고, 그때 적힌 셰이더와 파이프라인을 `<데모>.shaderpack` 으로 굽는다. 적은 것은 남겨 두어 표적을 바꿔 다시 구울 때(`dxil`, `spirv`) 데모를 다시 돌리지 않는다. 데모의 실행 파일이 바뀌면 그 데모의 적은 것을 지우고 다시 돌린다. 표적 뒤의 인자(`--metal`, `--dxc` 같은 것)는 shaderbaker 에 그대로 넘긴다.
 - 데모에 화면이나 효과를 더하면 bakedemoshaders.sh 의 목록도 맞춘다. 두 데모(spriteeffects, particleeffects)는 환경 변수 `VANILLA_EXAMPLE_TOUR=<프레임>` 으로 모드를 저절로 넘긴다.
 - 맥의 유니버설 묶음은 arm64 와 x86_64 로 지은 것을 lipo 로 합친다. 꾸러미는 하나를 같이 쓴다. 윈도우와 리눅스의 실행 파일은 워크플로 '데모 바이너리' 가 짓는다. 두 곳의 꾸러미는 맥에서 표적 `dxil` 과 `spirv` 로 구워 `dxil/` 과 `spirv/` 폴더로 나눈 tar.gz 하나로 묶고, 그 주소와 해시를 워크플로에 준다. (러너에는 GPU 가 없다)
 
