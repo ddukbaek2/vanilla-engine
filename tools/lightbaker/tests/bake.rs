@@ -5,11 +5,12 @@
 //! - 3. 점광과 스포트라이트와 해: 거리의 제곱과 코사인의 식.
 //! - 4. 빛나는 벽 하나: 흰 바닥이 받는 빛이 직각으로 선 네모의 형태 계수와 같다. (거르기 앞과 뒤) 색 벽 방에서는 벽 색이 벽에 가까운 바닥부터 번진다.
 //! - 5. 벽 하나를 사이에 둔 바닥으로 빛이 새지 않는다. (거르기와 번짐을 건 뒤에도)
-//! - 6. 스레드 수를 바꿔도 결과가 바이트까지 같다.
+//! - 6. 스레드 수를 바꿔도 결과가 바이트까지 같다. 웹처럼 텍셀을 수들로 옮기고 거르기를 줄 띠로 나눠도 비트까지 같다.
 //! - 7. 라이트 프로브: 고른 하늘은 그 값, 직접까지 구운 빛은 뾰족한 빛의 L2 값, 벽 속은 막힘.
 //! - 8. glTF 파일: 펼친 UV 를 넣어 다시 쓴 파일이 같은 모형이고 TEXCOORD_1 을 가진다.
 //! - 9. 이음매 맞추기: 방 안 공의 UV 조각이 만나는 모서리에서 두 쪽의 밝기 차이가 줄고, 이음매가 없는 장면은 켜고 끈 결과가 비트까지 같고, 벽 밑을 지나는 이음매로 빛이 새지 않는다. (손으로 푼 답은 src/stitch.rs 의 시험)
 //==============================================================================
+use lightbaker::bake::{bake_atlas_texel, create_atlas_plan, filter_rows, prepare_bake, TexelSample, FILTER_REACH};
 use lightbaker::stitch::{find_seams, read_bilinear_texels, read_seam_points};
 use lightbaker::{bake_scene, write_result, BakeResult, BakeScene};
 use serde_json::{json, Value};
@@ -344,6 +345,38 @@ fn thread_count_does_not_change_the_bytes() {
 	assert_eq!(bake_json["kind"], "lightmapBake");
 	assert_eq!(bake_json["objects"][1]["name"], "block");
 	assert_eq!(bake_json["meshes"].as_array().map(|meshes| meshes.len()), Some(3));
+}
+
+//==============================================================================
+/// 6. 웹 워커가 하듯 나눠 거르기. (src/web.rs 의 read_rows, filter_rows, put_filtered 와 같은 길)
+//==============================================================================
+#[test]
+fn filtering_in_row_bands_does_not_change_the_bits() {
+	let mut data = create_room_data();
+	add_ball(&mut data, true);
+	let mut scene = BakeScene::read(&data.to_string(), Path::new(".")).expect("장면 자료");
+	let plan = prepare_bake(&mut scene);
+	let atlas = create_atlas_plan(&scene, &plan, 0);
+	let size = atlas.coverage.size;
+	let sample_list: Vec<Option<TexelSample>> = (0..(size * size) as usize).map(|texel| bake_atlas_texel(&scene, &plan.surface, &atlas, texel)).collect();
+	let moved_list: Vec<Option<TexelSample>> = sample_list.iter().map(|sample| sample.as_ref().map(|sample| TexelSample::from_words(&sample.to_words()))).collect();
+	let mut banded_list = sample_list.clone();
+	let expected_list = filter_rows(&plan.surface, sample_list, size, atlas.texel_size, 4);
+	let band_row_count = 16;
+	for first_row in (0..size).step_by(band_row_count) {
+		let end_row = (first_row + band_row_count as u32).min(size);
+		let window = first_row.saturating_sub(FILTER_REACH)..(end_row + FILTER_REACH).min(size);
+		let filtered_list = filter_rows(&plan.surface, moved_list[(window.start * size) as usize..(window.end * size) as usize].to_vec(), size, atlas.texel_size, 1);
+		for texel in (first_row * size) as usize..(end_row * size) as usize {
+			if let (Some(banded), Some(filtered)) = (&mut banded_list[texel], &filtered_list[texel - (window.start * size) as usize]) {
+				banded.set_filtered_words(&filtered.to_filtered_words());
+			}
+		}
+	}
+	let read_words = |list: &[Option<TexelSample>]| list.iter().map(|sample| sample.as_ref().map(|sample| sample.to_filtered_words())).collect::<Vec<_>>();
+	assert!(expected_list.iter().flatten().count() > 1000);
+	assert!(size > band_row_count as u32 * 2, "띠가 여럿이어야 한다");
+	assert!(read_words(&banded_list) == read_words(&expected_list), "나눠 거른 값이 다르다");
 }
 
 //==============================================================================

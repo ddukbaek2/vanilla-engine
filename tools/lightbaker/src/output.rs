@@ -142,28 +142,35 @@ pub fn write_probe_json(probes: &BakedProbes) -> String {
 }
 
 //==============================================================================
-/// 결과 폴더 쓰기. (scene_folder 는 자료 파일이 든 폴더, 펼친 glTF 를 다시 쓸 때 원래 파일을 읽는다, 쓴 파일 이름을 돌려준다)
+/// 결과 폴더 쓰기. (scene_folder 는 자료 파일이 든 폴더, 쓴 파일 이름을 돌려준다)
 //==============================================================================
 pub fn write_result(scene: &BakeScene, result: &BakeResult, scene_folder: &Path, output_folder: &Path) -> Result<Vec<String>, String> {
 	std::fs::create_dir_all(output_folder).map_err(|error| format!("{} 폴더를 만들지 못했다. ({})", output_folder.display(), error))?;
-	let mut name_list = Vec::new();
-	let mut write_file = |name: &str, bytes: &[u8]| -> Result<(), String> {
-		std::fs::write(output_folder.join(name), bytes).map_err(|error| format!("{} 을 쓰지 못했다. ({})", name, error))?;
-		name_list.push(String::from(name));
-		Ok(())
-	};
+	let file_list = create_result_files(scene, result, &|file_name| std::fs::read(scene_folder.join(file_name)).map_err(|error| format!("{} 을 읽지 못했다. ({})", file_name, error)))?;
+	file_list.into_iter().map(|(name, bytes)| {
+		std::fs::write(output_folder.join(&name), bytes).map_err(|error| format!("{} 을 쓰지 못했다. ({})", name, error))?;
+		Ok(name)
+	}).collect()
+}
+
+//==============================================================================
+/// 결과 파일들 짓기. ((이름, 바이트) 목록, 펼친 glTF 를 다시 쓸 때 read_file 로 원래 파일을 읽는다)
+//==============================================================================
+pub fn create_result_files(scene: &BakeScene, result: &BakeResult, read_file: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<Vec<(String, Vec<u8>)>, String> {
+	let mut file_list: Vec<(String, Vec<u8>)> = Vec::new();
+	let mut add_file = |name: &str, bytes: Vec<u8>| file_list.push((String::from(name), bytes));
 	let mut lightmap_values = Vec::new();
 	for (atlas_index, BakedAtlas { size, color_list, direction_list, .. }) in result.atlas_list.iter().enumerate() {
 		let size = [*size, *size];
 		let color_name = format!("lightmap{}.ktx2", atlas_index);
 		let rgbm_name = format!("lightmap{}.png", atlas_index);
-		write_file(&color_name, &write_ktx2(size, color_list))?;
+		add_file(&color_name, write_ktx2(size, color_list));
 		let (range, rgbm_pixels) = write_rgbm(color_list);
-		write_file(&rgbm_name, &write_png(size, &rgbm_pixels)?)?;
+		add_file(&rgbm_name, write_png(size, &rgbm_pixels)?);
 		let mut value = json!({ "width": size[0], "height": size[1], "color": color_name, "colorRgbm": rgbm_name, "rgbmRange": read_json_number(range) });
 		if !direction_list.is_empty() {
 			let direction_name = format!("lightmap{}_direction.png", atlas_index);
-			write_file(&direction_name, &write_png(size, &write_direction(direction_list))?)?;
+			add_file(&direction_name, write_png(size, &write_direction(direction_list))?);
 			value["direction"] = json!(direction_name);
 		}
 		lightmap_values.push(value);
@@ -183,9 +190,9 @@ pub fn write_result(scene: &BakeScene, result: &BakeResult, scene_folder: &Path,
 			continue;
 		};
 		if let Some(file_name) = &mesh.file_name {
-			let bytes = std::fs::read(scene_folder.join(file_name)).map_err(|error| format!("{} 을 읽지 못했다. ({})", file_name, error))?;
+			let bytes = read_file(file_name)?;
 			let output_name = format!("{}.lightmap.glb", mesh.name.replace(['/', '\\', ':'], "_"));
-			write_file(&output_name, &write_glb_mesh(&bytes, mesh)?)?;
+			add_file(&output_name, write_glb_mesh(&bytes, mesh)?);
 			mesh_values.push(json!({ "name": mesh.name, "file": output_name }));
 			continue;
 		}
@@ -194,7 +201,7 @@ pub fn write_result(scene: &BakeScene, result: &BakeResult, scene_folder: &Path,
 	}
 	let probe_name = match &result.probes {
 		Some(probes) => {
-			write_file("lightprobes.json", write_probe_json(probes).as_bytes())?;
+			add_file("lightprobes.json", write_probe_json(probes).into_bytes());
 			json!("lightprobes.json")
 		}
 		None => {
@@ -202,8 +209,8 @@ pub fn write_result(scene: &BakeScene, result: &BakeResult, scene_folder: &Path,
 		}
 	};
 	let data = json!({ "kind": "lightmapBake", "version": 1, "lightmaps": lightmap_values, "objects": object_values, "meshes": mesh_values, "lightProbes": probe_name });
-	write_file("lightmap.json", data.to_string().as_bytes())?;
-	Ok(name_list)
+	add_file("lightmap.json", data.to_string().into_bytes());
+	Ok(file_list)
 }
 
 #[cfg(test)]

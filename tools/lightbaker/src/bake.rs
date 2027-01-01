@@ -10,8 +10,11 @@
 //! - 가장자리 번짐: 면이 걸치지 않은 텍셀을 이웃 여덟의 평균으로 여백만큼 채운다. (쌍선형과 쌍삼차가 조각 바깥을 읽어도 검은 것이 섞이지 않는다)
 //! - 이음매 맞추기: 번진 뒤에 모서리의 읽기에 드는 텍셀을 푼다. (stitch.rs) 여백에서 푼 텍셀은 그 값을 지킨 채 나머지 여백을 다시 번진다. (쌍삼차가 읽는 바깥 텍셀까지 앞뒤가 맞는다) 맞출 이음매가 없으면 아무것도 하지 않는다.
 //! - 스레드: 텍셀 묶음을 나눠 가져가고 결과는 번호 차례로 모은다. 텍셀마다 (씨앗, 물체, 텍셀 자리)로 난수를 시작해 스레드 수와 상관없이 같다.
+//! - 차례는 준비(prepare_bake), 한 장마다 준비(create_atlas_plan)와 텍셀(bake_atlas_texel)과 거르기(filter_rows)와 마무리(finish_atlas), 프로브(bake_probe, collect_probes)다.
+//!   명령줄은 bake_scene 이 스레드로 한 번에 돌고, 웹은 web.rs 가 같은 함수를 워커마다 나눠 부른다.
 //==============================================================================
 use crate::atlas::{place_objects, Placement, TexelCoverage, TexelPoint, SUBTEXEL_COUNT};
+use crate::math;
 use crate::sampling::{mix_seed, read_stratified_pair, sample_cosine, sample_sphere, Random};
 use crate::scene::{BakeScene, ProbeGrid};
 use crate::stitch::{find_seams, read_seam_points, remove_buried_points, stitch_texels, SeamPoint, StitchResult};
@@ -36,6 +39,8 @@ const SOFT_SHADOW_RAY_COUNT: u32 = 16;
 const FILTER_STEP_LIST: [i32; 3] = [1, 2, 4];
 /// 밝기의 문턱. (표준 편차의 배)
 const FILTER_LUMINANCE_SCALE: f32 = 4.0;
+/// 거르기 세 번이 읽는 줄의 폭. (간격마다 두 칸씩, 줄을 나눠 거를 때 위아래로 더 드는 줄)
+pub const FILTER_REACH: u32 = 14;
 /// 5 x 5 의 무게. (한 줄, B3 스플라인)
 const FILTER_KERNEL: [f32; 3] = [0.375, 0.25, 0.0625];
 /// 텍셀 안 자리마다 둘째 수를 어긋내는 몫. (황금비의 소수 부분, 자리끼리 같은 방위를 보지 않게)
@@ -84,10 +89,13 @@ pub struct BakeResult {
 /// 일을 스레드로 나눠 하고 번호 차례로 모으기.
 //==============================================================================
 pub fn run_parallel<T: Send>(count: usize, thread_count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+	if thread_count <= 1 {
+		return (0..count).map(work).collect(); // 웹의 워커는 스레드를 띄우지 못한다.
+	}
 	let next_index = AtomicUsize::new(0);
 	let part_list: Mutex<Vec<(usize, Vec<T>)>> = Mutex::new(Vec::new());
 	std::thread::scope(|scope| {
-		for _ in 0..thread_count.max(1) {
+		for _ in 0..thread_count {
 			scope.spawn(|| loop {
 				let start = next_index.fetch_add(WORK_CHUNK_SIZE, Ordering::Relaxed);
 				if start >= count {
@@ -103,9 +111,9 @@ pub fn run_parallel<T: Send>(count: usize, thread_count: usize, work: impl Fn(us
 	part_list.into_iter().flat_map(|(_, result)| result).collect()
 }
 
-/// 거르기 앞의 텍셀 하나.
+/// 구운 텍셀 하나. (거르기 앞이나 뒤)
 #[derive(Clone, Copy, Debug)]
-struct TexelSample {
+pub struct TexelSample {
 	point: TexelPoint,
 	object_index: u32,
 	/// 직접 빛.
@@ -118,6 +126,57 @@ struct TexelSample {
 	variance: f32,
 	/// 면이 덮은 몫. (텍셀 안 표본 칸 가운데 벽 속이 아닌 것)
 	covered_share: f32,
+}
+
+impl TexelSample {
+	/// 32 비트 수들로 옮긴 길이.
+	pub const WORD_COUNT: usize = 26;
+	/// 거르기가 바꾸는 것의 길이.
+	pub const FILTERED_WORD_COUNT: usize = 7;
+
+	//==============================================================================
+	/// 32 비트 수들로 옮기기. (웹의 워커끼리 주고받을 때)
+	//==============================================================================
+	pub fn to_words(&self) -> [u32; TexelSample::WORD_COUNT] {
+		let mut words = [self.object_index; TexelSample::WORD_COUNT];
+		let point = &self.point;
+		let values = [point.position, point.normal, point.geometry_normal, self.direct].into_iter().flat_map(Vector::to_array).chain(self.direct_moment).chain(self.indirect).chain([self.variance, self.covered_share]);
+		for (word, value) in words[1..].iter_mut().zip(values) {
+			*word = value.to_bits();
+		}
+		words
+	}
+
+	//==============================================================================
+	/// 32 비트 수들에서 되찾기.
+	//==============================================================================
+	pub fn from_words(words: &[u32]) -> TexelSample {
+		let read = |index: usize| f32::from_bits(words[index]);
+		let read_vector = |index: usize| Vector::new(read(index), read(index + 1), read(index + 2));
+		TexelSample {
+			point: TexelPoint { position: read_vector(1), normal: read_vector(4), geometry_normal: read_vector(7) },
+			object_index: words[0],
+			direct: read_vector(10),
+			direct_moment: std::array::from_fn(|index| read(13 + index)),
+			indirect: std::array::from_fn(|index| read(17 + index)),
+			variance: read(24),
+			covered_share: read(25),
+		}
+	}
+
+	//==============================================================================
+	/// 거른 값만 옮기기.
+	//==============================================================================
+	pub fn to_filtered_words(&self) -> [u32; TexelSample::FILTERED_WORD_COUNT] {
+		self.indirect.map(f32::to_bits)
+	}
+
+	//==============================================================================
+	/// 거른 값 넣기.
+	//==============================================================================
+	pub fn set_filtered_words(&mut self, words: &[u32]) {
+		self.indirect = std::array::from_fn(|index| f32::from_bits(words[index]));
+	}
 }
 
 //==============================================================================
@@ -212,9 +271,10 @@ fn bake_texel(scene: &BakeScene, surface: &Surface, point_list: &[TexelPoint], o
 }
 
 //==============================================================================
-/// 잡음 거르기 한 번. (텍셀마다 새 값과 새 분산)
+/// 잡음 거르기 한 번. (텍셀마다 새 값과 새 분산, 이어진 줄들을 받아 모두 거른다, 받지 않은 줄은 없는 것으로 본다)
 //==============================================================================
 fn filter_step(surface: &Surface, sample_list: &[Option<TexelSample>], size: u32, step: i32, texel_size: f32, thread_count: usize) -> Vec<Option<TexelSample>> {
+	let row_count = (sample_list.len() / size as usize) as i32;
 	run_parallel(sample_list.len(), thread_count, |texel| {
 		let center = sample_list[texel]?;
 		let (column, row) = ((texel % size as usize) as i32, (texel / size as usize) as i32);
@@ -223,7 +283,7 @@ fn filter_step(surface: &Surface, sample_list: &[Option<TexelSample>], size: u32
 		let mut variance_sum = 0.0;
 		let mut variance_weight = 0.0;
 		let read_neighbor = |column: i32, row: i32| -> Option<&TexelSample> {
-			if column < 0 || row < 0 || column >= size as i32 || row >= size as i32 {
+			if column < 0 || row < 0 || column >= size as i32 || row >= row_count {
 				return None;
 			}
 			sample_list[(row * size as i32 + column) as usize].as_ref().filter(|neighbor| neighbor.object_index == center.object_index)
@@ -258,7 +318,7 @@ fn filter_step(surface: &Surface, sample_list: &[Option<TexelSample>], size: u32
 						continue;
 					}
 					let luminance = Vector::new(neighbor.indirect[0], neighbor.indirect[1], neighbor.indirect[2]).luminance();
-					weight *= normal_cosine.powi(32) * (-(luminance - center_luminance).abs() * luminance_scale).exp();
+					weight *= normal_cosine.powi(32) * math::exp(-(luminance - center_luminance).abs() * luminance_scale);
 					if weight < 1e-5 || surface.is_segment_blocked(center_origin, neighbor.point.position + neighbor.point.geometry_normal * surface.ray_offset) {
 						continue;
 					}
@@ -272,6 +332,16 @@ fn filter_step(surface: &Surface, sample_list: &[Option<TexelSample>], size: u32
 		}
 		Some(TexelSample { indirect: sum.map(|value| value / weight_sum), variance: variance / (weight_sum * weight_sum), ..center })
 	})
+}
+
+//==============================================================================
+/// 이어진 줄들의 잡음 거르기. (한 장을 나눠 거를 때는 쓸 줄의 위아래로 FILTER_REACH 줄을 더 준다, 그러면 쓸 줄의 값은 한 번에 거른 것과 같다)
+//==============================================================================
+pub fn filter_rows(surface: &Surface, mut sample_list: Vec<Option<TexelSample>>, size: u32, texel_size: f32, thread_count: usize) -> Vec<Option<TexelSample>> {
+	for step in FILTER_STEP_LIST {
+		sample_list = filter_step(surface, &sample_list, size, step, texel_size, thread_count);
+	}
+	sample_list
 }
 
 //==============================================================================
@@ -324,30 +394,34 @@ fn spread_edges(size: u32, padding: u32, covered_list: &[bool], is_kept_list: Op
 }
 
 //==============================================================================
-/// 한 장 굽기. (seam_list 는 물체마다 이음매를 따라 찍은 점, 맞추지 않는 물체는 없다)
+/// 한 장의 텍셀 하나 굽기. (면이 걸치지 않았거나 벽 속이면 None)
 //==============================================================================
-fn bake_atlas(scene: &BakeScene, surface: &Surface, coverage: &TexelCoverage, texel_size_list: &[f32], seam_list: &[(u32, Vec<SeamPoint>)], thread_count: usize, report: &(dyn Fn(&str) + Sync)) -> BakedAtlas {
+pub fn bake_atlas_texel(scene: &BakeScene, surface: &Surface, atlas: &AtlasPlan, texel: usize) -> Option<TexelSample> {
+	let coverage = &atlas.coverage;
+	if !coverage.is_covered(texel) {
+		return None;
+	}
+	let point_list = coverage.read_points(surface, texel);
+	if point_list.is_empty() {
+		return None;
+	}
+	bake_texel(scene, surface, &point_list, coverage.object_list[texel], [texel as u32 % coverage.size, texel as u32 / coverage.size])
+}
+
+//==============================================================================
+/// 한 장의 마무리. (거른 텍셀을 색과 방향으로 모으고 가장자리를 번지고 이음매를 맞춘다)
+//==============================================================================
+pub fn finish_atlas(scene: &BakeScene, plan: &BakePlan, atlas: &AtlasPlan, sample_list: &[Option<TexelSample>], thread_count: usize, report: &(dyn Fn(&str) + Sync)) -> BakedAtlas {
+	let (surface, coverage) = (&plan.surface, &atlas.coverage);
 	let size = coverage.size;
 	let texel_count = (size * size) as usize;
-	let mut sample_list = run_parallel(texel_count, thread_count, |texel| {
-		if !coverage.is_covered(texel) {
-			return None;
-		}
-		let point_list = coverage.read_points(surface, texel);
-		if point_list.is_empty() {
-			return None;
-		}
-		bake_texel(scene, surface, &point_list, coverage.object_list[texel], [texel as u32 % size, texel as u32 / size])
-	});
 	let covered_list: Vec<bool> = sample_list.iter().map(|sample| sample.is_some()).collect();
-	if scene.settings.is_denoised {
-		report("잡음 거르기");
-		// 텍셀 하나의 월드 크기는 물체마다 다르다. (가장 큰 것으로 거리 문턱을 잡는다)
-		let texel_size = texel_size_list.iter().copied().fold(0.0, f32::max);
-		for step in FILTER_STEP_LIST {
-			sample_list = filter_step(surface, &sample_list, size, step, texel_size, thread_count);
-		}
-	}
+	// 물체마다 이음매를 따라 찍은 점. (맞추지 않는 물체는 없다)
+	let seam_list: Vec<(u32, Vec<SeamPoint>)> = scene.object_list.iter().zip(&plan.placement_list).enumerate().filter_map(|(object_index, (object, placement))| {
+		let placement = placement.as_ref().filter(|placement| placement.atlas_index == atlas.atlas_index && object.stitches_lightmap_seams)?;
+		let point_list = remove_buried_points(surface, read_seam_points(&find_seams(&scene.mesh_list[object.mesh_index], &object.matrix, placement)), thread_count);
+		if point_list.is_empty() { None } else { Some((object_index as u32, point_list)) }
+	}).collect();
 
 	// 색과 방향.
 	let mut color_list = vec![[0.0f32; 3]; texel_count];
@@ -373,7 +447,7 @@ fn bake_atlas(scene: &BakeScene, surface: &Surface, coverage: &TexelCoverage, te
 		let mut is_stitched_list = vec![false; texel_count];
 		let (mut squared_difference, mut length, mut point_count) = ([0.0f64; 2], 0.0f64, 0);
 		let result_list: Vec<StitchResult> = seam_list.iter().map(|(object_index, point_list)| stitch_texels(size, point_list, *object_index, &coverage.object_list, &covered_share_list, &color_list, &direction_list)).collect();
-		for (result, (_, point_list)) in result_list.iter().zip(seam_list) {
+		for (result, (_, point_list)) in result_list.iter().zip(&seam_list) {
 			for (texel, color, direction) in &result.texel_list {
 				color_list[*texel] = *color;
 				if scene.settings.is_directional {
@@ -393,37 +467,40 @@ fn bake_atlas(scene: &BakeScene, surface: &Surface, coverage: &TexelCoverage, te
 }
 
 //==============================================================================
-/// 라이트 프로브 굽기. (온 방향의 고른 표본을 구면 조화 함수로 투영한다, 직접까지 굽는 빛은 그 방향의 뾰족한 빛으로 더한다)
+/// 라이트 프로브 하나 굽기. (온 방향의 고른 표본을 구면 조화 함수로 투영한다, 직접까지 굽는 빛은 그 방향의 뾰족한 빛으로 더한다, 벽 속이면 None)
 //==============================================================================
-fn bake_probes(scene: &BakeScene, surface: &Surface, grid: ProbeGrid, thread_count: usize) -> BakedProbes {
-	let probe_count = grid.counts[0] * grid.counts[1] * grid.counts[2];
+pub fn bake_probe(scene: &BakeScene, surface: &Surface, grid: &ProbeGrid, probe_index: usize) -> Option<[f32; 27]> {
 	let sample_count = scene.settings.probe_sample_count;
-	let result_list = run_parallel(probe_count, thread_count, |probe_index| {
-		let cell = [probe_index % grid.counts[0], probe_index / grid.counts[0] % grid.counts[1], probe_index / (grid.counts[0] * grid.counts[1])];
-		let position = Vector::from_array(std::array::from_fn(|axis| grid.minimum[axis] + grid.spacing[axis] * cell[axis] as f64));
-		let mut random = Random::new(mix_seed(&[scene.settings.seed as u64, u64::MAX, probe_index as u64]));
-		let shift = [random.next(), random.next()];
-		let mut harmonics = SphericalHarmonics::new();
-		let mut backface_count = 0;
-		let solid_angle = 4.0 * std::f64::consts::PI / sample_count as f64;
-		for index in 0..sample_count {
-			let direction = sample_sphere(read_stratified_pair(index, sample_count, shift));
-			let sample = surface.trace_path(position, direction, scene.settings.bounce_count, &mut random);
-			backface_count += u32::from(sample.is_backface);
-			harmonics.add_radiance(direction.to_array().map(|value| value as f64), sample.radiance.to_array().map(|value| value as f64), solid_angle);
+	let cell = [probe_index % grid.counts[0], probe_index / grid.counts[0] % grid.counts[1], probe_index / (grid.counts[0] * grid.counts[1])];
+	let position = Vector::from_array(std::array::from_fn(|axis| grid.minimum[axis] + grid.spacing[axis] * cell[axis] as f64));
+	let mut random = Random::new(mix_seed(&[scene.settings.seed as u64, u64::MAX, probe_index as u64]));
+	let shift = [random.next(), random.next()];
+	let mut harmonics = SphericalHarmonics::new();
+	let mut backface_count = 0;
+	let solid_angle = 4.0 * std::f64::consts::PI / sample_count as f64;
+	for index in 0..sample_count {
+		let direction = sample_sphere(read_stratified_pair(index, sample_count, shift));
+		let sample = surface.trace_path(position, direction, scene.settings.bounce_count, &mut random);
+		backface_count += u32::from(sample.is_backface);
+		harmonics.add_radiance(direction.to_array().map(|value| value as f64), sample.radiance.to_array().map(|value| value as f64), solid_angle);
+	}
+	if backface_count as f64 > grid.blocked_threshold * sample_count as f64 {
+		return None;
+	}
+	for light in surface.light_list.iter().filter(|light| light.is_direct_baked) {
+		if let Some(sample) = surface.sample_direct(light, position, None, &mut random) {
+			// 정면으로 받은 흰 면의 밝기가 color 인 나란한 빛의 방사 휘도는 color x π 의 뾰족한 것이다.
+			harmonics.add_radiance(sample.direction.to_array().map(|value| value as f64), sample.irradiance.to_array().map(|value| value as f64 * std::f64::consts::PI), 1.0);
 		}
-		if backface_count as f64 > grid.blocked_threshold * sample_count as f64 {
-			return None;
-		}
-		for light in surface.light_list.iter().filter(|light| light.is_direct_baked) {
-			if let Some(sample) = surface.sample_direct(light, position, None, &mut random) {
-				// 정면으로 받은 흰 면의 밝기가 color 인 나란한 빛의 방사 휘도는 color x π 의 뾰족한 것이다.
-				harmonics.add_radiance(sample.direction.to_array().map(|value| value as f64), sample.irradiance.to_array().map(|value| value as f64 * std::f64::consts::PI), 1.0);
-			}
-		}
-		let coefficients = harmonics.get_coefficients();
-		Some(std::array::from_fn(|index| coefficients[index / 3][index % 3] as f32))
-	});
+	}
+	let coefficients = harmonics.get_coefficients();
+	Some(std::array::from_fn(|index| coefficients[index / 3][index % 3] as f32))
+}
+
+//==============================================================================
+/// 구운 프로브 모으기. (번호 차례)
+//==============================================================================
+pub fn collect_probes(surface: &Surface, grid: ProbeGrid, result_list: Vec<Option<[f32; 27]>>) -> BakedProbes {
 	let blocked_list = result_list.iter().enumerate().filter(|(_, result)| result.is_none()).map(|(index, _)| index).collect();
 	BakedProbes { grid, coefficient_list: result_list.into_iter().map(|result| result.unwrap_or([0.0; 27])).collect(), blocked_list, has_baked_lights: surface.light_list.iter().any(|light| light.is_direct_baked) }
 }
@@ -455,47 +532,88 @@ pub fn measure_points(scene: &BakeScene, point_list: &[(Vector, Vector)], sample
 	})
 }
 
+/// 굽기의 준비. (장면만으로 정해져 어느 스레드나 워커가 지어도 같다)
+pub struct BakePlan {
+	pub surface: Surface,
+	pub placement_list: Vec<Option<Placement>>,
+	/// 장마다의 한 변.
+	pub size_list: Vec<u32>,
+	/// 알릴 글. (펼친 모형, 줄인 물체)
+	pub message_list: Vec<String>,
+}
+
+/// 한 장의 준비.
+pub struct AtlasPlan {
+	pub atlas_index: usize,
+	pub coverage: TexelCoverage,
+	/// 세모 둘 이상이 덮은 텍셀 수.
+	pub overlap_count: usize,
+	/// 면이 걸친 텍셀 수.
+	pub covered_count: usize,
+	/// 텍셀 하나의 월드 크기. (물체마다 달라 가장 큰 것, 거르기의 거리 문턱)
+	pub texel_size: f32,
+}
+
 //==============================================================================
-/// 장면 굽기. (두 번째 UV 가 없는 모형을 먼저 펼친다, report 는 진행을 알리는 콜백)
+/// 굽기의 준비. (두 번째 UV 가 없는 모형을 먼저 펼친다)
 //==============================================================================
-pub fn bake_scene(scene: &mut BakeScene, thread_count: usize, report: &(dyn Fn(&str) + Sync)) -> BakeResult {
+pub fn prepare_bake(scene: &mut BakeScene) -> BakePlan {
 	let mut message_list = scene.unwrap_meshes();
 	let surface = scene.create_surface();
 	let (placement_list, size_list, place_messages) = place_objects(scene);
 	message_list.extend(place_messages);
+	BakePlan { surface, placement_list, size_list, message_list }
+}
+
+//==============================================================================
+/// 한 장의 준비.
+//==============================================================================
+pub fn create_atlas_plan(scene: &BakeScene, plan: &BakePlan, atlas_index: usize) -> AtlasPlan {
+	let size = plan.size_list[atlas_index];
+	let (coverage, overlap_count) = TexelCoverage::new(&plan.surface, &plan.placement_list, atlas_index, size);
+	let covered_count = (0..(size * size) as usize).filter(|texel| coverage.is_covered(*texel)).count();
+	// 줄인 물체는 그만큼 크다.
+	let texel_size = scene.object_list.iter().zip(&plan.placement_list).filter_map(|(object, placement)| {
+		let placement = placement.as_ref().filter(|placement| placement.atlas_index == atlas_index)?;
+		let mesh = &scene.mesh_list[object.mesh_index];
+		let (mut world_area, mut flat_area) = (0.0f64, 0.0f64);
+		for triangle in mesh.indices.chunks_exact(3) {
+			let position = |corner: usize| crate::scene::transform_point(&object.matrix, mesh.positions[triangle[corner] as usize]);
+			let uv = |corner: usize| mesh.uv1[triangle[corner] as usize];
+			world_area += (position(1) - position(0)).cross(position(2) - position(0)).length() as f64;
+			flat_area += (((uv(1)[0] - uv(0)[0]) * (uv(2)[1] - uv(0)[1]) - (uv(2)[0] - uv(0)[0]) * (uv(1)[1] - uv(0)[1])) * placement.scale[0] * placement.scale[1]).abs() as f64;
+		}
+		if flat_area > 0.0 { Some((world_area / flat_area).sqrt() as f32) } else { None }
+	}).fold(0.0, f32::max);
+	AtlasPlan { atlas_index, coverage, overlap_count, covered_count, texel_size }
+}
+
+//==============================================================================
+/// 장면 굽기. (스레드로 한 번에, report 는 진행을 알리는 콜백)
+//==============================================================================
+pub fn bake_scene(scene: &mut BakeScene, thread_count: usize, report: &(dyn Fn(&str) + Sync)) -> BakeResult {
+	let mut plan = prepare_bake(scene);
+	let scene: &BakeScene = scene;
+	let mut message_list = std::mem::take(&mut plan.message_list);
 	let mut atlas_list = Vec::new();
 	let mut texel_count = 0;
-	for (atlas_index, size) in size_list.iter().enumerate() {
-		let (coverage, overlap_count) = TexelCoverage::new(&surface, &placement_list, atlas_index, *size);
-		if overlap_count > 0 {
-			message_list.push(format!("라이트맵 {}: 텍셀 {} 개를 세모 둘 이상이 덮는다. 파일의 두 번째 UV 가 겹쳤으면 그 자리의 빛이 섞인다. (TEXCOORD_1 을 지우고 구우면 도구가 펼친다)", atlas_index, overlap_count));
+	for (atlas_index, size) in plan.size_list.iter().enumerate() {
+		let atlas = create_atlas_plan(scene, &plan, atlas_index);
+		if atlas.overlap_count > 0 {
+			message_list.push(format!("라이트맵 {}: 텍셀 {} 개를 세모 둘 이상이 덮는다. 파일의 두 번째 UV 가 겹쳤으면 그 자리의 빛이 섞인다. (TEXCOORD_1 을 지우고 구우면 도구가 펼친다)", atlas_index, atlas.overlap_count));
 		}
-		let covered_count = (0..(size * size) as usize).filter(|texel| coverage.is_covered(*texel)).count();
-		texel_count += covered_count;
-		report(&format!("라이트맵 {} ({} x {}, 텍셀 {} 개, 표본 {}, 튐 {})", atlas_index, size, size, covered_count, scene.settings.sample_count, scene.settings.bounce_count));
-		// 텍셀 하나의 월드 크기. (줄인 물체는 그만큼 크다)
-		let texel_size_list: Vec<f32> = scene.object_list.iter().zip(&placement_list).filter_map(|(object, placement)| {
-			let placement = placement.as_ref().filter(|placement| placement.atlas_index == atlas_index)?;
-			let mesh = &scene.mesh_list[object.mesh_index];
-			let (mut world_area, mut flat_area) = (0.0f64, 0.0f64);
-			for triangle in mesh.indices.chunks_exact(3) {
-				let position = |corner: usize| crate::scene::transform_point(&object.matrix, mesh.positions[triangle[corner] as usize]);
-				let uv = |corner: usize| mesh.uv1[triangle[corner] as usize];
-				world_area += (position(1) - position(0)).cross(position(2) - position(0)).length() as f64;
-				flat_area += (((uv(1)[0] - uv(0)[0]) * (uv(2)[1] - uv(0)[1]) - (uv(2)[0] - uv(0)[0]) * (uv(1)[1] - uv(0)[1])) * placement.scale[0] * placement.scale[1]).abs() as f64;
-			}
-			if flat_area > 0.0 { Some((world_area / flat_area).sqrt() as f32) } else { None }
-		}).collect();
-		let seam_list: Vec<(u32, Vec<SeamPoint>)> = scene.object_list.iter().zip(&placement_list).enumerate().filter_map(|(object_index, (object, placement))| {
-			let placement = placement.as_ref().filter(|placement| placement.atlas_index == atlas_index && object.stitches_lightmap_seams)?;
-			let point_list = remove_buried_points(&surface, read_seam_points(&find_seams(&scene.mesh_list[object.mesh_index], &object.matrix, placement)), thread_count);
-			if point_list.is_empty() { None } else { Some((object_index as u32, point_list)) }
-		}).collect();
-		atlas_list.push(bake_atlas(scene, &surface, &coverage, &texel_size_list, &seam_list, thread_count, report));
+		texel_count += atlas.covered_count;
+		report(&format!("라이트맵 {} ({} x {}, 텍셀 {} 개, 표본 {}, 튐 {})", atlas_index, size, size, atlas.covered_count, scene.settings.sample_count, scene.settings.bounce_count));
+		let mut sample_list = run_parallel((size * size) as usize, thread_count, |texel| bake_atlas_texel(scene, &plan.surface, &atlas, texel));
+		if scene.settings.is_denoised {
+			report("잡음 거르기");
+			sample_list = filter_rows(&plan.surface, sample_list, *size, atlas.texel_size, thread_count);
+		}
+		atlas_list.push(finish_atlas(scene, &plan, &atlas, &sample_list, thread_count, report));
 	}
 	let probes = scene.probe_grid.map(|grid| {
-		report(&format!("라이트 프로브 {} 개", grid.counts[0] * grid.counts[1] * grid.counts[2]));
-		bake_probes(scene, &surface, grid, thread_count)
+		report(&format!("라이트 프로브 {} 개", grid.get_count()));
+		collect_probes(&plan.surface, grid, run_parallel(grid.get_count(), thread_count, |probe_index| bake_probe(scene, &plan.surface, &grid, probe_index)))
 	});
-	BakeResult { atlas_list, placement_list, probes, message_list, texel_count }
+	BakeResult { atlas_list, placement_list: plan.placement_list, probes, message_list, texel_count }
 }
