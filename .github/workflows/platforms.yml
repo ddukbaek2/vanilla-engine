@@ -13,6 +13,7 @@
 # - 소리: 소리 장치가 없는 기계라 가상 장치를 깐다. (LABSN/sound-ci-helpers: 리눅스 PulseAudio, 윈도우 VB-CABLE, 맥 Background Music)
 # - 창 방식: 모니터의 해상도를 정말로 바꾸는 배타 전체 화면의 시험(tests/exclusivefullscreen.rs). 윈도우는 러너의 화면, 리눅스는 해상도를 여러 개 받는 Xorg dummy 드라이버와 openbox 에서 돌린다.
 #   이어서 화면 MSAA 길, 표본 수, 렌더 배율, FXAA 를 바꿔 가며 창에 나온 것을 읽어 본다. (tests/windowsettings.rs, 리눅스는 메사 lavapipe 의 Vulkan 도)
+# - 원본 시험: 원본 vanilla.js 의 시험(tests/run.mjs)을 윈도우와 리눅스의 크롬에서 돌린다. (넷으로 나눠 같이)
 # - 웹: wasm32 로 예제를 빌드한다.
 name: 플랫폼 확인
 
@@ -190,7 +191,7 @@ jobs:
           path: out/logs/
           if-no-files-found: ignore
 
-      - name: 초안 두 엔진 견주기 (원본의 물리, 애니메이션, 내비게이션 장면이 러스트 comparison.txt 와 같은지, 원본 초안 시험과 3D 자산 캐시 시험)
+      - name: 두 엔진 견주기 (원본의 물리, 애니메이션, 내비게이션 장면이 러스트 comparison.txt 와 같은지)
         if: inputs.work != 'tests' && always()
         working-directory: vanilla.js
         shell: bash
@@ -199,7 +200,6 @@ jobs:
           node tools/physics3dcompare.mjs --check ../vanilla-engine/src/physics3d/comparison.txt
           node tools/animation3dcompare.mjs --check ../vanilla-engine/src/experimental/animation3d/comparison.txt
           node tools/navigation3dcompare.mjs --check ../vanilla-engine/src/navigation3d/comparison.txt
-          node tests/run.mjs
           diff -r ../vanilla-engine/src/ui/testdata/uidocument tests/ui/testdata/uidocument
 
       - name: 리눅스 라이브러리 시험이 죽으면 gdb 로 다시 돌려 죽은 스레드 보기
@@ -296,6 +296,72 @@ jobs:
           name: platforms-${{ matrix.tag }}
           path: out/
           if-no-files-found: warn
+
+  original:
+    name: 원본 시험 ${{ matrix.tag }} ${{ matrix.shard }}/4
+    if: inputs.work != 'display' && inputs.work != 'tests'
+    # 씬 에디터의 크롬 시험은 GPU 가 없는 기계에서 하나가 20 분을 넘기도 한다. 그래서 데스크탑 작업과 떼어 넷으로 나눠 같이 돌린다.
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [linux, windows]
+        shard: [1, 2, 3, 4]
+    runs-on: ${{ matrix.tag == 'linux' && 'ubuntu-latest' || 'windows-latest' }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 원본 갈래 고르기 (엔진과 같은 이름의 갈래가 원본에 있으면 그것, 없으면 dev)
+        id: original
+        env:
+          BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
+        run: |
+          if git ls-remote --exit-code --heads https://github.com/ddukbaek2/vanilla.js.git "$BRANCH_NAME" > /dev/null; then
+            ref="$BRANCH_NAME"
+          else
+            ref=dev
+          fi
+          echo "원본 갈래: $ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: 원본 vanilla.js 받기 (예제 애셋과 견줄 페이지)
+        uses: actions/checkout@v7
+        with:
+          repository: ddukbaek2/vanilla.js
+          ref: ${{ steps.original.outputs.ref }}
+          path: vanilla.js
+
+      - name: 글꼴 (리눅스)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fontconfig fonts-dejavu-core fonts-liberation fonts-noto-cjk fonts-noto-color-emoji fonts-thai-tlwg
+
+      - name: 노드 꾸러미 (puppeteer-core, pngjs)
+        run: |
+          temporary_path=$(cygpath -m "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")
+          npm install --no-save --no-package-lock --prefix "$temporary_path/npm" puppeteer-core@25.17.0 pngjs@7.0.0
+          echo "NODE_PATH=$temporary_path/npm/node_modules" >> "$GITHUB_ENV"
+
+      - name: 크롬 (Chrome for Testing 158.0.8127.88, 세 기계가 같은 판)
+        id: chrome
+        uses: browser-actions/setup-chrome@v2
+        with:
+          chrome-version: 158.0.8127.88
+          install-dependencies: true
+      - name: 크롬 경로 (견주기 스크립트가 CHROME_PATH 로 읽는다)
+        run: |
+          echo "CHROME_PATH=${{ steps.chrome.outputs.chrome-path }}" >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            # 우분투 23.10 뒤로는 AppArmor 가 권한 없는 사용자 이름공간을 막아, AppArmor 프로필이 없는 Chrome for Testing 이 샌드박스를 못 띄운다. (deb 로 깐 google-chrome 은 프로필이 있다)
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          echo "크롬 ${{ steps.chrome.outputs.chrome-version }}: ${{ steps.chrome.outputs.chrome-path }}"
+
+      - name: 원본 시험 (tests/run.mjs)
+        working-directory: vanilla.js
+        run: node tests/run.mjs --shard=${{ matrix.shard }}/4
 
   display:
     name: 창 방식 ${{ matrix.tag }}
