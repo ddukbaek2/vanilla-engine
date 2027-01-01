@@ -3407,6 +3407,7 @@ dependencies = [
 name = "vanilla-engine-lightbaker"
 version = "0.4.5"
 dependencies = [
+ "libm",
  "png",
  "serde_json",
  "vanilla-engine",

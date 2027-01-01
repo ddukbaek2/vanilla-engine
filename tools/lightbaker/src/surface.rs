@@ -7,19 +7,23 @@
 //! - 점광의 감쇠와 스포트라이트의 각 감쇠는 엔진 셰이더와 같은 식이다.
 //==============================================================================
 use crate::bvh::{BoundingVolumeTree, Hit, Ray};
+use crate::math;
 use crate::sampling::{create_basis, sample_cosine, Random};
 use crate::vector::Vector;
 use std::sync::Arc;
 use vanilla::SphericalHarmonics;
 
 //==============================================================================
-/// 풀어 둔 색 그림. (선형)
+/// 풀어 둔 색 그림. (읽으면 선형)
 //==============================================================================
 #[derive(Clone, Debug)]
 pub struct TextureImage {
 	pub width: u32,
 	pub height: u32,
-	pub pixels: Vec<Vector>,
+	/// 화소마다의 바이트 셋. (sRGB, 큰 그림 여럿을 들어도 자리를 덜 쓰게 읽을 때 푼다)
+	pub pixels: Vec<[u8; 3]>,
+	/// 바이트마다의 선형 값.
+	pub linear_table: [f32; 256],
 }
 
 impl TextureImage {
@@ -31,7 +35,10 @@ impl TextureImage {
 		let y = (uv[1] - uv[1].floor()) * self.height as f32 - 0.5;
 		let (column, row) = (x.floor(), y.floor());
 		let (blend_x, blend_y) = (x - column, y - row);
-		let read_pixel = |column: i64, row: i64| self.pixels[(row.rem_euclid(self.height as i64) * self.width as i64 + column.rem_euclid(self.width as i64)) as usize];
+		let read_pixel = |column: i64, row: i64| {
+			let [red, green, blue] = self.pixels[(row.rem_euclid(self.height as i64) * self.width as i64 + column.rem_euclid(self.width as i64)) as usize].map(|value| self.linear_table[value as usize]);
+			Vector::new(red, green, blue)
+		};
 		let (column, row) = (column as i64, row as i64);
 		(read_pixel(column, row) * (1.0 - blend_x) + read_pixel(column + 1, row) * blend_x) * (1.0 - blend_y) + (read_pixel(column, row + 1) * (1.0 - blend_x) + read_pixel(column + 1, row + 1) * blend_x) * blend_y
 	}
@@ -140,8 +147,8 @@ impl Environment {
 			}
 			Environment::Image { width, height, pixels, rotation } => {
 				let (x, z) = (direction.x * rotation[0] - direction.z * rotation[1], direction.x * rotation[1] + direction.z * rotation[0]);
-				let column = ((x.atan2(-z) / std::f32::consts::TAU + 0.5) * *width as f32 - 0.5).rem_euclid(*width as f32);
-				let row = (direction.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI * *height as f32 - 0.5).clamp(0.0, *height as f32 - 1.0);
+				let column = ((math::atan2(x, -z) / std::f32::consts::TAU + 0.5) * *width as f32 - 0.5).rem_euclid(*width as f32);
+				let row = (math::acos(direction.y.clamp(-1.0, 1.0)) / std::f32::consts::PI * *height as f32 - 0.5).clamp(0.0, *height as f32 - 1.0);
 				let (first_column, first_row) = (column.floor() as usize % *width as usize, row.floor() as usize);
 				let (second_column, second_row) = ((first_column + 1) % *width as usize, (first_row + 1).min(*height as usize - 1));
 				let (blend_x, blend_y) = (column - column.floor(), row - row.floor());
@@ -264,9 +271,9 @@ impl Surface {
 				let mut to_light = -direction;
 				if angular_radius > 0.0 {
 					let (tangent, bitangent) = create_basis(to_light);
-					let radius = angular_radius.tan() * random.next().sqrt();
+					let radius = math::tan(angular_radius) * random.next().sqrt();
 					let angle = random.next() * std::f32::consts::TAU;
-					to_light = (to_light + tangent * (radius * angle.cos()) + bitangent * (radius * angle.sin())).normalize();
+					to_light = (to_light + tangent * (radius * math::cos(angle)) + bitangent * (radius * math::sin(angle))).normalize();
 				}
 				(to_light, f32::INFINITY, 1.0, 0.0)
 			}
@@ -283,11 +290,11 @@ impl Surface {
 				let direction = offset / distance;
 				let mut falloff = 1.0;
 				if range > 0.0 {
-					falloff = (1.0 - (distance / range).powf(range_exponent)).clamp(0.0, 1.0);
+					falloff = (1.0 - math::pow(distance / range, range_exponent)).clamp(0.0, 1.0);
 					falloff *= falloff;
 				}
 				if decay > 0.0 {
-					falloff /= distance.powf(decay).max(0.01);
+					falloff /= math::pow(distance, decay).max(0.01);
 				}
 				if let Some((spot_direction, cone)) = spot {
 					let angular = (-spot_direction.dot(direction) * cone[0] + cone[1]).clamp(0.0, 1.0);

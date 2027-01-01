@@ -7,6 +7,7 @@
 //! - 조각의 자리와 크기는 텍셀에 맞춘다. (한 텍셀이 두 조각에 걸치지 않는다) 조각의 경계에 있는 꼭짓점은 조각마다 갈라진다. 세모의 차례와 세모 안 꼭짓점의 차례는 그대로다.
 //! - 새 의존 없이 공개된 방법으로 직접 짰다. (노멀로 영역 키우기와 평면 투영, 선반 채우기)
 //==============================================================================
+use crate::math;
 use crate::vector::Vector;
 use std::collections::HashMap;
 
@@ -128,7 +129,7 @@ fn project_chart(positions: &[Vector], indices: &[u32], triangle_normals: &[Vect
 	let mut best: Option<(f32, f32, [f32; 4])> = None; // 넓이, 각도, 네모.
 	for step in 0..ROTATION_STEP_COUNT {
 		let angle = step as f32 / ROTATION_STEP_COUNT as f32 * std::f32::consts::FRAC_PI_2;
-		let (sine, cosine) = angle.sin_cos();
+		let (sine, cosine) = (math::sin(angle), math::cos(angle));
 		let bounds = flat_list.iter().flatten().fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |bounds, point| {
 			let (x, y) = (point[0] * cosine - point[1] * sine, point[0] * sine + point[1] * cosine);
 			[bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)]
@@ -140,7 +141,7 @@ fn project_chart(positions: &[Vector], indices: &[u32], triangle_normals: &[Vect
 		}
 	}
 	let (_, angle, bounds) = best.unwrap_or((0.0, 0.0, [0.0; 4]));
-	let (sine, cosine) = angle.sin_cos();
+	let (sine, cosine) = (math::sin(angle), math::cos(angle));
 	let is_turned = bounds[3] - bounds[1] > bounds[2] - bounds[0]; // 누운 네모로. (선반이 낮아진다)
 	let corner_list = flat_list.iter().map(|corners| corners.map(|point| {
 		let x = point[0] * cosine - point[1] * sine - bounds[0];
