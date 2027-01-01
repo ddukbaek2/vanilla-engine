@@ -1,6 +1,6 @@
 [package]
 name = "vanilla-engine-shaderbaker"
-version = "0.4.5"
+version = "0.4.6"
 description = "vanilla-engine 의 셰이더 굽는 도구. GLSL ES 3.00 의 정점과 조각 글을 MSL, DXIL, SPIR-V 와 되비추기 자료로 옮겨, OpenGL 이 아닌 그래픽 장치가 찾아 쓰는 꾸러미(.shaderpack) 하나를 쓴다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다)

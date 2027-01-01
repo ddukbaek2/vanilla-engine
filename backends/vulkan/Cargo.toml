@@ -1,6 +1,6 @@
 [package]
 name = "vanilla-engine-vulkan"
-version = "0.4.5"
+version = "0.4.6"
 description = "vanilla-engine 의 Vulkan 그래픽 장치. 엔진의 GraphicsDevice 트레이트를 Vulkan 1.1 로 구현한다. 리눅스와 윈도우와 맥(시험용)이 아닌 표적에서는 빈 크레이트다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다)

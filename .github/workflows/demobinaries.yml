@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 엔진의 태그 (예 v0.4.5, 판 내기 전에 지어 보려면 dev)
+        description: 엔진의 태그 (예 v0.4.6, 판 내기 전에 지어 보려면 dev)
         required: true
       shaders:
         description: 셰이더 꾸러미를 묶은 tar.gz 의 주소 (dxil 과 spirv 폴더)

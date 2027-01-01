@@ -4,7 +4,7 @@
 //!   데스크탑은 vanilla::install_graphics_device 로, 바깥 플랫폼은 vanilla::PlatformGraphicSource::Device 로 끼운다. 저장소의 backends/metal 이 이 트레이트로 지은 백엔드의 보기다.
 //!
 //! # 판의 약속
-//! - 백엔드는 같은 판의 엔진과 짝지어 쓴다. 의존에 판을 딱 맞춰 적는다. (`vanilla-engine = "=0.4.5"` 나 같은 tag)
+//! - 백엔드는 같은 판의 엔진과 짝지어 쓴다. 의존에 판을 딱 맞춰 적는다. (`vanilla-engine = "=0.4.6"` 나 같은 tag)
 //! - 이 모듈은 판이 오르면 트레이트의 함수와 구조체의 칸과 열거의 값이 늘 수 있다. 늘거나 바뀌면 UPDATE.md 에 적는다. 게임이 쓰는 다른 공개 API 는 있던 꼴을 바꾸지 않지만, 이 모듈은 그 약속에 들지 않는다.
 //! - 엔진이 지어 백엔드가 읽기만 하는 구조체(TextureDescriptor, RenderState, PassDescriptor, DrawCall 같은 것)는 풀어 받을 때 `..` 를 붙이고, 열거를 가를 때는 나머지를 `_` 로 받는다. 그러면 칸이 늘어도 그대로 지어진다.
 //!   백엔드가 지어 돌려주는 DeviceLimits 는 `..DeviceLimits::new_unknown()`, FormatSupport 는 `..FormatSupport::default()` 로 나머지를 채운다.
