@@ -12,7 +12,7 @@ use crate::graphics3d::fbxloader::{FbxCluster, FbxLoader, FbxNode, FbxNodeRecord
 use crate::graphics3d::fbxpivot::FBX_PIVOT_NODE_NAME;
 use crate::graphics3d::fbxproperty::{find_property, read_fbx_object_name, read_number_property, read_vector_property};
 use crate::graphics3d::fbxtext::{is_old_fbx, is_text_fbx};
-use crate::graphics3d::textureimage::{convert_shared_texture_image, is_readable_image};
+use crate::graphics3d::textureimage::{convert_model_texture_image, is_readable_image};
 use crate::graphics3d::scene3d::SceneModelWarning3D;
 use crate::graphics3d::scene3ddocument::{is_absolute_path, join_scene_path, read_scene_directory};
 use crate::graphics3d::sceneerror3d::create_scene_error;
@@ -148,7 +148,7 @@ pub(super) fn write_scene_fbx_texture(scene_data: &mut FbxSceneData, missing_tex
 	let Some(bytes) = bytes else {
 		return Some(create_warning("textureMissing", vec![name.clone()], path_list.clone()));
 	};
-	let image_bytes = convert_shared_texture_image(&bytes);
+	let image_bytes = convert_model_texture_image(&bytes);
 	if !is_readable_image(&image_bytes) {
 		return Some(create_warning("textureUnreadable", vec![name.clone()], Vec::new()));
 	}
@@ -241,7 +241,7 @@ fn create_warning(code: &str, name_list: Vec<String>, path_list: Vec<String>) ->
 			format!("텍스처 {} 이(가) 없다. (찾은 자리: {})", name_text, path_list.join(", "))
 		}
 		"textureUnreadable" => {
-			format!("텍스처 {} 은(는) 읽지 못하는 꼴이다. (PNG, JPEG, WebP, GIF, BMP, TGA, PSD 를 읽는다)", name_text)
+			format!("텍스처 {} 은(는) 읽지 못하는 꼴이거나 너무 크다. (PNG, JPEG, WebP, GIF, BMP, TGA, PSD 를 읽는다)", name_text)
 		}
 		"leftHandedAxes" => {
 			String::from("왼손 좌표로 저장한 파일이다. 오른손 좌표로 읽어 좌우가 뒤집힌다")

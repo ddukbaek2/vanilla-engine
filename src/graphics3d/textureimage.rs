@@ -3,6 +3,7 @@
 //! - TGA: 색인, 트루컬러(15, 16, 24, 32 비트), 회색(8, 16 비트), 저마다 RLE 도. 32 비트의 알파가 모두 0 이면 알파를 쓰지 않는 파일로 보고 불투명으로 읽는다.
 //! - PSD: 합쳐 둔 그림만 읽는다. RGB, 회색, 색인의 8, 16 비트, RLE 도. 투명한 자리에 흰색을 섞어 둔 파일(포토샵)이면 걷어 낸다. CMYK 와 PSB 는 읽지 않는다.
 //! - TGA 에는 첫머리 표시가 없어, 머리의 칸이 모두 맞고 화소가 다 들어 있을 때만 TGA 로 본다.
+//! - 푼 화소를 따로 쥐지 않고 한 줄씩 풀어 PNG 에 바로 적는다. 그래서 받은 바이트 말고는 PNG 한 벌만큼만 잡고, 깨진 파일은 잡기 전에 가려낸다.
 //==============================================================================
 
 
@@ -29,17 +30,24 @@ const PSD_MAGIC: &[u8] = b"8BPS";
 const TGA_HEADER_SIZE: usize = 18;
 const PSD_HEADER_SIZE: usize = 26;
 const MAXIMUM_SIZE: usize = 30000; // 한 변의 한도. (PSD 의 한도)
+const MAXIMUM_PIXEL_COUNT: u64 = 134217728; // 화소 수의 한도. (RGBA 512 MiB, 그림 해독기가 푸는 한도)
 const RUN_LENGTH_MAXIMUM: usize = 128; // RLE 한 덩어리의 화소 수.
 const MATTE_TOLERANCE: u32 = 2; // 흰색을 섞을 때의 반올림 차이.
+const STORED_BLOCK_SIZE: usize = 65535; // 압축하지 않은 deflate 덩어리의 크기.
+const BLOCK_HEAD_SIZE: usize = 5;
+const ADLER_MODULUS: u32 = 65521;
+const ADLER_BLOCK_SIZE: usize = 5552; // 나머지를 미뤄도 32 비트를 넘지 않는 바이트 수.
 
 
 //==============================================================================
-/// 푼 그림. (곧은 알파 RGBA, 위 줄부터)
+/// 머리와 줄을 모두 살핀 그림. (곧은 알파, 위 줄부터)
 //==============================================================================
-struct TextureImage {
+struct TextureImage<'a> {
 	width: usize,
 	height: usize,
-	pixels: Vec<u8>,
+	is_opaque: bool,
+	/// y 째 줄을 적는다. (불투명이면 화소마다 세 바이트, 아니면 네 바이트)
+	write_row: Box<dyn FnMut(usize, &mut [u8]) + 'a>,
 }
 
 
@@ -54,43 +62,53 @@ pub(crate) fn is_readable_image(bytes: &[u8]) -> bool {
 }
 
 //==============================================================================
-/// TGA 와 PSD 를 PNG 로. (그 밖의 바이트와 읽지 못하는 것은 받은 그대로)
+/// TGA 와 PSD 를 PNG 로. (그 밖의 바이트와 읽지 못하는 것은 받은 그대로, 화소가 한도보다 많거나 메모리를 잡지 못하면 까닭)
 //==============================================================================
-pub(crate) fn convert_texture_image(bytes: &[u8]) -> Cow<'_, [u8]> {
+pub(crate) fn convert_texture_image(bytes: &[u8]) -> Result<Cow<'_, [u8]>, String> {
 	if is_readable_image(bytes) {
-		return Cow::Borrowed(bytes);
+		return Ok(Cow::Borrowed(bytes));
 	}
-	let image = if bytes.starts_with(PSD_MAGIC) { decode_psd(bytes) } else { decode_tga(bytes) };
-	match image.and_then(encode_png) {
-		Some(png_bytes) => {
-			Cow::Owned(png_bytes)
+	let image = if bytes.starts_with(PSD_MAGIC) { decode_psd(bytes)? } else { decode_tga(bytes)? };
+	match image {
+		Some(image) => {
+			encode_png(image).map(Cow::Owned)
 		}
 		None => {
-			Cow::Borrowed(bytes)
+			Ok(Cow::Borrowed(bytes))
 		}
 	}
 }
 
 //==============================================================================
-/// 나눠 든 바이트의 TGA 와 PSD 를 PNG 로. (바꿀 것이 없으면 복사하지 않는다)
+/// 모형에 든 TGA 와 PSD 를 PNG 로. (바꿀 것이 없으면 복사하지 않는다, 너무 큰 것도 받은 그대로라 모형은 그 텍스처만 빼고 읽는다)
 //==============================================================================
-pub(crate) fn convert_shared_texture_image(bytes: &Rc<Vec<u8>>) -> Rc<Vec<u8>> {
+pub(crate) fn convert_model_texture_image(bytes: &Rc<Vec<u8>>) -> Rc<Vec<u8>> {
 	match convert_texture_image(bytes) {
-		Cow::Owned(png_bytes) => {
+		Ok(Cow::Owned(png_bytes)) => {
 			Rc::new(png_bytes)
 		}
-		Cow::Borrowed(_) => {
+		_ => {
 			bytes.clone()
 		}
 	}
 }
 
 //==============================================================================
-/// TGA 풀기. (TGA 가 아니거나 읽지 못하면 None)
+/// 화소 수가 한도 안인지. (넘으면 까닭)
 //==============================================================================
-fn decode_tga(bytes: &[u8]) -> Option<TextureImage> {
+fn check_pixel_count(width: usize, height: usize) -> Result<(), String> {
+	if width as u64 * height as u64 > MAXIMUM_PIXEL_COUNT {
+		return Err(format!("그림이 너무 크다. ({} x {}, 화소 {} 개까지 읽는다)", width, height, MAXIMUM_PIXEL_COUNT));
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// TGA 풀기. (TGA 가 아니거나 읽지 못하면 Ok(None), 너무 크면 까닭)
+//==============================================================================
+fn decode_tga(bytes: &[u8]) -> Result<Option<TextureImage<'_>>, String> {
 	if bytes.len() <= TGA_HEADER_SIZE {
-		return None;
+		return Ok(None);
 	}
 	let read_size = |offset: usize| u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as usize;
 	let identifier_size = bytes[0] as usize;
@@ -108,73 +126,157 @@ fn decode_tga(bytes: &[u8]) -> Option<TextureImage> {
 	let is_color_depth = |value: u8| matches!(value, 15 | 16 | 24 | 32);
 	let is_known_kind = (kind == 1 && color_map_type == 1 && depth == 8 && is_color_depth(color_map_depth)) || (kind == 2 && is_color_depth(depth)) || (kind == 3 && (depth == 8 || depth == 16));
 	if color_map_type > 1 || image_type > 11 || !is_known_kind || width == 0 || height == 0 || width > MAXIMUM_SIZE || height > MAXIMUM_SIZE {
-		return None;
+		return Ok(None);
 	}
 	let color_map_start = TGA_HEADER_SIZE + identifier_size;
 	let color_map_entry_size = if color_map_type == 1 { (color_map_depth as usize).div_ceil(8) } else { 0 };
 	let pixel_start = color_map_start + color_map_length * color_map_entry_size;
 	let pixel_size = (depth as usize).div_ceil(8);
-	let pixel_count = width * height;
-	let source = read_tga_pixels(bytes, pixel_start, pixel_count, pixel_size, is_run_length)?;
-	let mut pixels = vec![0; pixel_count * 4];
-	let is_bottom_first = (descriptor & 0x20) == 0;
-	let is_right_first = (descriptor & 0x10) != 0;
+	let Some(mut row_reader) = TgaRowReader::create(bytes, pixel_start, width, height, pixel_size, is_run_length) else {
+		return Ok(None);
+	};
+	check_pixel_count(width, height)?;
+	let read_map_color = move |value: u8| {
+		let index = (value as usize).checked_sub(color_map_first).filter(|index| *index < color_map_length)?;
+		let entry_start = color_map_start + index * color_map_entry_size;
+		Some(read_tga_color(&bytes[entry_start..entry_start + color_map_entry_size]))
+	};
+	// 알파가 모두 255 이거나 모두 0(알파를 쓰지 않는 32 비트 파일)이면 불투명이다. 색인은 색 표 안인지도 본다.
+	let has_alpha = if kind == 3 { pixel_size == 2 } else { (if kind == 1 { color_map_entry_size } else { pixel_size }) == 4 };
+	let mut is_full = true;
+	let mut is_clear = true;
 	for y in 0..height {
-		for x in 0..width {
-			let source_offset = (y * width + x) * pixel_size;
-			let offset = ((if is_bottom_first { height - 1 - y } else { y }) * width + (if is_right_first { width - 1 - x } else { x })) * 4;
-			let color = if kind == 1 {
-				let index = (source[source_offset] as usize).checked_sub(color_map_first).filter(|index| *index < color_map_length)?;
-				let entry_start = color_map_start + index * color_map_entry_size;
-				read_tga_color(&bytes[entry_start..entry_start + color_map_entry_size])
-			}
-			else if kind == 2 {
-				read_tga_color(&source[source_offset..source_offset + pixel_size])
+		if kind != 1 && (!has_alpha || !(is_full || is_clear)) {
+			break;
+		}
+		for pixel in row_reader.read_row(y).chunks_exact(pixel_size) {
+			let alpha = if kind == 1 {
+				let Some(color) = read_map_color(pixel[0]) else {
+					return Ok(None);
+				};
+				color[3]
 			}
 			else {
-				let value = source[source_offset];
-				[value, value, value, if pixel_size == 2 { source[source_offset + 1] } else { 255 }]
+				pixel[pixel_size - 1]
 			};
-			pixels[offset..offset + 4].copy_from_slice(&color);
+			is_full &= alpha == 255;
+			is_clear &= alpha == 0;
 		}
 	}
-	clear_unused_alpha(&mut pixels);
-	Some(TextureImage { width, height, pixels })
+	let is_opaque = !has_alpha || is_full || is_clear;
+	let is_bottom_first = (descriptor & 0x20) == 0;
+	let is_right_first = (descriptor & 0x10) != 0;
+	let write_row = move |y: usize, row: &mut [u8]| {
+		let source = row_reader.read_row(if is_bottom_first { height - 1 - y } else { y });
+		let size = row.len() / width;
+		for (x, pixel) in source.chunks_exact(pixel_size).enumerate() {
+			let color = if kind == 1 {
+				read_map_color(pixel[0]).unwrap_or_default() // 위에서 모두 살폈다.
+			}
+			else if kind == 2 {
+				read_tga_color(pixel)
+			}
+			else {
+				[pixel[0], pixel[0], pixel[0], pixel[pixel_size - 1]]
+			};
+			let offset = (if is_right_first { width - 1 - x } else { x }) * size;
+			row[offset..offset + size].copy_from_slice(&color[..size]);
+		}
+	};
+	Ok(Some(TextureImage { width, height, is_opaque, write_row: Box::new(write_row) }))
 }
 
 //==============================================================================
-/// TGA 의 화소 바이트. (RLE 를 푼다, 모자라면 None)
+/// TGA 의 한 줄이 시작하는 자리. (덩어리가 줄을 넘을 수 있어, 앞 덩어리에서 남은 화소 수도 적는다)
 //==============================================================================
-fn read_tga_pixels(bytes: &[u8], start: usize, pixel_count: usize, pixel_size: usize, is_run_length: bool) -> Option<Cow<'_, [u8]>> {
-	let byte_count = pixel_count * pixel_size;
-	let rest = bytes.get(start..)?;
-	if !is_run_length {
-		return rest.get(..byte_count).map(Cow::Borrowed);
-	}
-	// 가장 잘 눌려도 못 채울 크기면 메모리를 잡지 않는다.
-	if rest.is_empty() || pixel_count as u64 * (1 + pixel_size) as u64 > rest.len() as u64 * RUN_LENGTH_MAXIMUM as u64 {
-		return None;
-	}
-	let mut pixels = Vec::with_capacity(byte_count);
-	let mut cursor = 0;
-	while pixels.len() < byte_count {
-		let head = *rest.get(cursor)?;
-		cursor += 1;
-		let count = (head & 0x7f) as usize + 1;
-		let size = (count * pixel_size).min(byte_count - pixels.len());
-		if (head & 0x80) != 0 {
-			let pixel = rest.get(cursor..cursor + pixel_size)?;
-			for _ in 0..size / pixel_size {
-				pixels.extend_from_slice(pixel);
+#[derive(Clone, Copy)]
+struct TgaRowStart {
+	cursor: usize,
+	rest: usize,
+	is_run: bool,
+}
+
+//==============================================================================
+/// TGA 의 화소 바이트를 파일 차례의 줄마다 주는 것. (RLE 를 푼다)
+//==============================================================================
+struct TgaRowReader<'a> {
+	bytes: &'a [u8],
+	start: usize,
+	pixel_size: usize,
+	row_size: usize,
+	/// RLE 의 줄마다의 자리. (누르지 않았으면 비었다)
+	row_start_list: Vec<TgaRowStart>,
+	row: Vec<u8>,
+}
+
+impl<'a> TgaRowReader<'a> {
+	//==============================================================================
+	/// 생성. (화소가 모자라면 None, 풀지 않고 덩어리의 머리만 지난다)
+	//==============================================================================
+	fn create(bytes: &'a [u8], start: usize, width: usize, height: usize, pixel_size: usize, is_run_length: bool) -> Option<TgaRowReader<'a>> {
+		let row_size = width * pixel_size;
+		let mut row_reader = TgaRowReader { bytes, start, pixel_size, row_size, row_start_list: Vec::new(), row: Vec::new() };
+		if !is_run_length {
+			return (start as u64 + row_size as u64 * height as u64 <= bytes.len() as u64).then_some(row_reader);
+		}
+		let mut position = TgaRowStart { cursor: start, rest: 0, is_run: false };
+		for _ in 0..height {
+			row_reader.row_start_list.push(position);
+			let mut x = 0;
+			while x < width {
+				if position.rest == 0 {
+					position = read_tga_packet(position.cursor, *bytes.get(position.cursor)?);
+				}
+				let count = position.rest.min(width - x);
+				x += count;
+				position.rest -= count;
+				// 이어지는 색은 남은 화소가 다음 줄에서 또 읽는다.
+				position.cursor += if !position.is_run { count * pixel_size } else if position.rest == 0 { pixel_size } else { 0 };
+				if position.cursor + (if position.is_run && position.rest > 0 { pixel_size } else { 0 }) > bytes.len() {
+					return None;
+				}
 			}
-			cursor += pixel_size;
 		}
-		else {
-			pixels.extend_from_slice(rest.get(cursor..cursor + size)?);
-			cursor += size;
-		}
+		row_reader.row = vec![0; row_size];
+		Some(row_reader)
 	}
-	Some(Cow::Owned(pixels))
+
+	//==============================================================================
+	/// 파일 차례 y 째 줄의 화소 바이트.
+	//==============================================================================
+	fn read_row(&mut self, y: usize) -> &[u8] {
+		let Some(mut position) = self.row_start_list.get(y).copied() else {
+			let row_start = self.start + y * self.row_size;
+			return &self.bytes[row_start..row_start + self.row_size];
+		};
+		let mut offset = 0;
+		while offset < self.row_size {
+			if position.rest == 0 {
+				position = read_tga_packet(position.cursor, self.bytes[position.cursor]);
+			}
+			let size = (position.rest * self.pixel_size).min(self.row_size - offset);
+			let target = &mut self.row[offset..offset + size];
+			if position.is_run {
+				let pixel = &self.bytes[position.cursor..position.cursor + self.pixel_size];
+				target.chunks_exact_mut(self.pixel_size).for_each(|target_pixel| target_pixel.copy_from_slice(pixel));
+				position.cursor += self.pixel_size;
+			}
+			else {
+				target.copy_from_slice(&self.bytes[position.cursor..position.cursor + size]);
+				position.cursor += size;
+			}
+			position.rest = 0;
+			offset += size;
+		}
+		&self.row
+	}
+}
+
+//==============================================================================
+/// TGA 의 RLE 덩어리의 머리.
+//==============================================================================
+fn read_tga_packet(cursor: usize, head: u8) -> TgaRowStart {
+	TgaRowStart { cursor: cursor + 1, rest: (head & 0x7f) as usize + 1, is_run: (head & 0x80) != 0 }
 }
 
 //==============================================================================
@@ -190,20 +292,35 @@ fn read_tga_color(source: &[u8]) -> [u8; 4] {
 }
 
 //==============================================================================
-/// 알파가 모두 0 이면 불투명으로. (알파를 쓰지 않는 32 비트 파일)
+/// PSD 의 합쳐 둔 그림 풀기. (읽지 못하면 Ok(None), 너무 크면 까닭)
 //==============================================================================
-fn clear_unused_alpha(pixels: &mut [u8]) {
-	if pixels.chunks_exact(4).all(|pixel| pixel[3] == 0) {
-		for pixel in pixels.chunks_exact_mut(4) {
-			pixel[3] = 255;
-		}
-	}
+fn decode_psd(bytes: &[u8]) -> Result<Option<TextureImage<'_>>, String> {
+	let Some(psd) = read_psd(bytes) else {
+		return Ok(None);
+	};
+	check_pixel_count(psd.width, psd.height)?;
+	Ok(read_psd_image(bytes, psd))
 }
 
 //==============================================================================
-/// PSD 의 합쳐 둔 그림 풀기. (읽지 못하면 None)
+/// 머리를 읽은 PSD.
 //==============================================================================
-fn decode_psd(bytes: &[u8]) -> Option<TextureImage> {
+struct Psd<'a> {
+	width: usize,
+	height: usize,
+	mode: usize, // 1 회색, 2 색인, 3 RGB.
+	sample_size: usize,
+	color_channel_count: usize,
+	has_alpha: bool,
+	has_transparency: bool,
+	is_run_length: bool,
+	row_reader: PsdRowReader<'a>,
+}
+
+//==============================================================================
+/// PSD 의 머리와 줄의 자리 읽기. (읽지 못하면 None)
+//==============================================================================
+fn read_psd(bytes: &[u8]) -> Option<Psd<'_>> {
 	if bytes.len() < PSD_HEADER_SIZE + 14 {
 		return None;
 	}
@@ -212,13 +329,12 @@ fn decode_psd(bytes: &[u8]) -> Option<TextureImage> {
 	let height = read_psd_u32(bytes, 14)?;
 	let width = read_psd_u32(bytes, 18)?;
 	let depth = read_psd_u16(bytes, 22)?;
-	let mode = read_psd_u16(bytes, 24)?; // 1 회색, 2 색인, 3 RGB.
+	let mode = read_psd_u16(bytes, 24)?;
 	let color_channel_count = if mode == 3 { 3 } else { 1 };
 	if version != 1 || !(1..=3).contains(&mode) || (depth != 8 && (depth != 16 || mode == 2)) || channel_count < color_channel_count || width == 0 || height == 0 || width > MAXIMUM_SIZE || height > MAXIMUM_SIZE {
 		return None;
 	}
 	// 색 자료, 그림 정보, 레이어를 지난다.
-	let palette_start = PSD_HEADER_SIZE + 4;
 	let mut cursor = PSD_HEADER_SIZE;
 	let mut has_transparency = false;
 	for section in 0..3 {
@@ -233,27 +349,70 @@ fn decode_psd(bytes: &[u8]) -> Option<TextureImage> {
 	let compression = read_psd_u16(bytes, cursor)?;
 	let sample_size = depth / 8;
 	let read_count = channel_count.min(if mode == 2 { 1 } else { color_channel_count + 1 });
-	let plane_list = read_psd_planes(bytes, cursor + 2, compression, width * sample_size, height, channel_count, read_count)?;
-	let alpha_plane = plane_list.get(color_channel_count);
-	let is_matted = has_transparency && alpha_plane.is_some_and(|alpha_plane| is_white_matted(&plane_list[..color_channel_count], alpha_plane, sample_size));
-	let mut pixels = vec![0; width * height * 4];
-	for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-		let alpha = alpha_plane.map_or(255, |alpha_plane| alpha_plane[index * sample_size]);
-		for component in 0..3 {
-			let mut value = plane_list[if mode == 3 { component } else { 0 }][index * sample_size];
-			if mode == 2 {
-				value = bytes[palette_start + component * 256 + value as usize];
-			}
-			else if is_matted && alpha > 0 && alpha < 255 {
-				// 합칠 때 섞인 흰색을 걷는다. (섞인 색 = 색 x 알파 + 흰색 x (1 - 알파))
-				let alpha = alpha as i32;
-				value = ((value as i32 - 255 + alpha) * 255 + (alpha >> 1)).div_euclid(alpha).max(0) as u8;
-			}
-			pixel[component] = value;
+	let row_reader = PsdRowReader::create(bytes, cursor + 2, compression, width * sample_size, height, channel_count, read_count)?;
+	Some(Psd { width, height, mode, sample_size, color_channel_count, has_alpha: read_count > color_channel_count, has_transparency, is_run_length: compression != 0, row_reader })
+}
+
+//==============================================================================
+/// PSD 의 줄을 살펴 그림으로. (깨진 줄이 있으면 None)
+//==============================================================================
+fn read_psd_image<'a>(bytes: &'a [u8], psd: Psd<'a>) -> Option<TextureImage<'a>> {
+	let Psd { width, height, mode, sample_size, color_channel_count, has_alpha, has_transparency, is_run_length, mut row_reader } = psd;
+	// 줄이 모두 풀리는지, 알파가 모두 255 인지, 흰색을 섞어 합친 그림인지.
+	let mut is_opaque = true;
+	let mut is_matted = has_transparency && has_alpha;
+	let mut alpha_row = vec![255; if has_alpha { width * sample_size } else { 0 }];
+	for y in 0..height {
+		if !has_alpha && !is_run_length {
+			break;
 		}
-		pixel[3] = alpha;
+		if has_alpha {
+			alpha_row.copy_from_slice(row_reader.read_row(color_channel_count, y)?);
+			is_opaque = is_opaque && alpha_row.iter().step_by(sample_size).all(|alpha| *alpha == 255);
+		}
+		for channel in 0..color_channel_count {
+			if !is_matted && !is_run_length {
+				break;
+			}
+			let row = row_reader.read_row(channel, y)?;
+			is_matted = is_matted && is_white_matted(row, &alpha_row, sample_size);
+		}
 	}
-	Some(TextureImage { width, height, pixels })
+	let palette_start = PSD_HEADER_SIZE + 4;
+	let write_row = move |y: usize, target: &mut [u8]| {
+		// 위에서 모든 줄을 살펴 읽지 못하는 줄이 없다.
+		let size = target.len() / width;
+		if size == 4 {
+			alpha_row.copy_from_slice(row_reader.read_row(color_channel_count, y).unwrap_or_default());
+		}
+		for channel in 0..color_channel_count {
+			let row = row_reader.read_row(channel, y).unwrap_or_default();
+			for ((index, pixel), value) in target.chunks_exact_mut(size).enumerate().zip(row.iter().copied().step_by(sample_size)) {
+				if mode == 2 {
+					pixel[..3].copy_from_slice(&[0, 256, 512].map(|offset| bytes[palette_start + offset + value as usize]));
+					continue;
+				}
+				let mut value = value;
+				let alpha = if size == 4 { alpha_row[index * sample_size] as i32 } else { 255 };
+				if is_matted && alpha > 0 && alpha < 255 {
+					// 합칠 때 섞인 흰색을 걷는다. (섞인 색 = 색 x 알파 + 흰색 x (1 - 알파))
+					value = ((value as i32 - 255 + alpha) * 255 + (alpha >> 1)).div_euclid(alpha).max(0) as u8;
+				}
+				if mode == 3 {
+					pixel[channel] = value;
+				}
+				else {
+					pixel[..3].fill(value);
+				}
+			}
+		}
+		if size == 4 {
+			for (pixel, alpha) in target.chunks_exact_mut(4).zip(alpha_row.iter().step_by(sample_size)) {
+				pixel[3] = *alpha;
+			}
+		}
+	};
+	Some(TextureImage { width, height, is_opaque, write_row: Box::new(write_row) })
 }
 
 //==============================================================================
@@ -290,62 +449,87 @@ fn has_psd_transparency(layers: &[u8]) -> Option<bool> {
 }
 
 //==============================================================================
-/// 흰색을 섞어 합친 그림인지. (섞었으면 색은 255 - 알파보다 어두울 수 없다, 맥의 이미지 입출력은 섞지 않고 적는다)
+/// 흰색을 섞어 합친 줄인지. (섞었으면 색은 255 - 알파보다 어두울 수 없다, 맥의 이미지 입출력은 섞지 않고 적는다)
 //==============================================================================
-fn is_white_matted(color_plane_list: &[Cow<'_, [u8]>], alpha_plane: &[u8], sample_size: usize) -> bool {
-	color_plane_list.iter().all(|plane| plane.iter().zip(alpha_plane).step_by(sample_size).all(|(color, alpha)| *color as u32 + *alpha as u32 >= 255 - MATTE_TOLERANCE))
+fn is_white_matted(color_row: &[u8], alpha_row: &[u8], sample_size: usize) -> bool {
+	color_row.iter().zip(alpha_row).step_by(sample_size).all(|(color, alpha)| *color as u32 + *alpha as u32 >= 255 - MATTE_TOLERANCE)
 }
 
 //==============================================================================
-/// PSD 의 채널들. (앞의 read_count 개만, 읽지 못하면 None)
+/// PSD 의 한 채널 한 줄을 주는 것. (앞의 read_count 채널만)
 //==============================================================================
-fn read_psd_planes(bytes: &[u8], start: usize, compression: usize, row_size: usize, height: usize, channel_count: usize, read_count: usize) -> Option<Vec<Cow<'_, [u8]>>> {
-	let plane_size = row_size * height;
-	if compression == 0 {
-		let rest = bytes.get(start..)?;
-		if plane_size as u64 * read_count as u64 > rest.len() as u64 {
+struct PsdRowReader<'a> {
+	bytes: &'a [u8],
+	start: usize,
+	row_size: usize,
+	height: usize,
+	/// RLE 의 줄마다의 첫 자리와 마지막 줄의 끝. (누르지 않았으면 비었다)
+	cursor_list: Vec<usize>,
+	row: Vec<u8>,
+}
+
+impl<'a> PsdRowReader<'a> {
+	//==============================================================================
+	/// 생성. (읽지 못하는 꼴이거나 모자라면 None)
+	//==============================================================================
+	fn create(bytes: &'a [u8], start: usize, compression: usize, row_size: usize, height: usize, channel_count: usize, read_count: usize) -> Option<PsdRowReader<'a>> {
+		let mut row_reader = PsdRowReader { bytes, start, row_size, height, cursor_list: Vec::new(), row: Vec::new() };
+		if compression == 0 {
+			return (start as u64 + row_size as u64 * height as u64 * read_count as u64 <= bytes.len() as u64).then_some(row_reader);
+		}
+		let mut cursor = start + height * channel_count * 2;
+		if compression != 1 || cursor > bytes.len() {
 			return None;
 		}
-		return Some(rest.chunks_exact(plane_size).take(read_count).map(Cow::Borrowed).collect());
-	}
-	let mut cursor = start + height * channel_count * 2;
-	// 가장 잘 눌려도 못 채울 크기면 메모리를 잡지 않는다.
-	if compression != 1 || cursor > bytes.len() || plane_size as u64 * read_count as u64 * 2 > (bytes.len() - cursor) as u64 * RUN_LENGTH_MAXIMUM as u64 {
-		return None;
-	}
-	let mut plane_list = Vec::with_capacity(read_count);
-	for channel in 0..read_count {
-		let mut plane = Vec::with_capacity(plane_size);
-		for y in 0..height {
-			let end = cursor + read_psd_u16(bytes, start + (channel * height + y) * 2)?;
-			read_packed_row(bytes.get(cursor..end)?, &mut plane, row_size)?;
-			cursor = end;
+		// 가장 잘 눌려도 못 채울 길이의 줄이 있으면 깨진 파일이다.
+		let minimum_size = row_size.div_ceil(RUN_LENGTH_MAXIMUM) * 2;
+		row_reader.cursor_list.push(cursor);
+		for index in 0..read_count * height {
+			let size = read_psd_u16(bytes, start + index * 2)?;
+			cursor += size;
+			if size < minimum_size || cursor > bytes.len() {
+				return None;
+			}
+			row_reader.cursor_list.push(cursor);
 		}
-		plane_list.push(Cow::Owned(plane));
+		row_reader.row.reserve_exact(row_size);
+		Some(row_reader)
 	}
-	Some(plane_list)
+
+	//==============================================================================
+	/// 한 채널의 y 째 줄. (줄이 깨졌으면 None)
+	//==============================================================================
+	fn read_row(&mut self, channel: usize, y: usize) -> Option<&[u8]> {
+		let index = channel * self.height + y;
+		if self.cursor_list.is_empty() {
+			let row_start = self.start + index * self.row_size;
+			return self.bytes.get(row_start..row_start + self.row_size);
+		}
+		self.row.clear();
+		read_packed_row(&self.bytes[self.cursor_list[index]..self.cursor_list[index + 1]], &mut self.row, self.row_size)?;
+		Some(&self.row)
+	}
 }
 
 //==============================================================================
 /// PackBits 한 줄 풀기. (줄을 다 채우지 못하면 None)
 //==============================================================================
-fn read_packed_row(source: &[u8], plane: &mut Vec<u8>, row_size: usize) -> Option<()> {
-	let row_end = plane.len() + row_size;
+fn read_packed_row(source: &[u8], row: &mut Vec<u8>, row_size: usize) -> Option<()> {
 	let mut cursor = 0;
-	while plane.len() < row_end {
+	while row.len() < row_size {
 		let head = *source.get(cursor)? as usize;
 		cursor += 1;
 		if head == 128 {
 			continue;
 		}
 		let is_run = head > 128;
-		let size = (if is_run { 257 - head } else { head + 1 }).min(row_end - plane.len());
+		let size = (if is_run { 257 - head } else { head + 1 }).min(row_size - row.len());
 		if is_run {
-			plane.resize(plane.len() + size, *source.get(cursor)?);
+			row.resize(row.len() + size, *source.get(cursor)?);
 			cursor += 1;
 		}
 		else {
-			plane.extend_from_slice(source.get(cursor..cursor + size)?);
+			row.extend_from_slice(source.get(cursor..cursor + size)?);
 			cursor += size;
 		}
 	}
@@ -355,23 +539,59 @@ fn read_packed_row(source: &[u8], plane: &mut Vec<u8>, row_size: usize) -> Optio
 //==============================================================================
 /// PNG 로 적기. (누르지 않는다, 바로 다시 풀 것이라 빠른 쪽으로)
 //==============================================================================
-fn encode_png(image: TextureImage) -> Option<Vec<u8>> {
-	let is_opaque = image.pixels.chunks_exact(4).all(|pixel| pixel[3] == 255);
+fn encode_png(mut image: TextureImage) -> Result<Vec<u8>, String> {
+	let row_size = image.width * if image.is_opaque { 3 } else { 4 };
+	let data_size = (row_size + 1) * image.height;
+	// 덩어리의 머리까지 넉넉한 크기를 한 번에 잡는다. (늘리며 두 벌을 쥐지 않고, 잡지 못하면 멈추지 않고 알린다)
 	let mut png_bytes = Vec::new();
+	png_bytes.try_reserve_exact(data_size + data_size / 1024 + 1024).map_err(|_| format!("그림을 풀 메모리를 잡지 못했다. ({} x {})", image.width, image.height))?;
 	let mut encoder = png::Encoder::new(&mut png_bytes, image.width as u32, image.height as u32);
-	encoder.set_color(if is_opaque { png::ColorType::Rgb } else { png::ColorType::Rgba });
+	encoder.set_color(if image.is_opaque { png::ColorType::Rgb } else { png::ColorType::Rgba });
 	encoder.set_depth(png::BitDepth::Eight);
-	encoder.set_compression(png::Compression::NoCompression);
-	let mut writer = encoder.write_header().ok()?;
-	if is_opaque {
-		let color_bytes: Vec<u8> = image.pixels.chunks_exact(4).flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect();
-		writer.write_image_data(&color_bytes).ok()?;
+	let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
+	// 압축하지 않은 deflate 덩어리 하나를 IDAT 하나로. (크레이트의 줄마다 쓰기는 눌러 쓰는 길을 지나 몇 배 느리다)
+	writer.write_chunk(png::chunk::IDAT, &[0x78, 0x01]).map_err(|error| error.to_string())?;
+	let mut row = vec![0; row_size + 1]; // 첫 바이트는 거르지 않음.
+	let mut block = vec![0; BLOCK_HEAD_SIZE];
+	let mut rest_size = data_size;
+	let mut adler = (1, 0);
+	for y in 0..image.height {
+		(image.write_row)(y, &mut row[1..]);
+		adler = update_adler(adler, &row);
+		let mut source = row.as_slice();
+		while !source.is_empty() {
+			let (head, tail) = source.split_at(source.len().min(STORED_BLOCK_SIZE + BLOCK_HEAD_SIZE - block.len()));
+			block.extend_from_slice(head);
+			source = tail;
+			let size = block.len() - BLOCK_HEAD_SIZE;
+			if size == STORED_BLOCK_SIZE || size == rest_size {
+				rest_size -= size;
+				block[0] = (rest_size == 0) as u8;
+				block[1..3].copy_from_slice(&(size as u16).to_le_bytes());
+				block[3..5].copy_from_slice(&(!(size as u16)).to_le_bytes());
+				writer.write_chunk(png::chunk::IDAT, &block).map_err(|error| error.to_string())?;
+				block.truncate(BLOCK_HEAD_SIZE);
+			}
+		}
 	}
-	else {
-		writer.write_image_data(&image.pixels).ok()?;
+	writer.write_chunk(png::chunk::IDAT, &(adler.1 << 16 | adler.0).to_be_bytes()).map_err(|error| error.to_string())?;
+	drop(writer); // IEND 를 적는다.
+	Ok(png_bytes)
+}
+
+//==============================================================================
+/// Adler-32 를 이어 셈한다. (낮은 쪽, 높은 쪽)
+//==============================================================================
+fn update_adler((mut low, mut high): (u32, u32), bytes: &[u8]) -> (u32, u32) {
+	for part in bytes.chunks(ADLER_BLOCK_SIZE) {
+		for value in part {
+			low += *value as u32;
+			high += low;
+		}
+		low %= ADLER_MODULUS;
+		high %= ADLER_MODULUS;
 	}
-	writer.finish().ok()?;
-	Some(png_bytes)
+	(low, high)
 }
 
 
@@ -488,9 +708,10 @@ mod tests {
 			("회색과 알파", TgaOptions { kind: 3, height: 1, depth: 16, body: &[10, 20, 30, 255], ..TRUE_COLOR }, "2x1 10 10 10 20, 30 30 30 255"),
 			("색인", TgaOptions { kind: 1, width: 3, height: 1, depth: 8, color_map: &[1, 2, 3, 4, 5, 6], color_map_first: 1, color_map_depth: 24, body: &[2, 1, 2], ..TRUE_COLOR }, "3x1 6 5 4, 3 2 1, 6 5 4"),
 			("RLE", TgaOptions { kind: 10, width: 3, body: &[0x83, 1, 2, 3, 0x01, 4, 5, 6, 7, 8, 9], ..TRUE_COLOR }, "3x2 3 2 1, 3 2 1, 3 2 1, 3 2 1, 6 5 4, 9 8 7"),
+			("줄을 넘는 덩어리", TgaOptions { kind: 11, width: 3, height: 3, depth: 8, descriptor: 0, body: &[0x83, 1, 0x03, 2, 3, 4, 5, 0x80, 6], ..TRUE_COLOR }, "3x3 4 4 4, 5 5 5, 6 6 6, 1 1 1, 2 2 2, 3 3 3, 1 1 1, 1 1 1, 1 1 1"),
 			("색인의 RLE", TgaOptions { kind: 9, width: 4, height: 1, depth: 8, color_map: &[1, 2, 3, 4, 5, 6], color_map_depth: 24, body: &[0x82, 1, 0x00, 0], ..TRUE_COLOR }, "4x1 6 5 4, 6 5 4, 6 5 4, 3 2 1"),
 		] {
-			assert_eq!(read_png(&convert_texture_image(&create_tga(options))), expected, "TGA {}", name);
+			assert_eq!(read_png(&convert_texture_image(&create_tga(options)).unwrap()), expected, "TGA {}", name);
 		}
 	}
 
@@ -511,7 +732,7 @@ mod tests {
 			("색인", PsdOptions { channel_count: 1, mode: 2, color_data: &palette, body: &[0, 200], ..RGB }, "2x1 0 255 7, 200 55 7"),
 			("RLE", PsdOptions { width: 4, height: 2, compression: 1, body: &[0, 2, 0, 5, 0, 3, 0, 2, 0, 2, 0, 2, 0xfd, 1, 3, 2, 3, 4, 5, 0x80, 0xfd, 6, 0xfd, 7, 0xfd, 8, 0xfd, 9], ..RGB }, "4x2 1 6 8, 1 6 8, 1 6 8, 1 6 8, 2 7 9, 3 7 9, 4 7 9, 5 7 9"),
 		] {
-			assert_eq!(read_png(&convert_texture_image(&create_psd(options))), expected, "PSD {}", name);
+			assert_eq!(read_png(&convert_texture_image(&create_psd(options)).unwrap()), expected, "PSD {}", name);
 		}
 	}
 
@@ -535,7 +756,48 @@ mod tests {
 			("크기만 큰 PSD", create_psd(PsdOptions { width: 30000, height: 30000, compression: 1, body: &vec![0; 180000], ..RGB })),
 			("끊긴 RLE 의 PSD", create_psd(PsdOptions { width: 4, compression: 1, body: &[0, 1, 0, 2, 0, 2, 0xfd, 1, 0xfd, 1], ..RGB })),
 		] {
-			assert!(matches!(convert_texture_image(&bytes), Cow::Borrowed(_)), "{} 은(는) 그대로", name);
+			assert!(matches!(convert_texture_image(&bytes), Ok(Cow::Borrowed(_))), "{} 은(는) 그대로", name);
+		}
+	}
+
+	//==============================================================================
+	/// 화소가 한도(16384 x 8192)를 넘으면 까닭을 알린다. (크기만 크고 내용이 모자라면 깨진 파일이라 그대로)
+	//==============================================================================
+	#[test]
+	fn too_large_images_are_reported() {
+		let create_large_tga = |packet_count: usize| {
+			let mut bytes = vec![0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 1, 0x20, 8, 0]; // 16384 x 8193, 한 덩어리가 128 화소.
+			bytes.extend([0xff, 0].repeat(packet_count));
+			bytes
+		};
+		let create_large_psd = |size: u16| {
+			let mut body = size.to_be_bytes().repeat(8193);
+			body.resize(8193 * (2 + 256), 0);
+			create_psd(PsdOptions { channel_count: 1, width: 16384, height: 8193, mode: 1, compression: 1, body: &body, ..RGB })
+		};
+		for (name, bytes) in [("TGA", create_large_tga(128 * 8193)), ("PSD", create_large_psd(256))] {
+			assert_eq!(convert_texture_image(&bytes).unwrap_err(), "그림이 너무 크다. (16384 x 8193, 화소 134217728 개까지 읽는다)", "너무 큰 {}", name);
+			let shared_bytes = Rc::new(bytes);
+			assert!(Rc::ptr_eq(&convert_model_texture_image(&shared_bytes), &shared_bytes), "모형에 든 너무 큰 {} 은(는) 그대로", name);
+		}
+		for (name, bytes) in [("TGA", create_large_tga(128 * 8193 - 1)), ("PSD", create_large_psd(255))] {
+			assert!(matches!(convert_texture_image(&bytes), Ok(Cow::Borrowed(_))), "내용이 모자란 큰 {} 은(는) 그대로", name);
+		}
+	}
+
+	//==============================================================================
+	/// PNG 의 자리는 한 번만 잡는다. (모자라 늘리면 두 벌을 쥐고, 그때 잡지 못하면 프로세스가 멈춘다)
+	//==============================================================================
+	#[test]
+	fn png_is_allocated_once() {
+		for (width, height) in [(1, 1), (1, 30000), (30000, 3), (700, 900)] {
+			for is_opaque in [true, false] {
+				let image = TextureImage { width, height, is_opaque, write_row: Box::new(|y, row| row.fill(y as u8)) };
+				let png_bytes = encode_png(image).unwrap();
+				let data_size = (width * if is_opaque { 3 } else { 4 } + 1) * height;
+				assert!(png_bytes.len() <= data_size + data_size / 1024 + 1024, "{} x {}: {} 바이트", width, height, png_bytes.len());
+				assert_eq!(image::load_from_memory(&png_bytes).unwrap().into_rgba8().get_pixel(width as u32 - 1, height as u32 - 1)[0], (height - 1) as u8);
+			}
 		}
 	}
 }
