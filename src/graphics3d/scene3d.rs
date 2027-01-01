@@ -992,7 +992,7 @@ fn read_face_pixels(bytes: &[u8]) -> Result<(usize, Vec<f32>), String> {
 		let hdr_image = HdrImage::decode(bytes)?;
 		return Ok((hdr_image.get_width() as usize, hdr_image.get_data().to_vec()));
 	}
-	let (width, _, pixels) = Image::decode_texture_straight_pixels(&convert_texture_image(bytes))?;
+	let (width, _, pixels) = Image::decode_texture_straight_pixels(&convert_texture_image(bytes)?)?;
 	let data = pixels.iter().enumerate().map(|(index, pixel)| {
 		let value = *pixel as f64 * (1.0 / 255.0);
 		(if index % 4 == 3 { value } else if value <= 0.04045 { value / 12.92 } else { crate::base::math::pow((value + 0.055) / 1.055, 2.4) }) as f32
@@ -2700,14 +2700,14 @@ impl SceneState {
 					EnvironmentMap::create_from_hdr_image(gl, &HdrImage::decode(&bytes)?, options)?
 				}
 				else {
-					let (width, height, pixels) = Image::decode_texture_straight_pixels(&convert_texture_image(&bytes))?;
+					let (width, height, pixels) = Image::decode_texture_straight_pixels(&convert_texture_image(&bytes)?)?;
 					EnvironmentMap::create_from_image(gl, width, height, &pixels, options)?
 				}
 			}
 			None => {
 				let mut image_list: Vec<(u32, u32, Vec<u8>)> = Vec::new();
 				for face_file in face_files.into_iter().flatten().filter_map(Value::as_str) {
-					image_list.push(Image::decode_texture_straight_pixels(&convert_texture_image(&self.read_bytes(face_file)?))?);
+					image_list.push(Image::decode_texture_straight_pixels(&convert_texture_image(&self.read_bytes(face_file)?)?)?);
 				}
 				let pixels_list: Vec<&[u8]> = image_list.iter().map(|(_, _, pixels)| pixels.as_slice()).collect();
 				let faces: &[&[u8]; 6] = pixels_list.as_slice().try_into().map_err(|_| String::from("EnvironmentMap: 큐브 그림은 같은 크기의 정사각형 여섯 장이어야 한다. (오른쪽, 왼쪽, 위, 아래, 앞, 뒤)"))?;
@@ -2764,7 +2764,7 @@ impl SceneState {
 			read_cube_color_lookup(&String::from_utf8_lossy(&bytes))?
 		}
 		else {
-			let (width, height, pixels) = Image::decode_texture_straight_pixels(&convert_texture_image(&bytes))?;
+			let (width, height, pixels) = Image::decode_texture_straight_pixels(&convert_texture_image(&bytes)?)?;
 			read_strip_color_lookup(width as i32, height as i32, ColorLookupStripPixels::Bytes(&pixels), read_boolean(&settings, "isBottomUp") == Some(true))?
 		};
 		self.color_lookup_file = Some((key, color_lookup));
@@ -2907,7 +2907,7 @@ impl SceneState {
 			CompressedTexture::create_from_bytes(&bytes).and_then(|compressed_texture| renderer.create_compressed_texture(gl, &compressed_texture, options))
 		}
 		else {
-			Image::decode_texture_straight_pixels(&convert_texture_image(&bytes)).and_then(|(width, height, pixels)| renderer.create_texture(gl, width, height, &pixels, options))
+			convert_texture_image(&bytes).and_then(|image_bytes| Image::decode_texture_straight_pixels(&image_bytes)).and_then(|(width, height, pixels)| renderer.create_texture(gl, width, height, &pixels, options))
 		};
 		let texture = result.map_err(|error_message| create_scene_error_with_cause("textureUnreadable", format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message), &[file], &error_message))?;
 		self.texture_table.insert(key.clone(), SceneTexture { texture, count: 1 });
@@ -3648,7 +3648,7 @@ impl SceneState {
 				};
 				if !image_table.contains_key(file) {
 					let bytes = self.read_bytes(file)?;
-					let decoded = decode_image_bytes(&convert_texture_image(&bytes)).map_err(|error_message| create_scene_error_with_cause("textureUnreadable", format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message), &[file], &error_message))?;
+					let decoded = convert_texture_image(&bytes).and_then(|image_bytes| decode_image_bytes(&image_bytes)).map_err(|error_message| create_scene_error_with_cause("textureUnreadable", format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message), &[file], &error_message))?;
 					image_table.insert(file.clone(), Rc::new(decoded));
 				}
 				*image = image_table.get(file).cloned();

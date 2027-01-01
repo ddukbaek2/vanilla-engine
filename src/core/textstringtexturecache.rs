@@ -6051,6 +6051,32 @@ mod tests {
 	}
 
 	//==============================================================================
+	/// 아주 큰 글자의 가장자리 단계가 고르다. (맥만, 원본 tests/core/textlargechrome.test.mjs 와 같은 크기와 기준)
+	/// - 글리프를 늘 CPU 에서 덮인 넓이로 칠하니, 크롬의 GPU 캔버스처럼 256 픽셀부터 세 단계로 떨어지지 않는다.
+	//==============================================================================
+	#[cfg(all(target_os = "macos", not(vanilla_external_platform)))]
+	#[test]
+	fn large_text_edges_have_many_levels() {
+		let mut text_string_texture_cache = TextStringTextureCache::new();
+		text_string_texture_cache.set_system_font_fallback_enabled(true);
+		let count_levels = |coverage: &[u8]| {
+			let mut is_found = [false; 256];
+			for value in coverage {
+				is_found[*value as usize] = true;
+			}
+			is_found[1..255].iter().filter(|value| **value).count()
+		};
+		for font_size in [256, 257, 380] {
+			let text_raster = text_string_texture_cache.rasterize_text("AV", &format!("{}px sans-serif", font_size), 1.0, 2, ShapingDirection::LeftToRight).expect("raster");
+			let fill_level_count = count_levels(&text_raster.coverage);
+			assert!(fill_level_count >= 100, "{} 픽셀 채운 글자의 가장자리 단계 {}", font_size, fill_level_count);
+			let stroke_coverage = build_stroke_coverage(&text_raster.coverage, text_raster.width, text_raster.height, 1.0);
+			let stroke_level_count = count_levels(&stroke_coverage);
+			assert!(stroke_level_count >= 100, "{} 픽셀 바깥선 글자의 가장자리 단계 {}", font_size, stroke_level_count);
+		}
+	}
+
+	//==============================================================================
 	/// 맥 색 이모지와 hvgl 글꼴: CoreText 로 그려 맥 크롬과 같다. (맥만, Apple Color Emoji 가 있을 때)
 	/// - 이모지 전진폭은 크롬 measureText 값, 16px 이모지의 그림 상자와 알파 합은 크롬 캔버스 getImageData 로 잰 값이다.
 	/// - 중국어 간체(PingFangUI, 윤곽이 애플 전용 hvgl 표에 있다)도 그려진다.

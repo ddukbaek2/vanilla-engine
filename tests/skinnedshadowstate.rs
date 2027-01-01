@@ -539,7 +539,9 @@ fn main() {
 				let opaque_pixels = stage.draw_models(renderer, &[(&opaque_wall, true)]);
 				check(is_near(share, expected_share, 0.02), &format!("{} 꿰뚫음 1 의 받는 몫 {:.4} (기대 {:.4})", name, share, expected_share));
 				check((read_red(&opaque_pixels, 160, 120) - read_red(&plain_pixels, 160, 120)).abs() <= 1, &format!("{} 아주 큰 꿰뚫음은 보통 그림자", name));
-				let (opaque_dark, plain_dark) = (count_dark(&opaque_pixels, 0, HEIGHT, 100.0), count_dark(&plain_pixels, 0, HEIGHT, 100.0));
+				// 문턱은 3x3 PCF 의 가장자리 값에서 떨어진 것. (스킨 PBR 은 83, 99, 100 을 피한다, 비교를 쌍선형으로 섞지 않는 드라이버에서도 두 판이 같은 열을 가른다)
+				let threshold = if renderer.get_name() == "pbr" { 92.0 } else { 100.0 };
+				let (opaque_dark, plain_dark) = (count_dark(&opaque_pixels, 0, HEIGHT, threshold), count_dark(&plain_pixels, 0, HEIGHT, threshold));
 				check(is_near(opaque_dark as f64, plain_dark as f64, 60.0), &format!("{} 아주 큰 꿰뚫음의 그림자 화소 {} / {}", name, opaque_dark, plain_dark));
 				probe_text_list.push(format!("{:.3}", share));
 			}

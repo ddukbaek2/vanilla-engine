@@ -45,7 +45,7 @@ use crate::graphics3d::fbxblendshape::{attach_fbx_blend_shapes, create_fbx_morph
 use crate::graphics3d::fbxpivot::apply_fbx_pivots;
 use crate::graphics3d::fbxproperty::{find_property, read_fbx_object_name, read_property_vector};
 use crate::graphics3d::fbxtext::{is_old_fbx, is_text_fbx, parse_text_fbx};
-use crate::graphics3d::textureimage::convert_shared_texture_image;
+use crate::graphics3d::textureimage::convert_model_texture_image;
 use crate::graphics3d::skinnedmodel::{AnimationPath, MorphTarget};
 use std::collections::{HashMap, HashSet};
 use std::future::{Future, IntoFuture};
@@ -2168,7 +2168,7 @@ impl FbxLoader {
 			let content_bytes = match object_node.find_child("Content").and_then(|content_node| content_node.get_property(0)) {
 				// TGA 와 PSD 는 PNG 로 바꿔 담는다.
 				Some(FbxPropertyValue::Raw(bytes)) => {
-					Some(convert_shared_texture_image(bytes))
+					Some(convert_model_texture_image(bytes))
 				}
 				_ => {
 					None
