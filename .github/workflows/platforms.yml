@@ -21,10 +21,14 @@ on:
   workflow_dispatch:
     inputs:
       work:
-        description: all 은 모두, tests 는 시험까지만 (예제 찍기와 두 엔진 견주기를 하지 않는다), display 는 창 방식만
+        description: all 은 모두, tests 는 시험까지만 (예제 찍기와 두 엔진 견주기를 하지 않는다), display 는 창 방식만, original 은 원본 시험만
         type: choice
-        options: [all, tests, display]
+        options: [all, tests, display, original]
         default: all
+      filter:
+        description: original 에서 경로에 이 글이 든 시험만 돌린다 (띄어 여럿, 비우면 모두)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -45,7 +49,7 @@ env:
 jobs:
   desktop:
     name: 데스크탑 ${{ matrix.tag }}
-    if: inputs.work != 'display'
+    if: inputs.work != 'display' && inputs.work != 'original'
     strategy:
       fail-fast: false
       matrix:
@@ -361,11 +365,13 @@ jobs:
 
       - name: 원본 시험 (tests/run.mjs)
         working-directory: vanilla.js
-        run: node tests/run.mjs --shard=${{ matrix.shard }}/4
+        env:
+          TEST_FILTER: ${{ inputs.filter }}
+        run: node tests/run.mjs --shard=${{ matrix.shard }}/4 $TEST_FILTER
 
   display:
     name: 창 방식 ${{ matrix.tag }}
-    if: inputs.work != 'tests'
+    if: inputs.work != 'tests' && inputs.work != 'original'
     strategy:
       fail-fast: false
       matrix:
@@ -456,7 +462,7 @@ jobs:
 
   web:
     name: 웹 (wasm32 빌드)
-    if: inputs.work != 'display'
+    if: inputs.work != 'display' && inputs.work != 'original'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     defaults:
