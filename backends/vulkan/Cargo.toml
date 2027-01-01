@@ -41,3 +41,8 @@ x11-dl = "2.21"
 [[test]]
 name = "window"
 harness = false
+
+# 기본값이 아닌 설정으로 창에 나온 것. (화면에 창이 뜨므로 VANILLA_DISPLAY_TEST=1 을 줄 때만 돈다)
+[[test]]
+name = "windowsettings"
+harness = false

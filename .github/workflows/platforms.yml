@@ -12,6 +12,7 @@
 #   (AAC 끝 remainder 를 안 자르고 HE-AAC, webm Opus 길이와 5.1 Opus 채널 차례가 다르다) 기대값이 맞지 않았다. 판은 기대값을 찍은 크롬과 같게 올린다.
 # - 소리: 소리 장치가 없는 기계라 가상 장치를 깐다. (LABSN/sound-ci-helpers: 리눅스 PulseAudio, 윈도우 VB-CABLE, 맥 Background Music)
 # - 창 방식: 모니터의 해상도를 정말로 바꾸는 배타 전체 화면의 시험(tests/exclusivefullscreen.rs). 윈도우는 러너의 화면, 리눅스는 해상도를 여러 개 받는 Xorg dummy 드라이버와 openbox 에서 돌린다.
+#   이어서 화면 MSAA 길, 표본 수, 렌더 배율, FXAA 를 바꿔 가며 창에 나온 것을 읽어 본다. (tests/windowsettings.rs, 리눅스는 메사 lavapipe 의 Vulkan 도)
 # - 웹: wasm32 로 예제를 빌드한다.
 name: 플랫폼 확인
 
@@ -349,13 +350,24 @@ jobs:
           temporary_path=$(cygpath -m "$RUNNER_TEMP")
           curl -sSfL -o "$temporary_path/mesa-llvmpipe.7z" https://github.com/mmozeiko/build-mesa/releases/download/26.2.6/mesa-llvmpipe-x64-26.2.6.7z
           7z x -y -o"$temporary_path/mesa-llvmpipe" "$temporary_path/mesa-llvmpipe.7z" opengl32.dll > /dev/null
-          cargo test --test exclusivefullscreen --no-run
-          for directory in $(find target/debug -name "exclusivefullscreen*.exe" -exec dirname {} \; | sort -u); do
+          cargo test --test exclusivefullscreen --test windowsettings --no-run
+          for directory in $(find target/debug \( -name "exclusivefullscreen*.exe" -o -name "windowsettings*.exe" \) -exec dirname {} \; | sort -u); do
             cp "$temporary_path/mesa-llvmpipe/opengl32.dll" "$directory/"
           done
 
       - name: 창 방식 시험
         run: VANILLA_DISPLAY_TEST=1 cargo test --test exclusivefullscreen
+
+      - name: 기본값이 아닌 설정으로 창에 나온 것 (OpenGL)
+        if: ${{ !cancelled() }}
+        run: VANILLA_DISPLAY_TEST=1 cargo test --test windowsettings
+
+      - name: 기본값이 아닌 설정으로 창에 나온 것 (리눅스, Vulkan)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 glslang-tools spirv-cross
+          cargo build -p vanilla-engine-shaderbaker
+          VANILLA_DISPLAY_TEST=1 VANILLA_SHADER_BAKER="$PWD/target/debug/shaderbaker" cargo test -p vanilla-engine-vulkan --test windowsettings
 
       - name: 창 방식 시험 (윈도우, 배율 150%)
         if: runner.os == 'Windows'

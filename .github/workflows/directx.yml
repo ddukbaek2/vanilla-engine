@@ -632,6 +632,13 @@ jobs:
           VANILLA_WINDOW_TEST_VISIBLE: 1
         run: cargo test -p vanilla-engine-directx12 --test window 2>&1 | tee "$OUT/logs/test_window_visible.log"
 
+      - name: 기본값이 아닌 설정으로 창에 나온 것
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        env:
+          VANILLA_DISPLAY_TEST: 1
+        run: cargo test -p vanilla-engine-directx12 --test windowsettings 2>&1 | tee "$OUT/logs/test_windowsettings.log"
+
       - name: 창에 뜬 예제의 화면 (DirectX 12 로 한 번, OpenGL 로 한 번)
         if: ${{ !cancelled() }}
         timeout-minutes: 5
