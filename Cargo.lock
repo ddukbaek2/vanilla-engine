@@ -3294,7 +3294,7 @@ dependencies = [
 
 [[package]]
 name = "vanilla-engine"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -3359,7 +3359,7 @@ dependencies = [
 
 [[package]]
 name = "vanilla-engine-apidoc"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "glow",
  "proc-macro2",
@@ -3371,14 +3371,14 @@ dependencies = [
 
 [[package]]
 name = "vanilla-engine-backendshared"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "vanilla-engine",
 ]
 
 [[package]]
 name = "vanilla-engine-directx12"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "glow",
  "serde_json",
@@ -3391,22 +3391,23 @@ dependencies = [
 
 [[package]]
 name = "vanilla-engine-gdkpackage"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "vanilla-engine-licenses"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "vanilla-engine-lightbaker"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
+ "libm",
  "png",
  "serde_json",
  "vanilla-engine",
@@ -3414,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "vanilla-engine-macros"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3423,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "vanilla-engine-metal"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "glow",
  "objc2 0.6.5",
@@ -3442,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "vanilla-engine-nativegraphics"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "vanilla-engine",
  "vanilla-engine-directx12",
@@ -3452,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "vanilla-engine-shaderbaker"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "glow",
  "vanilla-engine",
@@ -3460,7 +3461,7 @@ dependencies = [
 
 [[package]]
 name = "vanilla-engine-testscenes"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "flate2",
  "glow",
@@ -3469,7 +3470,7 @@ dependencies = [
 
 [[package]]
 name = "vanilla-engine-vulkan"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "ash",
  "glow",

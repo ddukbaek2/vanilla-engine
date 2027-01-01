@@ -256,7 +256,7 @@ impl Image {
 			// JPEG 은 늘 불투명이라 곧은 알파와 곱한 알파가 같다.
 			return decode_raster_premultiplied_pixels(bytes);
 		}
-		let rgba_image = image::load_from_memory(bytes).map_err(|error| error.to_string())?.to_rgba8();
+		let rgba_image = image::load_from_memory(bytes).map_err(|error| error.to_string())?.into_rgba8();
 		Ok((rgba_image.width(), rgba_image.height(), rgba_image.into_raw()))
 	}
 
@@ -276,7 +276,7 @@ impl Image {
 			let decoded = crate::core::jpegimage::decode_jpeg(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?;
 			return Ok(crate::core::jpegimage::apply_orientation(decoded.width, decoded.height, decoded.pixels, decoded.orientation));
 		}
-		let rgba_image = image::load_from_memory(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?.to_rgba8();
+		let rgba_image = image::load_from_memory(bytes).map_err(|error| format!("이미지 해석 실패: {}", error))?.into_rgba8();
 		Ok((rgba_image.width(), rgba_image.height(), rgba_image.into_raw()))
 	}
 

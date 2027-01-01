@@ -8,13 +8,14 @@
 use crate::core::graphicsdevice::{BufferDescriptor, BufferKind, BufferUpdate, VertexFormat};
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::lightenvironment::{LightBakeMode, LightEnvironment, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS, LIGHT_ENVIRONMENT_MAXIMUM_SCENE_POINT_LIGHTS};
-use crate::graphics3d::renderer3d::{float_slice_to_bytes, read_spot_cone, read_transformed_sphere, Renderer3D, ToonInstanceBuffer, ToonMesh};
+use crate::graphics3d::renderer3d::{float_slice_to_bytes, read_instance_matrix_offset, read_maximum_scale_of, read_spot_cone, read_transformed_sphere, Renderer3D, ToonInstanceBuffer, ToonMesh};
 use crate::graphics3d::toon::toonrenderer::TOON_INSTANCE_FLOAT_COUNT;
 use crate::graphics3d::shader::{ShaderPassSources, ShaderProgramRequest};
 use crate::core::graphic::{GlBuffer, GlVertexArray};
 use crate::GlContext;
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 장면 낱말(빛 낱말)에 싣는, 물체마다의 점광 번호 목록을 도는 몸의 비트. (셰이더의 키워드는 아래 22 비트만 쓴다)
 pub(crate) const POINT_LIGHT_LIST_KEYWORD_BIT: u32 = 1 << 31;
@@ -769,6 +770,111 @@ pub(crate) struct PointLightCells {
 	pub(crate) offset: Cell<[f64; 3]>,
 	/// 칸이 달라질 때마다 오르는 번호.
 	pub(crate) generation: u64,
+	/// 인스턴스마다의 구역 번호와 그 나눔의 번호. (뿌리기는 버퍼가 칸의 차례라 None)
+	pub(crate) instance_cells: Option<(Vec<u32>, u64)>,
+}
+
+// 인스턴스 버퍼의 구역을 다시 나눌 때마다 다른 번호를 주는 셈. (구역의 크기를 바꾸거나 껐다 켜도 앞의 번호와 겹치지 않는다)
+static NEXT_INSTANCE_POINT_LIGHT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// 축마다 원점에서 셀 구역 수의 한도. (넘는 자리는 끝 구역에 든다)
+const INSTANCE_POINT_LIGHT_CELL_LIMIT: i64 = 65535;
+
+//==============================================================================
+/// 점광을 고를 인스턴스 버퍼의 구역들. (Renderer3D::set_instance_buffer_point_light_cell_size 를 부른 버퍼만, 원본 cellSize 가 있는 pointLightCells)
+/// - 구역의 차례는 처음 나온 인스턴스의 차례다.
+/// - 구역의 구는 자리들을 두르고 모형이 닿는 거리를 더한 것이다. 버퍼 하나를 여러 모형(줄기와 잎)이 같이 쓰면 지금까지 그린 것 가운데 가장 큰 거리를 써서 같은 빛을 고른다.
+//==============================================================================
+pub(crate) struct InstancePointLightCells {
+	cell_size: f64,
+	/// 나눌 때의 버퍼 번호. (버퍼를 고치면 다시 나눈다)
+	source_generation: Option<u64>,
+	reach: f64,
+	/// 구역마다 자리들의 반지름과 가장 큰 크기.
+	placement_list: Vec<(f64, f64)>,
+	cells: PointLightCells,
+}
+
+impl InstancePointLightCells {
+	//==============================================================================
+	/// 새로 만든다. (나누기는 처음 그릴 때 한다)
+	//==============================================================================
+	pub(crate) fn new(cell_size: f64) -> InstancePointLightCells {
+		InstancePointLightCells { cell_size, source_generation: None, reach: 0.0, placement_list: Vec::new(), cells: PointLightCells::default() }
+	}
+
+	//==============================================================================
+	/// 구역 한 변의 길이.
+	//==============================================================================
+	pub(crate) fn get_cell_size(&self) -> f64 {
+		self.cell_size
+	}
+
+	//==============================================================================
+	/// 구역들을 버퍼에 맞추기. (원본 updateInstancePointLightCells)
+	///
+	/// # 인자
+	/// - `instance_buffer`: 그리는 인스턴스 버퍼.
+	/// - `mesh`: 그리는 모형.
+	/// - `offset`: 버퍼 전체의 월드 옮김. (렌더 원점을 빼지 않은 것)
+	//==============================================================================
+	fn update(&mut self, instance_buffer: &ToonInstanceBuffer, mesh: &ToonMesh, offset: [f64; 3]) {
+		self.cells.offset.set(offset);
+		let (center, bounding_radius) = mesh.get_bounding_sphere();
+		let reach = self.reach.max(crate::base::trigonometry::hypot_list(&center) + bounding_radius);
+		let is_moved = self.source_generation != Some(instance_buffer.generation.get());
+		if !is_moved && reach == self.reach {
+			return;
+		}
+		if is_moved {
+			self.source_generation = Some(instance_buffer.generation.get());
+			self.split(instance_buffer);
+		}
+		self.reach = reach;
+		for (cell, (radius, scale)) in self.cells.cell_list.iter_mut().zip(&self.placement_list) {
+			cell.radius = radius + scale * reach;
+		}
+		self.cells.generation = NEXT_INSTANCE_POINT_LIGHT_GENERATION.fetch_add(1, Ordering::Relaxed);
+	}
+
+	//==============================================================================
+	/// 인스턴스를 자리로 나눠 구역마다의 가운데, 자리들의 반지름, 가장 큰 크기 적기. (원본 writeInstancePointLightCells)
+	//==============================================================================
+	fn split(&mut self, instance_buffer: &ToonInstanceBuffer) {
+		let data = instance_buffer.data.borrow();
+		let data: &[f32] = data.as_deref().unwrap_or(&[]);
+		let float_count = instance_buffer.layout.get_float_count().max(1);
+		let matrix_offset = read_instance_matrix_offset(&instance_buffer.layout);
+		let read_cell_index = |value: f32| ((f64::from(value) / self.cell_size).floor() as i64).clamp(-INSTANCE_POINT_LIGHT_CELL_LIMIT, INSTANCE_POINT_LIGHT_CELL_LIMIT);
+		let read_position = |values: &[f32]| -> [f32; 3] { std::array::from_fn(|axis| values[matrix_offset + 12 + axis]) };
+		let mut cell_table: HashMap<[i64; 3], u32> = HashMap::new();
+		let mut bounds_list: Vec<([f64; 3], [f64; 3], usize, f64)> = Vec::new();
+		let mut instance_cells = Vec::with_capacity(data.len() / float_count);
+		for values in data.chunks_exact(float_count) {
+			let position = read_position(values);
+			let cell_index = *cell_table.entry(position.map(read_cell_index)).or_insert_with(|| {
+				bounds_list.push(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0, 0.0));
+				bounds_list.len() as u32 - 1
+			});
+			let (minimum, maximum, count, scale) = &mut bounds_list[cell_index as usize];
+			for axis in 0..3 {
+				minimum[axis] = minimum[axis].min(f64::from(position[axis]));
+				maximum[axis] = maximum[axis].max(f64::from(position[axis]));
+			}
+			*count += 1;
+			*scale = scale.max(read_maximum_scale_of(&values[matrix_offset..matrix_offset + 16]));
+			instance_cells.push(cell_index);
+		}
+		self.cells.cell_list = bounds_list.iter().map(|(minimum, maximum, count, _)| PointLightCell { center: std::array::from_fn(|axis| (minimum[axis] + maximum[axis]) * 0.5), radius: 0.0, instance_count: *count }).collect();
+		self.placement_list = bounds_list.iter().map(|bounds| (0.0, bounds.3)).collect();
+		for (values, cell_index) in data.chunks_exact(float_count).zip(&instance_cells) {
+			let position = read_position(values);
+			let center = self.cells.cell_list[*cell_index as usize].center;
+			let radius = &mut self.placement_list[*cell_index as usize].0;
+			*radius = radius.max(crate::base::trigonometry::hypot_list(&[f64::from(position[0]) - center[0], f64::from(position[1]) - center[1], f64::from(position[2]) - center[2]]));
+		}
+		self.cells.instance_cells = Some((instance_cells, NEXT_INSTANCE_POINT_LIGHT_GENERATION.fetch_add(1, Ordering::Relaxed)));
+	}
 }
 
 //==============================================================================
@@ -783,6 +889,8 @@ pub(crate) struct CellPointLights {
 	key: Option<(u32, Option<u64>, usize, u64, [f64; 3])>,
 	/// 칸마다 고른 번호와 인스턴스 수.
 	value_list: Vec<([f32; 4], usize)>,
+	/// 올린 번호가 따른 구역 나눔의 번호. (뿌리기는 None)
+	map_generation: Option<u64>,
 	instance_count: usize,
 	/// 가장 많이 고른 칸의 수.
 	maximum_count: usize,
@@ -808,15 +916,25 @@ impl CellPointLights {
 	/// # 인자
 	/// - `record`: 장면 빛의 칸.
 	/// - `mesh`: 그리는 모형.
-	/// - `instance_buffer`: 그리는 인스턴스 버퍼. (point_light_cells 가 없으면 None)
+	/// - `instance_buffer`: 그리는 인스턴스 버퍼. (칸도 구역도 없으면 None)
+	/// - `offset`: 버퍼 전체의 월드 옮김. (렌더 원점을 빼지 않은 것, 뿌리기의 칸은 저마다 적은 옮김을 쓴다)
 	/// - `instance_count`: 그리는 인스턴스 수.
 	/// - `choice`: 고르기 꼴.
 	///
 	/// # 돌려줌
 	/// (가장 많이 고른 칸의 수, 그릴 때 묶을 버텍스 어레이). 칸의 인스턴스 수가 그리는 수보다 적거나 버퍼를 짓지 못하면 None. (버퍼 전체로 고른다)
 	//==============================================================================
-	pub(crate) fn apply(gl: &GlContext, record: &PointLightRecord, mesh: &ToonMesh, instance_buffer: &ToonInstanceBuffer, instance_count: usize, choice: &PointLightChoice) -> Option<(usize, GlVertexArray)> {
-		let cells = instance_buffer.point_light_cells.as_ref()?;
+	pub(crate) fn apply(gl: &GlContext, record: &PointLightRecord, mesh: &ToonMesh, instance_buffer: &ToonInstanceBuffer, offset: [f64; 3], instance_count: usize, choice: &PointLightChoice) -> Option<(usize, GlVertexArray)> {
+		let mut instance_cells = instance_buffer.instance_point_light_cells.borrow_mut();
+		let cells = match instance_cells.as_mut() {
+			Some(instance_cells) => {
+				instance_cells.update(instance_buffer, mesh, offset);
+				&instance_cells.cells
+			}
+			None => {
+				instance_buffer.point_light_cells.as_ref()?
+			}
+		};
 		let location = instance_buffer.layout.get_point_light_location()?;
 		let mut list_holder = instance_buffer.point_light_lists.borrow_mut();
 		let list_index = match list_holder.iter().position(|list| list.is_bounds_trusted == choice.is_bounds_trusted && list.is_baked_skipped == choice.is_baked_skipped) {
@@ -825,7 +943,7 @@ impl CellPointLights {
 			}
 			None => {
 				let buffer = gl.create_device_buffer(&BufferDescriptor::new_empty("CellPointLights", BufferKind::Vertex, BufferUpdate::Sometimes, 0)).ok()?;
-				list_holder.push(CellPointLights { buffer, is_bounds_trusted: choice.is_bounds_trusted, is_baked_skipped: choice.is_baked_skipped, key: None, value_list: Vec::new(), instance_count: 0, maximum_count: 0, vertex_array_list: Vec::new() });
+				list_holder.push(CellPointLights { buffer, is_bounds_trusted: choice.is_bounds_trusted, is_baked_skipped: choice.is_baked_skipped, key: None, value_list: Vec::new(), map_generation: None, instance_count: 0, maximum_count: 0, vertex_array_list: Vec::new() });
 				list_holder.len() - 1
 			}
 		};
@@ -855,7 +973,9 @@ impl CellPointLights {
 	fn upload(&mut self, gl: &GlContext, record: &PointLightRecord, cells: &PointLightCells, choice: &PointLightChoice) {
 		let offset = cells.offset.get();
 		let shift: [f64; 3] = std::array::from_fn(|axis| offset[axis] - record.render_origin[axis]);
-		let mut is_changed = self.value_list.len() != cells.cell_list.len();
+		let map_generation = cells.instance_cells.as_ref().map(|instance_cells| instance_cells.1);
+		let mut is_changed = self.value_list.len() != cells.cell_list.len() || self.map_generation != map_generation;
+		self.map_generation = map_generation;
 		self.value_list.resize(cells.cell_list.len(), ([0.0; 4], 0));
 		self.instance_count = 0;
 		self.maximum_count = 0;
@@ -872,9 +992,18 @@ impl CellPointLights {
 			return;
 		}
 		let mut list_values = Vec::with_capacity(self.instance_count * 4);
-		for (list, instance_count) in &self.value_list {
-			for _ in 0..*instance_count {
-				list_values.extend_from_slice(list);
+		match &cells.instance_cells {
+			Some((instance_cells, _)) => {
+				for cell_index in instance_cells {
+					list_values.extend_from_slice(&self.value_list[*cell_index as usize].0);
+				}
+			}
+			None => {
+				for (list, instance_count) in &self.value_list {
+					for _ in 0..*instance_count {
+						list_values.extend_from_slice(list);
+					}
+				}
 			}
 		}
 		gl.write_device_buffer(self.buffer, 0, float_slice_to_bytes(&list_values), true);

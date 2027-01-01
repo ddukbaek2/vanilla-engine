@@ -1,7 +1,7 @@
 //==============================================================================
 //! 3D 물리 월드.
 //! - 원본 src/physics3d/physicsworld3d.js 와 같은 API, 같은 셈이다.
-//! - 강체(정적, 운동학, 동적), 모양(공, 캡슐, 상자, 볼록 다면체, 삼각형 메시, 높이판), 이음매(거리, 공, 경첩, 미닫이, 고정, 바퀴)를 들고 걸음을 돌린다. 메시와 높이판은 동적 몸에 붙이지 못한다.
+//! - 강체(정적, 운동학, 동적), 모양(공, 캡슐, 상자, 볼록 다면체, 삼각형 메시, 높이판), 이음매(거리, 공, 경첩, 미닫이, 고정, 바퀴, 모터, 마우스)를 들고 걸음을 돌린다. 메시와 높이판은 동적 몸에 붙이지 못한다.
 //!   기능은 유니티 Rigidbody 와 Collider, 언리얼 Chaos 강체, 고도 RigidBody3D 의 바닥을 기준으로 했다.
 //! - 넓은 단계는 동적 AABB 나무(DynamicTree3D), 좁은 단계는 거리(GJK)와 분리축, 면 자르기, 풀이기는 2D 물리와 같은 부드러운 걸음이다.
 //!   붙어 있는 몸끼리 섬으로 묶어 가만히 있으면 섬째 재운다. 빠른 몸은 정적 모양을 뚫지 않게 맞닿는 때를 찾아 멈춘다.
@@ -13,7 +13,7 @@
 // 옮긴 원문: 걸음의 차례와 기본값은 Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
 use super::body3d::{apply_motion_locks, set_body_rotation, update_body_transform, Body3D, BodyDefinition3D, BodyType3D};
 use super::geometry3d::{ShapeGeometry3D, ShapeType3D};
-use super::joint3d::{compute_anchor_distance, compute_axis_translation, compute_hinge_angle, compute_steering_angle, compute_twist_angle, measure_joint, prepare_joint, solve_joint, BallJointDefinition3D, DistanceJointDefinition3D, HingeJointDefinition3D, Joint3D, JointType3D, SliderJointDefinition3D, WeldJointDefinition3D, WheelJointDefinition3D, JOINT_MODE_RELAX, JOINT_MODE_SOLVE, JOINT_MODE_WARM_START};
+use super::joint3d::{compute_anchor_distance, compute_axis_translation, compute_hinge_angle, compute_steering_angle, compute_twist_angle, measure_joint, prepare_joint, solve_joint, BallJointDefinition3D, DistanceJointDefinition3D, HingeJointDefinition3D, Joint3D, JointType3D, MotorJointDefinition3D, MouseJointDefinition3D, SliderJointDefinition3D, WeldJointDefinition3D, WheelJointDefinition3D, JOINT_MODE_RELAX, JOINT_MODE_SOLVE, JOINT_MODE_WARM_START};
 use super::narrowphase3d::{collide_convex_shapes, reduce_contact_points, CollisionWork3D, CONTACT_POINT_STRIDE};
 use super::physicsid3d::{BodyId3D, JointId3D, ShapeId3D};
 use super::physicsmath3d::{choose_number, choose_usable_number, invert_symmetric, is_usable_number, is_usable_rotation, is_usable_vector, write_rotation_matrix};
@@ -707,6 +707,99 @@ impl PhysicsWorld3D {
 	}
 
 	//==============================================================================
+	/// 몸 종류 바꾸기. (부서져 떨어지는 문, 손에 들었다 놓는 물건, 멈춰 세운 상자)
+	///
+	/// 만든 뒤에 몸의 종류를 바꾼다. 모양, 이음매, 아이디, 자리는 그대로다.
+	/// - 질량을 바로 다시 셈하고, 닿아 있거나 이음매로 이은 몸을 깨운다.
+	/// - 정적 몸이 되면 속도와 힘이 0 이 된다. 다른 종류가 되면 깨어나고, 움직이던 속도를 이어 간다.
+	/// - 새 종류로는 부딪히지 않는 짝의 닿음은 끝난다. (끝 사건을 낸다)
+	/// - 삼각형 메시나 높이맵이 붙은 몸은 동적 몸이 되지 못한다. (create_shape 와 같은 한도)
+	///
+	/// # 인자
+	/// - `body_id`: 몸 아이디.
+	/// - `body_type`: 새 종류.
+	///
+	/// # 돌려줌
+	/// 그 종류가 되었으면 참. (이미 그 종류여도 참, 몸이 없거나 될 수 없는 종류면 거짓)
+	///
+	/// # 예제
+	/// ```
+	/// use vanilla::physics3d::{BodyDefinition3D, BodyType3D, Box3D, PhysicsWorld3D, ShapeDefinition3D, WorldDefinition3D};
+	///
+	/// let mut world = PhysicsWorld3D::new(&WorldDefinition3D::new(1.0));
+	/// let crate_id = world.create_body(&BodyDefinition3D::new());
+	/// world.create_shape(crate_id, &ShapeDefinition3D::new(), Box3D::make_box(0.5, 0.5, 0.5));
+	/// world.advance(0.5);
+	/// assert_eq!(world[crate_id].get_position().y, 0.0);
+	/// assert!(world.set_body_type(crate_id, BodyType3D::Dynamic));
+	/// world.advance(0.5);
+	/// assert!(world[crate_id].get_position().y < 0.0);
+	/// ```
+	//==============================================================================
+	pub fn set_body_type(&mut self, body_id: BodyId3D, body_type: BodyType3D) -> bool {
+		let Some(index) = self.resolve_body_index(body_id) else {
+			return false;
+		};
+		let data = self.body_list[index].as_ref().expect("몸");
+		if data.body_type == body_type {
+			return true;
+		}
+		if body_type == BodyType3D::Dynamic && data.shape_id_list.iter().any(|shape_id| self.shape_list[shape_id.get_index()].as_ref().expect("모양").shape_type >= ShapeType3D::TriangleMesh) {
+			return false;
+		}
+		let joint_index_list = data.joint_index_list.clone();
+		let shape_id_list = data.shape_id_list.clone();
+		// 기대거나 디디던 몸은 잠들어 있어도 다시 셈해야 한다.
+		for contact_index in 0..self.contact_list.len() {
+			let contact = &self.contact_list[contact_index];
+			let (body_index_a, body_index_b) = (contact.body_index_a, contact.body_index_b);
+			if contact.is_alive && contact.is_touching && !contact.is_sensor && (body_index_a == index || body_index_b == index) {
+				self.wake_body_index(body_index_a);
+				self.wake_body_index(body_index_b);
+			}
+		}
+		for joint_index in joint_index_list {
+			let joint_data = self.joint_list[joint_index].as_ref().expect("이음매");
+			let (body_index_a, body_index_b) = (joint_data.body_index_a, joint_data.body_index_b);
+			self.wake_body_index(body_index_a);
+			self.wake_body_index(body_index_b);
+		}
+		let data = self.body_list[index].as_mut().expect("몸");
+		data.body_type = body_type;
+		data.is_awake = body_type != BodyType3D::Static;
+		data.sleep_time = 0.0;
+		if body_type == BodyType3D::Static {
+			data.linear_velocity_x = 0.0;
+			data.linear_velocity_y = 0.0;
+			data.linear_velocity_z = 0.0;
+			data.angular_velocity_x = 0.0;
+			data.angular_velocity_y = 0.0;
+			data.angular_velocity_z = 0.0;
+		}
+		if body_type != BodyType3D::Dynamic {
+			data.force_x = 0.0;
+			data.force_y = 0.0;
+			data.force_z = 0.0;
+			data.torque_x = 0.0;
+			data.torque_y = 0.0;
+			data.torque_z = 0.0;
+		}
+		self.update_body_mass(index);
+		apply_motion_locks(self.body_list[index].as_mut().expect("몸"));
+		for contact_index in 0..self.contact_list.len() {
+			let contact = &self.contact_list[contact_index];
+			if contact.is_alive && (contact.body_index_a == index || contact.body_index_b == index) && !self.should_shapes_collide(contact.shape_index_a, contact.shape_index_b) {
+				self.destroy_contact(contact_index);
+			}
+		}
+		// 상자의 여유가 종류마다 다르고, 새로 부딪히게 된 짝을 찾아야 한다.
+		for shape_id in shape_id_list {
+			self.synchronize_proxy(shape_id.get_index(), true);
+		}
+		true
+	}
+
+	//==============================================================================
 	/// 몸 아이디의 칸 번호. (없거나 세대가 다르면 None)
 	//==============================================================================
 	fn resolve_body_index(&self, body_id: BodyId3D) -> Option<usize> {
@@ -1222,6 +1315,58 @@ impl PhysicsWorld3D {
 	}
 
 	//==============================================================================
+	/// 모터 이음매 만들기.
+	///
+	/// # 인자
+	/// - `definition`: 모터 이음매 정의.
+	///
+	/// # 돌려줌
+	/// 새 이음매 아이디. (몸이 없으면 None)
+	//==============================================================================
+	pub fn create_motor_joint(&mut self, definition: &MotorJointDefinition3D) -> Option<JointId3D> {
+		self.create_joint_internal(JointType3D::Motor, (definition.body_id_a, definition.body_id_b), (definition.local_anchor_a, definition.local_anchor_b), (definition.local_rotation_a, definition.local_rotation_b), definition.collide_connected, &definition.user_data, |data| {
+			data.motor_velocity_x = choose_usable_number(definition.linear_velocity.x, 0.0);
+			data.motor_velocity_y = choose_usable_number(definition.linear_velocity.y, 0.0);
+			data.motor_velocity_z = choose_usable_number(definition.linear_velocity.z, 0.0);
+			data.max_motor_force = js_max(0.0, choose_number(definition.max_motor_force, 0.0));
+			data.motor_angular_velocity_x = choose_usable_number(definition.angular_velocity.x, 0.0);
+			data.motor_angular_velocity_y = choose_usable_number(definition.angular_velocity.y, 0.0);
+			data.motor_angular_velocity_z = choose_usable_number(definition.angular_velocity.z, 0.0);
+			data.max_motor_torque = js_max(0.0, choose_number(definition.max_motor_torque, 0.0));
+			data.linear_hertz = js_max(0.0, choose_usable_number(definition.linear_hertz, 0.0));
+			data.linear_damping_ratio = js_max(0.0, choose_usable_number(definition.linear_damping_ratio, 0.0));
+			data.max_spring_force = js_max(0.0, choose_number(definition.max_spring_force, 0.0));
+			data.angular_hertz = js_max(0.0, choose_usable_number(definition.angular_hertz, 0.0));
+			data.angular_damping_ratio = js_max(0.0, choose_usable_number(definition.angular_damping_ratio, 0.0));
+			data.max_spring_torque = js_max(0.0, choose_number(definition.max_spring_torque, 0.0));
+		})
+	}
+
+	//==============================================================================
+	/// 마우스 이음매 만들기.
+	///
+	/// # 인자
+	/// - `definition`: 마우스 이음매 정의.
+	///
+	/// # 돌려줌
+	/// 새 이음매 아이디. (몸이 없으면 None)
+	//==============================================================================
+	pub fn create_mouse_joint(&mut self, definition: &MouseJointDefinition3D) -> Option<JointId3D> {
+		if !is_usable_vector(definition.target) {
+			return None;
+		}
+		let rotations = (Quaternion::identity(), Quaternion::identity());
+		self.create_joint_internal(JointType3D::Mouse, (definition.body_id_a, definition.body_id_b), (Vector3::zero(), definition.local_anchor_b), rotations, definition.collide_connected, &definition.user_data, |data| {
+			data.target_x = definition.target.x;
+			data.target_y = definition.target.y;
+			data.target_z = definition.target.z;
+			data.linear_hertz = js_max(0.0, choose_usable_number(definition.hertz, 0.0));
+			data.linear_damping_ratio = js_max(0.0, choose_usable_number(definition.damping_ratio, 0.0));
+			data.max_spring_force = js_max(0.0, choose_number(definition.max_force, 0.0));
+		})
+	}
+
+	//==============================================================================
 	/// 이음매 없애기. (두 몸을 깨우고, 서로 부딪히지 않던 이음매면 다시 짝을 찾는다)
 	///
 	/// # 인자
@@ -1355,7 +1500,7 @@ impl PhysicsWorld3D {
 	//==============================================================================
 	/// 이음매의 틀을 두 몸의 지금 자리로 셈하기. (종류와 셈 자리, 없으면 None)
 	//==============================================================================
-	fn measure_joint_internal(&self, joint_id: JointId3D) -> Option<(JointType3D, [f64; 36])> {
+	fn measure_joint_internal(&self, joint_id: JointId3D) -> Option<(JointType3D, [f64; 37])> {
 		let mut data = self.get_joint(joint_id)?.clone();
 		let body_a = self.body_list[data.body_index_a].as_ref().expect("몸");
 		let body_b = self.body_list[data.body_index_b].as_ref().expect("몸");

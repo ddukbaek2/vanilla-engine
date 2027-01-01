@@ -73,7 +73,7 @@ use std::rc::{Rc, Weak};
 use web_time::Instant;
 
 /// 엔진 판. (원본 vanilla.js 0.3.2 를 옮긴 첫 판)
-const ENGINE_VERSION: Version = Version::create(0, 4, 5);
+const ENGINE_VERSION: Version = Version::create(0, 4, 6);
 
 /// 설정의 기본 창 제목. (데스크탑 창 제목, 웹은 이 기본값이면 원본처럼 문서 제목을 바꾸지 않는다. 원본 기본값은 빈 글)
 pub(crate) const DEFAULT_ENGINE_TITLE: &str = "vanilla-engine";
@@ -528,6 +528,10 @@ pub struct Engine {
 	is_lod_bias_quality_following: Cell<bool>,
 	/// LOD 배율을 마지막으로 따른 품질 설정 바뀜 차례 번호. (None 이면 다음 프레임 머리에 다시 건다)
 	applied_lod_bias_quality_change_serial: Cell<Option<u64>>,
+	/// 전역 뿌리기 밀도 배율이 품질 항목 FoliageDensityScale 을 따르는지. (처음 따름, set_foliage_density_scale 을 부르면 끈다)
+	is_foliage_density_quality_following: Cell<bool>,
+	/// 밀도 배율을 마지막으로 따른 품질 설정의 바뀜 차례 번호.
+	applied_foliage_density_quality_change_serial: Cell<Option<u64>>,
 	/// async 작업의 실행기. (EngineRunner 가 프레임마다 폴링한다)
 	pub(crate) task_executor: TaskExecutor,
 	/// 씬 내리기가 끝나면 풀 Promise. (unload_scene_async 는 그 씬, unload_all_scenes_async 는 그때의 모든 씬)
@@ -612,6 +616,8 @@ impl Engine {
 			foliage_density_scale: Cell::new(1.0),
 			is_lod_bias_quality_following: Cell::new(true),
 			applied_lod_bias_quality_change_serial: Cell::new(None),
+			is_foliage_density_quality_following: Cell::new(true),
+			applied_foliage_density_quality_change_serial: Cell::new(None),
 			task_executor: TaskExecutor::new(),
 			pending_unload_resolver_list: RefCell::new(Vec::new()),
 			quality_settings: RefCell::new(quality_settings),
@@ -1847,9 +1853,11 @@ impl Engine {
 	/// 배타 전체 화면 설정. (원본 setExclusiveFullscreen, 모니터의 해상도와 주사율을 바꾸고 혼자 쓴다, 유니티 Screen.SetResolution 에 ExclusiveFullScreen 을 준 것)
 	/// - 창이 있는 모니터를 read_monitor_mode_list 가 준 것 가운데 하나로 바꾼다. 너비와 높이가 같은 것이 여럿이면 주사율이 가장 가까운 것이고, 주사율이 0 이면 가장 높은 것이다.
 	/// - 나올 때는 set_window_mode 에 Windowed 나 Fullscreen 을 준다. 모니터는 원래 해상도로 돌아온다. 엔진이 끝날 때도 돌려놓는다.
-	/// - 윈도우에서 다른 창으로 넘어가면(Alt+Tab) 모니터를 원래대로 돌리고 창을 접어 두고, 돌아오면 고른 해상도로 다시 들어간다. 그동안에도 get_window_mode 는 ExclusiveFullscreen 이다.
-	/// - 맥은 배타 전체 화면인 동안 다른 앱으로 넘어갈 수 없다. (운영체제의 제약)
-	/// - 배타 전체 화면이 없는 곳(웹, 웨이랜드)에서는 경계 없는 전체 화면으로 하고 false 다. 모니터가 받지 않는 해상도, 창이 없을 때, 검증용 숨긴 창에서는 아무것도 바꾸지 않고 false 다.
+	/// - 다른 창으로 넘어가면(Alt+Tab, Command+Tab) 모니터를 원래대로 돌리고, 돌아오면 고른 해상도로 다시 들어간다. 그동안에도 get_window_mode 는 ExclusiveFullscreen 이다.
+	///   윈도우와 X11 은 그동안 창을 접어 두고, 맥은 창을 접지 않는다.
+	/// - 맥에서 다른 프로그램이 해상도를 되돌리면(원격 접속 프로그램의 가상 화면) 다투지 않고 웨이랜드처럼 고른 해상도로 그려 채운다.
+	/// - 웨이랜드는 프로그램이 모니터의 해상도를 바꿀 수 없다. 그래서 고른 해상도로 그려 전체 화면 창에 비를 지켜 채운다. 게임이 보는 화면 크기와 입력 좌표는 고른 해상도의 것이고, 주사율은 모니터의 지금 것이다.
+	/// - 웹에는 배타 전체 화면이 없어 경계 없는 전체 화면으로 하고 false 다. 모니터가 받지 않는 해상도, 창이 없을 때, 검증용 숨긴 창에서는 아무것도 바꾸지 않고 false 다.
 	///
 	/// # 인자
 	/// - `monitor_mode`: 바꿀 해상도와 주사율. (None 이면 모니터의 지금 것)
@@ -1889,7 +1897,8 @@ impl Engine {
 	//==============================================================================
 	/// 모니터가 받는 해상도와 주사율 읽기. (원본 readMonitorModeList, 지금 창이 있는 모니터, 유니티 Screen.resolutions)
 	/// - 큰 해상도부터, 같은 해상도는 높은 주사율부터다. 색 깊이만 다른 것은 하나로 합친다.
-	/// - 배타 전체 화면이 없는 곳(웹, 웨이랜드)과 창이 없을 때는 비어 있다. (비어 있으면 설정 화면에서 배타 전체 화면을 빼면 된다)
+	/// - 웨이랜드는 모니터가 알려 준 크기와 흔한 해상도 가운데 모니터의 지금 크기보다 크지 않은 것이고, 주사율은 모두 지금 것이다.
+	/// - 배타 전체 화면이 없는 웹과 창이 없을 때는 비어 있다. (비어 있으면 설정 화면에서 배타 전체 화면을 빼면 된다)
 	///
 	/// # 돌려줌
 	/// 해상도와 주사율의 목록.
@@ -2008,7 +2017,7 @@ impl Engine {
 	//==============================================================================
 	fn apply_quality_changes_to_graphic(&self) {
 		let change_serial = self.quality_settings.borrow().get_change_serial();
-		// 그래픽(UI 뒤 흐림)과 엔진(LOD 배율)이 따르는 품질 항목. (바뀜 차례 번호가 달라졌을 때만)
+		// 그래픽(UI 뒤 흐림)과 엔진(LOD 배율, 뿌리기 밀도 배율)이 따르는 품질 항목. (바뀜 차례 번호가 달라졌을 때만)
 		if let Some(mut graphic) = self.get_graphic_mut() {
 			graphic.follow_quality_settings(&self.quality_settings.borrow());
 		}
@@ -2016,6 +2025,12 @@ impl Engine {
 			self.applied_lod_bias_quality_change_serial.set(Some(change_serial));
 			if self.is_lod_bias_quality_following.get() {
 				self.lod_bias.set(self.quality_settings.borrow().read_values().lod_bias);
+			}
+		}
+		if self.applied_foliage_density_quality_change_serial.get() != Some(change_serial) {
+			self.applied_foliage_density_quality_change_serial.set(Some(change_serial));
+			if self.is_foliage_density_quality_following.get() {
+				self.foliage_density_scale.set(self.quality_settings.borrow().read_values().foliage_density_scale);
 			}
 		}
 		if change_serial == self.applied_quality_change_serial.get() {
@@ -2669,11 +2684,11 @@ impl Engine {
 
 	//==============================================================================
 	/// 품질 항목을 따를지 설정. (원본 setQualityFollowing, 유니티 카메라의 'Use settings from Render Pipeline Asset' 꼴)
-	/// - 엔진이 따르는 항목은 LodBias 하나다. 다른 항목은 무시한다. (화면 MSAA 는 항상 품질 설정을 따른다)
+	/// - 엔진이 따르는 항목은 LodBias 와 FoliageDensityScale 이다. 다른 항목은 무시한다. (화면 MSAA 는 항상 품질 설정을 따른다)
 	/// - true 면 다음 프레임 머리에서 품질 설정의 지금 값을 다시 건다. false 면 지금 값을 그대로 둔다.
 	///
 	/// # 인자
-	/// - `item`: 품질 항목. (QualityItem::LodBias)
+	/// - `item`: 품질 항목. (QualityItem::LodBias, QualityItem::FoliageDensityScale)
 	/// - `is_following`: 따를지.
 	///
 	/// # 예제
@@ -2689,6 +2704,13 @@ impl Engine {
 	/// ```
 	//==============================================================================
 	pub fn set_quality_following(&self, item: crate::core::qualitysettings::QualityItem, is_following: bool) {
+		if item == crate::core::qualitysettings::QualityItem::FoliageDensityScale {
+			self.is_foliage_density_quality_following.set(is_following);
+			if is_following {
+				self.applied_foliage_density_quality_change_serial.set(None);
+			}
+			return;
+		}
 		if item != crate::core::qualitysettings::QualityItem::LodBias {
 			return;
 		}
@@ -2708,6 +2730,9 @@ impl Engine {
 	/// 따르면 true. (엔진이 따르지 않는 항목이면 false)
 	//==============================================================================
 	pub fn is_quality_following(&self, item: crate::core::qualitysettings::QualityItem) -> bool {
+		if item == crate::core::qualitysettings::QualityItem::FoliageDensityScale {
+			return self.is_foliage_density_quality_following.get();
+		}
 		if item != crate::core::qualitysettings::QualityItem::LodBias {
 			return false;
 		}
@@ -2729,6 +2754,7 @@ impl Engine {
 	/// - Foliage3D 가 밀도 배율을 받는 종류(FoliageType::is_density_scaled)에서 심은 것의 이만큼만 그린다. 받지 않는 종류는 그대로다. 심은 자료는 바뀌지 않는다.
 	/// - 빠지는 것은 심은 자리로 정해져 카메라가 움직여도 바뀌지 않고, 배율을 올리면 그리던 것에 더해지기만 한다. 그림자와 광선에서도 함께 빠진다.
 	/// - 0 과 1 사이로 자르고, 유한한 수가 아니면 1 로 둔다.
+	/// - 부르면 품질 항목 FoliageDensityScale 을 따르지 않고 이 값을 쓴다. (다시 따르게 하려면 set_quality_following)
 	///
 	/// # 인자
 	/// - `foliage_density_scale`: 그리는 몫. (0 ~ 1, 기본 1)
@@ -2743,9 +2769,11 @@ impl Engine {
 	/// assert_eq!(engine.get_foliage_density_scale(), 0.5);
 	/// engine.set_foliage_density_scale(3.0);
 	/// assert_eq!(engine.get_foliage_density_scale(), 1.0);
+	/// assert!(!engine.is_quality_following(vanilla::QualityItem::FoliageDensityScale));
 	/// ```
 	//==============================================================================
 	pub fn set_foliage_density_scale(&self, foliage_density_scale: f64) {
+		self.is_foliage_density_quality_following.set(false);
 		self.foliage_density_scale.set(if foliage_density_scale.is_finite() { foliage_density_scale.clamp(0.0, 1.0) } else { 1.0 });
 	}
 
@@ -4560,6 +4588,29 @@ mod tests {
 		engine.apply_quality_changes_to_graphic();
 		assert_eq!(engine.get_lod_bias(), 2.0);
 	}
+
+	//==============================================================================
+	/// 뿌리기 밀도 배율은 처음 품질 항목을 따르고, set_foliage_density_scale 을 부르면 따르지 않고, 다시 따르게 하면 단계 값을 건다.
+	//==============================================================================
+	#[test]
+	fn foliage_density_scale_follows_quality_item() {
+		use crate::core::qualitysettings::QualityItem;
+		let engine = Engine::new(EngineConfiguration::new());
+		assert!(engine.is_quality_following(QualityItem::FoliageDensityScale));
+		assert!(!engine.is_quality_following(QualityItem::RenderScale));
+		engine.quality_settings.borrow_mut().set_level(QualityLevel::Low);
+		engine.apply_quality_changes_to_graphic();
+		assert_eq!(engine.get_foliage_density_scale(), 0.5);
+		engine.set_foliage_density_scale(0.25);
+		assert!(!engine.is_quality_following(QualityItem::FoliageDensityScale));
+		engine.quality_settings.borrow_mut().set_level(QualityLevel::Ultra);
+		engine.apply_quality_changes_to_graphic();
+		assert_eq!(engine.get_foliage_density_scale(), 0.25);
+		engine.set_quality_following(QualityItem::FoliageDensityScale, true);
+		engine.apply_quality_changes_to_graphic();
+		assert_eq!(engine.get_foliage_density_scale(), 1.0);
+	}
+
 
 	//==============================================================================
 	/// 시험용 씬. (create, destroy, 페이지 복원 훅이 불린 수를 센다)

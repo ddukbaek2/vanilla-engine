@@ -1,6 +1,6 @@
 [package]
 name = "vanilla-engine-backendshared"
-version = "0.4.5"
+version = "0.4.6"
 description = "vanilla-engine 의 그래픽 백엔드들이 같이 쓰는 코드. 뒤에서 짓는 일꾼, 자원의 표, 유니폼 블록, 셰이더 꾸러미에서 파이프라인까지 짓는 차례처럼 그래픽 API 와 상관없는 부분을 모았다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다)

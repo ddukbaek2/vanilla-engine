@@ -136,6 +136,8 @@ pub(crate) enum SceneValueType {
 	Numbers,
 	/// 이름마다 수인 객체.
 	Weights,
+	/// 이름마다 글.
+	Names,
 	/// 게임의 값인 객체. (안은 살피지 않는다, glTF 의 extras 와 같은 뜻)
 	Record,
 	/// 그림 파일의 경로나 { file, isRepeated, ... }.
@@ -155,7 +157,7 @@ pub(crate) enum SceneValueType {
 /// 칸 이름 → 꼴.
 pub(crate) type SceneTable = &'static [(&'static str, SceneValueType)];
 
-use SceneValueType::{Amount, Boolean, Choice, Drawable, File, List, Material, Number, Numbers, Record, Table, Text, Texture, Vector, Weights};
+use SceneValueType::{Amount, Boolean, Choice, Drawable, File, List, Material, Number, Numbers, Record, Table, Text, Texture, Vector, Weights, Names};
 
 /// 고르는 글의 목록. (엔진의 열거 값과 같은 글)
 const COLOR_SPACE_LIST: &[&str] = &["gamma", "linear"];
@@ -370,15 +372,28 @@ const NAVIGATION_TABLE: SceneTable = &[
 	("minimumRegionArea", Number), ("edgeMaximumError", Number), ("detailSampleDistance", Number), ("detailMaximumError", Number),
 	("areas", List(&Table(&[("index", Number), ("name", Text), ("cost", Number), ("isBlocked", Boolean)]))),
 ];
+/// 물체의 라이트맵 굽기.
+const OBJECT_LIGHT_BAKING_TABLE: SceneTable = &[
+	("isStatic", Boolean), ("lightmapScale", Number), ("receivesLightmap", Boolean), ("stitchesLightmapSeams", Boolean),
+];
+/// 씬의 라이트맵 굽기. (이름은 LightBakeSettings, LightBakeLightOptions, LightBakeProbeOptions 의 칸과 같다)
+const LIGHT_BAKING_TABLE: SceneTable = &[
+	("texelsPerUnit", Number), ("maximumSize", Number), ("padding", Number), ("sampleCount", Number), ("bounceCount", Number), ("seed", Number), ("isDenoised", Boolean), ("isDirectional", Boolean), ("probeSampleCount", Number),
+	("sunAngularRadius", Number), ("pointLightRadius", Number), ("lightProbes", Table(&[("minimum", Vector(3)), ("maximum", Vector(3)), ("spacing", Number), ("blockedThreshold", Number)])),
+];
 /// 구역 값의 수. (NAVIGATION3D_MAXIMUM_AREAS 와 같다, 이 층은 길 찾기를 모른다)
 const NAVIGATION_AREA_COUNT: usize = 64;
+/// 나눠 읽기. (프리팹을 놓은 물체를 가까울 때만 읽는 거리와 구역 상자, 상자는 물체의 좌표이고 적지 않으면 물체의 자리)
+const STREAMING_TABLE: SceneTable = &[
+	("loadDistance", Number), ("unloadDistance", Number), ("center", Vector(3)), ("size", Vector(3)),
+];
 /// 값의 범위까지 살피는 도형. (맵용 도형)
 const MAP_MESH_TYPE_LIST: [&str; 5] = ["wedge", "prism", "pyramid", "stairs", "doorway"];
 /// 물체.
 const OBJECT_TABLE: SceneTable = &[
-	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("terrain", Table(TERRAIN_TABLE)), ("foliage", Table(FOLIAGE_TABLE)), ("model", File), ("isMtoonFollowed", Boolean), ("mesh", Table(MESH_TABLE)),
+	("name", Text), ("parent", Text), ("position", Vector(3)), ("rotation", Vector(4)), ("scale", Vector(3)), ("isVisible", Boolean), ("isSlot", Boolean), ("tag", Text), ("userData", Record), ("prefab", File), ("streaming", Table(STREAMING_TABLE)), ("terrain", Table(TERRAIN_TABLE)), ("foliage", Table(FOLIAGE_TABLE)), ("model", File), ("isMtoonFollowed", Boolean), ("mesh", Table(MESH_TABLE)),
 	("fit", Table(&[("size", Number), ("axis", Choice(&["largest", "height"]))])), ("material", Text), ("drawableMaterials", List(&Table(&[("drawable", Drawable), ("material", Text), ("isVisible", Boolean)]))),
-	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean), ("isLoop", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
+	("animation", Table(&[("clip", Text), ("time", Number), ("timeScale", Number), ("isPlaying", Boolean), ("isLoop", Boolean)])), ("morphWeights", Weights), ("lightmapName", Text), ("lightmapNames", Names), ("lightBaking", Table(OBJECT_LIGHT_BAKING_TABLE)), ("drawOptions", Table(COMMON_DRAW_OPTION_TABLE)),
 	("light", Table(OBJECT_LIGHT_TABLE)),
 	("collider", Table(COLLIDER_TABLE)), ("navigation", Table(OBJECT_NAVIGATION_TABLE)), ("navigationVolume", Table(NAVIGATION_VOLUME_TABLE)),
 ];
@@ -394,7 +409,7 @@ pub(crate) const SCENE_TABLE: SceneTable = &[
 	("environment", Table(ENVIRONMENT_TABLE)), ("fog", Table(FOG_TABLE)), ("shadow", Table(SHADOW_TABLE)), ("toon", Table(TOON_TABLE)), ("postProcess", Table(POST_PROCESS_TABLE)),
 	("screenOutline", Table(SCREEN_OUTLINE_TABLE)), ("hairShadow", Table(HAIR_SHADOW_TABLE)), ("lightmap", File), ("lightProbes", File), ("reflectionProbes", List(&Table(REFLECTION_PROBE_TABLE))),
 	("materials", List(&Material)), ("objects", List(&Table(OBJECT_TABLE))),
-	("navigation", Table(NAVIGATION_TABLE)),
+	("navigation", Table(NAVIGATION_TABLE)), ("lightBaking", Table(LIGHT_BAKING_TABLE)),
 ];
 /// 텍스처를 객체로 적은 꼴.
 const TEXTURE_TABLE: SceneTable = &[
@@ -461,6 +476,8 @@ enum SceneExpectation {
 	Object,
 	Numbers,
 	Weights,
+	/// 이름마다 글.
+	Names,
 	Texture,
 	/// 수의 배열. (개수)
 	Vector(usize),
@@ -502,6 +519,7 @@ impl SceneExpectation {
 			SceneExpectation::Object => describe_text("objectExpected", "객체"),
 			SceneExpectation::Numbers => describe_text("numberArrayExpected", "수의 배열"),
 			SceneExpectation::Weights => describe_text("weightsExpected", "이름마다 수인 객체"),
+			SceneExpectation::Names => describe_text("namesExpected", "이름마다 글인 객체"),
 			SceneExpectation::Texture => describe_text("textureExpected", "그림 파일의 경로나 { file, isRepeated, isMipmapped, isFiltered, anisotropy }"),
 			SceneExpectation::Vector(length) => ("vectorExpected", format!("수 {} 개의 배열", length), vec![length.to_string()]),
 			SceneExpectation::Choice(choice_list) => {
@@ -578,6 +596,7 @@ pub(crate) fn check_scene_value(value: &Value, value_type: SceneValueType, path:
 		Drawable => (value.is_string() || value.as_f64().is_some_and(|number| number >= 0.0 && number.fract() == 0.0), SceneExpectation::Drawable),
 		Numbers => (is_number_list(value), SceneExpectation::Numbers),
 		Weights => (value.as_object().is_some_and(|record| record.values().all(Value::is_number)), SceneExpectation::Weights),
+		Names => (value.as_object().is_some_and(|record| record.values().all(Value::is_string)), SceneExpectation::Names),
 		Record => (value.is_object(), SceneExpectation::Object),
 		Texture => {
 			let is_valid = match value {
@@ -651,6 +670,7 @@ pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), Strin
 			return Err(create_scene_error("excludedWithPrefab", format!("Scene3D: {} 에 prefab 과 {} 이(가) 같이 있다. 프리팹을 놓은 물체에는 자리와 보임, tag, userData 만 적는다.", path, excluded_name), &[excluded_name], &[path]));
 		}
 	}
+	check_scene_streaming(object, path)?;
 	if let Some(terrain) = object.get("terrain").filter(|terrain| terrain.is_object()) {
 		check_scene_terrain(object, terrain, path)?;
 	}
@@ -658,7 +678,29 @@ pub(crate) fn check_scene_object(object: &Value, path: &str) -> Result<(), Strin
 		check_scene_foliage(object, foliage, path)?;
 	}
 	check_scene_collider(object, path)?;
+	if let Some(light_baking) = object.get("lightBaking") {
+		check_range(light_baking, "lightmapScale", &format!("{}.lightBaking", path), &|value| value > 0.0, SceneExpectation::Positive)?;
+	}
 	check_scene_object_navigation(object, path)
+}
+
+//==============================================================================
+/// 나눠 읽기 칸 살피기. (프리팹을 놓은 물체에만, 내려놓는 거리는 읽는 거리보다 짧을 수 없다)
+//==============================================================================
+fn check_scene_streaming(object: &Value, path: &str) -> Result<(), String> {
+	let Some(streaming) = object.get("streaming").filter(|streaming| streaming.is_object()) else {
+		return Ok(());
+	};
+	let streaming_path = format!("{}.streaming", path);
+	if !object.get("prefab").is_some_and(Value::is_string) {
+		return Err(create_scene_error("streamingWithoutPrefab", format!("Scene3D: {} 은(는) prefab 이 있는 물체에만 적는다.", streaming_path), &[], &[&streaming_path]));
+	}
+	let Some(load_distance) = streaming.get("loadDistance").and_then(Value::as_f64) else {
+		return Err(create_invalid_error(&format!("{}.loadDistance", streaming_path), SceneExpectation::Minimum(0.0)));
+	};
+	check_range(streaming, "loadDistance", &streaming_path, &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
+	check_range(streaming, "unloadDistance", &streaming_path, &|value| value >= load_distance, SceneExpectation::Minimum(load_distance))?;
+	check_size(streaming, &streaming_path)
 }
 
 //==============================================================================
@@ -815,6 +857,34 @@ pub(crate) fn check_scene_navigation(navigation: &Value) -> Result<(), String> {
 			return Err(create_scene_error("areaRepeated", format!("Scene3D: navigation.areas 에 구역 {} 이(가) 겹친다.", index), &[&index.to_string()], &["navigation.areas"]));
 		}
 		check_range(area, "cost", &area_path, &|value| value > 0.0, SceneExpectation::Positive)?;
+	}
+	Ok(())
+}
+
+//==============================================================================
+/// 라이트맵 굽기의 값 살피기.
+///
+/// # 인자
+/// - `light_baking`: 맨 위의 lightBaking. (적지 않았으면 Null)
+//==============================================================================
+pub(crate) fn check_scene_light_baking(light_baking: &Value) -> Result<(), String> {
+	check_scene_value(light_baking, Table(LIGHT_BAKING_TABLE), "lightBaking")?;
+	check_range(light_baking, "texelsPerUnit", "lightBaking", &|value| value > 0.0, SceneExpectation::Positive)?;
+	for (name, minimum, maximum) in [("maximumSize", 16.0, 8192.0), ("padding", 0.0, 64.0), ("sampleCount", 1.0, 65536.0), ("bounceCount", 0.0, 64.0), ("seed", 0.0, 4294967295.0), ("probeSampleCount", 1.0, 1048576.0)] {
+		check_range(light_baking, name, "lightBaking", &|value| value.fract() == 0.0 && (minimum..=maximum).contains(&value), SceneExpectation::Integer(minimum, maximum))?;
+	}
+	for name in ["sunAngularRadius", "pointLightRadius"] {
+		check_range(light_baking, name, "lightBaking", &|value| value >= 0.0, SceneExpectation::Minimum(0.0))?;
+	}
+	if let Some(light_probes) = light_baking.get("lightProbes").filter(|light_probes| light_probes.is_object()) {
+		for name in ["minimum", "maximum"] {
+			if !light_probes.get(name).is_some_and(Value::is_array) {
+				return Err(create_invalid_error(&format!("lightBaking.lightProbes.{}", name), SceneExpectation::Vector(3)));
+			}
+		}
+		if !light_probes.get("spacing").and_then(Value::as_f64).is_some_and(|spacing| spacing > 0.0) {
+			return Err(create_invalid_error("lightBaking.lightProbes.spacing", SceneExpectation::Positive));
+		}
 	}
 	Ok(())
 }
@@ -1105,6 +1175,7 @@ pub(crate) fn parse_scene_text(json_text: &str) -> Result<Map<String, Value>, St
 		check_scene_section(section, data.get(section.get_name()).unwrap_or(&Value::Null))?;
 	}
 	check_scene_navigation(data.get("navigation").unwrap_or(&Value::Null))?;
+	check_scene_light_baking(data.get("lightBaking").unwrap_or(&Value::Null))?;
 	let camera_list = read_scene_list(&data, "cameras");
 	check_names(camera_list, "cameras")?;
 	if let Some(active_name) = data.get("activeCamera").and_then(Value::as_str) {
@@ -1172,6 +1243,7 @@ pub(crate) fn read_scene_prefab(data: &Map<String, Value>, file: &str) -> (Vec<V
 		if let Some(record) = object.as_object_mut() {
 			record.shift_remove("isSlot");
 			record.shift_remove("lightmapName");
+			record.shift_remove("lightmapNames");
 		}
 		join_file(object, "model");
 		join_file(object, "prefab");

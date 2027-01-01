@@ -70,6 +70,7 @@ fn describe_type(value_type: SceneValueType) -> String {
 		SceneValueType::Drawable => String::from("drawable"),
 		SceneValueType::Numbers => String::from("numbers"),
 		SceneValueType::Weights => String::from("weights"),
+		SceneValueType::Names => String::from("names"),
 		SceneValueType::Record => String::from("record"),
 		SceneValueType::Texture => String::from("texture"),
 		SceneValueType::Material => String::from("material"),

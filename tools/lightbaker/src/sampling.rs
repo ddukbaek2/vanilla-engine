@@ -1,6 +1,7 @@
 //==============================================================================
 //! 표본. (정해진 씨앗에서 늘 같은 수가 나온다, 텍셀마다 제 씨앗을 써서 스레드 수와 상관없다)
 //==============================================================================
+use crate::math;
 use crate::vector::Vector;
 
 //==============================================================================
@@ -82,7 +83,7 @@ pub fn sample_cosine(normal: Vector, pair: [f32; 2]) -> Vector {
 	let radius = pair[0].sqrt();
 	let angle = pair[1] * std::f32::consts::TAU;
 	let (tangent, bitangent) = create_basis(normal);
-	(tangent * (radius * angle.cos()) + bitangent * (radius * angle.sin()) + normal * (1.0 - pair[0]).max(0.0).sqrt()).normalize()
+	(tangent * (radius * math::cos(angle)) + bitangent * (radius * math::sin(angle)) + normal * (1.0 - pair[0]).max(0.0).sqrt()).normalize()
 }
 
 //==============================================================================
@@ -92,7 +93,7 @@ pub fn sample_sphere(pair: [f32; 2]) -> Vector {
 	let height = 1.0 - 2.0 * pair[0];
 	let radius = (1.0 - height * height).max(0.0).sqrt();
 	let angle = pair[1] * std::f32::consts::TAU;
-	Vector::new(radius * angle.cos(), height, radius * angle.sin())
+	Vector::new(radius * math::cos(angle), height, radius * math::sin(angle))
 }
 
 #[cfg(test)]

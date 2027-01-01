@@ -73,7 +73,9 @@ fn deferred_programs_build_in_the_background() {
 	device.set_pipeline(&PipelineDescriptor { state: RenderState { color_write: [true, false, true, true], ..state }, ..descriptor }).expect("파이프라인");
 	println!("파이프라인 고르기: 미리 지은 것 {:?}, 그 자리에서 {:?}", prepared_time, start.elapsed());
 	device.end_pass();
-	assert_eq!(read_pixel(device, Some(target), [16, 16]), [255, 128, 64, 255]);
+	// 0.5 는 127 과 128 의 한가운데라 GPU 마다 어느 쪽으로든 간다. (엔비디아는 127)
+	let [red, green, blue, alpha] = read_pixel(device, Some(target), [16, 16]);
+	assert!([red, blue, alpha] == [255, 64, 255] && (127..=128).contains(&green), "{:?}", [red, green, blue, alpha]);
 	// 맡긴 채로 지워도 된다.
 	let abandoned = device.create_program(&describe(COLOR_SOURCE)).expect("맡기기");
 	device.delete_program(abandoned);
@@ -244,9 +246,11 @@ fn errors_name_the_reason() {
 	println!("버퍼가 너무 클 때: {}", error);
 	assert!(error.contains("너무 큰 버퍼") && error.contains("한도"), "{}", error);
 	let sampler = SamplerDescriptor::new(false, MipmapFilter::None, WrapMode::ClampToEdge);
-	let error = bare.create_texture(&TextureDescriptor::new_plane("너무 큰 텍스처", TextureFormat::Rgba8Unorm, [20000, 4], sampler)).expect_err("너무 크다");
+	// 한도는 GPU 마다 다르다. (엔비디아는 32768)
+	let maximum_size = bare.get_limits().maximum_texture_size;
+	let error = bare.create_texture(&TextureDescriptor::new_plane("너무 큰 텍스처", TextureFormat::Rgba8Unorm, [maximum_size + 1, 4], sampler)).expect_err("너무 크다");
 	println!("텍스처가 너무 클 때: {}", error);
-	assert!(error.contains("너무 큰 텍스처") && error.contains("16384"), "{}", error);
+	assert!(error.contains("너무 큰 텍스처") && error.contains(&maximum_size.to_string()), "{}", error);
 	let error = bare.create_texture(&TextureDescriptor { sample_count: 4, ..TextureDescriptor::new_plane("표본", TextureFormat::Rgba8Unorm, [4, 4], sampler) }).expect_err("텍스처가 아니다");
 	assert!(error.contains("create_surface"), "{}", error);
 	let error = bare.create_texture(&TextureDescriptor { initial_data: Some(TextureData { format: TextureFormat::Rgba8Unorm, image_list: &[&[0; 15]] }), ..TextureDescriptor::new_plane("짧은 것", TextureFormat::Rgba8Unorm, [2, 2], sampler) }).expect_err("모자란다");
@@ -326,8 +330,8 @@ fn timers_measure_the_commands_between() {
 			painter.paint_in_pass(&Paint { state: RenderState { blend: Some(blend), ..create_state() }, vertex_list: create_quad(0.0, [1.0 / 255.0; 4]), ..painter.describe(target, [1024, 1024]) });
 		}
 	};
-	// 시각은 벽시계라 그 사이에 GPU 가 쉬거나 다른 프로그램의 일이 끼면 길어진다. 여러 프레임에서 저마다 가장 짧은 것끼리 견준다.
-	let mut time_list = [u64::MAX; 3];
+	// 시각은 벽시계라 그 사이에 GPU 가 쉬거나 다른 프로그램의 일이 끼면 길어진다. 바쁜 기계에서는 예순 번도 몇 마이크로초로 재인 프레임이 드물게 있다. 여러 프레임의 가운뎃값끼리 견준다.
+	let mut time_table: [Vec<u64>; 3] = Default::default();
 	let mut last_timers = None;
 	for _ in 0..12 {
 		device.begin_frame([4, 4]).expect("프레임");
@@ -350,16 +354,20 @@ fn timers_measure_the_commands_between() {
 		assert_eq!(bytes, [70; 4], "재는 동안에도 그림이 이어진다");
 		device.end_frame().expect("프레임");
 		device.wait_idle();
-		for (time, timer) in time_list.iter_mut().zip([light, heavy, empty]) {
-			*time = (*time).min(device.read_timer(timer).expect("끝난 재기"));
+		for (time, timer) in time_table.iter_mut().zip([light, heavy, empty]) {
+			time.push(device.read_timer(timer).expect("끝난 재기"));
 		}
 		if let Some(timer_list) = last_timers.replace([light, heavy, empty]) {
 			timer_list.into_iter().for_each(|timer| device.delete_timer(timer));
 		}
 	}
 	let [light, heavy, _] = last_timers.expect("재기");
+	let time_list = time_table.each_mut().map(|time| {
+		time.sort_unstable();
+		time[time.len() / 2]
+	});
 	println!("GPU 시간 (나노초): 한 번 {}, 예순 번 {}, 빈 것 {}", time_list[0], time_list[1], time_list[2]);
-	assert!(time_list[1] > 0 && time_list[1] < 5_000_000_000 && time_list[1] >= time_list[0] && time_list[2] <= time_list[1], "{:?}", time_list);
+	assert!(time_list[1] > 0 && time_list[1] < 5_000_000_000 && time_list[1] >= time_list[0] && time_list[2] <= time_list[1], "{:?}", time_table);
 	// 다시 쓰는 재기와 지우기. 아무 명령도 더 내지 않아도 물으면 언젠가 나온다.
 	assert_eq!(device.begin_timer(Some(light)), Some(light));
 	device.end_timer();
@@ -648,6 +656,41 @@ fn partial_writes_keep_the_rest() {
 	}
 	device.end_frame().expect("프레임");
 	device.wait_idle();
+	assert_eq!(own_device.get_monitor().read_error_count(), 0);
+}
+
+//==============================================================================
+/// 고치기를 멈춘 작은 버퍼들이 메모리의 덩어리를 붙들지 않는다. (저마다 다른 프레임에 마지막으로 고친 것 백 개)
+//==============================================================================
+#[test]
+fn resting_buffers_do_not_hold_chunks() {
+	let _turn = take_turn();
+	if open_reference().is_none() {
+		return;
+	}
+	let own_device = create_device();
+	let device: &dyn GraphicsDevice = &own_device;
+	let resting_list: Vec<BufferHandle> = (0..100).map(|_| device.create_buffer(&BufferDescriptor::new_empty("쉬는 것", BufferKind::Vertex, BufferUpdate::EveryFrame, 0)).expect("버퍼")).collect();
+	let stream_bytes = vec![7u8; 60 * 1024];
+	for frame in 0..400usize {
+		device.begin_frame([4, 4]).expect("프레임");
+		for _ in 0..8 {
+			// GPU 가 읽지 않은 버퍼는 그 자리에 덮어쓰므로, 새 자리를 받게 버퍼를 새로 짓는다.
+			let stream_buffer = device.create_buffer(&BufferDescriptor::new_empty("흐름", BufferKind::Vertex, BufferUpdate::EveryFrame, 0)).expect("버퍼");
+			device.write_buffer(stream_buffer, 0, &stream_bytes, true);
+			device.delete_buffer(stream_buffer);
+		}
+		if let Some(buffer) = resting_list.get(frame) {
+			device.write_buffer(*buffer, 0, &[frame as u8; 1000], true);
+		}
+		device.end_frame().expect("프레임");
+	}
+	let chunk_count = own_device.read_memory_counts()[1];
+	println!("버퍼의 덩어리 {} 개", chunk_count);
+	assert!(chunk_count <= 12, "버퍼의 덩어리 {} 개", chunk_count);
+	for (frame, buffer) in resting_list.iter().enumerate() {
+		assert_eq!(device.read_buffer(*buffer), [frame as u8; 1000], "쉬는 버퍼의 내용");
+	}
 	assert_eq!(own_device.get_monitor().read_error_count(), 0);
 }
 

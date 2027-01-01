@@ -1,7 +1,7 @@
 //==============================================================================
 //! 스킨드 모델. (원본 graphics3d/skinnedmodel.js)
 //! - 모델 인스턴스, 메시/본/스킨/머티리얼/애니메이션 데이터 + 포즈 상태. 렌더링은 SkinnedModelRenderer 가 맡는다.
-//! - GLB(바이너리 glTF)와 바이너리 FBX 를 공통 중립 스키마(MeshDescription + MaterialDescription)로 해석해 GL 리소스를 구성한다.
+//! - GLB(바이너리 glTF)와 FBX(바이너리와 글로 저장한 것)를 공통 중립 스키마(MeshDescription + MaterialDescription)로 해석해 GL 리소스를 구성한다.
 //!   (임포터는 파싱만 → 중립 스키마 → 공용 GL 업로드 upload_meshes_and_materials)
 //! - 스킨 없는 정적 메시는 합성 스킨(조인트 1개)으로, 모프 타깃은 실수 텍스처로 올려 같은 스키닝 경로로 그린다.
 //! - 애니메이션 크로스페이드와 조인트 회전 오프셋(절차 포즈 가공), 모프 가중치(glTF weights / 프로그램)를 원본처럼 지원한다.
@@ -1894,11 +1894,11 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 바이트로부터 로드. (바이너리 FBX, 원본 정적 loadFromFbxUrl 의 fetch 뒤 부분)
+	/// 바이트로부터 로드. (FBX, 원본 정적 loadFromFbxUrl 의 fetch 뒤 부분)
 	///
 	/// # 인자
 	/// - `gl`: 모델을 지을 GL 컨텍스트.
-	/// - `bytes`: 바이너리 FBX 파일 바이트 전체.
+	/// - `bytes`: FBX 파일 바이트 전체.
 	/// - `skinned_model_renderer`: 셰이더 프로그램을 나눠 줄 렌더러.
 	///
 	/// # 돌려줌
@@ -1922,11 +1922,11 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 렌더러 없이 바이트로부터 로드. (바이너리 FBX, load_from_fbx_bytes 와 같고 렌더러를 받지 않는다, 원본 loadFromFbxBytes 의 렌더러를 비운 것)
+	/// 렌더러 없이 바이트로부터 로드. (FBX, load_from_fbx_bytes 와 같고 렌더러를 받지 않는다, 원본 loadFromFbxBytes 의 렌더러를 비운 것)
 	///
 	/// # 인자
 	/// - `gl`: 모델을 지을 GL 컨텍스트.
-	/// - `bytes`: 바이너리 FBX 파일 바이트 전체.
+	/// - `bytes`: FBX 파일 바이트 전체.
 	///
 	/// # 돌려줌
 	/// 업로드까지 마친 모델. (스킨이 붙은 메시만 드로어블이 된다) 파싱, 해석, 업로드에 실패하면 Err.
@@ -1967,7 +1967,7 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 바이트로부터 로드. (바이너리 FBX, 렌더러 대신 그 셰이더 프로그램을 받는다)
+	/// 바이트로부터 로드. (FBX, 렌더러 대신 그 셰이더 프로그램을 받는다)
 	//==============================================================================
 	fn load_from_fbx_bytes_with_shader_program(gl: &crate::GlContext, bytes: &[u8], shader_program: Option<Rc<ShaderProgram>>) -> Result<SkinnedModel, String> {
 		let scene_data = FbxLoader::new().parse(bytes)?;
@@ -1994,11 +1994,11 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 애셋 경로(웹은 URL)로부터 받기 부탁. (바이너리 FBX, 원본 정적 loadFromFbxUrl)
+	/// 애셋 경로(웹은 URL)로부터 받기 부탁. (FBX, 원본 정적 loadFromFbxUrl)
 	///
 	/// # 인자
 	/// - `engine`: 바이트를 부탁할 엔진.
-	/// - `url`: 바이너리 FBX 애셋 경로. (데스크탑은 애셋 폴더 후보 기준 상대 경로, 웹은 asset_base_url 기준 주소)
+	/// - `url`: FBX 애셋 경로. (데스크탑은 애셋 폴더 후보 기준 상대 경로, 웹은 asset_base_url 기준 주소)
 	///
 	/// # 돌려줌
 	/// 받기 손잡이. (다 받으면 create_model 로 짓는다)
@@ -2124,11 +2124,11 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 애셋 경로(웹은 URL)로부터 모델 받기. (바이너리 FBX, 원본 await SkinnedModel.loadFromFbxUrl(gl, url, renderer))
+	/// 애셋 경로(웹은 URL)로부터 모델 받기. (FBX, 원본 await SkinnedModel.loadFromFbxUrl(gl, url, renderer))
 	///
 	/// # 인자
 	/// - `engine`: 바이트를 부탁할 엔진.
-	/// - `url`: 바이너리 FBX 애셋 경로.
+	/// - `url`: FBX 애셋 경로.
 	/// - `skinned_model_renderer`: 셰이더 프로그램을 나눠 줄 렌더러.
 	///
 	/// # 돌려줌
@@ -2139,11 +2139,11 @@ impl SkinnedModel {
 	}
 
 	//==============================================================================
-	/// 렌더러 없이 애셋 경로(웹은 URL)로부터 모델 받기. (바이너리 FBX, load_from_fbx_url_async 와 같고 렌더러를 받지 않는다, 원본 await SkinnedModel.loadFromFbxUrl(gl, url))
+	/// 렌더러 없이 애셋 경로(웹은 URL)로부터 모델 받기. (FBX, load_from_fbx_url_async 와 같고 렌더러를 받지 않는다, 원본 await SkinnedModel.loadFromFbxUrl(gl, url))
 	///
 	/// # 인자
 	/// - `engine`: 바이트를 부탁할 엔진.
-	/// - `url`: 바이너리 FBX 애셋 경로.
+	/// - `url`: FBX 애셋 경로.
 	///
 	/// # 돌려줌
 	/// 엔진 작업 안에서 await 하는 퓨처. 실패는 load_from_fbx_url_async 와 같은 Err.

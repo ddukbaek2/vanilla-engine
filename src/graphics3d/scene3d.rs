@@ -14,6 +14,9 @@
 //! - 프리팹(prefab): 다른 씬 파일의 물체들을 통째로 놓은 물체다. 같은 파일을 몇 번이든 놓고, 저장에는 그 경로만 남아 원본 파일이 바뀌면 모두 따라 바뀐다. (유니티의 프리팹)
 //!   놓은 자리마다 고치는 것은 그 물체의 자리와 보임, tag, userData 다. 안의 물체는 "놓은 물체/안의 물체" 이름으로 찾아 읽기만 한다. 파일 안의 프리팹도 읽고, 자신을 가리키는 고리는 알리고 막는다.
 //!   그 파일의 카메라와 빛과 환경 같은 구역은 읽지 않는다. 모형과 텍스처의 경로는 프리팹 파일의 폴더에서 푼다.
+//! - 나눠 읽기(streaming): 프리팹을 놓은 물체에 적으면 카메라가 loadDistance 안에 들 때 안쪽을 읽고, unloadDistance 밖으로 나가면 모형과 텍스처까지 내려놓는다. 큰 맵을 구역마다 프리팹으로 나눠 놓는 데 쓴다. (언리얼의 레벨 스트리밍, 유니티의 씬 나눠 읽기)
+//!   거리는 구역 상자(center, size, 물체의 좌표)까지다. 적지 않으면 물체의 자리까지다. 씬을 읽을 때는 그때 가까운 구역까지 다 읽고, 그 뒤로는 update 가 가까운 것부터 하나씩 고르고 draw 가 프레임을 나눠 읽는다.
+//!   카메라가 아닌 자리에서 재려면 set_streaming_origins, 모두 읽어 두려면(편집기, 굽기) set_streaming_enabled(false) 다. 프리팹 안의 프리팹에 적은 것은 보지 않고 바깥 것과 함께 읽는다.
 //! - 지형(terrain): 높이와 레이어 무게는 지형 파일(TerrainData::write_bytes)에 있고, 레이어의 값과 그림과 재질의 갈래는 씬 파일에 적는다. 물체의 자리는 지형의 첫 점(모서리)이 놓이는 곳이다.
 //!   지형은 옮기기만 한다. rotation 이나 scale 을 적으면 알리고 막는다. 부모가 돌거나 커도 지형은 부모가 옮긴 자리에 곧게 제 크기로 놓이고, 지형에 딸린 물체도 그 자리에서 셈한다. (유니티의 Terrain 과 같다)
 //!   땅의 높이는 SceneObject3D::read_terrain_height, 붓으로 고친 것은 update_terrain_heights 와 update_terrain_weights 와 update_terrain_holes 로 올린다.
@@ -24,8 +27,9 @@
 //!   스포트라이트는 물체의 -Z 쪽을 비춘다. (glTF 의 KHR_lights_punctual) 물체의 크기는 빛의 범위를 바꾸지 않는다. 모형이나 도형이 있는 물체에도 단다.
 //!   light 구역의 pointLights 는 이름도 부모도 없는 월드의 빛이다. 둘을 함께 쓸 수 있고, 걸리는 차례는 pointLights 가 앞이다.
 //! - 카메라와 반사 프로브의 parent: 물체의 이름을 적으면 그 물체를 따라간다. 카메라의 세 자리는 부모의 좌표로 읽고, 반사 프로브는 옮기기만 한다. (상자는 돌거나 커지지 않는다, 유니티와 같다)
+//! - 그림 파일: 이미지 해독기가 푸는 꼴(PNG, JPEG, WebP, GIF, BMP)과 TGA, PSD(합쳐 둔 그림), GPU 압축 텍스처(KTX2). 모형에 든 그림도 같다.
 //! - 저절로 맞추기: 카메라의 fit 은 물체가 화면에 들도록 거리와 보는 곳을 정하고, 그림자는 extent 를 적지 않으면 드리우는 물체를 모두 덮게 맞춘다. 둘 다 클립이 도는 동안 뻗는 자리까지 담아 클립의 시각에 흔들리지 않는다.
-//! - 모형 파일: GLB(.glb, .vrm)와 이진 FBX(.fbx). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.
+//! - 모형 파일: GLB(.glb, .vrm)와 FBX(.fbx, 이진이나 7.0 부터의 글자). FBX 는 파일의 단위와 축을 풀어 미터와 +Y 위로 놓고, 스킨이 없는 메시도 그린다. 바깥 텍스처는 모형 파일에서 본 상대 경로와 모형 옆에서 찾고, 없으면 그것 없이 그리고 get_model_warning_list 로 알린다.
 //! - VRM 의 툰 재질: isMtoonFollowed 를 켜면 모형 파일의 MToon 재질(1.0 과 0.x)로 그린다. 바깥선과 텍스처의 흐름까지 나온다. 물체나 드로어블에 재질을 적은 것은 그 재질이 먼저다. MToon 이 없는 파일이면 켜도 그대로다.
 //! - 애니메이션: animation 을 적지 않은 모형은 모형 파일의 기본 자세다. 적으면 그 클립이 update 의 시간만큼 나아간다. isLoop 를 false 로 적으면 끝에서 그 자세로 멈춘다. (다시 돌리려면 time 을 0 으로 고친다)
 //! - 재질: lit, toon, unlit, skin. isMaterialFollowed 를 켜면 모형 파일의 재질(바탕 그림, 노멀 맵, 빛남, 면과 알파)을 이어받고 적은 칸만 덮는다. 빈 자리에 어떤 모형이 와도 제 그림으로 툰이 된다.
@@ -115,13 +119,16 @@ use crate::graphics3d::foliagedata::{FoliageArea, FoliageChange, FoliageCover, F
 use crate::graphics3d::lightmap::LightmapBake;
 use crate::graphics3d::lightprobegroup::{LightProbeGroup, LightProbeGroupOptions};
 use crate::graphics3d::litmaterial::{decode_image_bytes, flip_pixel_rows, LitMaterial};
+use crate::graphics3d::textureimage::convert_texture_image;
 use crate::graphics3d::postprocessstack::{read_cube_color_lookup, read_strip_color_lookup, ColorLookup, ColorLookupStripPixels, PostProcessStack};
 use crate::graphics3d::proceduralsky::ProceduralSky;
 use crate::graphics3d::lightenvironment::ToonPointLight;
 use crate::graphics3d::reflectionprobe::{ReflectionProbe, ReflectionProbeGroup, ReflectionProbeOptions, ReflectionProbeRefresh};
 use crate::graphics3d::renderer3d::{ToonMesh, ToonTextureOptions};
 use crate::graphics3d::scene3dbounds::{read_fit_shadow, read_fit_transform, read_fit_view, read_skinned_bounds, transform_direction, transform_position, unite_bounds, FitViewSource, SceneBounds3D};
-use crate::graphics3d::scene3ddocument::{check_scene_attachments, check_scene_camera, check_scene_material, check_scene_navigation, check_scene_object, check_scene_parents, check_scene_section, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_foliage_levels, read_foliage_types, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, read_scene_prefab, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
+use crate::graphics3d::lightbakescene::{LightBakeLightOptions, LightBakeProbeOptions, LightBakeScene, LightBakeSettings};
+use crate::graphics3d::scene3dlightbake::{create_scene_light_bake, SceneLightBakeEntry};
+use crate::graphics3d::scene3ddocument::{check_scene_attachments, check_scene_camera, check_scene_light_baking, check_scene_material, check_scene_navigation, check_scene_object, check_scene_parents, check_scene_section, is_absolute_path, is_draw_order_fixed, is_same_scene_value, join_scene_path, merge_scene_record, parse_scene_text, read_foliage_levels, read_foliage_types, read_given, read_material_type, read_object_material_names, read_scene_directory, read_scene_file_url, read_scene_list, read_scene_name, read_scene_prefab, write_scene_text, SceneSection3D, COMMON_DRAW_OPTION_TABLE, SCENE3D_KIND, SCENE3D_VERSION};
 use crate::graphics3d::scene3dfbx::{create_fbx_material_json, read_scene_fbx, read_scene_model_format, write_scene_fbx_texture, MissingTexture, SceneFbx, SceneModelFormat};
 use crate::graphics3d::scene3dfoliage::{create_foliage_mesh_arrays, create_foliage_mesh_part, delete_plan_meshes, list_foliage_files, list_plan_model_keys, read_foliage_surface_name, read_model_triangles, read_model_vertices, transform_triangles, SceneFoliage, SceneFoliageLevelPlan, SceneFoliagePlan, SceneTerrainSurface, SceneTriangleSurface};
 use crate::graphics3d::scene3draycast::{intersect_ray_bounds, intersect_ray_sphere, raycast_parts, read_array_part, read_model_parts, ScenePosedParts, SceneRay, SceneRayHit, SceneRayPart};
@@ -149,6 +156,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
+use web_time::Instant;
 use std::task::{Context, Poll};
 
 //==============================================================================
@@ -170,7 +178,11 @@ const DEFAULT_PROBE_EXTENT: f64 = 5.0;
 /// 클립이 지나는 자리를 재는 자세의 수.
 const MOTION_SAMPLE_COUNT: usize = 12;
 /// 바뀌면 모형과 그리기 꼴을 다시 짓는 물체의 칸.
-const SOURCE_VALUE_NAME_LIST: [&str; 10] = ["prefab", "terrain", "foliage", "model", "isMtoonFollowed", "mesh", "material", "drawableMaterials", "drawOptions", "lightmapName"];
+const SOURCE_VALUE_NAME_LIST: [&str; 12] = ["prefab", "streaming", "terrain", "foliage", "model", "isMtoonFollowed", "mesh", "material", "drawableMaterials", "drawOptions", "lightmapName", "lightmapNames"];
+/// 내려놓는 거리를 적지 않았을 때 읽는 거리의 배. (경계에서 오가며 거듭 읽지 않게)
+const STREAMING_UNLOAD_RATIO: f64 = 1.25;
+/// 나눠 읽기가 한 프레임에 쓰는 시간. (밀리초)
+const DEFAULT_STREAMING_BUDGET: f64 = 4.0;
 
 /// 적지 않은 구역.
 static EMPTY_VALUE: Value = Value::Null;
@@ -653,6 +665,10 @@ struct SceneRecord {
 	prefab_key: String,
 	/// 펼치며 읽은 프리팹 파일. (안의 프리팹까지)
 	prefab_file_list: Vec<String>,
+	/// 멀어서 안쪽을 읽지 않을지. (None 이면 아직 정하지 않았다)
+	is_streamed_out: Option<bool>,
+	/// 안쪽을 읽지 못했는지. (멀어졌다 다시 가까워지면 다시 읽는다)
+	is_streaming_failed: bool,
 }
 
 //==============================================================================
@@ -698,6 +714,17 @@ enum SceneTaskKind {
 	Objects { change_list: Vec<SceneObjectChange>, source_id_list: Vec<u64>, previous_file: Option<(String, Option<Rc<Vec<u8>>>)> },
 	/// 프리팹 파일을 다시 읽어 놓은 자리마다 갈아 끼우기. (given_file 은 함께 준 파일과 그 앞의 것)
 	Prefab { file: String, given_file: Option<(Rc<Vec<u8>>, Option<Rc<Vec<u8>>>)> },
+	/// 구역 하나를 프레임을 나눠 읽거나 내려놓기. (늘 줄의 맨 뒤에 하나뿐이다, expansion 은 읽던 것과 다 읽은 물체의 수)
+	Streaming { record_id: u64, is_streamed_out: bool, expansion: Option<(SceneExpansion, usize)> },
+}
+
+impl SceneTaskKind {
+	//==============================================================================
+	/// 나눠 읽기인지. (다 읽었는지를 볼 때 세지 않고, 고침이 앞질러 간다)
+	//==============================================================================
+	fn is_streaming(&self) -> bool {
+		matches!(self, SceneTaskKind::Streaming { .. })
+	}
 }
 
 /// 일의 결과. (끝나기 전에는 None)
@@ -799,6 +826,13 @@ struct SceneState {
 	elapsed_time: f64,
 	/// 파일을 읽는 일의 줄.
 	task_list: VecDeque<SceneTask>,
+	/// 나눠 읽기의 거리를 재는 자리. (None 이면 카메라의 눈)
+	streaming_origin_list: Option<Vec<[f64; 3]>>,
+	is_streaming_enabled: bool,
+	/// 나눠 읽기가 한 프레임에 쓰는 시간. (밀리초)
+	streaming_budget: f64,
+	/// 나눠 다 읽어 이제 걸 프리팹. (load_object 가 다시 펼치지 않고 가져간다)
+	prepared_expansion: Option<SceneExpansion>,
 	/// GPU 자원을 지은 때의 컨텍스트를 잃은 수. (달라졌으면 자원이 사라진 것이라 다시 짓는다)
 	context_loss_count: u32,
 	/// 마지막으로 알린 그리기 오류. (프레임마다 되풀이해 알리지 않게)
@@ -809,6 +843,100 @@ struct SceneState {
 //==============================================================================
 // 전역 함수 목록.
 //==============================================================================
+//==============================================================================
+/// 펼친 프리팹을 가르는 열쇠. (파일과 구울 때의 이름, prefab 을 적지 않았으면 빈 글)
+//==============================================================================
+fn create_prefab_key(data: &Value) -> String {
+	read_text(data, "prefab").map_or(String::new(), |file| format!("{}|{}|{}", join_scene_path("", file), read_text(data, "lightmapName").unwrap_or(""), read_given(data, "lightmapNames").map_or(String::new(), Value::to_string)))
+}
+
+//==============================================================================
+/// 옮기기만 하는 물체인지. (지형과 뿌리기, 부모가 돌거나 커도 그 자리에 곧게 놓인다)
+//==============================================================================
+fn is_scene_upright(data: &Value) -> bool {
+	read_given(data, "terrain").is_some() || read_given(data, "foliage").is_some()
+}
+
+//==============================================================================
+/// 부모의 월드 행렬에 물체의 자리와 회전과 크기 곱하기.
+//==============================================================================
+fn apply_object_transform(world_matrix: &mut Matrix4, data: &Value) {
+	if let Some([x, y, z]) = read_vector(data, "position") {
+		world_matrix.translate(x, y, z);
+	}
+	if let Some([x, y, z, w]) = read_vector(data, "rotation") {
+		world_matrix.multiply(&Matrix4::create_rotation_from_quaternion(Quaternion::create(x, y, z, w).normalize()));
+	}
+	if let Some([x, y, z]) = read_vector(data, "scale") {
+		world_matrix.scale(x, y, z);
+	}
+	if is_scene_upright(data) {
+		let [x, y, z] = read_matrix_position(world_matrix);
+		*world_matrix = Matrix4::create_translation(x, y, z);
+	}
+}
+
+//==============================================================================
+/// 문서만 보고 셈한 물체의 월드 행렬. (씬을 짓기 전에 가까운 구역을 가리는 데 쓴다)
+//==============================================================================
+fn read_document_matrix(object_list: &[&Value], name: &str, depth: usize) -> Matrix4 {
+	let Some(object) = object_list.iter().find(|object| read_scene_name(object) == name).filter(|_| depth <= object_list.len()) else {
+		return Matrix4::create_identity();
+	};
+	let mut world_matrix = read_text(object, "parent").map_or_else(Matrix4::create_identity, |parent_name| read_document_matrix(object_list, parent_name, depth + 1));
+	apply_object_transform(&mut world_matrix, object);
+	world_matrix
+}
+
+//==============================================================================
+/// 문서만 보고 고른, 처음에 읽을 프리팹 파일. (나눠 읽을 것은 카메라에서 가까운 것만)
+//==============================================================================
+fn list_near_prefabs(data: &Map<String, Value>, object_list: &[&Value]) -> Vec<String> {
+	let camera = read_document_camera(data);
+	let mut eye_position = camera.and_then(|camera| read_vector(camera, "eyePosition")).unwrap_or_else(|| Camera3D::new().get_eye_position().to_array());
+	if let Some(parent_name) = camera.and_then(|camera| read_text(camera, "parent")) {
+		eye_position = transform_position(&read_document_matrix(object_list, parent_name, 0), eye_position);
+	}
+	let is_near = |object: &Value| read_given(object, "streaming").is_none_or(|streaming| {
+		read_streaming_distance(streaming, &read_document_matrix(object_list, read_scene_name(object), 0), &[eye_position]) <= read_number(streaming, "loadDistance").unwrap_or(0.0)
+	});
+	object_list.iter().filter_map(|object| read_text(object, "prefab").filter(|_| is_near(object))).map(String::from).collect()
+}
+
+//==============================================================================
+/// 나눠 읽는 물체의 구역 상자. (월드)
+//==============================================================================
+fn read_streaming_bounds(streaming: &Value, world_matrix: &Matrix4) -> SceneBounds3D {
+	let center: [f64; 3] = read_vector(streaming, "center").unwrap_or([0.0; 3]);
+	let size: [f64; 3] = read_vector(streaming, "size").unwrap_or([0.0; 3]);
+	SceneBounds3D { minimum: std::array::from_fn(|axis| center[axis] - size[axis] * 0.5), maximum: std::array::from_fn(|axis| center[axis] + size[axis] * 0.5) }.transform(world_matrix)
+}
+
+//==============================================================================
+/// 구역의 상자까지의 거리. (자리가 여럿이면 가까운 것, 안이면 0)
+///
+/// # 인자
+/// - `streaming`: 물체의 streaming.
+/// - `world_matrix`: 물체의 월드 행렬.
+/// - `origin_list`: 재는 자리들.
+//==============================================================================
+fn read_streaming_distance(streaming: &Value, world_matrix: &Matrix4, origin_list: &[[f64; 3]]) -> f64 {
+	let bounds = read_streaming_bounds(streaming, world_matrix);
+	origin_list.iter().map(|position| {
+		let offset: [f64; 3] = std::array::from_fn(|axis| (bounds.minimum[axis] - position[axis]).max(0.0).max(position[axis] - bounds.maximum[axis]));
+		hypot_list(&offset)
+	}).fold(f64::INFINITY, f64::min)
+}
+
+//==============================================================================
+/// 문서의 지금 카메라. (고르지 않았으면 첫 카메라, 없으면 None)
+//==============================================================================
+fn read_document_camera(data: &Map<String, Value>) -> Option<&Value> {
+	let camera_list = read_scene_list(data, "cameras");
+	let active_name = data.get("activeCamera").and_then(Value::as_str);
+	camera_list.iter().find(|camera| Some(read_scene_name(camera)) == active_name).or_else(|| camera_list.first())
+}
+
 //==============================================================================
 /// 자리나 방향 셋을 벡터로.
 //==============================================================================
@@ -821,6 +949,23 @@ fn create_vector(values: [f64; 3]) -> Vector3 {
 //==============================================================================
 fn read_lightmap_name(data: &Value) -> &str {
 	read_text(data, "lightmapName").unwrap_or(read_scene_name(data))
+}
+
+//==============================================================================
+/// 프리팹 안의 물체를 구웠을 때의 이름. (놓은 물체의 lightmapNames 에 적은 이름, 적지 않았으면 "놓은 물체/안의 물체")
+/// - 라이트맵을 구운 뒤에 물체를 프리팹으로 묶어도 다시 굽지 않게 한다. 안의 프리팹에 적으면 그 안쪽은 "적은 이름/나머지" 가 된다.
+//==============================================================================
+pub(crate) fn read_part_lightmap_name(root_data: &Value, part_name: &str) -> String {
+	if let Some(names) = root_data.get("lightmapNames").and_then(Value::as_object) {
+		let mut length = Some(part_name.len());
+		while let Some(end) = length {
+			if let Some(name) = names.get(&part_name[..end]).and_then(Value::as_str) {
+				return format!("{}{}", name, &part_name[end..]);
+			}
+			length = part_name[..end].rfind('/');
+		}
+	}
+	format!("{}/{}", read_lightmap_name(root_data), part_name)
 }
 
 //==============================================================================
@@ -847,7 +992,7 @@ fn read_face_pixels(bytes: &[u8]) -> Result<(usize, Vec<f32>), String> {
 		let hdr_image = HdrImage::decode(bytes)?;
 		return Ok((hdr_image.get_width() as usize, hdr_image.get_data().to_vec()));
 	}
-	let (width, _, pixels) = Image::decode_texture_straight_pixels(bytes)?;
+	let (width, _, pixels) = Image::decode_texture_straight_pixels(&convert_texture_image(bytes)?)?;
 	let data = pixels.iter().enumerate().map(|(index, pixel)| {
 		let value = *pixel as f64 * (1.0 / 255.0);
 		(if index % 4 == 3 { value } else if value <= 0.04045 { value / 12.92 } else { crate::base::math::pow((value + 0.055) / 1.055, 2.4) }) as f32
@@ -1007,6 +1152,8 @@ impl SceneRecord {
 			part_count: 0,
 			prefab_key: String::new(),
 			prefab_file_list: Vec::new(),
+			is_streamed_out: None,
+			is_streaming_failed: false,
 		}
 	}
 
@@ -1020,10 +1167,10 @@ impl SceneRecord {
 	//==============================================================================
 	/// 안쪽 물체의 이름과 부모, 구울 때의 이름 쓰기. (놓은 물체의 이름에서)
 	//==============================================================================
-	fn write_part_name(&mut self, root_name: &str, root_lightmap_name: &str) {
+	fn write_part_name(&mut self, root_name: &str, root_data: &Value) {
 		self.data["name"] = Value::from(format!("{}/{}", root_name, self.part_name));
 		self.data["parent"] = Value::from(if self.part_parent_name.is_empty() { String::from(root_name) } else { format!("{}/{}", root_name, self.part_parent_name) });
-		self.data["lightmapName"] = Value::from(format!("{}/{}", root_lightmap_name, self.part_name));
+		self.data["lightmapName"] = Value::from(read_part_lightmap_name(root_data, &self.part_name));
 		if !self.part_surface_name.is_empty() {
 			self.data["foliage"]["surface"] = Value::from(format!("{}/{}", root_name, self.part_surface_name));
 		}
@@ -1235,6 +1382,10 @@ impl SceneState {
 			scene_bounds: None,
 			elapsed_time: 0.0,
 			task_list: VecDeque::new(),
+			streaming_origin_list: None,
+			is_streaming_enabled: true,
+			streaming_budget: DEFAULT_STREAMING_BUDGET,
+			prepared_expansion: None,
 			context_loss_count: glcontext::read_context_loss().1,
 			reported_error: String::new(),
 			is_destroyed: false,
@@ -1334,6 +1485,20 @@ impl SceneState {
 	}
 
 	//==============================================================================
+	/// 라이트맵에 굽는 물체인지. (적지 않은 물체는 부모를 따른다, 프리팹 안의 물체는 놓은 물체까지)
+	//==============================================================================
+	fn is_light_bake_static(&self, record: &SceneRecord) -> bool {
+		let mut next_record = Some(record);
+		while let Some(record) = next_record {
+			if let Some(is_static) = record.data.get("lightBaking").and_then(|light_baking| light_baking.get("isStatic")).and_then(Value::as_bool) {
+				return is_static;
+			}
+			next_record = read_text(&record.data, "parent").and_then(|parent_name| self.find_record_index(parent_name)).map(|parent_index| &self.record_list[parent_index]);
+		}
+		false
+	}
+
+	//==============================================================================
 	/// 번호로 물체 찾기.
 	//==============================================================================
 	fn find_record(&self, record_id: u64) -> Option<&SceneRecord> {
@@ -1394,6 +1559,9 @@ impl SceneState {
 		}
 		if previous_data.get("morphWeights") != record.data.get("morphWeights") {
 			record.is_pose_dirty = true;
+		}
+		if previous_data.get("prefab") != record.data.get("prefab") || previous_data.get("streaming") != record.data.get("streaming") {
+			record.is_streaming_failed = false; // 고친 값으로 다시 읽어 본다.
 		}
 		record.is_layout_dirty = true;
 		Some((previous_data, previous_serial))
@@ -1614,9 +1782,9 @@ impl SceneState {
 		let object_name = Rc::new(SceneObjectName { name: String::from(new_name), next: OnceCell::new() });
 		let previous_name = std::mem::replace(&mut record.object_name, object_name.clone());
 		let _ = previous_name.next.set(object_name);
-		let lightmap_name = String::from(read_lightmap_name(&record.data));
+		let root_data = record.data.clone();
 		for part in &mut self.record_list[part_range] {
-			part.write_part_name(new_name, &lightmap_name);
+			part.write_part_name(new_name, &root_data);
 			let part_name = Rc::new(SceneObjectName { name: String::from(part.get_name()), next: OnceCell::new() });
 			let previous_name = std::mem::replace(&mut part.object_name, part_name.clone());
 			let _ = previous_name.next.set(part_name);
@@ -1662,9 +1830,7 @@ impl SceneState {
 	/// 지금 카메라의 값. (고르지 않았으면 첫 카메라, 없으면 None)
 	//==============================================================================
 	fn read_active_camera(&self) -> Option<&Value> {
-		let camera_list = read_scene_list(&self.data, "cameras");
-		let active_name = self.data.get("activeCamera").and_then(Value::as_str);
-		camera_list.iter().find(|camera| Some(read_scene_name(camera)) == active_name).or_else(|| camera_list.first())
+		read_document_camera(&self.data)
 	}
 
 	//==============================================================================
@@ -1765,6 +1931,10 @@ impl SceneState {
 		if !matches!(self.file_source, SceneFileSource::Fetch(_)) {
 			return true;
 		}
+		if let SceneTaskKind::Streaming { is_streamed_out: true, .. } = kind {
+			return true;
+		}
+		let streamed_out_id_set: HashSet<u64> = if kind.is_streaming() { HashSet::new() } else { self.list_streamed_out() };
 		// 자료를 받으면 딸린 파일이 드러나므로, 새로 받을 것이 없을 때까지 되풀이한다.
 		loop {
 			let bake_data = self.read_fetched_bake();
@@ -1790,15 +1960,16 @@ impl SceneState {
 				SceneTaskKind::Objects { source_id_list, .. } => {
 					source_id_list.iter().filter_map(|record_id| self.find_record(*record_id)).flat_map(|record| list_object_files(&self.data, &record.data, bake_data.as_ref(), |name| self.find_material(name))).collect()
 				}
-				SceneTaskKind::Prefab { .. } => Vec::new(),
+				SceneTaskKind::Prefab { .. } | SceneTaskKind::Streaming { .. } => Vec::new(),
 			};
 			let is_prefab_user = |record: &SceneRecord| match kind {
 				SceneTaskKind::Build { .. } => true,
 				SceneTaskKind::Objects { source_id_list, .. } => source_id_list.contains(&record.id),
 				SceneTaskKind::Prefab { file, .. } => record.prefab_file_list.contains(file),
+				SceneTaskKind::Streaming { record_id, .. } => record.id == *record_id,
 				_ => false,
 			};
-			let prefab_list: Vec<String> = self.record_list.iter().filter(|record| record.root_id.is_none()).filter_map(|record| read_text(&record.data, "prefab").filter(|_| is_prefab_user(record))).map(String::from).collect();
+			let prefab_list: Vec<String> = self.record_list.iter().filter(|record| record.root_id.is_none() && !streamed_out_id_set.contains(&record.id)).filter_map(|record| read_text(&record.data, "prefab").filter(|_| is_prefab_user(record))).map(String::from).collect();
 			let SceneFileSource::Fetch(fetcher) = &mut self.file_source else {
 				return true;
 			};
@@ -1832,8 +2003,14 @@ impl SceneState {
 			*result.borrow_mut() = Some(Ok(()));
 			return Ok(result);
 		}
+		// 나눠 읽던 구역은 뒤로 미룬다. 읽어 둔 것에 닿는 고침이면 그 구역은 처음부터 다시 읽는다.
+		if !matches!(kind, SceneTaskKind::Objects { previous_file: None, .. }) {
+			self.restart_streaming(gl, renderer, &kind);
+		}
+		let streaming_task = self.task_list.pop_back_if(|task| task.kind.is_streaming());
 		self.task_list.push_back(SceneTask { kind, result: result.clone() });
-		self.process_tasks(gl, renderer);
+		self.task_list.extend(streaming_task);
+		self.process_tasks(gl, renderer, false);
 		let error_message = match &*result.borrow() {
 			Some(Err(error_message)) => Some(error_message.clone()),
 			_ => None,
@@ -1843,22 +2020,39 @@ impl SceneState {
 
 	//==============================================================================
 	/// 줄에 선 일 이어 하기. (파일을 다 받은 것까지)
+	///
+	/// # 인자
+	/// - `is_streaming_continued`: 나눠 읽던 구역도 한 프레임의 몫만큼 이어 읽을지.
 	//==============================================================================
-	fn process_tasks(&mut self, gl: &GlContext, renderer: &mut ToonRenderer) {
-		while let Some(task) = self.task_list.pop_front() {
-			if !self.prepare_task_files(&task.kind) {
+	fn process_tasks(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, is_streaming_continued: bool) {
+		while let Some(mut task) = self.task_list.pop_front() {
+			if (task.kind.is_streaming() && !is_streaming_continued) || !self.prepare_task_files(&task.kind) {
 				self.task_list.push_front(task);
 				return;
 			}
-			let result = self.run_task(gl, renderer, &task.kind);
+			let result = match &mut task.kind {
+				SceneTaskKind::Streaming { record_id, is_streamed_out, expansion } => {
+					match self.run_streaming(gl, renderer, *record_id, *is_streamed_out, expansion) {
+						Ok(false) => {
+							self.task_list.push_front(task);
+							return;
+						}
+						result => result.map(|_| ()),
+					}
+				}
+				kind => self.run_task(gl, renderer, kind),
+			};
 			self.keep_navigation_file();
 			for model_entry in self.model_table.values_mut() {
 				model_entry.binary_buffer = None;
 			}
+			// 나눠 읽던 구역이 뒤에 있으면 그 구역의 파일도 여기 들었다.
 			if let SceneFileSource::Fetch(fetcher) = &mut self.file_source {
-				fetcher.table.clear();
-				fetcher.fbx_texture_table.clear();
-				fetcher.prefab_table.clear();
+				if self.task_list.is_empty() || !self.task_list.iter().all(|task| task.kind.is_streaming()) {
+					fetcher.table.clear();
+					fetcher.fbx_texture_table.clear();
+					fetcher.prefab_table.clear();
+				}
 			}
 			if let Err(error_message) = &result {
 				self.revert_task(gl, renderer, task.kind);
@@ -1870,6 +2064,231 @@ impl SceneState {
 			*task.result.borrow_mut() = Some(result);
 		}
 		self.release_retired_textures(gl, renderer);
+	}
+
+	//==============================================================================
+	/// 나눠 읽던 구역을 처음부터 다시 읽게 하기. (읽어 둔 물체는 놓는다)
+	//==============================================================================
+	fn restart_streaming(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, kind: &SceneTaskKind) {
+		if let (SceneTaskKind::Prefab { file, .. }, SceneFileSource::Fetch(fetcher)) = (kind, &mut self.file_source) {
+			fetcher.table.remove(file);
+			fetcher.prefab_table.remove(file);
+		}
+		let expansion = self.task_list.back_mut().and_then(|task| match &mut task.kind {
+			SceneTaskKind::Streaming { expansion, .. } => expansion.take(),
+			_ => None,
+		});
+		if let Some((expansion, _)) = expansion {
+			self.release_expansion(gl, renderer, expansion);
+		}
+	}
+
+	//==============================================================================
+	/// 나눠 읽기의 거리를 재는 자리. (정한 것이 없으면 카메라의 눈, 아직 그리지 않은 씬은 문서의 카메라)
+	//==============================================================================
+	fn read_streaming_origins(&mut self) -> Vec<[f64; 3]> {
+		if let Some(origin_list) = &self.streaming_origin_list {
+			return origin_list.clone();
+		}
+		if let Some(settings) = self.read_active_camera().cloned() {
+			let aspect_ratio = self.camera.borrow().get_aspect_ratio();
+			self.apply_camera(&settings, aspect_ratio, true);
+		}
+		vec![self.camera.borrow().get_eye_position().to_array()]
+	}
+
+	//==============================================================================
+	/// 나눠 읽기의 거리를 잴 때 카메라를 맞출 상자. (구역은 안쪽 대신 구역 상자로 센다. 안쪽으로 세면 읽을 때마다 카메라가 물러나 읽기와 내려놓기가 되풀이된다)
+	///
+	/// # 인자
+	/// - `target_id`: 맞출 물체의 번호. (장면 전체면 None)
+	//==============================================================================
+	fn read_streaming_fit_bounds(&self, target_id: Option<u64>) -> Option<SceneBounds3D> {
+		if let Some(target_id) = target_id {
+			let record = self.find_record(target_id)?;
+			let zone_record = record.root_id.and_then(|root_id| self.find_record(root_id)).unwrap_or(record);
+			return match read_given(&zone_record.data, "streaming") {
+				Some(streaming) => Some(read_streaming_bounds(streaming, &zone_record.world_matrix)),
+				None => record.world_motion_bounds,
+			};
+		}
+		let mut bounds = None;
+		let mut is_zone_part = false;
+		// 프리팹 안의 물체는 놓은 물체 바로 뒤에 선다.
+		for record in &self.record_list {
+			if record.root_id.is_none() {
+				let streaming = read_given(&record.data, "streaming");
+				is_zone_part = streaming.is_some();
+				if let Some(streaming) = streaming {
+					bounds = unite_bounds(bounds, Some(read_streaming_bounds(streaming, &record.world_matrix)));
+					continue;
+				}
+			}
+			if record.is_shown && record.part_count == 0 && !is_zone_part {
+				bounds = unite_bounds(bounds, record.world_motion_bounds);
+			}
+		}
+		bounds
+	}
+
+	//==============================================================================
+	/// 멀어서 안쪽을 읽지 않을 물체인지. (아직 정하지 않은 것은 지금 거리로 정한다)
+	//==============================================================================
+	fn is_streamed_out(&mut self, record_id: u64) -> bool {
+		let Some(record) = self.find_record_mut(record_id) else {
+			return false;
+		};
+		let Some(streaming) = read_given(&record.data, "streaming").filter(|_| record.root_id.is_none()).cloned() else {
+			record.is_streamed_out = None;
+			return false;
+		};
+		if let Some(is_streamed_out) = record.is_streamed_out {
+			return is_streamed_out;
+		}
+		let is_streamed_out = self.is_streaming_enabled && {
+			let origin_list = self.read_streaming_origins();
+			self.refresh_layout();
+			let world_matrix = self.find_record(record_id).map_or_else(Matrix4::create_identity, |record| record.world_matrix);
+			read_streaming_distance(&streaming, &world_matrix, &origin_list) > read_number(&streaming, "loadDistance").unwrap_or(0.0)
+		};
+		if let Some(record) = self.find_record_mut(record_id) {
+			record.is_streamed_out = Some(is_streamed_out);
+		}
+		is_streamed_out
+	}
+
+	//==============================================================================
+	/// 멀어서 안쪽을 읽지 않을 물체들의 번호. (그 파일은 받지 않는다)
+	//==============================================================================
+	fn list_streamed_out(&mut self) -> HashSet<u64> {
+		let record_id_list: Vec<u64> = self.record_list.iter().filter(|record| read_given(&record.data, "streaming").is_some()).map(|record| record.id).collect();
+		record_id_list.into_iter().filter(|record_id| self.is_streamed_out(*record_id)).collect()
+	}
+
+	//==============================================================================
+	/// 읽거나 내려놓을 물체들. (내려놓을 것이 먼저, 그다음 가까운 차례)
+	///
+	/// # 돌려줌
+	/// 물체의 번호와, 내려놓을지.
+	//==============================================================================
+	fn list_streaming_changes(&mut self) -> Vec<(u64, bool)> {
+		if !self.record_list.iter().any(|record| record.root_id.is_none() && read_given(&record.data, "streaming").is_some()) {
+			return Vec::new();
+		}
+		let is_enabled = self.is_streaming_enabled;
+		let origin_list = if is_enabled { self.read_streaming_origins() } else { Vec::new() };
+		self.refresh_layout();
+		let mut change_list: Vec<(u64, bool, f64)> = Vec::new();
+		for record in self.record_list.iter_mut().filter(|record| record.root_id.is_none()) {
+			let Some(streaming) = read_given(&record.data, "streaming") else {
+				continue;
+			};
+			let load_distance = read_number(streaming, "loadDistance").unwrap_or(0.0);
+			let unload_distance = read_number(streaming, "unloadDistance").unwrap_or(load_distance * STREAMING_UNLOAD_RATIO);
+			let distance = if is_enabled { read_streaming_distance(streaming, &record.world_matrix, &origin_list) } else { 0.0 };
+			let is_loaded = !record.prefab_key.is_empty();
+			if distance > unload_distance {
+				record.is_streaming_failed = false;
+				// 프리팹을 잊은 뒤라 열쇠가 비었어도 안쪽이 남아 있으면 비운다.
+				if is_loaded || record.part_count > 0 {
+					change_list.push((record.id, true, -1.0));
+				}
+			}
+			else if !is_loaded && !record.is_streaming_failed && distance <= load_distance {
+				change_list.push((record.id, false, distance));
+			}
+		}
+		change_list.sort_by(|first, second| first.2.total_cmp(&second.2));
+		change_list.into_iter().map(|(record_id, is_streamed_out, _)| (record_id, is_streamed_out)).collect()
+	}
+
+	//==============================================================================
+	/// 나눠 읽을 것 하나 줄에 세우기. (줄이 비었을 때만, 읽기는 그리기가 이어 간다)
+	//==============================================================================
+	fn update_streaming(&mut self) {
+		if self.is_destroyed || !self.is_context_alive() || !self.task_list.is_empty() {
+			return;
+		}
+		if let Some((record_id, is_streamed_out)) = self.list_streaming_changes().first().copied() {
+			self.task_list.push_back(SceneTask { kind: SceneTaskKind::Streaming { record_id, is_streamed_out, expansion: None }, result: Rc::new(RefCell::new(None)) });
+		}
+	}
+
+	//==============================================================================
+	/// 나눠 읽기 한 걸음. (한 프레임의 몫만큼 물체를 읽고, 다 읽으면 한꺼번에 건다)
+	///
+	/// # 돌려줌
+	/// 끝났으면 true, 다음 프레임에 이어 읽을 것이 남았으면 false.
+	//==============================================================================
+	fn run_streaming(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, record_id: u64, is_streamed_out: bool, pending: &mut Option<(SceneExpansion, usize)>) -> Result<bool, String> {
+		let start_time = Instant::now();
+		// 그 사이 빼거나 고친 물체면 할 일이 달라졌다.
+		let record = self.find_record(record_id).filter(|record| read_given(&record.data, "streaming").is_some() && if is_streamed_out { !record.prefab_key.is_empty() || record.part_count > 0 } else { record.prefab_key.is_empty() });
+		let root = record.map(|record| (record.data.clone(), String::from(record.get_name())));
+		let prefab_key = root.as_ref().map_or(String::new(), |(data, _)| create_prefab_key(data));
+		if let Some((expansion, _)) = pending.take_if(|(expansion, _)| expansion.prefab_key != prefab_key) {
+			self.release_expansion(gl, renderer, expansion);
+		}
+		let Some((data, name)) = root else {
+			return Ok(true);
+		};
+		if is_streamed_out {
+			if let Some(record) = self.find_record_mut(record_id) {
+				record.is_streamed_out = Some(true);
+			}
+			self.sync_records(gl, renderer, &[record_id])?;
+			self.release_unused_prefabs();
+			return Ok(true);
+		}
+		let create_error = |error_message: String| format!("Scene3D: 물체 \"{}\" 의 구역을 읽지 못했습니다. ({})", name, error_message);
+		let (mut expansion, mut loaded_count) = match pending.take() {
+			Some(pending) => pending,
+			None => {
+				let mut expansion = SceneExpansion { root_id: record_id, prefab_key, file_list: Vec::new(), record_list: Vec::new() };
+				self.create_parts((record_id, &data), &join_scene_path("", read_text(&data, "prefab").unwrap_or("")), "", &mut Vec::new(), &mut expansion).map_err(create_error)?;
+				(expansion, 0)
+			}
+		};
+		let first_count = loaded_count;
+		while loaded_count < expansion.record_list.len() {
+			if loaded_count > first_count && start_time.elapsed().as_secs_f64() * 1000.0 >= self.streaming_budget {
+				*pending = Some((expansion, loaded_count));
+				return Ok(false);
+			}
+			if let Err(error_message) = self.load_expansion_part(gl, renderer, &mut expansion.record_list[loaded_count]) {
+				self.release_expansion(gl, renderer, expansion);
+				return Err(create_error(error_message));
+			}
+			loaded_count += 1;
+		}
+		// 읽는 동안 놓은 물체의 이름을 바꿨을 수 있다.
+		for part in &mut expansion.record_list {
+			part.write_part_name(&name, &data);
+			part.object_name = Rc::new(SceneObjectName { name: String::from(part.get_name()), next: OnceCell::new() });
+		}
+		if let Some(record) = self.find_record_mut(record_id) {
+			record.is_streamed_out = Some(false);
+		}
+		self.prepared_expansion = Some(expansion);
+		let result = self.sync_records(gl, renderer, &[record_id]);
+		if let Some(expansion) = self.prepared_expansion.take() {
+			self.release_expansion(gl, renderer, expansion);
+		}
+		result.map(|_| true).map_err(create_error)
+	}
+
+	//==============================================================================
+	/// 아무도 쓰지 않는 프리팹의 문서와 재질 놓기. (구역을 내려놓은 뒤, 재질이 쥔 텍스처까지)
+	//==============================================================================
+	fn release_unused_prefabs(&mut self) {
+		let used_file_set: HashSet<String> = self.record_list.iter().flat_map(|record| record.prefab_file_list.iter().cloned()).collect();
+		let unused_file_list: Vec<String> = self.prefab_table.keys().filter(|file| !used_file_set.contains(*file)).cloned().collect();
+		for file in unused_file_list {
+			let Some(prefab) = self.forget_prefab(&file) else {
+				continue;
+			};
+			prefab.material_list.iter().for_each(|material| self.delete_material_entry(read_scene_name(material)));
+		}
 	}
 
 	//==============================================================================
@@ -1935,6 +2354,7 @@ impl SceneState {
 			SceneTaskKind::Prefab { file, .. } => {
 				self.reload_prefab(gl, renderer, file)
 			}
+			SceneTaskKind::Streaming { .. } => Ok(()), // process_tasks 가 run_streaming 으로 나눠 한다.
 		}
 	}
 
@@ -1944,6 +2364,13 @@ impl SceneState {
 	fn revert_task(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, kind: SceneTaskKind) {
 		match kind {
 			SceneTaskKind::Build { .. } => {}
+			SceneTaskKind::Streaming { record_id, .. } => {
+				if let Some(record) = self.find_record_mut(record_id) {
+					record.is_streaming_failed = true;
+					record.is_streamed_out = Some(true);
+				}
+				self.release_unused_prefabs();
+			}
 			SceneTaskKind::Section { section, previous, next } => {
 				if is_same_scene_value(self.data.get(section.get_name()), next.as_ref()) {
 					self.write_section(section, previous);
@@ -2021,7 +2448,7 @@ impl SceneState {
 		self.context_loss_count = loss_count;
 		self.task_list.push_back(SceneTask { kind: SceneTaskKind::Build { is_restored: true }, result: Rc::new(RefCell::new(None)) });
 		let result = self.task_list.back().map(|task| task.result.clone());
-		self.process_tasks(gl, renderer);
+		self.process_tasks(gl, renderer, false);
 		if let Some(Err(error_message)) = result.and_then(|result| result.borrow().clone()) {
 			self.report_error(format!("컨텍스트를 되살린 뒤 씬을 다시 짓지 못했습니다. ({})", error_message));
 		}
@@ -2036,6 +2463,9 @@ impl SceneState {
 				self.forget_prefab(file);
 			}
 			*task.result.borrow_mut() = Some(Ok(()));
+			if let SceneTaskKind::Streaming { expansion: Some((expansion, _)), .. } = task.kind {
+				self.release_expansion(gl, renderer, expansion);
+			}
 		}
 		if let SceneFileSource::Fetch(fetcher) = &mut self.file_source {
 			fetcher.table.clear();
@@ -2270,14 +2700,14 @@ impl SceneState {
 					EnvironmentMap::create_from_hdr_image(gl, &HdrImage::decode(&bytes)?, options)?
 				}
 				else {
-					let (width, height, pixels) = Image::decode_texture_straight_pixels(&bytes)?;
+					let (width, height, pixels) = Image::decode_texture_straight_pixels(&convert_texture_image(&bytes)?)?;
 					EnvironmentMap::create_from_image(gl, width, height, &pixels, options)?
 				}
 			}
 			None => {
 				let mut image_list: Vec<(u32, u32, Vec<u8>)> = Vec::new();
 				for face_file in face_files.into_iter().flatten().filter_map(Value::as_str) {
-					image_list.push(Image::decode_texture_straight_pixels(&*self.read_bytes(face_file)?)?);
+					image_list.push(Image::decode_texture_straight_pixels(&convert_texture_image(&self.read_bytes(face_file)?)?)?);
 				}
 				let pixels_list: Vec<&[u8]> = image_list.iter().map(|(_, _, pixels)| pixels.as_slice()).collect();
 				let faces: &[&[u8]; 6] = pixels_list.as_slice().try_into().map_err(|_| String::from("EnvironmentMap: 큐브 그림은 같은 크기의 정사각형 여섯 장이어야 한다. (오른쪽, 왼쪽, 위, 아래, 앞, 뒤)"))?;
@@ -2334,7 +2764,7 @@ impl SceneState {
 			read_cube_color_lookup(&String::from_utf8_lossy(&bytes))?
 		}
 		else {
-			let (width, height, pixels) = Image::decode_texture_straight_pixels(&bytes)?;
+			let (width, height, pixels) = Image::decode_texture_straight_pixels(&convert_texture_image(&bytes)?)?;
 			read_strip_color_lookup(width as i32, height as i32, ColorLookupStripPixels::Bytes(&pixels), read_boolean(&settings, "isBottomUp") == Some(true))?
 		};
 		self.color_lookup_file = Some((key, color_lookup));
@@ -2477,7 +2907,7 @@ impl SceneState {
 			CompressedTexture::create_from_bytes(&bytes).and_then(|compressed_texture| renderer.create_compressed_texture(gl, &compressed_texture, options))
 		}
 		else {
-			Image::decode_texture_straight_pixels(&bytes).and_then(|(width, height, pixels)| renderer.create_texture(gl, width, height, &pixels, options))
+			convert_texture_image(&bytes).and_then(|image_bytes| Image::decode_texture_straight_pixels(&image_bytes)).and_then(|(width, height, pixels)| renderer.create_texture(gl, width, height, &pixels, options))
 		};
 		let texture = result.map_err(|error_message| create_scene_error_with_cause("textureUnreadable", format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message), &[file], &error_message))?;
 		self.texture_table.insert(key.clone(), SceneTexture { texture, count: 1 });
@@ -3218,7 +3648,7 @@ impl SceneState {
 				};
 				if !image_table.contains_key(file) {
 					let bytes = self.read_bytes(file)?;
-					let decoded = decode_image_bytes(&bytes).map_err(|error_message| create_scene_error_with_cause("textureUnreadable", format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message), &[file], &error_message))?;
+					let decoded = convert_texture_image(&bytes).and_then(|image_bytes| decode_image_bytes(&image_bytes)).map_err(|error_message| create_scene_error_with_cause("textureUnreadable", format!("Scene3D: 텍스처 {} 을(를) 풀지 못했다. ({})", file, error_message), &[file], &error_message))?;
 					image_table.insert(file.clone(), Rc::new(decoded));
 				}
 				*image = image_table.get(file).cloned();
@@ -3364,7 +3794,7 @@ impl SceneState {
 					self.release_source(gl, renderer, source);
 				}
 				if let Some(expansion) = loaded.expansion {
-					expansion.record_list.into_iter().for_each(|part| self.release_source(gl, renderer, part.source));
+					self.release_expansion(gl, renderer, expansion);
 				}
 			}
 			return Err(error_message);
@@ -3451,27 +3881,41 @@ impl SceneState {
 	//==============================================================================
 	fn expand_prefab(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, root_id: u64, data: &Value, prefab_key: String) -> Result<SceneExpansion, String> {
 		let mut expansion = SceneExpansion { root_id, prefab_key, file_list: Vec::new(), record_list: Vec::new() };
-		let Some(file) = read_text(data, "prefab") else {
+		// 열쇠가 비었으면 프리팹을 지웠거나 멀어서 내려놓는 것이다.
+		let Some(file) = read_text(data, "prefab").filter(|_| !expansion.prefab_key.is_empty()) else {
 			return Ok(expansion);
 		};
-		let mut chain_list: Vec<String> = Vec::new();
-		self.create_parts((root_id, data), &join_scene_path("", file), "", &mut chain_list, &mut expansion)?;
+		self.create_parts((root_id, data), &join_scene_path("", file), "", &mut Vec::new(), &mut expansion)?;
 		for part_index in 0..expansion.record_list.len() {
-			let part = &expansion.record_list[part_index];
-			match self.load_object_data(gl, renderer, part.id, &part.data, None) {
-				Ok((source, drawing)) => {
-					let part = &mut expansion.record_list[part_index];
-					part.source = source.unwrap_or_default();
-					part.drawing = drawing;
-					part.refresh_clip();
-				}
-				Err(error_message) => {
-					expansion.record_list.into_iter().for_each(|part| self.release_source(gl, renderer, part.source));
-					return Err(error_message);
-				}
+			if let Err(error_message) = self.load_expansion_part(gl, renderer, &mut expansion.record_list[part_index]) {
+				self.release_expansion(gl, renderer, expansion);
+				return Err(error_message);
 			}
 		}
 		Ok(expansion)
+	}
+
+	//==============================================================================
+	/// 펼친 물체 하나의 모형과 재질 읽기.
+	//==============================================================================
+	fn load_expansion_part(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, part: &mut SceneRecord) -> Result<(), String> {
+		let (source, drawing) = self.load_object_data(gl, renderer, part.id, &part.data, None)?;
+		part.source = source.unwrap_or_default();
+		part.drawing = drawing;
+		part.refresh_clip();
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 씬에 넣지 않은 프리팹 놓기.
+	//==============================================================================
+	fn release_expansion(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, expansion: SceneExpansion) {
+		for mut part in expansion.record_list {
+			if let Some(foliage_plan) = part.drawing.foliage_plan.take() {
+				self.release_foliage_plan(gl, renderer, foliage_plan);
+			}
+			self.release_source(gl, renderer, part.source);
+		}
 	}
 
 	//==============================================================================
@@ -3502,7 +3946,7 @@ impl SceneState {
 			part.part_name = read_part_name(read_scene_name(object));
 			part.part_parent_name = read_text(object, "parent").map_or_else(|| String::from(owner_name), read_part_name);
 			part.part_surface_name = read_foliage_surface_name(object).map_or(String::new(), read_part_name);
-			part.write_part_name(read_scene_name(root.1), read_lightmap_name(root.1));
+			part.write_part_name(read_scene_name(root.1), root.1);
 			part.object_name = Rc::new(SceneObjectName { name: String::from(part.get_name()), next: OnceCell::new() });
 			let part_name = part.part_name.clone();
 			let part_index = expansion.record_list.len();
@@ -3605,20 +4049,32 @@ impl SceneState {
 	/// 물체 하나의 모형이나 도형과 그리기 꼴 짓기. (아직 걸지 않는다, 뺀 물체면 None)
 	//==============================================================================
 	fn load_object(&mut self, gl: &GlContext, renderer: &mut ToonRenderer, record_id: u64) -> Result<Option<SceneLoadedObject>, String> {
+		let is_streamed_out = self.is_streamed_out(record_id);
 		let Some(record) = self.find_record(record_id) else {
 			return Ok(None);
 		};
 		let data = record.data.clone();
 		// 안쪽의 프리팹은 놓은 물체가 한꺼번에 펼친다.
-		let prefab_key = read_text(&data, "prefab").filter(|_| record.root_id.is_none()).map_or(String::new(), |file| format!("{}|{}", join_scene_path("", file), read_text(&data, "lightmapName").unwrap_or("")));
-		let is_expanded = prefab_key == record.prefab_key;
-		let expansion = if is_expanded { None } else { Some(self.expand_prefab(gl, renderer, record_id, &data, prefab_key)?) };
+		let prefab_key = if record.root_id.is_none() && !is_streamed_out { create_prefab_key(&data) } else { String::new() };
+		// 프리팹을 잊은 뒤라 열쇠가 비었어도 안쪽이 남아 있으면 비운다.
+		let is_expanded = prefab_key == record.prefab_key && !(record.root_id.is_none() && prefab_key.is_empty() && record.part_count > 0);
+		let expansion = if is_expanded {
+			None
+		}
+		else if let Some(expansion) = self.prepared_expansion.take_if(|expansion| expansion.root_id == record_id && expansion.prefab_key == prefab_key) {
+			Some(expansion)
+		}
+		else {
+			Some(self.expand_prefab(gl, renderer, record_id, &data, prefab_key)?)
+		};
 		match self.load_object_data(gl, renderer, record_id, &data, Some(record_id)) {
 			Ok((source, drawing)) => {
 				Ok(Some(SceneLoadedObject { record_id, source, drawing, expansion }))
 			}
 			Err(error_message) => {
-				expansion.into_iter().flat_map(|expansion| expansion.record_list).for_each(|part| self.release_source(gl, renderer, part.source));
+				if let Some(expansion) = expansion {
+					self.release_expansion(gl, renderer, expansion);
+				}
 				Err(error_message)
 			}
 		}
@@ -4042,19 +4498,9 @@ impl SceneState {
 		self.record_list[record_index].is_layout_dirty = false;
 		let motion_bounds = self.read_motion_bounds(record_index);
 		let record = &mut self.record_list[record_index];
-		if let Some([x, y, z]) = read_vector(&record.data, "position") {
-			world_matrix.translate(x, y, z);
-		}
-		if let Some([x, y, z, w]) = read_vector(&record.data, "rotation") {
-			world_matrix.multiply(&Matrix4::create_rotation_from_quaternion(Quaternion::create(x, y, z, w).normalize()));
-		}
-		if let Some([x, y, z]) = read_vector(&record.data, "scale") {
-			world_matrix.scale(x, y, z);
-		}
-		if read_given(&record.data, "terrain").is_some() || read_given(&record.data, "foliage").is_some() {
-			// 지형과 뿌리기는 옮기기만 한다. (부모가 돌거나 커도 그 자리에 곧게 놓인다)
+		apply_object_transform(&mut world_matrix, &record.data);
+		if is_scene_upright(&record.data) {
 			let [x, y, z] = read_matrix_position(&world_matrix);
-			world_matrix = Matrix4::create_translation(x, y, z);
 			if let Some(terrain) = record.source.terrain.as_mut().and_then(SceneTerrain::get_terrain_mut) {
 				terrain.set_position(x, y, z);
 			}
@@ -4109,8 +4555,9 @@ impl SceneState {
 	/// # 인자
 	/// - `settings`: 카메라의 값. (없으면 Null)
 	/// - `aspect_ratio`: 화면의 너비 / 높이.
+	/// - `is_streaming`: 나눠 읽기의 거리를 잴 상자에 맞출지.
 	//==============================================================================
-	fn apply_camera(&mut self, settings: &Value, aspect_ratio: f64) {
+	fn apply_camera(&mut self, settings: &Value, aspect_ratio: f64, is_streaming: bool) {
 		let defaults = Camera3D::new();
 		let read_position = |name: &str, default_value: Vector3| read_vector(settings, name).unwrap_or([default_value.x, default_value.y, default_value.z]);
 		let mut eye_position = read_position("eyePosition", defaults.get_eye_position());
@@ -4129,6 +4576,8 @@ impl SceneState {
 			self.refresh_layout();
 			// 클립이 도는 동안 뻗는 자리까지 든다.
 			fit_bounds = match read_text(fit_settings, "object") {
+				Some(object_name) if is_streaming => self.find_record_index(object_name).and_then(|record_index| self.read_streaming_fit_bounds(Some(self.record_list[record_index].id))),
+				None if is_streaming => self.read_streaming_fit_bounds(None),
 				Some(object_name) => self.find_record_index(object_name).and_then(|record_index| self.record_list[record_index].world_motion_bounds),
 				None => self.scene_bounds,
 			};
@@ -4365,7 +4814,7 @@ impl SceneState {
 		if !self.is_context_alive() {
 			return;
 		}
-		self.process_tasks(gl, renderer);
+		self.process_tasks(gl, renderer, true);
 		let width = output_viewport[2].max(1);
 		let height = output_viewport[3].max(1);
 		let previous_framebuffer = crate::graphics3d::read_framebuffer_binding(gl);
@@ -4376,7 +4825,7 @@ impl SceneState {
 		self.apply_object_lights(renderer);
 		let camera_settings = self.read_active_camera().cloned().unwrap_or(Value::Null);
 		let result = self.refresh_post_process(gl, width, height).and_then(|_| self.refresh_screen_outline(gl)).and_then(|_| {
-			self.apply_camera(&camera_settings, width as f64 / height as f64);
+			self.apply_camera(&camera_settings, width as f64 / height as f64, false);
 			self.refresh_shadow_map(gl, renderer)
 		}).and_then(|_| self.refresh_shadow_atlas(gl, renderer));
 		// 흐르는 텍스처를 움직이고 고친 빛을 따라간다.
@@ -4575,7 +5024,7 @@ impl Future for SceneTask3D {
 	//==============================================================================
 	fn poll(self: Pin<&mut SceneTask3D>, context: &mut Context<'_>) -> Poll<Result<(), String>> {
 		if !self.is_finished() {
-			continue_tasks(&self.state);
+			continue_tasks(&self.state, false);
 		}
 		match self.get_result() {
 			Some(result) => {
@@ -4595,7 +5044,7 @@ impl Future for SceneTask3D {
 //==============================================================================
 /// 폴링하는 엔진의 GL 로 씬의 일 이어 하기.
 //==============================================================================
-fn continue_tasks(state: &Weak<RefCell<SceneState>>) {
+fn continue_tasks(state: &Weak<RefCell<SceneState>>, is_streaming_continued: bool) {
 	let Some(state) = state.upgrade() else {
 		return;
 	};
@@ -4606,7 +5055,10 @@ fn continue_tasks(state: &Weak<RefCell<SceneState>>) {
 		if !state.is_destroyed && !gl.is_context_lost() {
 			let renderer = &mut *renderer.borrow_mut();
 			state.refresh_context(gl, renderer);
-			state.process_tasks(gl, renderer);
+			if is_streaming_continued {
+				state.update_streaming();
+			}
+			state.process_tasks(gl, renderer, is_streaming_continued);
 		}
 	});
 }
@@ -4666,7 +5118,7 @@ impl SceneLoad {
 			let bake_data = data.get("lightmap").and_then(Value::as_str).and_then(|file| fetcher.table.get(&join_scene_path("", file))).and_then(AssetLoadHandle::get_bytes).and_then(|bytes| serde_json::from_slice(&bytes).ok());
 			let previous_count = fetcher.table.len();
 			let mut file_list = list_document_files(data, &object_list, bake_data.as_ref(), |name| find_document_material(data, name));
-			let prefab_list: Vec<String> = object_list.iter().filter_map(|object| read_text(object, "prefab")).map(String::from).collect();
+			let prefab_list = list_near_prefabs(data, &object_list);
 			file_list.extend(fetcher.list_prefab_files(prefab_list, data, bake_data.as_ref(), &HashMap::new(), |_| None).iter().map(|file| join_scene_path("", file)));
 			let is_finished = fetcher.request_files_with_textures(&file_list, &HashMap::new());
 			if !is_finished || fetcher.table.len() == previous_count {
@@ -4788,6 +5240,16 @@ impl SceneObject3D {
 	}
 
 	//==============================================================================
+	/// 안쪽을 읽어 두었는지. (streaming 을 적은 물체가 가까워 읽혔으면 true, 적지 않은 물체는 늘 true)
+	///
+	/// # 돌려줌
+	/// 안의 물체를 찾고 그릴 수 있으면 true.
+	//==============================================================================
+	pub fn is_streamed_in(&self) -> bool {
+		self.read_record(|record| record.root_id.is_some() || read_given(&record.data, "streaming").is_none() || !record.prefab_key.is_empty()).unwrap_or(false)
+	}
+
+	//==============================================================================
 	/// 태그 반환. (게임이 물체를 고르는 표시, 씬 파일의 tag, Scene3D::find_objects_by_tag 로 찾는다)
 	///
 	/// # 돌려줌
@@ -4866,7 +5328,7 @@ impl SceneObject3D {
 	///
 	/// # 인자
 	/// - `gl`: 씬을 지은 GL 컨텍스트.
-	/// - `values`: 고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, terrain, foliage, model, isMtoonFollowed, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, drawOptions)
+	/// - `values`: 고칠 칸의 객체. (parent, position, rotation, scale, isVisible, isSlot, tag, userData, prefab, terrain, foliage, model, isMtoonFollowed, mesh, fit, material, drawableMaterials, animation, morphWeights, lightmapName, lightmapNames, drawOptions)
 	///
 	/// # 돌려줌
 	/// 고침의 손잡이. (꼴이 틀렸거나 그 자리에서 읽지 못하면 Err)
@@ -4924,7 +5386,7 @@ impl SceneObject3D {
 	/// 고침의 손잡이. (그 자리에서 읽지 못하면 앞의 모형을 두고 Err)
 	//==============================================================================
 	pub fn set_model(&self, gl: &GlContext, file: Option<&str>, bytes: Option<&[u8]>) -> Result<SceneTask3D, String> {
-		let values = serde_json::json!({ "prefab": null, "terrain": null, "foliage": null, "model": file, "mesh": null, "animation": null, "morphWeights": null });
+		let values = serde_json::json!({ "prefab": null, "terrain": null, "foliage": null, "model": file, "mesh": null, "animation": null, "morphWeights": null, "streaming": null, "lightmapNames": null });
 		self.change(gl, &values, file.zip(bytes))
 	}
 
@@ -5676,7 +6138,7 @@ impl Scene3D {
 	//==============================================================================
 	pub fn is_ready(&self) -> bool {
 		let state = self.state.borrow();
-		!state.is_destroyed && state.is_context_alive() && state.task_list.is_empty()
+		!state.is_destroyed && state.is_context_alive() && state.task_list.iter().all(|task| task.kind.is_streaming())
 	}
 
 	//==============================================================================
@@ -5688,10 +6150,10 @@ impl Scene3D {
 	pub fn wait_until_ready(&self) -> impl Future<Output = ()> + 'static {
 		let state = Rc::downgrade(&self.state);
 		std::future::poll_fn(move |context| {
-			continue_tasks(&state);
+			continue_tasks(&state, false);
 			let is_finished = state.upgrade().is_none_or(|state| {
 				let state = state.borrow();
-				state.is_destroyed || (state.is_context_alive() && state.task_list.is_empty())
+				state.is_destroyed || (state.is_context_alive() && state.task_list.iter().all(|task| task.kind.is_streaming()))
 			});
 			if is_finished {
 				return Poll::Ready(());
@@ -5700,6 +6162,116 @@ impl Scene3D {
 			Poll::Pending
 		})
 	}
+	//==============================================================================
+	/// 나눠 읽기의 거리를 재는 자리 정하기. (물체의 streaming, 기본은 지금 카메라의 눈)
+	/// - 여럿이면 그 가운데 가까운 것으로 잰다. (화면을 나눠 하는 두 사람, 순간 이동할 곳을 미리 읽기)
+	///
+	/// # 인자
+	/// - `position_list`: 월드 자리들. (None 이면 카메라의 눈으로 돌아간다)
+	///
+	/// # 예제
+	/// 순간 이동할 곳을 미리 읽고 옮겨 가기
+	/// ```rust,no_run
+	/// use vanilla::{Engine, Scene3D, Vector3};
+	///
+	/// async fn prepare_teleport(engine: &Engine) -> Result<(), String> {
+	/// 	let scene = Scene3D::load_from_url_async(engine, "scene3d/world.scene3d.json").await?;
+	/// 	let eye_position = scene.get_camera().get_eye_position();
+	/// 	scene.set_streaming_origins(Some(&[eye_position, Vector3::create(500.0, 0.0, 0.0)]));
+	/// 	scene.wait_until_streamed().await;
+	/// 	assert!(scene.find_object("tower").is_some_and(|tower| tower.is_streamed_in()));
+	/// 	scene.set_streaming_origins(None);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_streaming_origins(&self, position_list: Option<&[Vector3]>) {
+		self.state.borrow_mut().streaming_origin_list = position_list.map(|position_list| position_list.iter().map(|position| position.to_array()).collect());
+	}
+
+	//==============================================================================
+	/// 나눠 읽기의 거리를 재는 자리 반환.
+	///
+	/// # 돌려줌
+	/// 정한 자리들. (정하지 않아 카메라의 눈으로 재면 None)
+	//==============================================================================
+	pub fn get_streaming_origins(&self) -> Option<Vec<Vector3>> {
+		self.state.borrow().streaming_origin_list.as_ref().map(|origin_list| origin_list.iter().map(|position| create_vector(*position)).collect())
+	}
+
+	//==============================================================================
+	/// 나눠 읽기를 켜고 끄기. (끄면 다음 update 부터 멀리 있는 것까지 모두 읽어 둔다, 편집기와 길 찾기와 라이트맵 굽기)
+	///
+	/// # 인자
+	/// - `is_enabled`: 거리에 따라 읽고 내려놓을지. (기본 true)
+	//==============================================================================
+	pub fn set_streaming_enabled(&self, is_enabled: bool) {
+		self.state.borrow_mut().is_streaming_enabled = is_enabled;
+	}
+
+	//==============================================================================
+	/// 나눠 읽기를 켰는지.
+	///
+	/// # 돌려줌
+	/// 켰으면 true.
+	//==============================================================================
+	pub fn is_streaming_enabled(&self) -> bool {
+		self.state.borrow().is_streaming_enabled
+	}
+
+	//==============================================================================
+	/// 나눠 읽기가 한 프레임에 쓸 시간 정하기. (물체 사이에서 나눈다, 모형 하나를 푸는 일은 나누지 못한다)
+	///
+	/// # 인자
+	/// - `milliseconds`: 밀리초. (기본 4)
+	//==============================================================================
+	pub fn set_streaming_budget(&self, milliseconds: f64) {
+		self.state.borrow_mut().streaming_budget = milliseconds;
+	}
+
+	//==============================================================================
+	/// 나눠 읽기가 한 프레임에 쓸 시간 반환.
+	///
+	/// # 돌려줌
+	/// 밀리초.
+	//==============================================================================
+	pub fn get_streaming_budget(&self) -> f64 {
+		self.state.borrow().streaming_budget
+	}
+
+	//==============================================================================
+	/// 지금 자리에서 읽을 구역을 다 읽었는지. (읽지 못한 구역은 알리고 센다)
+	///
+	/// # 돌려줌
+	/// 읽거나 내려놓을 것이 남지 않았으면 true.
+	//==============================================================================
+	pub fn is_streamed(&self) -> bool {
+		let mut state = self.state.borrow_mut();
+		!state.is_destroyed && state.is_context_alive() && state.task_list.is_empty() && state.list_streaming_changes().is_empty()
+	}
+
+	//==============================================================================
+	/// 지금 자리에서 읽을 구역을 다 읽을 때까지 기다리기. (순간 이동한 뒤의 가림막, 엔진 작업 안에서 await 한다, 기다리는 동안 update 와 draw 를 부르지 않아도 된다)
+	///
+	/// # 돌려줌
+	/// 다 읽으면 풀리는 퓨처. (읽지 못한 구역은 콘솔에 알리고 넘어간다)
+	//==============================================================================
+	pub fn wait_until_streamed(&self) -> impl Future<Output = ()> + 'static {
+		let state = Rc::downgrade(&self.state);
+		std::future::poll_fn(move |context| {
+			continue_tasks(&state, true);
+			let is_finished = state.upgrade().is_none_or(|state| {
+				let mut state = state.borrow_mut();
+				state.is_destroyed || !state.is_context_alive() || (state.task_list.is_empty() && state.list_streaming_changes().is_empty())
+			});
+			if is_finished {
+				return Poll::Ready(());
+			}
+			context.waker().wake_by_ref();
+			Poll::Pending
+		})
+	}
+
 
 	//==============================================================================
 	/// 이름 반환.
@@ -5821,6 +6393,113 @@ impl Scene3D {
 		}
 		Ok(())
 	}
+	//==============================================================================
+	/// 라이트맵 굽기의 값 반환. (씬 파일의 lightBaking, 사본)
+	///
+	/// # 돌려줌
+	/// 적은 칸. (적지 않았으면 None)
+	//==============================================================================
+	pub fn get_light_baking_settings(&self) -> Option<Value> {
+		self.state.borrow().data.get("lightBaking").filter(|value| !value.is_null()).cloned()
+	}
+
+	//==============================================================================
+	/// 라이트맵 굽기의 값 고치기. (준 칸만, null 인 칸은 지워 처음 값으로, 값 자체가 null 이면 모두 지운다)
+	/// - 화면에는 걸리지 않는다. create_light_bake_scene 이 읽는다.
+	///
+	/// # 인자
+	/// - `values`: 고칠 칸. (texelsPerUnit, maximumSize, padding, sampleCount, bounceCount, seed, isDenoised, isDirectional, probeSampleCount, sunAngularRadius, pointLightRadius, lightProbes 같은 씬 파일의 칸 이름)
+	///
+	/// # 돌려줌
+	/// 꼴이 틀리면 앞의 값으로 두고 Err.
+	//==============================================================================
+	pub fn set_light_baking_settings(&self, values: Value) -> Result<(), String> {
+		let mut state = self.state.borrow_mut();
+		let next_value = match &values {
+			Value::Null => None,
+			Value::Object(changes) => Some(merge_scene_record(state.data.get("lightBaking"), changes)),
+			_ => Some(values.clone()),
+		};
+		check_scene_light_baking(next_value.as_ref().unwrap_or(&EMPTY_VALUE))?;
+		match next_value {
+			Some(value) => {
+				state.data.insert(String::from("lightBaking"), value);
+			}
+			None => {
+				state.data.shift_remove("lightBaking");
+			}
+		}
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 이 씬을 구울 장면으로 옮기기. (유니티의 Contribute GI 물체와 Lighting 창 자리)
+	/// - lightBaking.isStatic 을 켠 물체만 든다. 적지 않은 물체는 부모를 따르고, 프리팹 안의 물체는 놓은 물체까지 거슬러 본다. 보이지 않는 물체와 뿌리기는 들지 않는다.
+	/// - 도형과 뼈대 없는 .glb 모형이 라이트맵을 받는다. 뼈대나 모프가 있는 모형과 FBX 모형과 지형은 빛을 막고 튕기기만 한다. drawableMaterials 는 보지 않고 모형 하나에 재질 하나(material)나 파일의 재질을 쓴다.
+	/// - 낸 글은 씬 파일 옆에 두고 굽는다. (안의 파일은 씬 파일에서 본 자리다) 구운 폴더의 lightmap.json 을 씬의 lightmap 에 적으면 걸린다.
+	/// - 파일을 다 읽은 뒤에 부른다. (wait_until_ready, 나눠 읽는 씬이면 set_streaming_enabled(false) 와 wait_until_streamed)
+	///
+	/// # 돌려줌
+	/// 물체와 빛과 설정을 넣은 장면. (to_json_text 의 글을 tools/lightbaker 에 준다) 아직 읽는 중이거나 구울 때의 이름이 겹치면 Err.
+	///
+	/// # 예제
+	/// 움직이지 않는 물체를 구울 자료로 쓰기
+	/// ```rust
+	/// use vanilla::Scene3D;
+	///
+	/// fn write_bake_file(scene: &Scene3D) -> Result<(), String> {
+	/// 	let bake_scene = scene.create_light_bake_scene()?;
+	/// 	std::fs::write("room.lightbake.json", bake_scene.to_json_text()).map_err(|error| error.to_string())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn create_light_bake_scene(&self) -> Result<LightBakeScene, String> {
+		if !self.is_ready() || !self.is_streamed() {
+			return Err(create_scene_error("sceneNotReady", String::from("Scene3D: 아직 읽는 중이라 구울 장면을 지을 수 없다. (wait_until_ready 를 기다리고, 나눠 읽는 씬이면 set_streaming_enabled(false) 와 wait_until_streamed 로 모두 읽는다)"), &[], &[]));
+		}
+		{
+			let mut state = self.state.borrow_mut();
+			state.refresh_layout();
+			let model_key_list: Vec<String> = state.record_list.iter().filter_map(|record| record.source.model_key.clone()).collect();
+			model_key_list.iter().for_each(|model_key| state.refresh_rest_model(model_key));
+		}
+		let state = self.state.borrow();
+		let static_record_list: Vec<&SceneRecord> = state.record_list.iter().filter(|record| record.is_shown && (record.source.mesh.is_some() || record.source.model.is_some() || record.source.terrain.is_some()) && state.is_light_bake_static(record)).collect();
+		let terrain_data_list: Vec<_> = static_record_list.iter().map(|record| record.source.terrain.as_ref().map(|terrain| terrain.get_data().borrow())).collect();
+		let entry_list: Vec<SceneLightBakeEntry> = static_record_list.iter().zip(&terrain_data_list).map(|(record, terrain_data)| SceneLightBakeEntry {
+			lightmap_name: read_lightmap_name(&record.data),
+			name: record.get_name(),
+			data: &record.data,
+			matrix: &record.model_matrix,
+			draw_options: record.drawing.drawable_options_list.first().map_or(&record.drawing.options, |(_, options)| options).read_draw_options(),
+			model: record.source.model_key.as_ref().and_then(|model_key| state.model_table.get(model_key)).map(|model_entry| model_entry.rest_model.as_ref().unwrap_or(&model_entry.source)),
+			terrain_data: terrain_data.as_deref(),
+		}).collect();
+		let mut bake_scene = create_scene_light_bake(&entry_list, state.data.get("materials").and_then(Value::as_array).map_or(&[], Vec::as_slice))?;
+		let light_baking = state.data.get("lightBaking").unwrap_or(&EMPTY_VALUE);
+		let read_count = |name: &str| read_number(light_baking, name).map(|value| value as u32);
+		let read_flag = |name: &str| light_baking.get(name).and_then(Value::as_bool);
+		let renderer = state.renderer.borrow();
+		let light_set = renderer.get_light_set();
+		let light_environment = light_set.get_light_environment();
+		bake_scene.set_light_environment(light_environment, LightBakeLightOptions { sun_angular_radius: read_number(light_baking, "sunAngularRadius").unwrap_or(0.0), point_light_radius: read_number(light_baking, "pointLightRadius").unwrap_or(0.0) });
+		let environment_file = read_text(state.data.get("environment").unwrap_or(&EMPTY_VALUE), "file");
+		if let Some(file) = environment_file.filter(|file| file.to_lowercase().ends_with(".hdr") && !is_absolute_path(file) && light_environment.get_environment_map().is_some()) {
+			bake_scene.set_environment_file(&join_scene_path("", file), light_environment.get_environment_rotation(), light_environment.get_environment_exposure());
+		}
+		bake_scene.set_energy_normalized(light_set.get_light_model().is_energy_normalized);
+		bake_scene.set_settings(LightBakeSettings {
+			texels_per_unit: read_number(light_baking, "texelsPerUnit"), maximum_size: read_count("maximumSize"), padding: read_count("padding"), sample_count: read_count("sampleCount"), bounce_count: read_count("bounceCount"),
+			seed: read_count("seed"), is_denoised: read_flag("isDenoised"), is_directional: read_flag("isDirectional"), probe_sample_count: read_count("probeSampleCount"),
+		});
+		bake_scene.set_light_probes(read_given(light_baking, "lightProbes").map(|light_probes| {
+			let read_corner = |name: &str| -> [f64; 3] { std::array::from_fn(|axis| light_probes[name][axis].as_f64().unwrap_or(0.0)) };
+			let options = LightBakeProbeOptions { minimum: read_corner("minimum"), maximum: read_corner("maximum"), spacing: [read_number(light_probes, "spacing").unwrap_or(1.0); 3], ..Default::default() };
+			LightBakeProbeOptions { blocked_threshold: read_number(light_probes, "blockedThreshold").unwrap_or(options.blocked_threshold), ..options }
+		}));
+		Ok(bake_scene)
+	}
+
 
 	//==============================================================================
 	/// 충돌과 길 찾기가 읽을 물체들 빌려 주기. (문서의 차례, 프리팹 안의 것은 놓은 물체 바로 뒤, 위층의 SceneColliderReader3D 가 읽는다)
@@ -6030,7 +6709,7 @@ impl Scene3D {
 		settings.shift_remove("farDistance");
 		settings.insert(String::from("fit"), serde_json::json!({ "object": object_name, "margin": margin }));
 		let aspect_ratio = state.camera.borrow().get_aspect_ratio();
-		state.apply_camera(&Value::Object(settings), aspect_ratio);
+		state.apply_camera(&Value::Object(settings), aspect_ratio, false);
 		let camera = state.camera.borrow().clone();
 		let active_settings = state.read_active_camera().cloned().unwrap_or(Value::Null);
 		let inverse_matrix = state.read_attached_matrix(&active_settings).map(|matrix| Matrix4::create_inverse(&matrix));
@@ -6472,6 +7151,7 @@ impl Scene3D {
 				state.write_given_file(&key, Some(bytes.clone()));
 				(bytes, previous_bytes)
 			});
+			state.record_list.iter_mut().for_each(|record| record.is_streaming_failed = false);
 			state.submit_task(gl, renderer, SceneTaskKind::Prefab { file: key, given_file })
 		})
 	}
@@ -6666,6 +7346,7 @@ impl Scene3D {
 			record.time = next_time;
 			record.is_pose_dirty = true;
 		}
+		state.update_streaming();
 	}
 
 	//==============================================================================
@@ -6759,5 +7440,22 @@ impl std::fmt::Debug for Scene3D {
 	//==============================================================================
 	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		formatter.debug_struct("Scene3D").field("name", &self.get_name()).field("objects", &self.get_object_name_list()).finish()
+	}
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl Scene3D {
+	//==============================================================================
+	/// 프리팹을 잊은 채로 두기. (다시 읽기가 끝나기 앞의 모습, 시험만 쓴다)
+	//==============================================================================
+	pub(crate) fn forget_prefab_for_test(&self, file: &str) {
+		self.state.borrow_mut().forget_prefab(file);
+	}
+
+	//==============================================================================
+	/// 쥐고 있는 프리팹 문서의 수. (시험만 쓴다)
+	//==============================================================================
+	pub(crate) fn get_prefab_count_for_test(&self) -> usize {
+		self.state.borrow().prefab_table.len()
 	}
 }

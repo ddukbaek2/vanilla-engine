@@ -6,6 +6,7 @@
 //==============================================================================
 use super::body2d::BodyType2D;
 use super::geometry2d::ShapeType2D;
+use super::joint2d::JointType2D;
 use super::narrowphase2d::{fill_world_shape, WorldShape2D};
 use super::physicsworld2d::PhysicsWorld2D;
 use crate::base::color::Color;
@@ -90,7 +91,12 @@ impl PhysicsDebugDraw2D {
 			let (Some(body_a), Some(body_b)) = (world.body_list[joint_data.body_index_a].as_ref(), world.body_list[joint_data.body_index_b].as_ref()) else {
 				continue;
 			};
-			let anchor_a = Vector2::create(body_a.rotation_cosine * joint_data.local_anchor_a_x - body_a.rotation_sine * joint_data.local_anchor_a_y + body_a.position_x, body_a.rotation_sine * joint_data.local_anchor_a_x + body_a.rotation_cosine * joint_data.local_anchor_a_y + body_a.position_y);
+			let anchor_a = if joint_data.joint_type == JointType2D::Mouse {
+				Vector2::create(joint_data.target_x, joint_data.target_y)
+			}
+			else {
+				Vector2::create(body_a.rotation_cosine * joint_data.local_anchor_a_x - body_a.rotation_sine * joint_data.local_anchor_a_y + body_a.position_x, body_a.rotation_sine * joint_data.local_anchor_a_x + body_a.rotation_cosine * joint_data.local_anchor_a_y + body_a.position_y)
+			};
 			let anchor_b = Vector2::create(body_b.rotation_cosine * joint_data.local_anchor_b_x - body_b.rotation_sine * joint_data.local_anchor_b_y + body_b.position_x, body_b.rotation_sine * joint_data.local_anchor_b_x + body_b.rotation_cosine * joint_data.local_anchor_b_y + body_b.position_y);
 			graphic.draw_line(&[anchor_a, anchor_b], line_width);
 			graphic.set_fill_color(JOINT_COLOR);

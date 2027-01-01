@@ -1,6 +1,6 @@
 [package]
 name = "vanilla-engine-vulkan"
-version = "0.4.5"
+version = "0.4.6"
 description = "vanilla-engine 의 Vulkan 그래픽 장치. 엔진의 GraphicsDevice 트레이트를 Vulkan 1.1 로 구현한다. 리눅스와 윈도우와 맥(시험용)이 아닌 표적에서는 빈 크레이트다"
 edition = "2021"
 # 저작권자. (LICENSE 의 Copyright 줄과 같다)
@@ -40,4 +40,9 @@ x11-dl = "2.21"
 # 창에 내기. (창은 주 스레드에서만 지어져 시험 틀 없이 main 으로 돈다)
 [[test]]
 name = "window"
+harness = false
+
+# 기본값이 아닌 설정으로 창에 나온 것. (화면에 창이 뜨므로 VANILLA_DISPLAY_TEST=1 을 줄 때만 돈다)
+[[test]]
+name = "windowsettings"
 harness = false

@@ -3,7 +3,7 @@
 //! - 쓰기는 앞서 맡긴 그리기가 쓰기 전의 내용을 읽게 한다. GPU 가 아직 읽을 수 있는 자리면 새 자리를 받아 쓰고 다음 그리기부터 그 자리를 건다. 나머지를 버리지 않는 쓰기면 앞의 내용을 옮겨 온다.
 //! - 다만 한 번도 쓰지 않은 자리에 잇는 쓰기는 새 자리를 받지 않는다. 앞서 맡긴 그리기가 읽을 내용이 없던 자리다.
 //==============================================================================
-use crate::memory::{BufferArena, BufferChunk, BufferSlice, MetalDeviceObject};
+use crate::memory::{BufferChunk, BufferSlice, MetalDeviceObject, VersionedBufferArena};
 use std::cell::Cell;
 use vanilla::graphicsdevice::{BufferDescriptor, BufferUpdate};
 
@@ -56,7 +56,7 @@ impl BufferRecord {
 	/// # 돌려줌
 	/// 자리가 바뀌었으면 true. (정점 묶음을 다시 건다)
 	//==============================================================================
-	pub(crate) fn write(&mut self, device: &MetalDeviceObject, arena: &mut BufferArena, serials: [u64; 2], byte_offset: usize, bytes: &[u8], is_rest_discarded: bool) -> Result<bool, String> {
+	pub(crate) fn write(&mut self, device: &MetalDeviceObject, arena: &mut VersionedBufferArena, serials: [u64; 2], byte_offset: usize, bytes: &[u8], is_rest_discarded: bool) -> Result<bool, String> {
 		let [serial, completed_serial] = serials;
 		let is_read_by_gpu = self.last_use_serial.get() > completed_serial;
 		if is_rest_discarded {
@@ -104,7 +104,7 @@ impl BufferRecord {
 	//==============================================================================
 	/// 새 자리 받기. (거의 고치지 않는 버퍼는 제 버퍼를 새로 짓고, 나머지는 모음에서 받는다)
 	//==============================================================================
-	fn allocate(&self, device: &MetalDeviceObject, arena: &mut BufferArena, serials: [u64; 2], byte_count: usize) -> Result<BufferSlice, String> {
+	fn allocate(&self, device: &MetalDeviceObject, arena: &mut VersionedBufferArena, serials: [u64; 2], byte_count: usize) -> Result<BufferSlice, String> {
 		if self.update == BufferUpdate::Rarely {
 			return Ok(BufferSlice::new_whole(BufferChunk::new(device, &self.label, byte_count)?));
 		}

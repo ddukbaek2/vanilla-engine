@@ -4,12 +4,15 @@
 //! - 단위와 축: 파일의 GlobalSettings(UnitScaleFactor 는 단위 하나의 센티미터, UpAxis, FrontAxis)를 뿌리 노드 하나로 풀어 미터와 +Y 위, +Z 앞이 되게 한다. (glTF 와 같은 뜻, 적지 않은 파일은 센티미터와 +Y 위)
 //! - 스킨이 없는 메시: 제 노드 하나에 매인 스킨을 붙여 그리게 한다. (노드의 클립도 그대로 따라 움직인다, 3ds Max 의 Geometric 자리도 여기 담는다)
 //! - 바깥 텍스처: 파일에 든 그림이 없으면 적힌 상대 경로, 모형 옆의 같은 이름 차례로 찾는다. 찾지 못한 것은 그 그림 없이 그리고 글로 알린다.
-//! - 읽지 않는 것: 글로 저장한 FBX 는 까닭을 담은 Err 다. 왼손 좌표, 사이 셰이프, 처음 보는 디포머, 구면 회전 차례, 부모의 크기를 달리 물려받는 노드는 되는 만큼 읽고 이름과 함께 알린다.
+//! - 이진과 글로 저장한(ASCII) FBX 를 읽는다. 7.0 보다 옛 것은 까닭을 담은 Err 다.
+//! - 읽지 않는 것: 왼손 좌표, 사이 셰이프, 처음 보는 디포머, 구면 회전 차례, 부모의 크기를 달리 물려받는 노드는 되는 만큼 읽고 이름과 함께 알린다.
 //==============================================================================
 use crate::base::matrix4::Matrix4;
 use crate::graphics3d::fbxloader::{FbxCluster, FbxLoader, FbxNode, FbxNodeRecord, FbxSceneData, FbxSkinDeformer, FbxTexture, FbxVideo};
 use crate::graphics3d::fbxpivot::FBX_PIVOT_NODE_NAME;
 use crate::graphics3d::fbxproperty::{find_property, read_fbx_object_name, read_number_property, read_vector_property};
+use crate::graphics3d::fbxtext::{is_old_fbx, is_text_fbx};
+use crate::graphics3d::textureimage::{convert_model_texture_image, is_readable_image};
 use crate::graphics3d::scene3d::SceneModelWarning3D;
 use crate::graphics3d::scene3ddocument::{is_absolute_path, join_scene_path, read_scene_directory};
 use crate::graphics3d::sceneerror3d::create_scene_error;
@@ -23,8 +26,6 @@ use std::rc::Rc;
 //==============================================================================
 const GLB_MAGIC: &[u8] = b"glTF";
 const BINARY_FBX_MAGIC: &[u8] = b"Kaydara FBX Binary";
-/// 글로 저장한 FBX 인지 볼 앞머리.
-const HEAD_BYTE_COUNT: usize = 1024;
 const METER_PER_CENTIMETER: f64 = 0.01;
 
 /// 읽는 디포머의 종류.
@@ -41,15 +42,6 @@ const SCALE_TOLERANCE: f64 = 1e-5;
 
 const RADIAN_TO_DEGREE: f64 = 180.0 / std::f64::consts::PI;
 
-/// 두 엔진이 모두 푸는 그림의 첫머리. (자리, 바이트)
-const IMAGE_MAGIC_LIST: [(usize, &[u8]); 5] = [
-	(0, &[0x89, 0x50, 0x4e, 0x47]), // PNG
-	(0, &[0xff, 0xd8, 0xff]),       // JPEG
-	(8, &[0x57, 0x45, 0x42, 0x50]), // WebP
-	(0, &[0x47, 0x49, 0x46, 0x38]), // GIF
-	(0, &[0x42, 0x4d]),             // BMP
-];
-
 //==============================================================================
 /// 모형 파일의 꼴.
 //==============================================================================
@@ -57,7 +49,7 @@ const IMAGE_MAGIC_LIST: [(usize, &[u8]); 5] = [
 pub(super) enum SceneModelFormat {
 	/// GLB. (.glb, .vrm)
 	Glb,
-	/// 이진 FBX.
+	/// FBX. (이진이나 글)
 	Fbx,
 }
 
@@ -85,27 +77,26 @@ pub(super) struct SceneFbx {
 }
 
 //==============================================================================
-/// 모형 파일의 꼴. (확장자가 아니라 첫머리로 가른다, 글로 저장한 FBX 이거나 모르는 꼴이면 까닭을 담은 Err)
+/// 모형 파일의 꼴. (확장자가 아니라 첫머리로 가른다, 7.0 보다 옛 FBX 이거나 모르는 꼴이면 까닭을 담은 Err)
 //==============================================================================
 pub(super) fn read_scene_model_format(bytes: &[u8]) -> Result<SceneModelFormat, String> {
 	if bytes.starts_with(GLB_MAGIC) {
 		return Ok(SceneModelFormat::Glb);
 	}
-	if bytes.starts_with(BINARY_FBX_MAGIC) {
+	if bytes.starts_with(BINARY_FBX_MAGIC) || is_text_fbx(bytes) {
+		if is_old_fbx(bytes) {
+			return Err(create_scene_error("oldFbx", String::from("7.0 보다 옛 FBX 는 읽지 않는다. FBX 7.4 이상으로 다시 내보낸다"), &[], &[]));
+		}
 		return Ok(SceneModelFormat::Fbx);
 	}
-	let head_text = String::from_utf8_lossy(&bytes[..bytes.len().min(HEAD_BYTE_COUNT)]);
-	if head_text.contains("FBXHeaderExtension") || (head_text.trim_start().starts_with(';') && head_text.contains("FBX")) {
-		return Err(create_scene_error("asciiFbx", String::from("글로 저장한 FBX 는 읽지 않는다. 이진(Binary) FBX 로 다시 내보낸다"), &[], &[]));
-	}
-	Err(create_scene_error("unknownFormat", String::from("GLB(.glb, .vrm)도 이진 FBX(.fbx)도 아니다"), &[], &[]))
+	Err(create_scene_error("unknownFormat", String::from("GLB(.glb, .vrm)도 FBX(.fbx)도 아니다"), &[], &[]))
 }
 
 //==============================================================================
 /// FBX 를 읽어 씬의 약속에 맞춘 중간 표현.
 ///
 /// # 인자
-/// - `bytes`: 이진 FBX 파일 전체.
+/// - `bytes`: FBX 파일 전체.
 /// - `file`: 씬 파일의 폴더에서 본 모형 파일의 경로. (바깥 텍스처를 찾을 자리)
 //==============================================================================
 pub(super) fn read_scene_fbx(bytes: &[u8], file: &str) -> Result<SceneFbx, String> {
@@ -157,10 +148,11 @@ pub(super) fn write_scene_fbx_texture(scene_data: &mut FbxSceneData, missing_tex
 	let Some(bytes) = bytes else {
 		return Some(create_warning("textureMissing", vec![name.clone()], path_list.clone()));
 	};
-	if !is_readable_image(&bytes) {
+	let image_bytes = convert_model_texture_image(&bytes);
+	if !is_readable_image(&image_bytes) {
 		return Some(create_warning("textureUnreadable", vec![name.clone()], Vec::new()));
 	}
-	scene_data.video_by_id.insert(*texture_id, FbxVideo { content_bytes: Some(bytes), filename: name.clone() });
+	scene_data.video_by_id.insert(*texture_id, FbxVideo { content_bytes: Some(image_bytes), filename: name.clone() });
 	if let Some(texture) = scene_data.texture_by_id.get_mut(*texture_id) {
 		texture.video_id = Some(*texture_id);
 	}
@@ -236,13 +228,6 @@ fn join_model_path(directory: &str, path: &str) -> String {
 }
 
 //==============================================================================
-/// 두 엔진이 모두 푸는 그림인지.
-//==============================================================================
-fn is_readable_image(bytes: &[u8]) -> bool {
-	IMAGE_MAGIC_LIST.iter().any(|(offset, magic)| bytes.get(*offset..).is_some_and(|rest| rest.starts_with(magic)))
-}
-
-//==============================================================================
 /// 다 읽지 못한 것 하나. (부르는 쪽이 제 언어로 적게 코드와 이름을 따로 두고, 글에는 이름을 다섯까지만 적는다)
 //==============================================================================
 fn create_warning(code: &str, name_list: Vec<String>, path_list: Vec<String>) -> SceneModelWarning3D {
@@ -256,7 +241,7 @@ fn create_warning(code: &str, name_list: Vec<String>, path_list: Vec<String>) ->
 			format!("텍스처 {} 이(가) 없다. (찾은 자리: {})", name_text, path_list.join(", "))
 		}
 		"textureUnreadable" => {
-			format!("텍스처 {} 은(는) 읽지 못하는 꼴이다. (PNG, JPEG, WebP, GIF, BMP 를 읽는다)", name_text)
+			format!("텍스처 {} 은(는) 읽지 못하는 꼴이거나 너무 크다. (PNG, JPEG, WebP, GIF, BMP, TGA, PSD 를 읽는다)", name_text)
 		}
 		"leftHandedAxes" => {
 			String::from("왼손 좌표로 저장한 파일이다. 오른손 좌표로 읽어 좌우가 뒤집힌다")
@@ -473,6 +458,15 @@ pub(super) mod tests {
 	}
 
 	//==============================================================================
+	/// 같은 그림의 TGA. (24 비트, 아래 줄부터)
+	//==============================================================================
+	pub(crate) fn create_pattern_tga() -> Vec<u8> {
+		let mut bytes = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 8, 0, 24, 0];
+		bytes.extend((0..64).flat_map(|index| if index < 32 { [230, 20, 20] } else { [20, 20, 230] }));
+		bytes
+	}
+
+	//==============================================================================
 	/// 벡터의 외적.
 	//==============================================================================
 	fn cross(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
@@ -607,8 +601,9 @@ pub(super) mod tests {
 	fn format_is_read_from_the_head() {
 		assert_eq!(read_scene_model_format(b"glTF\x02\x00\x00\x00"), Ok(SceneModelFormat::Glb));
 		assert_eq!(read_scene_model_format(&create_test_fbx(TestFbxOptions::default())), Ok(SceneModelFormat::Fbx));
-		let ascii_error = read_scene_model_format(b"; FBX 7.4.0 project file\n; ----\nFBXHeaderExtension:  {\n}\n").expect_err("글로 저장한 FBX");
-		assert!(ascii_error.contains("이진(Binary) FBX"), "{}", ascii_error);
+		assert_eq!(read_scene_model_format(b"; FBX 7.4.0 project file\nFBXHeaderExtension:  {\n\tFBXVersion: 7400\n}\n"), Ok(SceneModelFormat::Fbx));
+		let old_error = read_scene_model_format(b"; FBX 6.1.0 project file\n; ----\nFBXHeaderExtension:  {\n\tFBXVersion: 6100\n}\n").expect_err("글로 저장한 옛 FBX");
+		assert!(old_error.contains("7.0 보다 옛"), "{}", old_error);
 		assert!(read_scene_model_format(b"{}").is_err() && read_scene_model_format(b"").is_err());
 	}
 

@@ -11,6 +11,7 @@
 //! - 색 그림은 sRGB 로 보고 선형으로 푼다. 파일 이름은 자료 파일이 든 폴더에서의 자리다.
 //==============================================================================
 use crate::glb::read_glb_mesh;
+use crate::math;
 use crate::surface::{Environment, Light, LightKind, Surface, SurfaceMaterial, SurfaceModel, TextureImage};
 use crate::unwrap::{unwrap_mesh, UnwrappedLayout};
 use crate::vector::Vector;
@@ -116,6 +117,15 @@ pub struct ProbeGrid {
 	pub blocked_threshold: f64,
 }
 
+impl ProbeGrid {
+	//==============================================================================
+	/// 프로브 수.
+	//==============================================================================
+	pub fn get_count(&self) -> usize {
+		self.counts[0] * self.counts[1] * self.counts[2]
+	}
+}
+
 //==============================================================================
 /// 구울 장면.
 //==============================================================================
@@ -159,16 +169,41 @@ fn read_pairs(value: &Value) -> Vec<[f32; 2]> {
 }
 
 //==============================================================================
+/// JPEG 의 색 프로필(APP2 의 ICC) 빼기. (JPEG 이 아니면 그대로)
+/// - 두 엔진의 3D 텍스처는 박힌 프로필로 바꾸지 않은 값을 쓴다. 엔진의 데스크탑 해독기는 프로필이 있으면 바꾸므로, 빼고 주어야 화면과 같은 색이 튕기고 웹에서 구운 것과도 같다.
+//==============================================================================
+fn remove_color_profile(bytes: Vec<u8>) -> Vec<u8> {
+	if !bytes.starts_with(&[0xFF, 0xD8]) {
+		return bytes;
+	}
+	let mut result = bytes[..2].to_vec();
+	let mut position = 2;
+	// 화소가 시작하는 SOS(0xDA) 앞까지의 칸들. (표식 둘, 길이 둘, 몸)
+	while position + 4 <= bytes.len() && bytes[position] == 0xFF && bytes[position + 1] != 0xDA {
+		let end = position + 2 + u16::from_be_bytes([bytes[position + 2], bytes[position + 3]]) as usize;
+		let Some(segment) = bytes.get(position..end) else {
+			break;
+		};
+		if segment[1] != 0xE2 || !segment[4..].starts_with(b"ICC_PROFILE\0") {
+			result.extend(segment);
+		}
+		position = end;
+	}
+	result.extend(&bytes[position..]);
+	result
+}
+
+//==============================================================================
 /// 색 그림 풀기. (sRGB 를 선형으로)
 //==============================================================================
 pub fn decode_color_image(bytes: Vec<u8>, name: &str) -> Result<Arc<TextureImage>, String> {
-	let (width, height, pixels) = decode_glb_image(&ToonGlbImage { name: String::from(name), mime_type: String::new(), data: bytes }).map_err(|error| format!("{} 을 풀지 못했다. ({})", name, error))?;
+	let (width, height, pixels) = decode_glb_image(&ToonGlbImage { name: String::from(name), mime_type: String::new(), data: remove_color_profile(bytes) }).map_err(|error| format!("{} 을 풀지 못했다. ({})", name, error))?;
 	let read_linear = |value: u8| {
 		let value = value as f32 / 255.0;
-		if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+		if value <= 0.04045 { value / 12.92 } else { math::pow((value + 0.055) / 1.055, 2.4) }
 	};
-	let linear_table: Vec<f32> = (0..=255).map(read_linear).collect();
-	Ok(Arc::new(TextureImage { width, height, pixels: pixels.chunks_exact(4).map(|pixel| Vector::new(linear_table[pixel[0] as usize], linear_table[pixel[1] as usize], linear_table[pixel[2] as usize])).collect() }))
+	let linear_table: [f32; 256] = std::array::from_fn(|value| read_linear(value as u8));
+	Ok(Arc::new(TextureImage { width, height, pixels: pixels.chunks_exact(4).map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect(), linear_table }))
 }
 
 //==============================================================================
@@ -183,11 +218,17 @@ impl BakeScene {
 	/// 자료 읽기. (folder 는 자료 파일이 든 폴더)
 	//==============================================================================
 	pub fn read(json_text: &str, folder: &Path) -> Result<BakeScene, String> {
+		BakeScene::read_with(json_text, &|file_name| std::fs::read(folder.join(file_name)).map_err(|error| format!("{} 을 읽지 못했다. ({})", file_name, error)))
+	}
+
+	//==============================================================================
+	/// 자료 읽기. (read_file 은 자료에 적힌 이름의 파일을 준다)
+	//==============================================================================
+	pub fn read_with(json_text: &str, read_file: &dyn Fn(&str) -> Result<Vec<u8>, String>) -> Result<BakeScene, String> {
 		let data: Value = serde_json::from_str(json_text).map_err(|error| format!("장면 자료가 JSON 이 아니다. ({})", error))?;
 		if data["kind"].as_str() != Some("lightBakeScene") || data["version"].as_f64() != Some(1.0) {
 			return Err(String::from("장면 자료의 꼴이 아니다. (kind \"lightBakeScene\", version 1)"));
 		}
-		let read_file = |file_name: &str| std::fs::read(folder.join(file_name)).map_err(|error| format!("{} 을 읽지 못했다. ({})", file_name, error));
 		let unit_scale = if data["isEnergyNormalized"].as_bool() == Some(true) { std::f32::consts::FRAC_1_PI } else { 1.0 };
 		let settings = BakeScene::read_settings(&data["settings"]);
 
@@ -281,7 +322,7 @@ impl BakeScene {
 		let exposure = value["exposure"].as_f64().unwrap_or(1.0);
 		if let Some(file_name) = value["file"].as_str() {
 			let image = HdrImage::decode(&read_file(file_name)?).map_err(|error| format!("{}: {}", file_name, error))?;
-			return Ok(Environment::Image { width: image.get_width(), height: image.get_height(), pixels: image.get_data().chunks_exact(4).map(|pixel| Vector::new(pixel[0], pixel[1], pixel[2]) * exposure as f32).collect(), rotation: [rotation.cos() as f32, rotation.sin() as f32] });
+			return Ok(Environment::Image { width: image.get_width(), height: image.get_height(), pixels: image.get_data().chunks_exact(4).map(|pixel| Vector::new(pixel[0], pixel[1], pixel[2]) * exposure as f32).collect(), rotation: [libm::cos(rotation) as f32, libm::sin(rotation) as f32] });
 		}
 		let numbers = read_numbers(&value["coefficients"]);
 		if numbers.len() == 27 {
@@ -289,7 +330,7 @@ impl BakeScene {
 			for (index, coefficient) in harmonics.get_coefficients_mut().iter_mut().enumerate() {
 				*coefficient = std::array::from_fn(|channel| numbers[index * 3 + channel] * exposure);
 			}
-			return Ok(Environment::Harmonics { harmonics: Box::new(harmonics), rotation: [rotation.cos(), rotation.sin()] });
+			return Ok(Environment::Harmonics { harmonics: Box::new(harmonics), rotation: [libm::cos(rotation), libm::sin(rotation)] });
 		}
 		Ok(Environment::Hemisphere { sky_color: Vector::from_array(read_triple(&value["skyColor"], [0.0; 3])) * unit_scale, ground_color: Vector::from_array(read_triple(&value["groundColor"], [0.0; 3])) * unit_scale })
 	}
@@ -316,8 +357,8 @@ impl BakeScene {
 			LightKind::Directional { direction: direction.unwrap_or(Vector::new(0.0, -1.0, 0.0)), angular_radius: read_number("angularRadius", 0.0) }
 		}
 		else {
-			let outer_cosine = read_number("outerConeAngle", std::f64::consts::FRAC_PI_4).cos();
-			let inner_cosine = read_number("innerConeAngle", 0.0).min(read_number("outerConeAngle", std::f64::consts::FRAC_PI_4)).cos();
+			let outer_cosine = math::cos(read_number("outerConeAngle", std::f64::consts::FRAC_PI_4));
+			let inner_cosine = math::cos(read_number("innerConeAngle", 0.0).min(read_number("outerConeAngle", std::f64::consts::FRAC_PI_4)));
 			let cone_scale = 1.0 / (inner_cosine - outer_cosine).max(0.001);
 			LightKind::Point { position: Vector::from_array(read_triple(&value["position"], [0.0; 3])), range: read_number("range", 0.0).max(0.0), decay: read_number("decay", 2.0).max(0.0), range_exponent: read_number("rangeExponent", 4.0).max(0.0001), wrap: read_number("wrap", 0.0).max(0.0), radius: read_number("radius", 0.0).max(0.0), spot: direction.map(|direction| (direction, [cone_scale, -outer_cosine * cone_scale])) }
 		};

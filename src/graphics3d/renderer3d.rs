@@ -35,7 +35,7 @@ use std::collections::HashSet;
 use crate::core::gluniform::GlUniformF64;
 use crate::core::shaderprogram::ShaderProgram;
 use crate::graphics3d::lightenvironment::{LightEnvironment, BAKED_FILL_BIT, BAKED_SUN_BIT, LIGHT_ENVIRONMENT_MAXIMUM_POINT_LIGHTS, ToonPointLight};
-use crate::graphics3d::pointlightlist::{CellPointLights, InstancePointLights, PointLightCells};
+use crate::graphics3d::pointlightlist::{CellPointLights, InstancePointLightCells, InstancePointLights, PointLightCells};
 use crate::graphics3d::materialbase::MaterialBase;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -1879,7 +1879,7 @@ impl Renderer3D {
 			}
 		};
 		let buffer = gl.create_device_buffer(&BufferDescriptor::new_filled("InstanceBuffer", BufferKind::Vertex, update, float_slice_to_bytes(data)))?;
-		Ok(ToonInstanceBuffer { layout: instance_layout.clone(), buffer, float_count: Cell::new(data.len()), vertex_array_list: RefCell::new(Vec::new()), id: NEXT_INSTANCE_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), generation: Cell::new(0), bounds: Cell::new(read_instance_bounds(instance_layout, data)), data: RefCell::new(if instance_layout.has_matrix() { Some(data.to_vec()) } else { None }), uniform_values: Vec::new(), point_light_cells: None, point_light_lists: RefCell::new(Vec::new()) })
+		Ok(ToonInstanceBuffer { layout: instance_layout.clone(), buffer, float_count: Cell::new(data.len()), vertex_array_list: RefCell::new(Vec::new()), id: NEXT_INSTANCE_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), generation: Cell::new(0), bounds: Cell::new(read_instance_bounds(instance_layout, data)), data: RefCell::new(if instance_layout.has_matrix() { Some(data.to_vec()) } else { None }), uniform_values: Vec::new(), point_light_cells: None, instance_point_light_cells: RefCell::new(None), point_light_lists: RefCell::new(Vec::new()) })
 	}
 
 	//==============================================================================
@@ -1960,6 +1960,63 @@ impl Renderer3D {
 		instance_buffer.generation.set(instance_buffer.generation.get() + 1);
 		#[cfg(test)]
 		crate::graphics3d::toon::toonrenderer::count_instance_upload();
+		Ok(())
+	}
+
+	//==============================================================================
+	/// 인스턴스 버퍼가 점광과 스포트라이트를 구역마다 고르게 하기. (넓게 퍼진 버퍼 하나를 등불이 많은 장면에서 그릴 때)
+	/// - 처음에는 버퍼 전체를 물체 하나로 보고 빛을 고른다. (set_point_light_limit 의 수까지, 기본 8) 넓은 버퍼에서는 나머지 등불이 비추지 못한다.
+	///   구역의 크기를 정하면 자리가 같은 구역에 드는 인스턴스끼리 그 수만큼 따로 고른다. 그리기 횟수는 그대로다.
+	/// - 장면의 점광이 8 개보다 많을 때만 돈다. 버퍼를 고치거나 빛이 옮겨지면 다시 고르고, 그대로면 아무것도 하지 않는다.
+	/// - 구역이 작을수록 빛을 더 정확히 고르고 고르는 데 시간이 더 든다. 등불이 닿는 거리(range) 안팎이 알맞다.
+	///
+	/// # 인자
+	/// - `instance_buffer`: create_instance_buffer 의 결과. (꼴에 instanceMatrix 가 있고, 사용자 어트리뷰트와 instanceLineId 를 더해 둘까지)
+	/// - `cell_size`: 구역 한 변의 길이. (월드 단위, 0 이면 다시 버퍼 전체로 고른다)
+	///
+	/// # 돌려줌
+	/// 정했으면 Ok. 크기나 꼴이 맞지 않으면 Err(까닭 글).
+	///
+	/// # 예제
+	/// 등불 스무 개가 늘어선 길의 돌을 한 번에 그리기
+	/// ```rust,no_run
+	/// use vanilla::{create_box_geometry, Matrix4, MeshBuilder, ToonBufferUsage, ToonDrawOptions, ToonPartOptions, ToonPointLight, ToonRenderer, Vector3};
+	///
+	/// fn draw_stone_road(gl: &vanilla::GlContext) -> Result<(), String> {
+	/// 	let mut renderer = ToonRenderer::new(gl)?;
+	/// 	let mut builder = MeshBuilder::new();
+	/// 	builder.add_part(&create_box_geometry(0.9, 0.2, 0.9), &Matrix4::create_identity(), "#909098", ToonPartOptions::default());
+	/// 	let stone_mesh = renderer.create_mesh(gl, &builder.read_arrays()).ok_or("mesh failed")?;
+	/// 	let instance_layout = renderer.create_instance_layout(&[("instanceMatrix", 16)])?;
+	/// 	let data: Vec<f32> = (0..100).flat_map(|index| *Matrix4::create_translation(f64::from(index) - 50.0, 0.0, 0.0).get_elements()).collect();
+	/// 	let instance_buffer = renderer.create_instance_buffer(gl, &instance_layout, &data, ToonBufferUsage::Static)?;
+	/// 	renderer.set_instance_buffer_point_light_cell_size(&instance_buffer, 4.0)?;
+	/// 	let lamp_list: Vec<ToonPointLight> = (0..20).map(|index| ToonPointLight { position: [f64::from(index) * 5.0 - 47.5, 2.0, 0.0], color: [1.0, 0.8, 0.5], intensity: 2.0, range: 4.0, ..ToonPointLight::default() }).collect();
+	/// 	renderer.set_point_lights(&lamp_list);
+	/// 	let view_matrix = Matrix4::create_look_at(Vector3::create(0.0, 40.0, 40.0), Vector3::create(0.0, 0.0, 0.0), Vector3::create(0.0, 1.0, 0.0));
+	/// 	renderer.begin_frame_with_matrices(gl, &view_matrix, &Matrix4::create_perspective(1.2, 2.0, 0.1, 200.0));
+	/// 	renderer.draw_mesh_instance_buffer(gl, &stone_mesh, &instance_buffer, 100, ToonDrawOptions::default());
+	/// 	renderer.end_frame(gl);
+	/// 	assert_eq!(renderer.get_frame_statistics().drawn_object_count, 100);
+	/// 	Ok(())
+	/// }
+	/// ```
+	//==============================================================================
+	pub fn set_instance_buffer_point_light_cell_size(&self, instance_buffer: &ToonInstanceBuffer, cell_size: f64) -> Result<(), String> {
+		if !cell_size.is_finite() || cell_size < 0.0 {
+			return Err(format!("점광을 고를 구역의 크기는 0 이상의 수다: {}", cell_size));
+		}
+		if cell_size > 0.0 && !instance_buffer.layout.has_matrix() {
+			return Err(String::from("점광을 구역마다 고르려면 인스턴스 꼴에 instanceMatrix 가 있어야 한다."));
+		}
+		if cell_size > 0.0 && instance_buffer.layout.get_point_light_location().is_none() {
+			return Err(String::from("점광을 구역마다 고르려면 사용자 인스턴스 어트리뷰트와 instanceLineId 를 더해 둘까지다."));
+		}
+		let mut cells = instance_buffer.instance_point_light_cells.borrow_mut();
+		if cells.as_ref().is_some_and(|cells| cells.get_cell_size() == cell_size) {
+			return Ok(());
+		}
+		*cells = (cell_size > 0.0).then(|| InstancePointLightCells::new(cell_size));
 		Ok(())
 	}
 
@@ -2929,15 +2986,17 @@ impl InstanceLayout3D {
 	}
 
 	//==============================================================================
-	/// 인스턴스마다의 점광 번호 어트리뷰트 자리 반환. (엔진의 뿌리기만 쓴다, 버퍼의 point_light_cells 로 고른 번호를 이 자리에 붙인다)
-	/// - 사용자 어트리뷰트의 마지막 자리다. (선 번호도, 셋째 사용자 어트리뷰트도 없을 때만 비어 있다)
+	/// 인스턴스마다의 점광 번호 어트리뷰트 자리 반환. (버퍼의 칸이나 구역으로 고른 번호를 이 자리에 붙인다)
+	/// - 사용자 어트리뷰트 자리 가운데 비어 있는 마지막 자리다. (사용자 어트리뷰트와 선 번호를 더해 셋이면 빈 자리가 없다)
 	///
 	/// # 돌려줌
 	/// 자리. 받지 않는 꼴이면 None. (버퍼 전체가 같은 번호를 유니폼으로 받는다)
 	//==============================================================================
 	pub(crate) fn get_point_light_location(&self) -> Option<u32> {
-		let is_used = self.attribute_list.iter().any(|attribute| attribute.location == Some(TOON_INSTANCE_LINE_ID_LOCATION));
-		(!self.matrix_chunk.is_empty() && !is_used).then_some(TOON_INSTANCE_LINE_ID_LOCATION)
+		if self.matrix_chunk.is_empty() && !self.has_matrix() {
+			return None;
+		}
+		(TOON_FIRST_INSTANCE_ATTRIBUTE_LOCATION..=TOON_INSTANCE_LINE_ID_LOCATION).rev().find(|location| !self.attribute_list.iter().any(|attribute| attribute.location == Some(*location)))
 	}
 
 	//==============================================================================
@@ -3339,6 +3398,8 @@ pub struct ToonInstanceBuffer {
 	pub(crate) uniform_values: Vec<f32>,
 	/// 점광을 고를 칸들. (엔진의 뿌리기만 적는다, None 이면 버퍼 전체를 물체 하나로 보고 고른다)
 	pub(crate) point_light_cells: Option<PointLightCells>,
+	/// 점광을 고를 구역들. (set_instance_buffer_point_light_cell_size 를 부른 버퍼만)
+	pub(crate) instance_point_light_cells: RefCell<Option<InstancePointLightCells>>,
 	/// 칸마다 고른 점광 번호의 버퍼들. (CellPointLights::apply 가 짓는다)
 	pub(crate) point_light_lists: RefCell<Vec<CellPointLights>>,
 }
@@ -3371,6 +3432,13 @@ pub struct ToonInstanceBounds {
 }
 
 //==============================================================================
+/// 인스턴스 꼴에서 모형 행렬이 시작하는 자리. (원본 readInstanceMatrixOffset, 행렬이 없으면 0)
+//==============================================================================
+pub(crate) fn read_instance_matrix_offset(instance_layout: &InstanceLayout3D) -> usize {
+	instance_layout.get_attributes().iter().find(|attribute| attribute.name == TOON_INSTANCE_MATRIX_NAME).map_or(0, |attribute| attribute.offset)
+}
+
+//==============================================================================
 /// 인스턴스 버퍼 전체의 경계 셈. (원본 readInstanceBounds)
 ///
 /// # 인자
@@ -3389,7 +3457,7 @@ fn read_instance_bounds(instance_layout: &InstanceLayout3D, data: &[f32]) -> Opt
 	if instance_count == 0 {
 		return None;
 	}
-	let matrix_offset = instance_layout.get_attributes().iter().find(|attribute| attribute.name == TOON_INSTANCE_MATRIX_NAME).map(|attribute| attribute.offset).unwrap_or(0);
+	let matrix_offset = read_instance_matrix_offset(instance_layout);
 	let mut minimum = [f64::INFINITY; 3];
 	let mut maximum = [f64::NEG_INFINITY; 3];
 	let mut scale = 0.0f64;

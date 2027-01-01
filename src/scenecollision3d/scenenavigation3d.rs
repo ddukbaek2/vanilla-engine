@@ -46,6 +46,7 @@ fn write_place_hash(hash: &mut SceneHash3D, position: Vector3, rotation: Quatern
 /// - 물리와 같은 충돌 모양으로 원본을 채운다. 센서와, navigation.isIgnored 를 켠 물체는 뺀다.
 /// - 굽는 설정과 구역의 비용은 씬 파일의 navigation 에 적는다. 물체의 navigation.area 는 그 윗면의 구역 값이고, navigationVolume 은 안에 든 면의 구역을 바꾸는 상자다. (0 이면 막는다)
 /// - 게임은 구워 둔 파일을 load_baked 로 읽어 굽지 않고 시작한다. 구운 뒤에 맵이 바뀌었는지는 is_stale 이 안다. (구울 때의 지문이 씬 파일에 적혀 있다)
+/// - 나눠 읽는 씬(물체의 streaming)은 읽어 둔 구역만 보인다. 굽거나 is_stale 을 부르기 앞에 Scene3D::set_streaming_enabled(false) 와 wait_until_streamed 로 모두 읽는다. 구운 파일로 길을 찾는 것은 구역을 내려놓아도 그대로 된다.
 /// - 게임 중에 맵이 바뀌면 synchronize 를 부르고 get_source 의 take_changed_bounds 를 NavigationMeshBuilder3D 에 주어 바뀐 타일만 다시 굽는다.
 ///
 /// # 예제

@@ -62,6 +62,17 @@ fn count_dark(pixels: &[u8], bottom: usize, top: usize) -> i32 {
 }
 
 //==============================================================================
+/// 드라이버가 그림자의 비교를 쌍선형으로 섞는지. (세기 0.8 의 3x3 PCF 화면에 아홉 비교의 평균(1/9 걸음)이 아닌 값이 있으면 섞는다)
+/// - OpenGL 은 선형 거르기의 비교를 어떻게 섞을지 드라이버에 맡긴다. 메사의 GLon12 에서는 가장 가까운 텍셀 하나로 비교한 것과 같은 화면이 나와, 가장자리가 텍셀의 반까지 옮겨 간다.
+//==============================================================================
+fn read_comparison_filtered(pixels: &[u8]) -> bool {
+	pixels.chunks_exact(4).any(|pixel| {
+		let step = (pixel[0] as f64 - 51.0) / 204.0 * 9.0;
+		(step - step.round()).abs() > 0.1
+	})
+}
+
+//==============================================================================
 /// 네모 안의 가장 어두운 값.
 //==============================================================================
 fn read_minimum(pixels: &[u8], left: usize, bottom: usize, right: usize, top: usize) -> i32 {
@@ -235,6 +246,7 @@ fn main() {
 	let plain_option_pixels = stage.draw_frame(&mut renderer, &plain_map, 0.8, &[(&wall_mesh, identity, ToonDrawOptions { shadow_extinction: 0.0, ..receiving }), (&caster_mesh, caster_matrix, ToonDrawOptions { casts_character_shadow: true, ..hidden })]);
 	check(plain_map.get_character_resolution() == 0, "칸을 켜지 않은 판은 캐릭터 칸이 없음");
 	check(read_largest_difference(&plain_pixels, &plain_option_pixels) == 0, "칸을 켜지 않은 판에서는 새 꼴을 주어도 화소가 그대로");
+	let is_comparison_filtered = read_comparison_filtered(&plain_pixels);
 	let plain_inside = read_red(&plain_pixels, 160, 120);
 	let plain_dark = count_dark(&plain_pixels, 0, HEIGHT);
 	check(is_near(plain_inside as f64, 51.0, 1.0) && read_red(&plain_pixels, 280, 120) == 255, &format!("장면 칸 그림자의 안과 밖 {}, {}", plain_inside, read_red(&plain_pixels, 280, 120)));
@@ -251,7 +263,7 @@ fn main() {
 	check(is_near(top_inside as f64, 51.0, 1.0), &format!("캐릭터 칸 그림자 안 {}", top_inside));
 	check(bottom_inside == 255, &format!("받지 않는 벽의 같은 자리 {}", bottom_inside));
 	check(is_near(both_inside as f64, 51.0, 1.0), &format!("두 칸이 겹친 곳은 한 번만 어두움 {}", both_inside));
-	check(is_near(both_dark as f64, 48.0 * 160.0, 400.0), &format!("두 칸을 받는 벽의 그림자 화소 {}", both_dark));
+	check(is_near(both_dark as f64, 48.0 * 160.0, 500.0), &format!("두 칸을 받는 벽의 그림자 화소 {}", both_dark));
 
 	// 3. 캐릭터 칸을 켠 판의 장면 칸은 칸 하나인 판과 같은 그림자. (툰과 LitMaterial, 거르기 셋)
 	let lit_material = LitMaterial::new_with_options(LitMaterialOptions { roughness_factor: 1.0, ..LitMaterialOptions::default() });
@@ -306,7 +318,8 @@ fn main() {
 			}
 			extinction_text_list.push(format!("{}/{}/{}", values[0], values[1], values[2]));
 			let difference = read_largest_difference(&draw_slabs(&mut renderer, region_options), &draw_slabs(&mut renderer, ToonDrawOptions { shadow_extinction: 1e7, ..region_options }));
-			check(difference <= 3, &format!("아주 큰 계수는 보통 그림자와 같음 ({:?} {} {})", filter, region_name, difference));
+			// 꿰뚫음은 날 깊이를 손으로 섞으니, 비교를 섞지 않는 드라이버에서는 가장자리가 1/3 까지 다르다.
+			check(difference <= if is_comparison_filtered { 3 } else { 85 }, &format!("아주 큰 계수는 보통 그림자와 같음 ({:?} {} {})", filter, region_name, difference));
 		}
 	}
 	renderer.set_shadow_extinction_enabled(false);

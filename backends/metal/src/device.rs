@@ -6,7 +6,7 @@
 use crate::commands::CommandStream;
 use crate::copy::{create_texture_attachment, ScreenResolves};
 use crate::format::{find_pixel_format, read_support};
-use crate::memory::{BufferArena, BufferChunk, BufferSlice, MetalDeviceObject};
+use crate::memory::{BufferArena, BufferChunk, BufferSlice, MetalDeviceObject, VersionedBufferArena};
 use crate::pass::{PassState, CHANGED_BLOCK, CHANGED_PIPELINE, CHANGED_TEXTURE, CHANGED_VERTEX_INPUT};
 use crate::pipeline::PipelineCache;
 use crate::program::{open_own_library, BuildSlot, MetalLibrary, MetalShaders, ProgramRecord, ShaderBuilder};
@@ -123,7 +123,7 @@ pub(crate) struct DeviceState {
 	/// 한 번 쓰고 버리는 자리. (유니폼, 고정 정점 속성, 올릴 바이트)
 	pub(crate) transient: BufferArena,
 	/// 고칠 때마다 새로 받는 버퍼의 자리.
-	versioned: BufferArena,
+	versioned: VersionedBufferArena,
 	pub(crate) staged_byte_count: usize,
 	samplers: SamplerCache,
 	pub(crate) pipelines: PipelineCache,
@@ -496,7 +496,7 @@ impl MetalDevice {
 			let state = DeviceState {
 				commands: CommandStream::new(&metal_device)?,
 				transient: BufferArena::new(metal_device.clone(), "vanilla-engine 고리 버퍼", alignment),
-				versioned: BufferArena::new(metal_device.clone(), "vanilla-engine 고치는 버퍼", alignment),
+				versioned: VersionedBufferArena::new(metal_device.clone(), "vanilla-engine 고치는 버퍼", alignment),
 				staged_byte_count: 0,
 				samplers: SamplerCache::new(metal_device.clone()),
 				pipelines: PipelineCache::new(metal_device.clone(), shader_builder.clone()),
@@ -1150,7 +1150,11 @@ impl GraphicsDevice for MetalDevice {
 		state.commands.close_screen_tail(true);
 		let is_presented = std::mem::take(&mut state.is_screen_changed) && autoreleasepool(|_| state.present_screen());
 		state.screen_resolves.end_frame();
+		let first_serial = state.commands.get_serial();
 		let serial = state.submit_commands();
+		if state.commands.get_serial() == first_serial {
+			state.commands.finish_empty_frame();
+		}
 		state.frame_serial_list.push_back(serial);
 		let (serial, completed_serial) = (state.commands.get_serial(), state.commands.get_completed_serial());
 		// 쉬는 프로그램이 앞 프레임에 올린 자리를 쥐고 있으면 그 덩어리를 다시 쓰지 못한다.

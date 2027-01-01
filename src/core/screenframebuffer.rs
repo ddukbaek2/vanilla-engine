@@ -710,4 +710,32 @@ mod tests {
 		assert_eq!(graphic.get_screen_sample_count(), 0);
 		assert_eq!(graphic.get_screen_msaa_resolve_path(), ScreenMsaaResolvePath::None);
 	}
+
+	//==============================================================================
+	/// 화면을 넘기기 앞에 창의 기본 프레임 버퍼가 묶이는지. (맥의 OpenGL 은 다른 판이 묶인 채로 넘기면 창에 아무것도 내지 않는다, 다음 프레임은 다시 화면 판에 그린다)
+	//==============================================================================
+	#[test]
+	fn canvas_is_bound_before_screen_swap() {
+		let Some(mut graphic) = create_engine_path_graphic() else {
+			return;
+		};
+		graphic.set_screen_sample_count(4);
+		for _ in 0..2 {
+			graphic.begin_screen_frame(16, 16);
+			graphic.apply_settings(16, 16);
+			let screen_framebuffer = crate::core::glstatecache::read_screen_framebuffer(graphic.get_gl());
+			assert!(screen_framebuffer.is_some());
+			unsafe {
+				assert_eq!(graphic.get_gl().read_opengl("raw").get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING), screen_framebuffer);
+			}
+			graphic.end_frame();
+			graphic.end_screen_frame();
+			graphic.end_device_frame();
+			unsafe {
+				let raw = graphic.get_gl().read_opengl("raw");
+				assert_eq!(raw.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING), None);
+				assert_eq!(raw.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING), None);
+			}
+		}
+	}
 }

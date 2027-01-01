@@ -533,6 +533,81 @@ impl StaticBufferArena {
 	}
 }
 
+/// 고칠 때마다 새로 받는 자리의 모음.
+/// - CPU 가 바로 쓰는 덩어리의 구간을 빌려주고, 버린 구간은 GPU 가 다 쓴 뒤에 다시 쓴다. 고리 버퍼처럼 덩어리가 통째로 비기를 기다리면, 고치기를 멈춘 작은 버퍼 하나가 덩어리를 붙든다.
+/// - 큰 것은 덩어리 하나를 통째로 쓴다. (BufferArena)
+pub(crate) struct VersionedBufferArena {
+	device: ID3D12Device,
+	graveyard: Rc<Graveyard>,
+	label: &'static str,
+	chunk_list: Vec<Rc<BufferChunk>>,
+	/// 마지막으로 자른 덩어리. (찬 덩어리를 자리마다 다시 훑지 않게 여기서부터 찾는다, 프레임마다 처음으로 돌아가 뒤의 덩어리가 쉬게 한다)
+	current_index: usize,
+	large_arena: BufferArena,
+}
+
+impl VersionedBufferArena {
+	//==============================================================================
+	/// 빈 모음.
+	//==============================================================================
+	pub(crate) fn new(device: ID3D12Device, graveyard: Rc<Graveyard>, label: &'static str) -> VersionedBufferArena {
+		VersionedBufferArena { large_arena: BufferArena::new(device.clone(), graveyard.clone(), label), device, graveyard, label, chunk_list: Vec::new(), current_index: 0 }
+	}
+
+	//==============================================================================
+	/// 자리 받기. (내용은 정해지지 않는다, 시작은 256 의 배수다)
+	///
+	/// # 인자
+	/// - `byte_count`: 바이트.
+	/// - `serials`: 지금 모으는 명령의 차례와 GPU 가 끝낸 차례.
+	///
+	/// # 돌려줌
+	/// 자리. 메모리가 모자라면 까닭.
+	//==============================================================================
+	pub(crate) fn allocate(&mut self, byte_count: usize, serials: [u64; 2]) -> Result<BufferSlice, String> {
+		if byte_count > MAXIMUM_SLICE_BYTE_COUNT {
+			return self.large_arena.allocate(byte_count, BUFFER_ALIGNMENT, serials);
+		}
+		let byte_count = byte_count.max(1).next_multiple_of(BUFFER_ALIGNMENT);
+		let (first_index, chunk_count) = (self.current_index, self.chunk_list.len());
+		let found = (0..chunk_count).map(|step| (first_index + step) % chunk_count).find_map(|chunk_index| Some((chunk_index, StaticBufferArena::cut(&self.chunk_list[chunk_index], byte_count)?)));
+		let slice = match found {
+			Some((chunk_index, slice)) => {
+				self.current_index = chunk_index;
+				slice
+			}
+			None => {
+				let chunk = BufferChunk::new(&self.device, &self.graveyard, self.label, CHUNK_BYTE_COUNT, D3D12_HEAP_TYPE_UPLOAD)?;
+				*chunk.free_ranges.borrow_mut() = Some(FreeRanges::new(CHUNK_BYTE_COUNT as u64));
+				self.chunk_list.push(chunk.clone());
+				self.current_index = chunk_count;
+				StaticBufferArena::cut(&chunk, byte_count).ok_or_else(|| String::from("DirectX 12 장치: 새 버퍼에서 자리를 받지 못했습니다."))?
+			}
+		};
+		slice.mark_used(serials[0]);
+		Ok(slice)
+	}
+
+	//==============================================================================
+	/// 덩어리의 수.
+	//==============================================================================
+	pub(crate) fn count_chunks(&self) -> usize {
+		self.chunk_list.len() + self.large_arena.count_chunks()
+	}
+
+	//==============================================================================
+	/// 오래 쉰 덩어리 놓기. (프레임마다 부른다)
+	//==============================================================================
+	pub(crate) fn trim(&mut self, serials: [u64; 2]) {
+		self.current_index = 0;
+		self.large_arena.trim(serials);
+		self.chunk_list.retain(|chunk| {
+			let is_empty = chunk.free_ranges.borrow().as_ref().is_some_and(FreeRanges::is_empty) && Rc::strong_count(chunk) == 1;
+			!is_empty || chunk.last_use_serial.get() + IDLE_SERIAL_COUNT > serials[0]
+		});
+	}
+}
+
 /// 텍스처를 나눠 담는 힙 하나.
 struct HeapBlock {
 	heap: ID3D12Heap,

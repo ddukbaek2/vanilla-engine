@@ -63,7 +63,7 @@ const BLOOM_MAXIMUM_ITERATION_COUNT_LIMIT: i32 = 16;
 const TOON_FEATURE_MASK_MAXIMUM: u64 = (1u64 << 53) - 1;
 
 /// 품질 항목 수.
-const QUALITY_ITEM_COUNT: usize = 46;
+const QUALITY_ITEM_COUNT: usize = 47;
 
 //==============================================================================
 /// 품질 단계. (두 엔진 같은 이름, 원본 QualityLevel)
@@ -257,6 +257,8 @@ pub enum QualityItem {
 	ShadowPenetration,
 	/// 전역 LOD 배율. (수, 0.1 ~ 8, Engine::set_lod_bias 와 같은 뜻, 유니티 QualitySettings.lodBias)
 	LodBias,
+	/// 전역 뿌리기 밀도 배율. (수, 0 ~ 1, Engine::set_foliage_density_scale 과 같은 뜻, 밀도 배율을 받는 종류만 솎는다)
+	FoliageDensityScale,
 	/// UI 뒤 흐림을 그릴지. (참, 거짓, Graphic::set_backdrop_blur_enabled 와 같은 뜻)
 	BackdropBlurEnabled,
 	/// UI 뒤 흐림 해상도 배율. (수, 1 / 16 ~ 1, Graphic::set_backdrop_blur_resolution_scale 과 같은 뜻)
@@ -310,6 +312,7 @@ impl QualityItem {
 		QualityItem::FrontHairShadowPath,
 		QualityItem::ShadowPenetration,
 		QualityItem::LodBias,
+		QualityItem::FoliageDensityScale,
 		QualityItem::BackdropBlurEnabled,
 		QualityItem::BackdropBlurResolutionScale,
 	];
@@ -453,6 +456,9 @@ impl QualityItem {
 			}
 			QualityItem::LodBias => {
 				"lodBias"
+			}
+			QualityItem::FoliageDensityScale => {
+				"foliageDensityScale"
 			}
 			QualityItem::BackdropBlurEnabled => {
 				"backdropBlurEnabled"
@@ -605,6 +611,9 @@ impl QualityItem {
 			}
 			"lodBias" => {
 				Some(QualityItem::LodBias)
+			}
+			"foliageDensityScale" => {
+				Some(QualityItem::FoliageDensityScale)
 			}
 			"backdropBlurEnabled" => {
 				Some(QualityItem::BackdropBlurEnabled)
@@ -887,6 +896,8 @@ pub enum QualityValue {
 	ShadowPenetration(bool),
 	/// 전역 LOD 배율. (수, 0.1 ~ 8, Engine::set_lod_bias 와 같은 뜻, 유니티 QualitySettings.lodBias)
 	LodBias(f64),
+	/// 전역 뿌리기 밀도 배율. (수, 0 ~ 1, Engine::set_foliage_density_scale 과 같은 뜻, 밀도 배율을 받는 종류만 솎는다)
+	FoliageDensityScale(f64),
 	/// UI 뒤 흐림을 그릴지. (참, 거짓, Graphic::set_backdrop_blur_enabled 와 같은 뜻)
 	BackdropBlurEnabled(bool),
 	/// UI 뒤 흐림 해상도 배율. (수, 1 / 16 ~ 1, Graphic::set_backdrop_blur_resolution_scale 과 같은 뜻)
@@ -1042,6 +1053,9 @@ impl QualityValue {
 			QualityValue::LodBias(_) => {
 				QualityItem::LodBias
 			}
+			QualityValue::FoliageDensityScale(_) => {
+				QualityItem::FoliageDensityScale
+			}
 			QualityValue::BackdropBlurEnabled(_) => {
 				QualityItem::BackdropBlurEnabled
 			}
@@ -1156,6 +1170,8 @@ pub struct QualityValues {
 	pub shadow_penetration: bool,
 	/// 전역 LOD 배율. (수, 0.1 ~ 8, Engine::set_lod_bias 와 같은 뜻, 유니티 QualitySettings.lodBias)
 	pub lod_bias: f64,
+	/// 전역 뿌리기 밀도 배율. (수, 0 ~ 1, Engine::set_foliage_density_scale 과 같은 뜻, 밀도 배율을 받는 종류만 솎는다)
+	pub foliage_density_scale: f64,
 	/// UI 뒤 흐림을 그릴지. (참, 거짓, Graphic::set_backdrop_blur_enabled 와 같은 뜻)
 	pub backdrop_blur_enabled: bool,
 	/// UI 뒤 흐림 해상도 배율. (수, 1 / 16 ~ 1, Graphic::set_backdrop_blur_resolution_scale 과 같은 뜻)
@@ -1239,6 +1255,7 @@ impl QualityValues {
 				front_hair_shadow_path: FrontHairShadowPath::Mesh,
 				shadow_penetration: false,
 				lod_bias: 0.4,
+				foliage_density_scale: 0.5,
 				backdrop_blur_enabled: false,
 				backdrop_blur_resolution_scale: 0.25,
 				}
@@ -1289,6 +1306,7 @@ impl QualityValues {
 				front_hair_shadow_path: FrontHairShadowPath::Mesh,
 				shadow_penetration: true,
 				lod_bias: 1.0,
+				foliage_density_scale: 1.0,
 				backdrop_blur_enabled: true,
 				backdrop_blur_resolution_scale: 1.0,
 				}
@@ -1339,6 +1357,7 @@ impl QualityValues {
 				front_hair_shadow_path: FrontHairShadowPath::ScreenSpace,
 				shadow_penetration: true,
 				lod_bias: 1.0,
+				foliage_density_scale: 1.0,
 				backdrop_blur_enabled: true,
 				backdrop_blur_resolution_scale: 1.0,
 				}
@@ -1389,6 +1408,7 @@ impl QualityValues {
 				front_hair_shadow_path: FrontHairShadowPath::ScreenSpace,
 				shadow_penetration: true,
 				lod_bias: 2.0,
+				foliage_density_scale: 1.0,
 				backdrop_blur_enabled: true,
 				backdrop_blur_resolution_scale: 1.0,
 				}
@@ -1539,6 +1559,9 @@ impl QualityValues {
 			QualityItem::LodBias => {
 				QualityValue::LodBias(self.lod_bias)
 			}
+			QualityItem::FoliageDensityScale => {
+				QualityValue::FoliageDensityScale(self.foliage_density_scale)
+			}
 			QualityItem::BackdropBlurEnabled => {
 				QualityValue::BackdropBlurEnabled(self.backdrop_blur_enabled)
 			}
@@ -1687,6 +1710,9 @@ impl QualityValues {
 			}
 			QualityValue::LodBias(value) => {
 				self.lod_bias = value;
+			}
+			QualityValue::FoliageDensityScale(value) => {
+				self.foliage_density_scale = value;
 			}
 			QualityValue::BackdropBlurEnabled(value) => {
 				self.backdrop_blur_enabled = value;
@@ -2634,6 +2660,12 @@ fn read_quality_value(value: QualityValue) -> Option<QualityValue> {
 			}
 			Some(QualityValue::LodBias(value.clamp(0.1, 8.0)))
 		}
+		QualityValue::FoliageDensityScale(value) => {
+			if !value.is_finite() {
+				return None;
+			}
+			Some(QualityValue::FoliageDensityScale(value.clamp(0.0, 1.0)))
+		}
 		QualityValue::BackdropBlurEnabled(value) => {
 			Some(QualityValue::BackdropBlurEnabled(value))
 		}
@@ -2839,6 +2871,9 @@ fn read_json_item_value(item: QualityItem, json_value: &serde_json::Value) -> Op
 		QualityItem::LodBias => {
 			read_quality_value(QualityValue::LodBias(json_value.as_f64()?))
 		}
+		QualityItem::FoliageDensityScale => {
+			read_quality_value(QualityValue::FoliageDensityScale(json_value.as_f64()?))
+		}
 		QualityItem::BackdropBlurEnabled => {
 			Some(QualityValue::BackdropBlurEnabled(json_value.as_bool()?))
 		}
@@ -3014,6 +3049,9 @@ fn write_json_value(value: QualityValue) -> serde_json::Value {
 		QualityValue::LodBias(value) => {
 			write_json_number(value)
 		}
+		QualityValue::FoliageDensityScale(value) => {
+			write_json_number(value)
+		}
 		QualityValue::BackdropBlurEnabled(value) => {
 			serde_json::Value::from(value)
 		}
@@ -3057,11 +3095,27 @@ mod tests {
 	}
 
 	//==============================================================================
+	/// 뿌리기 밀도 배율 항목의 단계 값, 이름, 범위 자르기. (원본 시험과 같은 값)
+	//==============================================================================
+	#[test]
+	fn foliage_density_scale_item() {
+		assert_eq!(QualityItem::FoliageDensityScale.as_str(), "foliageDensityScale");
+		let mut quality_settings = QualitySettings::new(QualityLevel::Medium, &[]);
+		for (level, foliage_density_scale) in [(QualityLevel::Low, 0.5), (QualityLevel::Medium, 1.0), (QualityLevel::High, 1.0), (QualityLevel::Ultra, 1.0)] {
+			assert_eq!(QualityValues::from_level(level).foliage_density_scale, foliage_density_scale);
+		}
+		for (value, foliage_density_scale) in [(0.25, 0.25), (3.0, 1.0), (-1.0, 0.0), (f64::NAN, 0.0)] {
+			quality_settings.set_value(QualityValue::FoliageDensityScale(value));
+			assert_eq!(quality_settings.read_values().foliage_density_scale, foliage_density_scale);
+		}
+	}
+
+	//==============================================================================
 	/// LOD 배율과 UI 뒤 흐림 항목의 단계 값, 이름, 범위 자르기. (원본 시험과 같은 값)
 	//==============================================================================
 	#[test]
 	fn lod_bias_and_backdrop_blur_items() {
-		assert_eq!(QualityItem::ALL.len(), 46);
+		assert_eq!(QualityItem::ALL.len(), 47);
 		assert_eq!(QualityItem::LodBias.as_str(), "lodBias");
 		assert_eq!(QualityItem::BackdropBlurEnabled.as_str(), "backdropBlurEnabled");
 		assert_eq!(QualityItem::BackdropBlurResolutionScale.as_str(), "backdropBlurResolutionScale");

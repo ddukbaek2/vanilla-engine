@@ -196,17 +196,18 @@ fn packed_indices_survive_floats() {
 #[test]
 fn listed_sources_match_the_original() {
 	let instance_layout = ToonInstanceLayout::new(&[("instanceMatrix", 16)]).expect("인스턴스 꼴");
+	let full_layout = ToonInstanceLayout::new(&[("instanceMatrix", 16), ("instanceLineId", 1), ("instanceExtra", 1), ("instanceOther", 1)]).expect("번호 자리가 없는 꼴");
 	const VERTEX_HASH: &str = "86302b504d176f4c";
-	const LAYOUT_VERTEX_HASH: &str = "b2e85480abf71081";
+	const LAYOUT_VERTEX_HASH: &str = "e0549e9d0ef5f1b7";
 	for (shader_name, vertex_hash, layout_vertex_hash, fragment_hash, shadowed_fragment_hash) in [
 		("vanilla/litMesh", VERTEX_HASH, LAYOUT_VERTEX_HASH, "b3ac20fe65be252b", "3b65f8bf85db88c4"),
-		("vanilla/legacyLit", "0c93c6561c2d183c", "911d7045ea2e9f94", "80a9c61184558c00", "8b202c5f9ecad6f6"),
+		("vanilla/legacyLit", "0c93c6561c2d183c", "e2e826c67b463ddc", "80a9c61184558c00", "8b202c5f9ecad6f6"),
 		("vanilla/skinMesh", VERTEX_HASH, LAYOUT_VERTEX_HASH, "0fb22f8dcf186efc", "2707ab4a92c064b9"),
 		("vanilla/toon", VERTEX_HASH, LAYOUT_VERTEX_HASH, "b070e55970b6c0c5", "b070e55970b6c0c5"),
 	] {
 		let shader = ShaderLibrary::find(shader_name).expect(shader_name);
 		let is_toon = shader_name == "vanilla/toon";
-		for (is_shadowed, layout, vertex_hash, fragment_hash) in [(false, None, vertex_hash, fragment_hash), (true, None, vertex_hash, shadowed_fragment_hash), (false, Some(&instance_layout), layout_vertex_hash, fragment_hash)] {
+		for (is_shadowed, layout, vertex_hash, fragment_hash) in [(false, None, vertex_hash, fragment_hash), (true, None, vertex_hash, shadowed_fragment_hash), (false, Some(&instance_layout), vertex_hash, fragment_hash), (false, Some(&full_layout), layout_vertex_hash, fragment_hash)] {
 			// 툰의 빛 낱말은 점광의 넷(스포트, 감쇠, 범위, 점광)만 켠다.
 			let scene_keyword_mask = if is_toon { 256 | 224 } else { shader.read_scene_keyword_mask(if is_shadowed { &["pointLights", "localShadow"] } else { &["pointLights"] }).expect("장면 키워드") };
 			let request = ShaderProgramRequest { pass: Some(ShaderPass::Forward), color_space: Some(ColorSpace::Gamma), material_keyword_mask: Some(0), scene_keyword_mask: Some(scene_keyword_mask), instance_layout: layout, ..ShaderProgramRequest::default() };
@@ -222,12 +223,16 @@ fn listed_sources_match_the_original() {
 }
 
 #[test]
-fn only_foliage_layouts_have_a_light_location() {
+fn layouts_with_a_free_place_have_a_light_location() {
 	let attributes = [("instancePlacement", 4), ("instanceTurn", 4), ("instanceTint", 4)];
 	let matrix_chunk = "mat4 readInstanceMatrix(mat4 objectMatrix, vec3 localPosition) { return objectMatrix; }";
 	let read_location = |extra: Option<(&'static str, usize)>, chunk: &str| ToonInstanceLayout::new_with_matrix_chunk(&attributes.into_iter().chain(extra).collect::<Vec<_>>(), String::from(chunk)).unwrap().get_point_light_location();
 	assert_eq!(read_location(None, matrix_chunk), Some(15), "행렬 조각을 단 꼴");
-	assert_eq!(read_location(None, ""), None, "사용자가 지은 꼴은 버퍼 전체가 같은 번호");
+	assert_eq!(read_location(None, ""), None, "행렬이 없는 꼴은 버퍼 전체가 같은 번호");
 	assert_eq!(read_location(Some(("instanceExtra", 1)), matrix_chunk), None, "마지막 자리를 쓰는 꼴");
 	assert_eq!(read_location(Some(("instanceLineId", 1)), matrix_chunk), None, "선 번호를 쓰는 꼴");
+	let read_matrix_location = |extra: &[(&str, usize)]| ToonInstanceLayout::new(&[&[("instanceMatrix", 16)], extra].concat()).unwrap().get_point_light_location();
+	assert_eq!(read_matrix_location(&[]), Some(15), "행렬을 담은 꼴");
+	assert_eq!(read_matrix_location(&[("instanceLineId", 1), ("instanceExtra", 1)]), Some(14), "선 번호와 사용자 어트리뷰트 하나");
+	assert_eq!(read_matrix_location(&[("instanceLineId", 1), ("instanceExtra", 1), ("instanceOther", 1)]), None, "빈 자리가 없는 꼴");
 }

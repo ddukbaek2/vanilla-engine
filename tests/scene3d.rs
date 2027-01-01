@@ -153,6 +153,48 @@ fn open_scene(gl: &GlContext, json_text: &str) -> Scene3D {
 }
 
 //==============================================================================
+/// 씬에서 구울 장면 짓기. (굽는 설정, 정적 물체를 부모에서 물려받기, 프리팹 안의 것, 라이트맵을 받지 않는 것, 원본 scene3dchrome.test.mjs 와 같은 값)
+//==============================================================================
+fn check_light_bake(gl: &GlContext, scene: &Scene3D, room: &Value) {
+	let read_bake_data = |scene: &Scene3D| -> Value { serde_json::from_str(&scene.create_light_bake_scene().expect("구울 장면").to_json_text()).expect("구울 장면의 글") };
+	let room_objects = room["objects"].as_array().expect("objects");
+	scene.set_object_settings_list(gl, room_objects.iter().map(|object| json!({ "name": object["name"], "lightBaking": { "isStatic": true } })).collect()).expect("정적 물체");
+	scene.set_light_baking_settings(json!({ "texelsPerUnit": 12, "pointLightRadius": 0.1, "lightProbes": { "minimum": [-3, 0, -2], "maximum": [3, 2, 2], "spacing": 1 } })).expect("굽는 설정");
+	check(scene.set_light_baking_settings(json!({ "texelsPerUnit": 0 })).is_err(), "틀린 굽는 설정");
+	assert_eq!(scene.get_light_baking_settings().expect("굽는 설정")["texelsPerUnit"], 12, "틀린 설정은 앞의 값으로 둔다");
+	let room_bake = read_bake_data(scene);
+	let bake_objects = room_bake["objects"].as_array().expect("objects");
+	assert_eq!(bake_objects.iter().map(|object| &object["name"]).collect::<Vec<_>>(), room_objects.iter().map(|object| &object["name"]).collect::<Vec<_>>(), "구울 물체");
+	for (bake_object, object) in bake_objects.iter().zip(room_objects) {
+		let base_color = &room_bake["materials"][bake_object["material"].as_u64().expect("재질") as usize]["baseColor"];
+		check((0..3).all(|axis| (base_color[axis].as_f64().expect("색") - object["color"][axis].as_f64().expect("색")).abs() < 1e-6), "구울 재질");
+	}
+	assert_eq!(room_bake["settings"], json!({ "texelsPerUnit": 12.0 }), "굽는 설정");
+	check(room_bake["lights"].as_array().expect("lights").iter().all(|light| light["kind"] == "point" && light["bakeMode"] == "baked" && light["radius"] == 0.1), "구울 빛");
+	assert_eq!(room_bake["lightProbes"]["spacing"], json!([1.0, 1.0, 1.0]), "구울 프로브");
+	let static_scene = create_scene(gl, &json!({
+		"kind": "scene3d", "version": 1, "light": { "sunColor": [1, 1, 1] },
+		"objects": [
+			{ "name": "hall", "lightBaking": { "isStatic": true }, "scale": [2, 2, 2] }, { "name": "moving", "parent": "hall", "mesh": { "type": "box" }, "lightBaking": { "isStatic": false } },
+			{ "name": "hidden", "parent": "hall", "mesh": { "type": "box" }, "isVisible": false },
+			{ "name": "probe", "parent": "hall", "model": "tests/assets/outlinedepthprobe.glb", "position": [1, 0, 0], "lightBaking": { "lightmapScale": 2 } }, { "name": "fox", "parent": "hall", "model": FOX_PATH }, { "name": "free", "mesh": { "type": "box" } },
+		],
+	}));
+	static_scene.set_file_bytes("part.scene3d.json", Some(json!({ "kind": "scene3d", "version": 1, "objects": [{ "name": "post", "mesh": { "type": "cylinder" }, "position": [0, 3, 0] }] }).to_string().into_bytes()));
+	static_scene.add_object(gl, json!({ "name": "part", "parent": "hall", "prefab": "part.scene3d.json" })).expect("프리팹");
+	let static_bake = read_bake_data(&static_scene);
+	let static_objects = static_bake["objects"].as_array().expect("objects");
+	let static_text: Vec<String> = static_objects.iter().map(|object| format!("{}:{}:{}:{}", object["name"].as_str().unwrap_or(""), object["mesh"].as_str().unwrap_or(""), object["lightmapScale"], object["receivesLightmap"])).collect();
+	assert_eq!(static_text, ["probe:tests/assets/outlinedepthprobe.glb:2.0:true", "fox:fox:1.0:false", "part/post:part/post:1.0:true"], "정적 물체만 든다");
+	check(static_objects[0]["material"].is_null() && static_bake["meshes"][0]["file"] == "tests/assets/outlinedepthprobe.glb" && !static_bake["meshes"][1]["indices"].as_array().expect("여우의 세모").is_empty(), "구울 모형");
+	check((0..3).all(|axis| static_objects[2]["matrix"][12 + axis].as_f64() == Some([0.0, 6.0, 0.0][axis])), "프리팹 안의 물체의 자리");
+	static_scene.set_object_settings_list(gl, vec![json!({ "name": "free", "lightmapName": "probe", "lightBaking": { "isStatic": true } })]).expect("겹치는 이름");
+	let error_text = static_scene.create_light_bake_scene().err().expect("겹치는 이름은 굽지 않는다");
+	assert_eq!(vanilla::SceneError3D::find(&error_text).expect("오류의 코드").code, "lightmapNameRepeated");
+	static_scene.destroy(gl);
+}
+
+//==============================================================================
 /// 도형 하나 올리기. (흰색, 바깥선 없음)
 //==============================================================================
 fn create_mesh(gl: &GlContext, renderer: &ToonRenderer, geometry: &ToonGeometry, options: ToonPartOptions) -> ToonMesh {
@@ -631,6 +673,38 @@ fn check_baked(target: &Target) {
 		"materials": room["objects"].as_array().expect("objects").iter().map(|object| json!({ "name": object["name"], "baseColorFactor": object["color"] })).collect::<Vec<Value>>(), "objects": object_list,
 	}));
 	let baked_pixels = target.draw_scene(&scene);
+	// 구운 뒤에 프리팹으로 묶은 것. (lightmapNames 가 구울 때의 이름을 남긴다, 안의 프리팹과 이름 바꾸기까지)
+	let room_data: Value = serde_json::from_str(&scene.to_json_text()).expect("씬의 글");
+	let write_prefab_file = |list: Value| json!({ "kind": "scene3d", "version": 1, "colorSpace": "gamma", "materials": room_data["materials"], "objects": list }).to_string();
+	let baked_object_list = room_data["objects"].as_array().expect("objects").clone();
+	let mut outer_object_list = vec![json!({ "name": "inner", "prefab": "inner.scene3d.json" })];
+	outer_object_list.extend(baked_object_list[1..].iter().cloned());
+	let mut lightmap_names = json!({});
+	lightmap_names[format!("inner/{}", baked_object_list[0]["name"].as_str().expect("이름"))] = baked_object_list[0]["name"].clone();
+	for object in &baked_object_list[1..] {
+		lightmap_names[object["name"].as_str().expect("이름")] = object["name"].clone();
+	}
+	for names in [lightmap_names, Value::Null] {
+		let mut grouped_data = room_data.clone();
+		grouped_data["objects"] = json!([]);
+		let grouped_scene = create_scene(gl, &grouped_data);
+		grouped_scene.set_file_bytes("inner.scene3d.json", Some(write_prefab_file(json!([baked_object_list[0]])).into_bytes()));
+		grouped_scene.set_file_bytes("room.scene3d.json", Some(write_prefab_file(json!(outer_object_list)).into_bytes()));
+		grouped_scene.add_object(gl, json!({ "name": "room", "prefab": "room.scene3d.json", "lightmapNames": names })).expect("묶은 방");
+		let difference = count_differences(&baked_pixels, &target.draw_scene(&grouped_scene));
+		if names.is_null() {
+			check(difference > 500, "구울 때의 이름이 없으면 라이트맵이 걸리지 않는다");
+		}
+		else {
+			check(difference == 0, &format!("구운 것을 프리팹으로 묶은 화면의 다른 화소 {}", difference));
+			grouped_scene.rename_object("room", "hall").expect("이름 바꾸기");
+			grouped_scene.reload_prefab(gl, "room.scene3d.json", None).expect("다시 읽기");
+			let difference = count_differences(&baked_pixels, &target.draw_scene(&grouped_scene));
+			check(difference == 0, &format!("이름을 바꾸고 다시 읽은 화면의 다른 화소 {}", difference));
+		}
+		grouped_scene.destroy(gl);
+	}
+	check_light_bake(gl, &scene, &room);
 	scene.set_settings(gl, SceneSection3D::Lightmap, Value::Null).expect("라이트맵 빼기");
 	let plain_pixels = target.draw_scene(&scene);
 	scene.set_settings(gl, SceneSection3D::LightProbes, json!(format!("{}lightprobes.json", folder))).expect("프로브");

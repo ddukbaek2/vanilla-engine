@@ -1,7 +1,7 @@
 //==============================================================================
 //! 2D 물리 월드.
 //! - 원본 src/physics2d/physicsworld2d.js 와 같은 API, 같은 셈이다.
-//! - 강체(정적, 운동학, 동적), 모양(원, 캡슐, 선분, 볼록 다각형, 사슬), 이음매(거리, 경첩, 미닫이, 고정, 바퀴)를 들고 걸음을 돌린다.
+//! - 강체(정적, 운동학, 동적), 모양(원, 캡슐, 선분, 볼록 다각형, 사슬), 이음매(거리, 경첩, 미닫이, 고정, 바퀴, 모터, 마우스)를 들고 걸음을 돌린다.
 //!   기능은 Box2D 3(Erin Catto)와 유니티 2D 물리(Rigidbody2D, Collider2D)를 기준으로 했다.
 //! - 넓은 단계는 동적 AABB 나무(DynamicTree2D), 좁은 단계는 분리축과 변 자르기, 풀이기는 부드러운 걸음(하위 걸음, 웜 스타트, 부드러운 구속, 이완, 반발),
 //!   붙어 있는 몸끼리 섬으로 묶어 가만히 있으면 섬째 재운다.
@@ -13,13 +13,13 @@
 //!   길이 단위는 WorldDefinition2D 의 length_units_per_meter 로 정한다. 화소로 쓰면 1 미터를 몇 화소로 볼지 준다. (50 ~ 100 이 흔하다)
 //! - 빠른 몸은 지나온 길을 되짚어 정적 모양을 뚫지 않게 하고, BodyDefinition2D 의 is_bullet 이면 움직이는 몸도 뚫지 않는다.
 //! - 원본과 다른 점: 몸과 모양과 이음매는 get_body, get_body_mut 처럼 빌려 쓰고 world[body_id] 로도 읽는다. 질의(cast_ray 같은)는 순간 이동을 반영하느라 &mut self 다.
-//! - 아직 없는 것: 모터 이음매와 마우스 이음매, 몸 종류 바꾸기, 여러 스레드.
+//! - 아직 없는 것: 여러 스레드.
 //==============================================================================
 // 옮긴 원문: Box2D 3 의 셈에서 옮김, MIT, THIRD_PARTY_LICENSES.md
 use super::body2d::{Body2D, BodyDefinition2D, BodyType2D, MotionLock2D, NO_INDEX};
 use super::distance2d::compute_distance;
 use super::geometry2d::{Segment2D, ShapeGeometry2D, ShapeType2D};
-use super::joint2d::{compute_relative_angle, prepare_joint, set_joint_limits, solve_joint, warm_start_joint, DistanceJointDefinition2D, HingeJointDefinition2D, Joint2D, JointType2D, SliderJointDefinition2D, WeldJointDefinition2D, WheelJointDefinition2D};
+use super::joint2d::{compute_relative_angle, prepare_joint, set_joint_limits, solve_joint, warm_start_joint, DistanceJointDefinition2D, HingeJointDefinition2D, Joint2D, JointType2D, MotorJointDefinition2D, MouseJointDefinition2D, SliderJointDefinition2D, WeldJointDefinition2D, WheelJointDefinition2D};
 use super::narrowphase2d::{collide_shapes, test_point_in_world_shape, WorldShape2D};
 use super::physicsid2d::{BodyId2D, JointId2D, ShapeId2D};
 use super::physicsuserdata2d::PhysicsUserData2D;
@@ -668,6 +668,96 @@ impl PhysicsWorld2D {
 	}
 
 	//==============================================================================
+	/// 몸 종류 바꾸기. (부서져 떨어지는 문, 손에 들었다 놓는 물건, 멈춰 세운 상자)
+	///
+	/// 만든 뒤에 몸의 종류를 바꾼다. 모양, 이음매, 아이디, 자리는 그대로다.
+	/// - 질량을 바로 다시 셈하고, 닿아 있거나 이음매로 이은 몸을 깨운다.
+	/// - 정적 몸이 되면 속도와 힘이 0 이 된다. 다른 종류가 되면 깨어나고, 움직이던 속도를 이어 간다.
+	/// - 새 종류로는 부딪히지 않는 짝의 닿음은 끝난다. (끝 사건을 낸다)
+	///
+	/// # 인자
+	/// - `body_id`: 몸 아이디.
+	/// - `body_type`: 새 종류.
+	///
+	/// # 돌려줌
+	/// 그 종류가 되었으면 참. (이미 그 종류여도 참, 몸이 없거나 될 수 없는 종류면 거짓)
+	///
+	/// # 예제
+	/// ```
+	/// use vanilla::physics2d::{BodyDefinition2D, BodyType2D, PhysicsWorld2D, Polygon2D, ShapeDefinition2D, WorldDefinition2D};
+	///
+	/// let mut world = PhysicsWorld2D::new(&WorldDefinition2D::new(1.0));
+	/// let crate_id = world.create_body(&BodyDefinition2D::new());
+	/// world.create_shape(crate_id, &ShapeDefinition2D::new(), Polygon2D::make_box(0.5, 0.5));
+	/// world.advance(0.5);
+	/// assert_eq!(world[crate_id].get_position().y, 0.0);
+	/// assert!(world.set_body_type(crate_id, BodyType2D::Dynamic));
+	/// world.advance(0.5);
+	/// assert!(world[crate_id].get_position().y != 0.0);
+	/// ```
+	//==============================================================================
+	pub fn set_body_type(&mut self, body_id: BodyId2D, body_type: BodyType2D) -> bool {
+		let Some(index) = self.resolve_body_index(body_id) else {
+			return false;
+		};
+		let data = self.body_list[index].as_ref().expect("몸");
+		if data.body_type == body_type {
+			return true;
+		}
+		let joint_index_list = data.joint_index_list.clone();
+		let shape_id_list = data.shape_id_list.clone();
+		// 기대거나 디디던 몸은 잠들어 있어도 다시 셈해야 한다.
+		for contact_index in 0..self.contact_list.len() {
+			let contact = &self.contact_list[contact_index];
+			let (body_index_a, body_index_b) = (contact.body_index_a, contact.body_index_b);
+			if contact.is_alive && contact.is_touching && !contact.is_sensor && (body_index_a == index || body_index_b == index) {
+				self.wake_body_index(body_index_a);
+				self.wake_body_index(body_index_b);
+			}
+		}
+		for joint_index in joint_index_list {
+			let joint_data = self.joint_list[joint_index].as_ref().expect("이음매");
+			let (body_index_a, body_index_b) = (joint_data.body_index_a, joint_data.body_index_b);
+			self.wake_body_index(body_index_a);
+			self.wake_body_index(body_index_b);
+		}
+		let data = self.body_list[index].as_mut().expect("몸");
+		data.body_type = body_type;
+		data.is_awake = body_type != BodyType2D::Static;
+		data.sleep_time = 0.0;
+		if body_type == BodyType2D::Static {
+			data.linear_velocity_x = 0.0;
+			data.linear_velocity_y = 0.0;
+			data.angular_velocity = 0.0;
+		}
+		if body_type != BodyType2D::Dynamic {
+			data.force_x = 0.0;
+			data.force_y = 0.0;
+			data.torque = 0.0;
+		}
+		let (old_center_x, old_center_y) = (data.center_x, data.center_y);
+		self.update_body_mass(index);
+		let data = self.body_list[index].as_mut().expect("몸");
+		if body_type != BodyType2D::Dynamic {
+			// 질량 중심이 원점으로 돌아왔으니 원점의 속도가 그대로이게 고친다. (동적 몸은 update_body_mass 가 고친다)
+			data.linear_velocity_x += -data.angular_velocity * (data.center_y - old_center_y);
+			data.linear_velocity_y += data.angular_velocity * (data.center_x - old_center_x);
+		}
+		data.apply_motion_locks();
+		for contact_index in 0..self.contact_list.len() {
+			let contact = &self.contact_list[contact_index];
+			if contact.is_alive && (contact.body_index_a == index || contact.body_index_b == index) && !self.should_shapes_collide(contact.shape_index_a, contact.shape_index_b) {
+				self.destroy_contact(contact_index);
+			}
+		}
+		// 상자의 여유가 종류마다 다르고, 새로 부딪히게 된 짝을 찾아야 한다.
+		for shape_id in shape_id_list {
+			self.synchronize_proxy(shape_id.get_index(), true);
+		}
+		true
+	}
+
+	//==============================================================================
 	/// 몸 아이디의 칸 번호. (없거나 세대가 다르면 None)
 	//==============================================================================
 	fn resolve_body_index(&self, body_id: BodyId2D) -> Option<usize> {
@@ -1246,6 +1336,56 @@ impl PhysicsWorld2D {
 		data.motor_speed = choose_usable_number(definition.motor_speed, 0.0);
 		data.enable_limit = definition.enable_limit;
 		set_joint_limits(data, definition.lower_translation, definition.upper_translation);
+		Some(data.id)
+	}
+
+	//==============================================================================
+	/// 모터 이음매 만들기.
+	///
+	/// # 인자
+	/// - `definition`: 모터 이음매 정의.
+	///
+	/// # 돌려줌
+	/// 새 이음매 아이디. (몸이 없으면 None)
+	//==============================================================================
+	pub fn create_motor_joint(&mut self, definition: &MotorJointDefinition2D) -> Option<JointId2D> {
+		let index = self.create_joint_internal(JointType2D::Motor, definition.body_id_a, definition.body_id_b, definition.local_anchor_a, definition.local_anchor_b, definition.collide_connected, definition.user_data.clone())?;
+		let data = self.joint_list[index].as_mut().expect("이음매");
+		data.reference_angle = PhysicsMath2D::unwind_angle(choose_usable_number(definition.reference_angle, 0.0));
+		data.motor_velocity_x = choose_usable_number(definition.linear_velocity.x, 0.0);
+		data.motor_velocity_y = choose_usable_number(definition.linear_velocity.y, 0.0);
+		data.max_motor_force = js_max(0.0, choose_number(definition.max_motor_force, 0.0));
+		data.motor_speed = choose_usable_number(definition.motor_speed, 0.0);
+		data.max_motor_torque = js_max(0.0, choose_number(definition.max_motor_torque, 0.0));
+		data.linear_hertz = js_max(0.0, choose_usable_number(definition.linear_hertz, 0.0));
+		data.linear_damping_ratio = js_max(0.0, choose_usable_number(definition.linear_damping_ratio, 0.0));
+		data.max_spring_force = js_max(0.0, choose_number(definition.max_spring_force, 0.0));
+		data.angular_hertz = js_max(0.0, choose_usable_number(definition.angular_hertz, 0.0));
+		data.angular_damping_ratio = js_max(0.0, choose_usable_number(definition.angular_damping_ratio, 0.0));
+		data.max_spring_torque = js_max(0.0, choose_number(definition.max_spring_torque, 0.0));
+		Some(data.id)
+	}
+
+	//==============================================================================
+	/// 마우스 이음매 만들기.
+	///
+	/// # 인자
+	/// - `definition`: 마우스 이음매 정의.
+	///
+	/// # 돌려줌
+	/// 새 이음매 아이디. (몸이 없으면 None)
+	//==============================================================================
+	pub fn create_mouse_joint(&mut self, definition: &MouseJointDefinition2D) -> Option<JointId2D> {
+		if !is_usable_vector_2d(definition.target) {
+			return None;
+		}
+		let index = self.create_joint_internal(JointType2D::Mouse, definition.body_id_a, definition.body_id_b, Vector2::zero(), definition.local_anchor_b, definition.collide_connected, definition.user_data.clone())?;
+		let data = self.joint_list[index].as_mut().expect("이음매");
+		data.target_x = definition.target.x;
+		data.target_y = definition.target.y;
+		data.linear_hertz = js_max(0.0, choose_usable_number(definition.hertz, 0.0));
+		data.linear_damping_ratio = js_max(0.0, choose_usable_number(definition.damping_ratio, 0.0));
+		data.max_spring_force = js_max(0.0, choose_number(definition.max_force, 0.0));
 		Some(data.id)
 	}
 

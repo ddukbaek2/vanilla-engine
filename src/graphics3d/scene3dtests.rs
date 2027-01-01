@@ -7,12 +7,15 @@
 //==============================================================================
 use crate::core::asset::AssetLoadHandle;
 use crate::core::graphic::GlFramebuffer;
-use crate::graphics3d::scene3d::{Scene3D, SceneFileFetcher, SceneFileSource};
-use crate::graphics3d::scene3dfbx::tests::{create_pattern_png, create_test_fbx, TestFbxOptions};
+use crate::graphics3d::fbxloader::FbxLoader;
+use crate::graphics3d::fbxtext::tests::encode_text_fbx;
+use crate::graphics3d::scene3d::{read_part_lightmap_name, Scene3D, SceneFileFetcher, SceneFileSource};
+use crate::graphics3d::scene3dfbx::tests::{create_pattern_png, create_pattern_tga, create_test_fbx, TestFbxOptions};
 use crate::graphics3d::scene3ddocument::{parse_scene_text, SceneSection3D};
 use crate::graphics3d::foliagedata::FoliageBrush;
 use crate::graphics3d::terraindata::TerrainBrush;
 use crate::GlContext;
+use crate::Vector3;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -342,9 +345,13 @@ fn fbx_models_stand_the_same_in_any_unit_and_axis() {
 			"zup.fbx" => create_test_fbx(TestFbxOptions { up: [0.0, 0.0, 1.0], front: [0.0, -1.0, 0.0], ..embedded() }),
 			"relative/box.fbx" | "beside/box.fbx" | "missing/box.fbx" => create_test_fbx(TestFbxOptions::default()),
 			"relative/textures/pattern.png" | "beside/pattern.png" => create_pattern_png(),
-			"targa/box.fbx" => create_test_fbx(TestFbxOptions { image_bytes: Some(vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 24, 0, 1, 2, 3]), ..TestFbxOptions::default() }),
+			"unknown/box.fbx" => create_test_fbx(TestFbxOptions { image_bytes: Some(b"unknown image".to_vec()), ..TestFbxOptions::default() }),
+			"targa/box.fbx" => create_test_fbx(TestFbxOptions { image_bytes: Some(create_pattern_tga()), ..TestFbxOptions::default() }),
+			"targaside/box.fbx" => create_test_fbx(TestFbxOptions { image_relative_name: "pattern.tga", ..TestFbxOptions::default() }),
+			"targaside/pattern.tga" => create_pattern_tga(),
 			"empty.fbx" => create_test_fbx(TestFbxOptions { has_mesh: false, ..TestFbxOptions::default() }),
-			"ascii.fbx" => b"; FBX 7.4.0 project file\nFBXHeaderExtension:  {\n}\n".to_vec(),
+			"ascii.fbx" => b"; FBX 6.1.0 project file\nFBXHeaderExtension:  {\n\tFBXVersion: 6100\n}\n".to_vec(),
+			"text/box.fbx" => encode_text_fbx(&FbxLoader::new().parse_node_records(&create_test_fbx(embedded())).expect("이진")),
 			_ => {
 				return Err(format!("missing file {}", path));
 			}
@@ -364,7 +371,7 @@ fn fbx_models_stand_the_same_in_any_unit_and_axis() {
 	let drawn_count = count_differences(&pixels, &vec![0; pixels.len()]);
 	assert!(drawn_count > 800, "그려진 화소: {}", drawn_count);
 	assert!(count_differences(&pixels, &swing_pixels) > 200, "클립으로 팔이 움직인다");
-	for model in ["meter.fbx", "nounit.fbx", "zup.fbx", "renamed.glb", "relative/box.fbx", "beside/box.fbx"] {
+	for model in ["meter.fbx", "nounit.fbx", "zup.fbx", "renamed.glb", "relative/box.fbx", "beside/box.fbx", "text/box.fbx", "targa/box.fbx", "targaside/box.fbx"] {
 		let (other_pixels, other_warning_list) = draw_model(model, false);
 		// 배정밀도로 옮긴 자리의 끝자리가 달라 모서리의 화소 몇 개는 다를 수 있다.
 		assert!(count_differences(&pixels, &other_pixels) <= 8 && other_warning_list.is_empty(), "{}: {}", model, count_differences(&pixels, &other_pixels));
@@ -373,16 +380,16 @@ fn fbx_models_stand_the_same_in_any_unit_and_axis() {
 	let (missing_pixels, missing_warning_list) = draw_model("missing/box.fbx", false);
 	assert!(count_differences(&pixels, &missing_pixels) > 200, "그림 없이 그린다");
 	assert!(missing_warning_list.len() == 1 && missing_warning_list[0].text.contains("missing/textures/pattern.png, missing/pattern.png"), "{:?}", missing_warning_list);
-	assert!(draw_model("targa/box.fbx", false).1.iter().any(|warning| warning.code == "textureUnreadable" && warning.name_list == ["pattern.png"]));
+	assert!(draw_model("unknown/box.fbx", false).1.iter().any(|warning| warning.code == "textureUnreadable" && warning.name_list == ["pattern.png"]));
 	assert_eq!(draw_model("empty.fbx", false).1.len(), 1);
 
 	// 읽지 못하면 거절하고 그대로.
 	let scene = Scene3D::create_from_files(gl, &create_fbx_scene("centimeter.fbx", false), read_test_file).expect("씬");
 	let text = scene.to_json_text();
 	let error_message = scene.find_object("model").expect("물체").set_model(gl, Some("ascii.fbx"), None).err().expect("글로 저장한 FBX");
-	assert!(error_message.contains("ascii.fbx") && error_message.contains("이진(Binary) FBX"), "{}", error_message);
+	assert!(error_message.contains("ascii.fbx") && error_message.contains("7.0 보다 옛"), "{}", error_message);
 	let scene_error = crate::graphics3d::sceneerror3d::SceneError3D::find(&error_message).expect("코드");
-	assert_eq!((scene_error.code.as_str(), scene_error.path_list[0].as_str(), scene_error.cause.map(|cause| cause.code).as_deref()), ("modelUnreadable", "ascii.fbx", Some("asciiFbx")));
+	assert_eq!((scene_error.code.as_str(), scene_error.path_list[0].as_str(), scene_error.cause.map(|cause| cause.code).as_deref()), ("modelUnreadable", "ascii.fbx", Some("oldFbx")));
 	assert!(scene.to_json_text() == text && draw_scene(gl, framebuffer, &scene) == pixels);
 	scene.destroy(gl);
 
@@ -573,6 +580,267 @@ fn replaced_files_release_edited_field_data() {
 }
 
 //==============================================================================
+/// 나눠 읽을 구역 둘을 놓은 씬과 그 구역의 파일.
+//==============================================================================
+fn read_streaming_files() -> (Value, HashMap<String, Vec<u8>>) {
+	let create_section = |texture: &str| {
+		serde_json::to_vec(&json!({
+			"kind": "scene3d", "version": 1, "colorSpace": "linear", "materials": [{ "name": "skin", "type": "lit", "baseColorTexture": texture }],
+			"objects": [
+				{ "name": "floor", "mesh": { "type": "box", "width": 8, "height": 1, "depth": 8 }, "material": "skin", "collider": {} },
+				{ "name": "ball", "mesh": { "type": "sphere" }, "position": [0, 2, 0], "collider": {} },
+				{ "name": "fox", "model": "fox.glb", "position": [2, 0.5, 0], "scale": [0.02, 0.02, 0.02] },
+			],
+		})).expect("구역")
+	};
+	let fox = read_file("examples/assets/ancientmountain/fox.glb").expect("여우");
+	let files = HashMap::from([
+		(String::from("west.scene3d.json"), create_section("red.png")), (String::from("east.scene3d.json"), create_section("green.png")),
+		(String::from("red.png"), create_pattern_png()), (String::from("green.png"), create_pattern_png()), (String::from("fox.glb"), fox),
+	]);
+	let streaming = json!({ "loadDistance": 30, "unloadDistance": 50, "size": [8, 4, 8] });
+	let document = json!({
+		"kind": "scene3d", "version": 1, "colorSpace": "linear", "cameras": [{ "name": "main", "eyePosition": [0, 6, 14], "targetPosition": [0, 1, 0] }], "light": { "ambientColor": [1, 1, 1] },
+		"objects": [
+			{ "name": "west", "prefab": "west.scene3d.json", "streaming": streaming },
+			{ "name": "east", "prefab": "east.scene3d.json", "position": [100, 0, 0], "streaming": streaming },
+		],
+	});
+	(document, files)
+}
+
+//==============================================================================
+/// 구역 둘의 읽은 상태. (west, east)
+//==============================================================================
+fn read_streamed_in(scene: &Scene3D) -> [bool; 2] {
+	["west", "east"].map(|name| scene.find_object(name).expect(name).is_streamed_in())
+}
+
+//==============================================================================
+/// 재는 자리를 옮기고 다 읽을 때까지 프레임 돌리기. (돌린 프레임 수)
+//==============================================================================
+fn stream_to(gl: &GlContext, framebuffer: GlFramebuffer, scene: &Scene3D, x: f64) -> usize {
+	scene.set_streaming_origins(Some(&[Vector3::create(x, 0.0, 0.0)]));
+	for frame_count in 1..200 {
+		scene.update(0.016);
+		draw_scene(gl, framebuffer, scene);
+		if scene.is_streamed() {
+			return frame_count;
+		}
+	}
+	panic!("나눠 읽기가 끝나지 않음");
+}
+
+//==============================================================================
+/// 가까운 구역만 읽고 멀어지면 내려놓는다. (화면은 그냥 놓은 프리팹과 같고, 읽는 동안의 고침은 기다리지 않는다)
+//==============================================================================
+#[test]
+fn streamed_sections_follow_the_origin() {
+	let gl = create_context();
+	let framebuffer = create_target(&gl, SIZE);
+	let (document, files) = read_streaming_files();
+	let read_list: Rc<RefCell<Vec<String>>> = Rc::default();
+	let create_scene = |document: &Value| {
+		let (files, read_list) = (files.clone(), read_list.clone());
+		Scene3D::create_from_files(&gl, &document.to_string(), move |path| {
+			read_list.borrow_mut().push(String::from(path));
+			files.get(path).cloned().ok_or_else(|| format!("missing file {}", path))
+		}).expect("씬")
+	};
+	let scene = create_scene(&document);
+	assert_eq!(read_streamed_in(&scene), [true, false]);
+	assert!(read_list.borrow().iter().all(|path| path != "east.scene3d.json" && path != "green.png"), "{:?}", read_list.borrow());
+	assert!(scene.is_streamed());
+	let mut plain_document = document.clone();
+	plain_document["objects"] = json!([{ "name": "west", "prefab": "west.scene3d.json" }]);
+	let plain_scene = create_scene(&plain_document);
+	assert_eq!(count_differences(&draw_scene(&gl, framebuffer, &scene), &draw_scene(&gl, framebuffer, &plain_scene)), 0);
+	plain_scene.destroy(&gl);
+	// 두 구역 사이. (읽는 거리 밖이고 서쪽은 내려놓는 거리 안)
+	stream_to(&gl, framebuffer, &scene, 50.0);
+	assert_eq!(read_streamed_in(&scene), [true, false]);
+	// 나눠 읽는 동안의 고침은 그 자리에서 끝난다.
+	scene.set_streaming_budget(0.0);
+	scene.set_streaming_origins(Some(&[Vector3::create(100.0, 0.0, 0.0)]));
+	let mut states = Vec::new();
+	for frame in 0..8 {
+		scene.update(0.016);
+		if frame == 2 {
+			assert!(scene.is_ready() && !scene.is_streamed());
+			scene.add_object(&gl, json!({ "name": "extra", "mesh": { "type": "box" } })).expect("더하기");
+			assert!(scene.find_object("extra").is_some());
+			assert!(scene.add_object(&gl, json!({ "name": "wrong", "model": "nothing.glb" })).is_err());
+			scene.rename_object("east", "harbor").expect("이름");
+			scene.set_material_settings(&gl, "other", json!({ "type": "lit" })).expect("재질");
+		}
+		draw_scene(&gl, framebuffer, &scene);
+		states.push(scene.find_object("harbor").is_some_and(|object| object.is_streamed_in()));
+	}
+	assert!(!states[2] && states[7], "{:?}", states);
+	assert!(scene.find_object("harbor/ball").is_some() && scene.find_object("east/ball").is_none() && scene.find_object("west/ball").is_none());
+	scene.rename_object("harbor", "east").expect("이름");
+	scene.remove_object(&gl, "extra");
+	// 다시 와도 화면이 처음과 같다.
+	stream_to(&gl, framebuffer, &scene, 0.0);
+	let first = draw_scene(&gl, framebuffer, &scene);
+	stream_to(&gl, framebuffer, &scene, 100.0);
+	stream_to(&gl, framebuffer, &scene, 0.0);
+	assert_eq!(count_differences(&first, &draw_scene(&gl, framebuffer, &scene)), 0);
+	// 읽는 도중 뺀 물체와, 끄기와, 저장하는 문서.
+	scene.set_streaming_origins(Some(&[Vector3::create(100.0, 0.0, 0.0)]));
+	for _ in 0..3 {
+		scene.update(0.016);
+		draw_scene(&gl, framebuffer, &scene);
+	}
+	scene.remove_object(&gl, "east");
+	stream_to(&gl, framebuffer, &scene, 0.0);
+	scene.add_object(&gl, document["objects"][1].clone()).expect("다시 놓기");
+	assert_eq!(read_streamed_in(&scene), [true, false]);
+	scene.set_streaming_enabled(false);
+	stream_to(&gl, framebuffer, &scene, 0.0);
+	assert_eq!(read_streamed_in(&scene), [true, true]);
+	let saved: Value = serde_json::from_str(&scene.to_json_text()).expect("저장");
+	assert_eq!(saved["objects"], document["objects"]);
+	scene.set_streaming_enabled(true);
+	// 읽는 도중 컨텍스트를 잃었다 되찾기.
+	stream_to(&gl, framebuffer, &scene, 0.0);
+	scene.set_streaming_origins(Some(&[Vector3::create(100.0, 0.0, 0.0)]));
+	for _ in 0..3 {
+		scene.update(0.016);
+		draw_scene(&gl, framebuffer, &scene);
+	}
+	GlContext::set_context_lost(true);
+	scene.update(0.016);
+	GlContext::set_context_lost(false);
+	stream_to(&gl, framebuffer, &scene, 100.0);
+	assert_eq!(read_streamed_in(&scene), [false, true]);
+	assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
+	scene.destroy(&gl);
+}
+
+//==============================================================================
+/// 읽지 못한 구역은 비워 둔 채 넘어가고, 파일을 고쳐 주면 다시 읽는다. 프리팹이 아닌 물체에는 적지 못한다.
+//==============================================================================
+#[test]
+fn unreadable_sections_are_skipped_until_repaired() {
+	let gl = create_context();
+	let framebuffer = create_target(&gl, SIZE);
+	let (mut document, files) = read_streaming_files();
+	document["objects"][1]["prefab"] = json!("broken.scene3d.json");
+	let east_bytes = files["east.scene3d.json"].clone();
+	let scene = Scene3D::create_from_files(&gl, &document.to_string(), move |path| files.get(path).cloned().ok_or_else(|| format!("missing file {}", path))).expect("씬");
+	stream_to(&gl, framebuffer, &scene, 100.0);
+	assert_eq!(read_streamed_in(&scene), [false, false]);
+	scene.reload_prefab(&gl, "broken.scene3d.json", Some(&east_bytes)).expect("고친 파일");
+	stream_to(&gl, framebuffer, &scene, 100.0);
+	assert_eq!(read_streamed_in(&scene), [false, true]);
+	let error_message = scene.add_object(&gl, json!({ "name": "wrong", "mesh": { "type": "box" }, "streaming": { "loadDistance": 1 } })).err().expect("오류");
+	assert_eq!(crate::SceneError3D::find(&error_message).map(|error| error.code), Some(String::from("streamingWithoutPrefab")));
+	scene.destroy(&gl);
+}
+
+//==============================================================================
+/// 더한 물체의 부모 자리로 거리를 재고, 장면에 맞춘 카메라로도 나눠 읽기가 끝나고, 잊은 프리팹의 안쪽이 남지 않고, 못 읽은 구역의 텍스처를 놓는다.
+//==============================================================================
+#[test]
+fn streamed_sections_settle_in_every_order() {
+	let gl = create_context();
+	let framebuffer = create_target(&gl, SIZE);
+	let (document, mut files) = read_streaming_files();
+	files.insert(String::from("torn.scene3d.json"), serde_json::to_vec(&json!({
+		"kind": "scene3d", "version": 1, "colorSpace": "linear", "materials": [{ "name": "skin", "type": "lit", "baseColorTexture": "green.png" }],
+		"objects": [{ "name": "floor", "mesh": { "type": "box" }, "material": "skin" }, { "name": "gone", "model": "missing.glb" }],
+	})).expect("구역"));
+	let create_scene = |document: &Value| {
+		let files = files.clone();
+		Scene3D::create_from_files(&gl, &document.to_string(), move |path| files.get(path).cloned().ok_or_else(|| format!("missing file {}", path))).expect("씬")
+	};
+	// 부모가 옮겨 놓은 구역을 한꺼번에 더한다.
+	let mut added_document = document.clone();
+	added_document["objects"] = json!([]);
+	let scene = create_scene(&added_document);
+	scene.set_streaming_origins(Some(&[Vector3::create(200.0, 0.0, 0.0)]));
+	scene.add_object_list(&gl, vec![
+		json!({ "name": "group", "position": [200, 0, 0] }),
+		json!({ "name": "west", "parent": "group", "prefab": "west.scene3d.json", "streaming": { "loadDistance": 30 } }),
+		json!({ "name": "east", "prefab": "east.scene3d.json", "streaming": { "loadDistance": 30 } }),
+	]).expect("더하기");
+	assert_eq!(read_streamed_in(&scene), [true, false]);
+	// 다시 읽느라 잊은 프리팹도 멀면 안쪽이 남지 않는다.
+	scene.add_object(&gl, json!({ "name": "plain", "prefab": "west.scene3d.json", "position": [500, 0, 0] })).expect("더하기");
+	assert!(scene.find_object("plain/floor").is_some());
+	scene.forget_prefab_for_test("west.scene3d.json");
+	scene.find_object("plain").expect("plain").set_settings(&gl, json!({ "streaming": { "loadDistance": 10 } })).expect("나눠 읽기");
+	stream_to(&gl, framebuffer, &scene, 200.0);
+	assert!(scene.find_object("plain/floor").is_none());
+	assert_eq!(read_streamed_in(&scene), [true, false]);
+	// 못 읽은 구역이 읽던 프리팹과 재질은 남지 않는다.
+	let prefab_count = scene.get_prefab_count_for_test();
+	scene.add_object(&gl, json!({ "name": "torn", "prefab": "torn.scene3d.json", "position": [0, 0, 300], "streaming": { "loadDistance": 10 } })).expect("더하기");
+	scene.set_streaming_origins(Some(&[Vector3::create(0.0, 0.0, 300.0), Vector3::create(200.0, 0.0, 0.0)]));
+	for _ in 0..10 {
+		scene.update(0.016);
+		draw_scene(&gl, framebuffer, &scene);
+	}
+	assert!(scene.is_streamed() && !scene.find_object("torn").expect("torn").is_streamed_in());
+	assert_eq!(scene.get_prefab_count_for_test(), prefab_count);
+	scene.destroy(&gl);
+	// 장면 전체에 맞춘 카메라. (안쪽이 구역 상자보다 넓어 읽으면 카메라가 물러난다)
+	let mut fit_document = document.clone();
+	fit_document["cameras"] = json!([{ "name": "main", "eyePosition": [0, 0, 10], "targetPosition": [0, 0, 0], "fit": {} }]);
+	fit_document["objects"] = json!([{ "name": "center", "mesh": { "type": "box" } }, { "name": "west", "prefab": "west.scene3d.json", "scale": [4, 4, 4], "streaming": { "loadDistance": 12, "unloadDistance": 13, "size": [0.2, 0.2, 0.2] } }]);
+	let scene = create_scene(&fit_document);
+	let mut states = Vec::new();
+	for _ in 0..12 {
+		scene.update(0.016);
+		draw_scene(&gl, framebuffer, &scene);
+		states.push(scene.find_object("west").expect("west").is_streamed_in());
+	}
+	assert_eq!(states, [true; 12]);
+	assert!(scene.is_streamed());
+	scene.destroy(&gl);
+}
+
+//==============================================================================
+/// 받는 씬은 가까운 구역의 파일만 처음에 부탁하고, 다가가면 나머지를 부탁한다.
+//==============================================================================
+#[test]
+fn streamed_files_are_requested_when_near() {
+	let gl = create_context();
+	let framebuffer = create_target(&gl, SIZE);
+	let (document, files) = read_streaming_files();
+	let (scene, request_table) = create_fetched_scene(&gl, &document.to_string());
+	let finish = || {
+		let mut path_list: Vec<String> = Vec::new();
+		for (path, load_handle) in std::mem::take(&mut *request_table.borrow_mut()) {
+			load_handle.finish(Ok(files[&path].clone()));
+			path_list.push(path);
+		}
+		path_list
+	};
+	let mut requested_list = Vec::new();
+	for _ in 0..6 {
+		requested_list.extend(finish());
+		scene.update(0.016);
+		draw_scene(&gl, framebuffer, &scene);
+	}
+	requested_list.sort();
+	assert_eq!(requested_list, ["fox.glb", "red.png", "west.scene3d.json"]);
+	assert!(scene.is_ready() && scene.is_streamed());
+	scene.set_streaming_origins(Some(&[Vector3::create(100.0, 0.0, 0.0)]));
+	requested_list.clear();
+	for _ in 0..12 {
+		scene.update(0.016);
+		draw_scene(&gl, framebuffer, &scene);
+		requested_list.extend(finish());
+	}
+	requested_list.sort();
+	assert_eq!(requested_list, ["east.scene3d.json", "fox.glb", "green.png"]);
+	assert_eq!(read_streamed_in(&scene), [false, true]);
+	scene.destroy(&gl);
+}
+
+//==============================================================================
 /// 원본과 맞댈 화면 남기기. (폴더의 scenes.json 에 적힌 씬마다 고치고 그려 <이름>.rgba 와 저장한 글 <이름>.json 을 쓴다)
 /// - 자료는 scene3dcompare.mjs 가 적는다: { name, scene, size, camera, model, animation, time, edits: [[구역이나 "material:이름" 이나 "object:이름" 이나 "camera:이름", 값]], fitCamera }
 /// - 엔진 없이 그린다. (엔진이 있으면 품질 단계가 끼어 화면 공간 반사 같은 것이 단계를 따른다, 원본 쪽도 엔진 없는 캔버스다)
@@ -635,4 +903,16 @@ fn screens_for_comparison() {
 		std::fs::write(format!("{}/{}.json", folder, name), scene.to_json_text()).expect(name);
 		scene.destroy(gl);
 	}
+}
+
+//==============================================================================
+/// 프리팹 안의 물체를 구웠을 때의 이름. (원본 sceneprefablightmap.test.mjs 와 같은 값)
+//==============================================================================
+#[test]
+fn part_lightmap_names_follow_the_placed_object() {
+	let root_data = serde_json::json!({ "name": "room", "lightmapNames": { "a/b": "x", "a": "y" } });
+	assert_eq!(read_part_lightmap_name(&root_data, "a/b/c"), "x/c");
+	assert_eq!(read_part_lightmap_name(&root_data, "a/d"), "y/d");
+	assert_eq!(read_part_lightmap_name(&root_data, "ab"), "room/ab");
+	assert_eq!(read_part_lightmap_name(&serde_json::json!({ "name": "hall", "lightmapName": "room" }), "a"), "room/a");
 }

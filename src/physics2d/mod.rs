@@ -39,7 +39,7 @@ mod tests;
 pub use body2d::{Body2D, BodyDefinition2D, BodyType2D, MotionLock2D};
 pub use charactercontroller2d::{CharacterCollision2D, CharacterController2D, CharacterHit2D};
 pub use geometry2d::{Capsule2D, Circle2D, Polygon2D, Segment2D, ShapeGeometry2D, ShapeType2D, PHYSICS2D_MAXIMUM_POLYGON_VERTICES};
-pub use joint2d::{DistanceJointDefinition2D, HingeJointDefinition2D, Joint2D, JointType2D, SliderJointDefinition2D, WeldJointDefinition2D, WheelJointDefinition2D};
+pub use joint2d::{DistanceJointDefinition2D, HingeJointDefinition2D, Joint2D, JointType2D, MotorJointDefinition2D, MouseJointDefinition2D, SliderJointDefinition2D, WeldJointDefinition2D, WheelJointDefinition2D};
 pub use physicsdebugdraw2d::PhysicsDebugDraw2D;
 pub use physicsid2d::{BodyId2D, JointId2D, ShapeId2D};
 pub use physicsmath2d::{PhysicsMath2D, Rotation2D};

@@ -2,7 +2,7 @@
 #==============================================================================
 # 판(릴리스)에 붙일 테크 데모 바이너리 묶음을 짓는다.
 # - 쓰는 법: tools/packagedemos.sh <판 이름> <플랫폼 이름> <실행 파일 폴더> <엔진 저장소> <낼 폴더> <셰이더 꾸러미 폴더>
-#   예: tools/packagedemos.sh 0.4.5 macos-universal target/release/examples . out out/shaders
+#   예: tools/packagedemos.sh 0.4.6 macos-universal target/release/examples . out out/shaders
 # - 셰이더 꾸러미는 맥의 데모를 Metal 로, 윈도우의 데모를 DirectX 12 로, 리눅스의 데모를 Vulkan 으로 그리게 하는 것이다. tools/bakedemoshaders.sh 가 데모마다 하나씩 구워 두고, 여기서 실행 파일 옆에 둔다. 묶음마다 꼭 있어야 한다. (없으면 데모가 OpenGL 로 돈다)
 # - 데모는 자산을 실행할 때의 현재 폴더 기준 상대 경로로 읽는다(examples/assets/..., examples/oldface_assets).
 #   그래서 묶음 안에 vanilla-engine 폴더를 저장소와 같은 꼴로 두고, 실행 스크립트가 vanilla-engine 폴더로 들어가 실행한다.

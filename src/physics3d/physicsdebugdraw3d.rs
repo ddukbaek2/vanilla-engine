@@ -7,6 +7,7 @@
 //==============================================================================
 use super::body3d::BodyType3D;
 use super::geometry3d::{ShapeType3D, TRIANGLE_EDGE_BOUNDARY};
+use super::joint3d::JointType3D;
 use super::narrowphase3d::WorldShape3D;
 use super::physicsworld3d::PhysicsWorld3D;
 use super::shape3d::{load_shape_triangle, Shape3D};
@@ -146,7 +147,12 @@ impl PhysicsDebugDraw3D {
 		for joint_data in world.joint_list.iter().flatten() {
 			let body_a = world.body_list[joint_data.body_index_a].as_ref().expect("몸");
 			let body_b = world.body_list[joint_data.body_index_b].as_ref().expect("몸");
-			let anchor_a = body_a.get_world_point(joint_data.get_local_anchor_a());
+			let anchor_a = if joint_data.get_type() == JointType3D::Mouse {
+				joint_data.get_target()
+			}
+			else {
+				body_a.get_world_point(joint_data.get_local_anchor_a())
+			};
 			let anchor_b = body_b.get_world_point(joint_data.get_local_anchor_b());
 			if body_a.body_type != BodyType3D::Static {
 				line_list.push(PhysicsDebugLine3D {

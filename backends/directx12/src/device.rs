@@ -1257,7 +1257,11 @@ impl GraphicsDevice for DirectX12Device {
 			eprintln!("{}", error);
 			false
 		});
+		let first_serial = state.commands.get_serial();
 		let serial = state.submit_commands();
+		if state.commands.get_serial() == first_serial {
+			state.commands.finish_empty_frame();
+		}
 		state.frame_serial_list.push_back(serial);
 		let is_presented = is_drawn && state.present_window();
 		let serials = state.commands.read_serials();

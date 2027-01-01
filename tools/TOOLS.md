@@ -136,7 +136,7 @@ cargo run -p vanilla-engine-gdkpackage -- <gdk.json> --content <게임 폴더> -
 - 주소 꼬리(scene, model, clip, time, capture)와 씬 템플릿 여섯(empty, studio, outdoor, toon, realistic, example)은 원본 tools/TOOLS.md 의 '씬 에디터' 절, 씬 파일의 꼴은 ARCHITECTURE.md 6 장의 '3D 씬 파일'.
 
 ## lightbaker
-라이트맵과 라이트 프로브를 굽는 도구. (워크스페이스 크레이트 vanilla-engine-lightbaker, CPU 경로 추적, 엔진과 serde_json 과 png 만 씀, 엔진 라이브러리는 이 도구를 모른다)
+라이트맵과 라이트 프로브를 굽는 도구. (워크스페이스 크레이트 vanilla-engine-lightbaker, CPU 경로 추적, 엔진과 serde_json 과 png 와 libm 만 씀, 엔진 라이브러리는 이 도구를 모른다)
 ```bash
 cargo run --release -p vanilla-engine-lightbaker -- <장면.json> --out <낼 폴더> [--threads <수>] [--samples <수>] [--bounces <수>] [--points <자리.json>] [--quiet]
 ```
@@ -148,8 +148,8 @@ cargo run --release -p vanilla-engine-lightbaker -- <장면.json> --out <낼 폴
 - 이음매 맞추기: 매끈하게 이어진 면(자리와 노멀이 같은 모서리)을 UV 조각 둘이 나눠 가지면, 두 쪽의 쌍선형 읽기가 같아지게 모서리의 텍셀과 여백을 최소 제곱으로 푼다. 색과 방향 라이트맵을 함께 맞춘다. (유니티의 Stitch Seams) 물체마다 LightBakeScene 의 stitchesLightmapSeams(러스트 stitches_lightmap_seams)로 켜고 끄고 처음은 켬이다. 각진 모서리, 물체와 물체 사이, 벽 속에 묻힌 모서리, 한쪽이 둘로 갈린 모서리(T 꼴)는 맞추지 않는다. 굽는 동안 맞추기 앞과 뒤의 차이를 알린다.
 - 면은 감기의 앞면만 빛을 튕긴다. 뒷면은 검은 면이고, 양면으로 구우려면 재질의 면 버리기를 끈다. 알파 시험으로 뚫린 자리도 막힌 것으로 본다.
 - .glb 는 뼈대와 모프가 없는 노드를 모두 합쳐 물체 하나로 굽는다. 파일에 TEXCOORD_1 이 있으면 그것을 쓰니, 파일 안의 모든 모형이 0 ~ 1 의 자리를 나눠 가져야 한다. (겹치면 알린다) 빛나는 작은 면이나 해가 또렷한 .hdr 하늘은 표본 수를 올린다.
-- 원본 vanilla.js 의 `node tools/lightbaker.mjs` 가 이 도구를 부른다.
-- 시험: `cargo test -p vanilla-engine-lightbaker` (답을 손으로 아는 장면: 하늘, 흰 화로, 점광의 식, 형태 계수, 벽 너머, 스레드 수, 이음매)
+- 원본 vanilla.js 의 `node tools/lightbaker.mjs` 가 이 도구를 부른다. 원본의 씬 에디터는 이 라이브러리를 wasm 으로 지은 것(src/web.rs)을 웹 워커에서 돌린다. 삼각 함수와 지수는 libm 으로 셈해 운영체제와 웹에서 결과가 바이트까지 같다. 굽는 셈을 고쳤으면 원본의 `node tools/sceneviewer/buildlightbaker.mjs` 로 wasm 을 다시 짓는다.
+- 시험: `cargo test -p vanilla-engine-lightbaker` (답을 손으로 아는 장면: 하늘, 흰 화로, 점광의 식, 형태 계수, 벽 너머, 스레드 수, 나눠 거르기, 이음매)
 
 ## shaderbaker
 셰이더를 굽는 도구. (워크스페이스 크레이트 vanilla-engine-shaderbaker, 엔진만 의존하고 엔진 라이브러리는 이 도구를 모른다) GLSL ES 3.00 의 정점과 조각 글을 Metal 의 MSL 2.3, DirectX 12 의 DXIL(셰이더 모델 6.0), Vulkan 의 SPIR-V 1.3 과 되비추기 자료(유니폼, 샘플러, 속성의 이름과 타입과 자리)로 옮겨 꾸러미(.shaderpack) 하나를 쓴다. OpenGL 과 웹은 글을 그대로 짓기 때문에 쓰지 않는다. OpenGL 이 아닌 그래픽 장치가 두 글의 SHA-256 으로 이 꾸러미에서 찾는다.
@@ -190,7 +190,7 @@ cargo build --release --example toonshading --example oldface --example ancientm
 tools/bakedemoshaders.sh target/release/examples . out/shaders metallib                          # 맥: 데모마다 셰이더 꾸러미 하나
 tools/packagedemos.sh <판> macos-universal <실행 파일 폴더> . out out/shaders
 ```
-- 맥의 데모는 Metal, 윈도우의 데모는 DirectX 12, 리눅스의 데모는 Vulkan 으로 그리므로 꾸러미가 꼭 든다. bakedemoshaders.sh 가 데모를 숨긴 창에서 OpenGL 로 돌리며 화면을 모두 지나가고, 그때 적힌 셰이더와 파이프라인을 `<데모>.shaderpack` 으로 굽는다. 적은 것은 남겨 두어 표적을 바꿔 다시 구울 때(`dxil`, `spirv`) 데모를 다시 돌리지 않는다. 데모의 실행 파일이 바뀌면 그 데모의 적은 것을 지우고 다시 돌린다.
+- 맥의 데모는 Metal, 윈도우의 데모는 DirectX 12, 리눅스의 데모는 Vulkan 으로 그리므로 꾸러미가 꼭 든다. bakedemoshaders.sh 가 데모를 숨긴 창에서 OpenGL 로 돌리며 화면을 모두 지나가고, 그때 적힌 셰이더와 파이프라인을 `<데모>.shaderpack` 으로 굽는다. 적은 것은 남겨 두어 표적을 바꿔 다시 구울 때(`dxil`, `spirv`) 데모를 다시 돌리지 않는다. 데모의 실행 파일이 바뀌면 그 데모의 적은 것을 지우고 다시 돌린다. 표적 뒤의 인자(`--metal`, `--dxc` 같은 것)는 shaderbaker 에 그대로 넘긴다.
 - 데모에 화면이나 효과를 더하면 bakedemoshaders.sh 의 목록도 맞춘다. 두 데모(spriteeffects, particleeffects)는 환경 변수 `VANILLA_EXAMPLE_TOUR=<프레임>` 으로 모드를 저절로 넘긴다.
 - 맥의 유니버설 묶음은 arm64 와 x86_64 로 지은 것을 lipo 로 합친다. 꾸러미는 하나를 같이 쓴다. 윈도우와 리눅스의 실행 파일은 워크플로 '데모 바이너리' 가 짓는다. 두 곳의 꾸러미는 맥에서 표적 `dxil` 과 `spirv` 로 구워 `dxil/` 과 `spirv/` 폴더로 나눈 tar.gz 하나로 묶고, 그 주소와 해시를 워크플로에 준다. (러너에는 GPU 가 없다)
 
